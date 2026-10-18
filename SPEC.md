@@ -135,6 +135,10 @@ for name in names { print(name) }
 | `pop()` | `?T` | Needs a mutable list. |
 | `clone()` | `[]T` | Every type has `clone()`, which makes an independent deep copy. |
 | `join(separator)` | `str` | Only on `[]str`: concatenates the strings, with the separator between them. |
+| `map(f)` | `[]U` | `f: fn(T) -> U`, applied to every item, in order. |
+| `filter(f)` | `[]T` | Copies of the items for which `f: fn(T) -> bool` is true. |
+| `find(f)` | `?T` | A copy of the first item for which `f` is true. |
+| `any(f)`, `all(f)` | `bool` | Whether `f` is true for some item, or for every item. They stop early. |
 
 A list cannot be modified while a `for` loop iterates over it.
 
@@ -338,12 +342,45 @@ for item in own list { }      // consumes the list, `item` is owned
 
 ### Closures
 
-Closures use the function literal syntax: `fn(x: int) -> int { return x + base }`.
+A function literal creates a closure: `fn(x: int) -> int { return x + base }`. Its type is a function type, written the same way without names: `fn(int) -> int`. Parameter modes are part of the type (`fn(mut []str)`), and `fn()` returns nothing.
 
-The compiler infers how captures work:
+```lu
+fn apply(xs: []int, f: fn(int) -> int) -> []int {
+    var out: []int = []
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
 
-- If the closure **does not escape** (it is only passed to a borrow parameter), captures are borrowed.
-- If the closure **escapes** (stored, returned, passed as `own`, or spawned), captures are moved.
+fn main() {
+    let base = 10
+    print(apply([1, 2], fn(x: int) -> int { return x + base }).len())
+    let names = users.map(fn(u) { return u.name })   // types from the context
+    let short = names.filter(fn(n) { return n.len() < 5 })
+}
+```
+
+- **Types from the context.** Where a function type is expected, parameter types and the result may be left out: `fn(u) { return u.name }`. Without a context, the parameters need types, and a literal without `-> T` returns nothing.
+- **Named functions are values.** A non-generic function can be passed where a function type is expected: `apply(xs, double)`.
+- **Calling.** A value of function type is called like a function: `f(x)`. A struct field holding one is called like a method, `handler.on_event(e)`, when the struct has no method with that name.
+- **Not comparable or printable.** Function values have no `==`, cannot be printed or be map keys. `clone()` gives a closure with the same captures.
+
+How a closure captures the variables it uses depends on whether it **escapes**:
+
+- A closure literal passed directly to a function or method parameter **declared** with a function type **does not escape**: the call ends before the closure can be used again. It borrows what it captures, and may modify `var` variables of the enclosing function. While the call runs, those variables count as borrowed by that argument, so the exclusivity rule applies (`each(mut xs, fn(x: int) { xs.push(x) })` is an error, and so are two closure arguments where one modifies a variable the other uses).
+- Any other closure **escapes**: stored in a variable, field or list, returned, passed as `own`, passed to a parameter declared as a type parameter (`x: T` may keep it, even when `T` is a function type), or passed to a function value (`f(fn() { ... })`: what `f` runs is only known at run time). It gets its own copy of each captured value when it is created, and cannot modify captured variables.
+
+```lu
+var total = 0
+each(nums, fn(n: int) { total += n })    // borrows `total`, modifies it
+
+fn adder(base: int) -> fn(int) -> int {
+    return fn(x: int) -> int { return x + base }   // escapes: copies `base`
+}
+```
+
+A function-typed parameter is a **borrow** (rule 2): it can be called, passed on to a parameter declared with a function type, or used by a closure that does not escape, but not stored, returned, passed to a function value or captured by an escaping closure. To keep a function, take it as `own`: `fn on_message(handler: own fn(str))`. For the same reason, a method that implements an interface must declare a function type wherever the interface method does (not a type parameter that happens to be one).
 
 ### Heap allocation and recursive types
 
@@ -1153,7 +1190,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M0 | stage0: Lu0 slices S1–S4; stage1 lexer | Done |
 | M1 | Generics: functions, structs and enums, monomorphised | Done |
 | M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | Done |
-| M3 | Closures, with captures inferred as borrows or moves | Planned |
+| M3 | Closures, with captures inferred as borrows or moves | Done |
 | M4 | Typed errors (`T!E`) and full `try`/`catch` | Planned |
 | M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Planned |
 | M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Planned |

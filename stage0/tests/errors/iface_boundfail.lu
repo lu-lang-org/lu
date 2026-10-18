@@ -1,0 +1,26 @@
+// error: `Point` does not satisfy the bound `Shape` of `T` in `total`
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+fn total[T: Shape](items: []T) -> int {
+    return items.len()
+}
+fn main() {
+    print(total([Point{ x: 1 }]))
+}

@@ -131,7 +131,7 @@ impl Parser {
             Tok::Struct | Tok::Copy => Ok(Item::Struct(self.struct_decl()?)),
             Tok::Const => Ok(Item::Const(self.const_decl()?)),
             Tok::Enum => Ok(Item::Enum(self.enum_decl()?)),
-            Tok::Interface => Err(unsupported("`interface`", self.span())),
+            Tok::Interface => Ok(Item::Interface(self.interface_decl()?)),
             Tok::Import => {
                 let start = self.bump().span;
                 match self.peek().clone() {
@@ -150,7 +150,7 @@ impl Parser {
             Tok::Tool => Err(unsupported("`tool`", self.span())),
             Tok::Agent => Err(unsupported("`agent`", self.span())),
             Tok::Test => Err(unsupported("`test fn`", self.span())),
-            _ => Err(self.error_expected("`fn`, `struct`, `enum` or `const`")),
+            _ => Err(self.error_expected("`fn`, `struct`, `enum`, `interface` or `const`")),
         }
     }
 
@@ -268,6 +268,54 @@ impl Parser {
         }
         self.expect(&Tok::RBrace, "to close the enum body")?;
         Ok(EnumDecl { name, name_span, type_params, variants })
+    }
+
+    fn interface_decl(&mut self) -> PResult<InterfaceDecl> {
+        self.expect(&Tok::Interface, "")?;
+        let (name, name_span) = self.ident("interface name")?;
+        let type_params = self.type_params()?;
+        self.expect(&Tok::LBrace, "to open the interface body")?;
+        let mut methods = Vec::new();
+        loop {
+            self.skip_semis();
+            if self.at(&Tok::RBrace) {
+                break;
+            }
+            let start = self.expect(&Tok::Fn, "to declare an interface method")?;
+            let mode = if self.eat(&Tok::Mut) {
+                Mode::Mut
+            } else if self.at(&Tok::Own) {
+                return Err(unsupported("`own` receivers in interfaces", self.span()));
+            } else {
+                Mode::Read
+            };
+            let (method, method_span) = self.ident("method name")?;
+            self.expect(&Tok::LParen, "after the method name")?;
+            let mut params = Vec::new();
+            while !self.at(&Tok::RParen) {
+                params.push(self.param()?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RParen, "to close the parameter list")?;
+            let ret = if self.eat(&Tok::Arrow) {
+                if self.at(&Tok::Bang) {
+                    let span = self.bump().span;
+                    Some(TypeExpr { kind: TypeKind::Result(None), span })
+                } else {
+                    Some(self.type_expr()?)
+                }
+            } else {
+                None
+            };
+            methods.push(InterfaceMethod { name: method, span: start.to(method_span), mode, params, ret });
+            if !matches!(self.peek(), Tok::Semi | Tok::RBrace) {
+                return Err(self.error_expected("a new line after the interface method"));
+            }
+        }
+        self.expect(&Tok::RBrace, "to close the interface body")?;
+        Ok(InterfaceDecl { name, name_span, type_params, methods })
     }
 
     fn const_decl(&mut self) -> PResult<ConstDecl> {
@@ -658,8 +706,16 @@ impl Parser {
         }
         loop {
             let (name, span) = self.ident("a type parameter name")?;
-            let bound = if self.eat(&Tok::Colon) { Some(self.ident("a bound such as `Ordered`")?.0) } else { None };
-            params.push(TypeParam { name, bound, span });
+            let mut bounds = Vec::new();
+            if self.eat(&Tok::Colon) {
+                loop {
+                    bounds.push(self.base_type()?);
+                    if !self.eat(&Tok::Plus) {
+                        break;
+                    }
+                }
+            }
+            params.push(TypeParam { name, bounds, span });
             if !self.eat(&Tok::Comma) || self.at(&Tok::RBracket) {
                 break;
             }

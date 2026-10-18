@@ -1,0 +1,24 @@
+// error: the bounds of `T` do not declare `perimeter`
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+fn twice[T: Shape](x: T) -> int {
+    return x.perimeter()
+}
+fn main() {}

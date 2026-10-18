@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
-use crate::checker::{Info, Ty};
+use crate::checker::{Coercion, Info, Ty};
 use crate::diag::Span;
 
 /// More instantiations than this, or type arguments nested deeper than this,
@@ -39,6 +39,7 @@ struct Mono<'a> {
     generic_fns: HashMap<String, &'a FnDecl>,
     generic_structs: HashMap<String, &'a StructDecl>,
     generic_enums: HashMap<String, &'a EnumDecl>,
+    generic_ifaces: HashMap<String, &'a InterfaceDecl>,
     /// Methods of generic types, by type name.
     generic_methods: HashMap<String, Vec<&'a FnDecl>>,
     requested: HashSet<String>,
@@ -55,6 +56,7 @@ pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
         generic_fns: HashMap::new(),
         generic_structs: HashMap::new(),
         generic_enums: HashMap::new(),
+        generic_ifaces: HashMap::new(),
         generic_methods: HashMap::new(),
         requested: HashSet::new(),
         queue: VecDeque::new(),
@@ -72,6 +74,9 @@ pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
             }
             Item::Enum(e) if !e.type_params.is_empty() => {
                 mono.generic_enums.insert(e.name.clone(), e);
+            }
+            Item::Interface(i) if !i.type_params.is_empty() => {
+                mono.generic_ifaces.insert(i.name.clone(), i);
             }
             _ => {}
         }
@@ -94,6 +99,8 @@ pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
             Item::Fn(f) if f.receiver.as_ref().is_some_and(|r| matches!(r.ty.kind, TypeKind::App(..))) => continue,
             Item::Struct(s) if !s.type_params.is_empty() => continue,
             Item::Enum(e) if !e.type_params.is_empty() => continue,
+            Item::Interface(i) if !i.type_params.is_empty() => continue,
+            Item::Interface(i) => Item::Interface(mono.interface_decl(i, &env, i.name.clone())),
             Item::Fn(f) => Item::Fn(mono.fn_decl(f, &env, f.name.clone(), None)),
             Item::Struct(s) => Item::Struct(mono.struct_decl(s, &env, s.name.clone())),
             Item::Enum(e) => Item::Enum(mono.enum_decl(e, &env, e.name.clone())),
@@ -117,6 +124,9 @@ pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
             ));
         }
         mono.instantiate(request);
+        if mono.runaway.is_some() {
+            break;
+        }
     }
     if let Some(message) = mono.runaway {
         return Err(message);
@@ -129,7 +139,7 @@ fn size(ty: &Ty) -> usize {
     1 + match ty {
         Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => size(t),
         Ty::Map(k, v) => size(k) + size(v),
-        Ty::Struct(_, args) | Ty::Enum(_, args) => args.iter().map(size).sum(),
+        Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(size).sum(),
         _ => 0,
     }
 }
@@ -139,7 +149,7 @@ fn depth(ty: &Ty) -> usize {
     1 + match ty {
         Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => depth(t),
         Ty::Map(k, v) => depth(k).max(depth(v)),
-        Ty::Struct(_, args) | Ty::Enum(_, args) => args.iter().map(depth).max().unwrap_or(0),
+        Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(depth).max().unwrap_or(0),
         _ => 0,
     }
 }
@@ -157,7 +167,7 @@ fn type_code(ty: &Ty) -> String {
         Ty::Optional(t) => format!("O{}", type_code(t)),
         Ty::Result(t) => format!("R{}", type_code(t)),
         Ty::Map(k, v) => format!("M{}{}", type_code(k), type_code(v)),
-        Ty::Struct(name, args) | Ty::Enum(name, args) => {
+        Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => {
             let full = if args.is_empty() { name.clone() } else { mangle(name, args) };
             format!("T{}{full}", full.len())
         }
@@ -181,12 +191,7 @@ impl<'a> Mono<'a> {
     /// The name to use for a generic declaration with these arguments,
     /// requesting its expansion the first time.
     fn request(&mut self, name: &str, args: Vec<Ty>, is_fn: bool) -> String {
-        let too_deep = args.iter().map(depth).max().unwrap_or(0) > MAX_TYPE_DEPTH;
-        let too_big = args.iter().map(size).sum::<usize>() > MAX_TYPE_SIZE;
-        if too_deep || too_big {
-            self.runaway.get_or_insert_with(|| {
-                format!("error: the type arguments of `{name}` grow too large (deeper than {MAX_TYPE_DEPTH} levels or bigger than {MAX_TYPE_SIZE} parts); a generic function probably calls itself with ever larger types")
-            });
+        if self.too_large(name, &args) {
             return format!("{name}__runaway");
         }
         let mangled = mangle(name, &args);
@@ -207,7 +212,11 @@ impl<'a> Mono<'a> {
             }
             Request::Type(name, args) => {
                 let mangled = mangle(&name, &args);
-                if let Some(s) = self.generic_structs.get(&name).copied() {
+                if let Some(i) = self.generic_ifaces.get(&name).copied() {
+                    let env = params_env(i.type_params.iter().map(|p| &p.name), &args);
+                    let item = Item::Interface(self.interface_decl(i, &env, mangled.clone()));
+                    self.items.push(item);
+                } else if let Some(s) = self.generic_structs.get(&name).copied() {
                     let env = params_env(s.type_params.iter().map(|p| &p.name), &args);
                     let item = Item::Struct(self.struct_decl(s, &env, mangled.clone()));
                     self.items.push(item);
@@ -242,9 +251,26 @@ impl<'a> Mono<'a> {
 
     /// Requests the method of a generic type that a call on `receiver` uses.
     fn request_method(&mut self, receiver: &Expr, method: &str, env: &Env) {
-        let (Ty::Struct(name, args) | Ty::Enum(name, args)) = self.info.ty(receiver).subst(env) else { return };
+        let ty = self.info.ty(receiver).subst(env);
+        self.request_method_of(&ty, method);
+    }
+
+    /// Whether type arguments grew past the limits; if so, records the error.
+    fn too_large(&mut self, name: &str, args: &[Ty]) -> bool {
+        let too_deep = args.iter().map(depth).max().unwrap_or(0) > MAX_TYPE_DEPTH;
+        let too_big = args.iter().map(size).sum::<usize>() > MAX_TYPE_SIZE;
+        if too_deep || too_big {
+            self.runaway.get_or_insert_with(|| {
+                format!("error: the type arguments of `{name}` grow too large (deeper than {MAX_TYPE_DEPTH} levels or bigger than {MAX_TYPE_SIZE} parts); a generic function probably calls itself with ever larger types")
+            });
+        }
+        too_deep || too_big
+    }
+
+    fn request_method_of(&mut self, ty: &Ty, method: &str) {
+        let (Ty::Struct(name, args) | Ty::Enum(name, args)) = ty.clone() else { return };
         let is_generic_method = self.generic_methods.get(&name).is_some_and(|ms| ms.iter().any(|m| m.name == method));
-        if args.is_empty() || !is_generic_method {
+        if args.is_empty() || !is_generic_method || self.too_large(&name, &args) {
             return;
         }
         let key = format!("{}.{method}", mangle(&name, &args));
@@ -265,12 +291,15 @@ impl<'a> Mono<'a> {
                 "Error" => Ty::ErrorT,
                 n if env.contains_key(n) => env[n].clone(),
                 n if self.info.enums.contains_key(n) => Ty::Enum(n.to_string(), Vec::new()),
+                n if self.info.interfaces.contains_key(n) => Ty::Iface(n.to_string(), Vec::new()),
                 n => Ty::Struct(n.to_string(), Vec::new()),
             },
             TypeKind::App(name, args) => {
                 let args: Vec<Ty> = args.iter().map(|a| self.ty_of(a, env)).collect();
                 if self.info.enums.contains_key(name) {
                     Ty::Enum(name.clone(), args)
+                } else if self.info.interfaces.contains_key(name) {
+                    Ty::Iface(name.clone(), args)
                 } else {
                     Ty::Struct(name.clone(), args)
                 }
@@ -290,8 +319,8 @@ impl<'a> Mono<'a> {
             Ty::Bool => TypeKind::Named("bool".into()),
             Ty::Str => TypeKind::Named("str".into()),
             Ty::ErrorT => TypeKind::Named("Error".into()),
-            Ty::Struct(name, args) | Ty::Enum(name, args) if args.is_empty() => TypeKind::Named(name.clone()),
-            Ty::Struct(name, args) | Ty::Enum(name, args) => TypeKind::Named(self.request(name, args.clone(), false)),
+            Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) if args.is_empty() => TypeKind::Named(name.clone()),
+            Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => TypeKind::Named(self.request(name, args.clone(), false)),
             Ty::List(t) => TypeKind::List(Box::new(self.type_expr_of(t, span))),
             Ty::Optional(t) => TypeKind::Optional(Box::new(self.type_expr_of(t, span))),
             Ty::Result(t) if **t == Ty::Unit => TypeKind::Result(None),
@@ -355,6 +384,25 @@ impl<'a> Mono<'a> {
             is_copy: s.is_copy,
             fields: self.fields(&s.fields, env),
         }
+    }
+
+    fn interface_decl(&mut self, i: &InterfaceDecl, env: &Env, name: String) -> InterfaceDecl {
+        let methods = i
+            .methods
+            .iter()
+            .map(|m| InterfaceMethod {
+                name: m.name.clone(),
+                span: m.span,
+                mode: m.mode,
+                params: m
+                    .params
+                    .iter()
+                    .map(|p| Param { name: p.name.clone(), mode: p.mode, ty: self.type_expr(&p.ty, env), span: p.span })
+                    .collect(),
+                ret: m.ret.as_ref().map(|t| self.type_expr(t, env)),
+            })
+            .collect();
+        InterfaceDecl { name, name_span: i.name_span, type_params: Vec::new(), methods }
     }
 
     fn enum_decl(&mut self, e: &EnumDecl, env: &Env, name: String) -> EnumDecl {
@@ -433,6 +481,14 @@ impl<'a> Mono<'a> {
 
     fn expr(&mut self, e: &Expr, env: &Env) -> Expr {
         let is_variant = self.info.variant_refs.contains_key(&e.id);
+        // A value used as an interface value needs every method of the interface.
+        if let Some(Ty::Iface(iface, _)) = self.info.coercions.get(&e.id).and_then(Coercion::iface) {
+            let source = self.info.ty(e).subst(env);
+            let methods: Vec<String> = self.info.interfaces[iface].methods.iter().map(|(m, _)| m.clone()).collect();
+            for m in methods {
+                self.request_method_of(&source, &m);
+            }
+        }
         let kind = match &e.kind {
             ExprKind::Int(v) => ExprKind::Int(*v),
             ExprKind::Bool(b) => ExprKind::Bool(*b),

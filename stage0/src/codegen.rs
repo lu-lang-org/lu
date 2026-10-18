@@ -90,13 +90,24 @@ fn method_name(type_name: &str, method: &str) -> String {
     format!("lu_m_{}", mangle(type_name, method))
 }
 
+/// `lu_vt_<interface>_<type>`: the method table of a type for an interface.
+fn vtable_name(iface: &Ty, source: &Ty) -> String {
+    let Ty::Iface(name, _) = iface else { unreachable!() };
+    format!("lu_vt_{}{name}_{}", name.len(), type_key(source))
+}
+
+/// The adapter from an interface method to the method of a concrete type.
+fn thunk_name(iface: &str, source: &Ty, method: &str) -> String {
+    format!("lu_dyn_{}_{}", type_key(source), mangle(iface, method))
+}
+
 /// A unique identifier for a type: `i`, `s`, `T4Node`, `Li` (`[]int`), `Os` (`?str`).
 fn type_key(ty: &Ty) -> String {
     match ty {
         Ty::Int => "i".into(),
         Ty::Bool => "b".into(),
         Ty::Str => "s".into(),
-        Ty::Struct(name, _) | Ty::Enum(name, _) => format!("T{}{name}", name.len()),
+        Ty::Struct(name, _) | Ty::Enum(name, _) | Ty::Iface(name, _) => format!("T{}{name}", name.len()),
         Ty::List(inner) => format!("L{}", type_key(inner)),
         Ty::Optional(inner) => format!("O{}", type_key(inner)),
         Ty::Map(k, v) => format!("M{}{}", type_key(k), type_key(v)),
@@ -112,7 +123,7 @@ fn c_type(ty: &Ty) -> String {
         Ty::Int => "int64_t".into(),
         Ty::Bool => "bool".into(),
         Ty::Str => "lu_str".into(),
-        Ty::Struct(name, _) | Ty::Enum(name, _) => format!("Lu_{name}"),
+        Ty::Struct(name, _) | Ty::Enum(name, _) | Ty::Iface(name, _) => format!("Lu_{name}"),
         Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_) => format!("lu_{}", type_key(ty)),
         Ty::ErrorT => "lu_error".into(),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
@@ -126,7 +137,7 @@ fn has_value(ty: &Ty) -> bool {
 
 /// Whether `clone()` on this type needs a generated function.
 fn needs_clone_fn(ty: &Ty) -> bool {
-    matches!(ty, Ty::Struct(..) | Ty::Enum(..) | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_))
+    matches!(ty, Ty::Struct(..) | Ty::Enum(..) | Ty::Iface(..) | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_))
 }
 
 fn clone_expr(ty: &Ty, c: &str) -> String {
@@ -371,8 +382,14 @@ impl<'a> Gen<'a> {
 
         let info = self.info;
         let composites = composite_types(info);
+        let mut interfaces: Vec<&String> = info.interfaces.keys().collect();
+        interfaces.sort();
         for name in &info.type_order {
             self.line(&format!("typedef struct Lu_{name} Lu_{name};"));
+        }
+        for name in &interfaces {
+            self.line(&format!("typedef struct Lu_{name} Lu_{name};"));
+            self.line(&format!("typedef struct lu_vt_{name} lu_vt_{name};"));
         }
         for ty in &composites {
             let c = c_type(ty);
@@ -387,6 +404,11 @@ impl<'a> Gen<'a> {
         }
         self.line("");
 
+        // Interface values are a pointer to a boxed value and a pointer to its
+        // method table; both are defined first.
+        for name in &interfaces {
+            self.interface_definition(name);
+        }
         // Lists and maps only point to their items, so they can be defined first.
         for ty in &composites {
             match ty {
@@ -462,6 +484,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.line("");
+        self.method_tables();
 
         for item in &program.items {
             if let Item::Fn(f) = item {
@@ -549,6 +572,69 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `struct lu_vt_I { ... }` and `struct Lu_I { void *data; const lu_vt_I *vt; }`.
+    fn interface_definition(&mut self, name: &str) {
+        let info = self.info;
+        let iface = &info.interfaces[name];
+        self.line(&format!("struct lu_vt_{name} {{"));
+        for (method, m) in &iface.methods {
+            let mut params = vec!["void *self".to_string()];
+            for (i, (_, mode, ty)) in m.sig.params.iter().enumerate() {
+                let star = if *mode == Mode::Mut { " *" } else { " " };
+                params.push(format!("{}{star}a{i}", c_type(ty)));
+            }
+            self.line(&format!("    {} (*m_{method})({});", c_type(&m.sig.ret), params.join(", ")));
+        }
+        self.line("    void *(*clone)(void *self);");
+        self.line("};");
+        self.line(&format!("struct Lu_{name} {{ void *data; const lu_vt_{name} *vt; }};"));
+    }
+
+    /// For every type used as an interface value: adapters that call its methods
+    /// on the boxed value, and the static method table.
+    fn method_tables(&mut self) {
+        let info = self.info;
+        let mut pairs: Vec<(String, Ty, Ty)> = Vec::new();
+        for (id, coercion) in &info.coercions {
+            if let Some(iface) = coercion.iface() {
+                let source = info.expr_types[id].clone();
+                let key = vtable_name(iface, &source);
+                if !pairs.iter().any(|(k, ..)| *k == key) {
+                    pairs.push((key, source, iface.clone()));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (table, source, iface) in pairs {
+            let Ty::Iface(iface_name, _) = &iface else { unreachable!() };
+            let type_name = source.type_name().unwrap().to_string();
+            let s = c_type(&source);
+            let mut entries = Vec::new();
+            for (method, m) in &info.interfaces[iface_name].methods {
+                let thunk = thunk_name(iface_name, &source, method);
+                let mut params = vec!["void *self".to_string()];
+                let mut args = Vec::new();
+                let receiver = if m.recv_mode == Mode::Mut { format!("({s} *)self") } else { format!("*({s} *)self") };
+                args.push(receiver);
+                for (i, (_, mode, ty)) in m.sig.params.iter().enumerate() {
+                    let star = if *mode == Mode::Mut { " *" } else { " " };
+                    params.push(format!("{}{star}a{i}", c_type(ty)));
+                    args.push(format!("a{i}"));
+                }
+                let call = format!("{}({})", method_name(&type_name, method), args.join(", "));
+                let body = if has_value(&m.sig.ret) { format!("return {call};") } else { format!("{call};") };
+                self.line(&format!("static {} {thunk}({}) {{ {body} }}", c_type(&m.sig.ret), params.join(", ")));
+                entries.push(thunk);
+            }
+            let clone = thunk_name(iface_name, &source, "clone");
+            let copy = clone_expr(&source, &format!("*({s} *)self"));
+            self.line(&format!("static void *{clone}(void *self) {{ {s} *p = lu_alloc(sizeof *p); *p = {copy}; return p; }}"));
+            entries.push(clone);
+            self.line(&format!("static const lu_vt_{iface_name} {table} = {{ {} }};", entries.join(", ")));
+        }
+        self.line("");
+    }
+
     fn type_definition(&mut self, name: &str) {
         let info = self.info;
         self.line(&format!("struct Lu_{name} {{"));
@@ -629,6 +715,9 @@ static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
             .iter()
             .map(|n| if info.is_enum(n) { Ty::Enum(n.clone(), Vec::new()) } else { Ty::Struct(n.clone(), Vec::new()) })
             .collect();
+        let mut interfaces: Vec<&String> = info.interfaces.keys().collect();
+        interfaces.sort();
+        types.extend(interfaces.into_iter().map(|n| Ty::Iface(n.clone(), Vec::new())));
         types.extend(composites.iter().cloned());
         types
     }
@@ -694,6 +783,8 @@ static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
                         self.line(&format!("    if (v.ok) r.value = {value};"));
                     }
                 }
+                // The boxed value is copied through its method table.
+                Ty::Iface(..) => self.line("    r.data = v.vt->clone(v.data);"),
                 Ty::Map(_, value) => {
                     let item = clone_expr(value, "v.vals[i]");
                     self.line(&format!("    r = ({c}){{0}};"));
@@ -1260,6 +1351,19 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             Some(Coercion::Some(opt)) => format!("(({}){{true, {c}}})", c_type(opt)),
             Some(Coercion::Ok(result)) => format!("(({}){{.ok = true, .value = {c}}})", c_type(result)),
             Some(Coercion::Err(result)) => format!("(({}){{.ok = false, .err = {c}}})", c_type(result)),
+            Some(coercion @ (Coercion::Dyn(_) | Coercion::DynSome(_) | Coercion::DynOk(_))) => {
+                let iface = coercion.iface().unwrap();
+                let source = self.info.ty(expr).clone();
+                let s = c_type(&source);
+                let t = self.fresh("t_box");
+                let boxed = format!("({}){{{t}, &{}}}", c_type(iface), vtable_name(iface, &source));
+                let value = match coercion {
+                    Coercion::DynSome(opt) => format!("({}){{true, {boxed}}}", c_type(opt)),
+                    Coercion::DynOk(result) => format!("({}){{.ok = true, .value = {boxed}}}", c_type(result)),
+                    _ => boxed,
+                };
+                format!("({{ {s} *{t} = lu_alloc(sizeof *{t}); *{t} = {c}; {value}; }})")
+            }
             Some(Coercion::OkSome(result)) => {
                 let Ty::Result(opt) = result else { unreachable!() };
                 format!("(({}){{.ok = true, .value = (({}){{true, {c}}})}})", c_type(result), c_type(opt))
@@ -1349,6 +1453,11 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
     }
 
     fn method_call(&mut self, expr: &Expr, receiver: &Expr, method: &str, args: &[Arg], line: u64) -> String {
+        if let Ty::Iface(iface, _) = self.info.ty(receiver).clone() {
+            if method != "clone" {
+                return self.dynamic_call(&iface, receiver, method, args);
+            }
+        }
         if self.info.module_calls.contains(&expr.id) {
             let ExprKind::Ident(module) = &receiver.kind else { unreachable!() };
             let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (false, &a.expr)).collect();
@@ -1379,6 +1488,24 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             self.builtin_method_call(&recv_ty, method, &cs, line)
         };
         Self::wrap(prelude, body)
+    }
+
+    /// A method call through an interface value: `t.vt->method(t.data, args)`.
+    /// The interface value is copied, which shares the boxed value, so a `mut`
+    /// method changes the value every copy sees (Lu moves values, so there is
+    /// only one copy in a valid program).
+    fn dynamic_call(&mut self, iface: &str, receiver: &Expr, method: &str, args: &[Arg]) -> String {
+        let mut operands: Vec<(bool, &Expr)> = vec![(false, receiver)];
+        operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
+        let (prelude, cs) = self.call_operands(&operands);
+        let t = self.fresh("t_dyn");
+        let mut call_args = vec![format!("{t}.data")];
+        call_args.extend(cs[1..].iter().cloned());
+        format!(
+            "({{ {prelude}Lu_{iface} {t} = {}; {t}.vt->m_{method}({}); }})",
+            cs[0],
+            call_args.join(", ")
+        )
     }
 
     /// `cs[0]` is the receiver (an address for `mut` methods), then the arguments.

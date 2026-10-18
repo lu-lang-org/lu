@@ -1,0 +1,23 @@
+// error: its method `fn area() -> str` does not match `fn area() -> int`
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+fn main() {
+    let s: Shape = Blob{ n: 1 }
+}

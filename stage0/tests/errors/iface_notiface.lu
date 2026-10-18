@@ -1,0 +1,22 @@
+// error: `Square` is not an interface, so it cannot be a bound
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+fn f[T: Square](x: T) {}
+fn main() {}

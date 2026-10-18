@@ -17,6 +17,8 @@ pub enum Ty {
     Struct(String, Vec<Ty>),
     /// An enum, with type arguments if it is generic.
     Enum(String, Vec<Ty>),
+    /// An interface value (dynamic dispatch), with type arguments if generic.
+    Iface(String, Vec<Ty>),
     /// A type parameter inside a generic declaration: `T`.
     Param(String),
     /// An inference variable, solved while checking one generic call.
@@ -42,8 +44,8 @@ impl fmt::Display for Ty {
             Ty::Bool => write!(f, "bool"),
             Ty::Str => write!(f, "str"),
             Ty::Unit => write!(f, "no value"),
-            Ty::Struct(name, args) | Ty::Enum(name, args) if args.is_empty() => write!(f, "{name}"),
-            Ty::Struct(name, args) | Ty::Enum(name, args) => {
+            Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) if args.is_empty() => write!(f, "{name}"),
+            Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => {
                 let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 write!(f, "{name}[{}]", args.join(", "))
             }
@@ -74,7 +76,7 @@ impl Ty {
             (Ty::Error, _) | (_, Ty::Error) => true,
             (Ty::List(a), Ty::List(b)) | (Ty::Optional(a), Ty::Optional(b)) | (Ty::Result(a), Ty::Result(b)) => a.fits(b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.fits(k2) && v1.fits(v2),
-            (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) | (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) => {
+            (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) | (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) | (Ty::Iface(n1, a1), Ty::Iface(n2, a2)) => {
                 n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| x.fits(y))
             }
             (a, b) => a == b,
@@ -99,6 +101,7 @@ impl Ty {
             Ty::Param(name) => args.get(name).cloned().unwrap_or_else(|| self.clone()),
             Ty::Struct(name, a) => Ty::Struct(name.clone(), a.iter().map(|t| t.subst(args)).collect()),
             Ty::Enum(name, a) => Ty::Enum(name.clone(), a.iter().map(|t| t.subst(args)).collect()),
+            Ty::Iface(name, a) => Ty::Iface(name.clone(), a.iter().map(|t| t.subst(args)).collect()),
             Ty::List(inner) => Ty::List(Box::new(inner.subst(args))),
             Ty::Optional(inner) => Ty::Optional(Box::new(inner.subst(args))),
             Ty::Result(inner) => Ty::Result(Box::new(inner.subst(args))),
@@ -110,12 +113,46 @@ impl Ty {
     fn has_vars(&self) -> bool {
         match self {
             Ty::Var(_) => true,
-            Ty::Struct(_, a) | Ty::Enum(_, a) => a.iter().any(Ty::has_vars),
+            Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_vars),
             Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => t.has_vars(),
             Ty::Map(k, v) => k.has_vars() || v.has_vars(),
             _ => false,
         }
     }
+
+    /// Whether an earlier error left `<error>` somewhere in this type.
+    fn has_error(&self) -> bool {
+        match self {
+            Ty::Error => true,
+            Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_error),
+            Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => t.has_error(),
+            Ty::Map(k, v) => k.has_error() || v.has_error(),
+            _ => false,
+        }
+    }
+}
+
+/// `I` for `?I` and `I!`, else the type itself.
+fn peel_wrapper(ty: &Ty) -> &Ty {
+    match ty {
+        Ty::Optional(t) | Ty::Result(t) => t,
+        other => other,
+    }
+}
+
+/// `fn [mut ]name(a: T, mut b: U) -> R`, for error messages.
+fn show_sig(name: &str, m: &MethodSig) -> String {
+    let recv = if m.recv_mode == Mode::Mut { "mut " } else { "" };
+    let params: Vec<String> = m.sig.params.iter().map(|(n, mode, ty)| {
+        let mode = match mode {
+            Mode::Read => "",
+            Mode::Mut => "mut ",
+            Mode::Own => "own ",
+        };
+        format!("{n}: {mode}{ty}")
+    }).collect();
+    let ret = if m.sig.ret == Ty::Unit { String::new() } else { format!(" -> {}", m.sig.ret) };
+    format!("fn {recv}{name}({}){ret}", params.join(", "))
 }
 
 /// A method of a generic type, with the receiver's type arguments
@@ -137,6 +174,32 @@ pub fn instantiate_method(m: MethodSig, recv_ty: &Ty) -> MethodSig {
     }
 }
 
+/// A method signature with type parameters replaced.
+pub fn instantiate_sig(m: &MethodSig, map: &HashMap<String, Ty>) -> MethodSig {
+    MethodSig {
+        recv_mode: m.recv_mode,
+        sig: FnSig {
+            type_params: Vec::new(),
+            params: m.sig.params.iter().map(|(n, mode, t)| (n.clone(), *mode, t.subst(map))).collect(),
+            ret: m.sig.ret.subst(map),
+        },
+    }
+}
+
+/// Whether two method signatures match, as an interface requires: same
+/// receiver mode, parameter modes and types, and result (names may differ).
+fn same_sig(a: &MethodSig, b: &MethodSig) -> bool {
+    a.recv_mode == b.recv_mode
+        && a.sig.ret == b.sig.ret
+        && a.sig.params.len() == b.sig.params.len()
+        && a.sig.params.iter().zip(&b.sig.params).all(|((_, ma, ta), (_, mb, tb))| ma == mb && ta == tb)
+}
+
+/// The built-in bounds, which are not interfaces.
+fn is_builtin_bound(name: &str) -> bool {
+    matches!(name, "Eq" | "Ordered" | "Hash" | "Clone")
+}
+
 /// A map from the parameters of a generic declaration to its arguments.
 pub fn param_map(params: &[String], args: &[Ty]) -> HashMap<String, Ty> {
     params.iter().cloned().zip(args.iter().cloned()).collect()
@@ -145,7 +208,7 @@ pub fn param_map(params: &[String], args: &[Ty]) -> HashMap<String, Ty> {
 #[derive(Debug, Clone)]
 pub struct FnSig {
     /// Type parameters and their bounds (empty unless generic).
-    pub type_params: Vec<(String, Option<String>)>,
+    pub type_params: Vec<(String, Vec<Ty>)>,
     pub params: Vec<(String, Mode, Ty)>,
     pub ret: Ty,
 }
@@ -168,6 +231,13 @@ impl StructInfo {
     pub fn field(&self, name: &str) -> Option<&Ty> {
         self.fields.iter().find(|(n, _)| n == name).map(|(_, t)| t)
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct InterfaceInfo {
+    /// Type parameter names (empty unless generic). Method signatures use them.
+    pub params: Vec<String>,
+    pub methods: Vec<(String, MethodSig)>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +272,7 @@ pub struct Info {
     pub expr_types: HashMap<NodeId, Ty>,
     pub structs: HashMap<String, StructInfo>,
     pub enums: HashMap<String, EnumInfo>,
+    pub interfaces: HashMap<String, InterfaceInfo>,
     /// Structs and enums, ordered so every type comes after the types it
     /// contains by value.
     pub type_order: Vec<String>,
@@ -232,12 +303,36 @@ pub enum Coercion {
     Err(Ty),
     /// A `T` used as a `?T!`: success with a present value.
     OkSome(Ty),
+    /// A struct or enum used as an interface value (the target interface type).
+    Dyn(Ty),
+    /// A struct or enum used as a `?I`: a present interface value.
+    DynSome(Ty),
+    /// A struct or enum used as an `I!`: a successful interface value.
+    DynOk(Ty),
 }
 
 impl Coercion {
     pub fn target(&self) -> &Ty {
         match self {
-            Coercion::Some(t) | Coercion::Ok(t) | Coercion::Err(t) | Coercion::OkSome(t) => t,
+            Coercion::Some(t)
+            | Coercion::Ok(t)
+            | Coercion::Err(t)
+            | Coercion::OkSome(t)
+            | Coercion::Dyn(t)
+            | Coercion::DynSome(t)
+            | Coercion::DynOk(t) => t,
+        }
+    }
+
+    /// The interface type a struct or enum is boxed into, if any.
+    pub fn iface(&self) -> Option<&Ty> {
+        match self {
+            Coercion::Dyn(t) => Some(t),
+            Coercion::DynSome(t) | Coercion::DynOk(t) => match t {
+                Ty::Optional(i) | Ty::Result(i) => Some(i),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -384,7 +479,7 @@ struct Checker {
     /// Number of enclosing `try` blocks: inside one, `?` jumps to `catch`.
     try_depth: usize,
     /// Type parameters in scope (of the declaration being checked) and their bounds.
-    type_params: Vec<(String, Option<String>)>,
+    type_params: Vec<(String, Vec<Ty>)>,
     /// Solutions of inference variables.
     vars: HashMap<u32, Ty>,
     next_var: u32,
@@ -475,6 +570,8 @@ impl Checker {
                 checker.error(Diag::new(format!("`{name}`: identifiers containing `__` are reserved for the compiler"), span));
             } else if name == "Error" {
                 checker.error(Diag::new("`Error` is a built-in type and cannot be redefined", span));
+            } else if is_builtin_bound(name) {
+                checker.error(Diag::new(format!("`{name}` is a built-in bound and cannot be redefined"), span));
             } else if names.contains_key(name) {
                 checker.error(Diag::new(format!("`{name}` is declared more than once"), span));
             } else {
@@ -495,6 +592,11 @@ impl Checker {
                     let params = e.type_params.iter().map(|p| p.name.clone()).collect();
                     self.info.enums.insert(e.name.clone(), EnumInfo { params, variants: Vec::new() });
                 }
+                Item::Interface(i) => {
+                    declare(self, &i.name, i.name_span);
+                    let params = i.type_params.iter().map(|p| p.name.clone()).collect();
+                    self.info.interfaces.insert(i.name.clone(), InterfaceInfo { params, methods: Vec::new() });
+                }
                 _ => {}
             }
         }
@@ -502,6 +604,7 @@ impl Checker {
             match item {
                 Item::Struct(s) => self.collect_struct(s),
                 Item::Enum(e) => self.collect_enum(e),
+                Item::Interface(i) => self.collect_interface(i),
                 Item::Fn(f) if f.receiver.is_some() => self.collect_method(f),
                 Item::Fn(f) => {
                     declare(self, &f.name, f.name_span);
@@ -650,10 +753,14 @@ impl Checker {
         }
     }
 
-    /// The type parameters of a struct or enum, or `None` if `name` is neither.
+    /// The type parameters of a struct, enum or interface, or `None` if `name`
+    /// is none of them.
     fn decl_params(&self, name: &str) -> Option<Vec<String>> {
         if let Some(s) = self.info.structs.get(name) {
             return Some(s.params.clone());
+        }
+        if let Some(i) = self.info.interfaces.get(name) {
+            return Some(i.params.clone());
         }
         self.info.enums.get(name).map(|e| e.params.clone())
     }
@@ -661,6 +768,8 @@ impl Checker {
     fn named_type(&self, name: &str, args: Vec<Ty>) -> Ty {
         if self.info.enums.contains_key(name) {
             Ty::Enum(name.to_string(), args)
+        } else if self.info.interfaces.contains_key(name) {
+            Ty::Iface(name.to_string(), args)
         } else {
             Ty::Struct(name.to_string(), args)
         }
@@ -670,13 +779,15 @@ impl Checker {
         self.type_params.iter().any(|(n, _)| n == name)
     }
 
-    fn param_bound(&self, name: &str) -> Option<&str> {
-        self.type_params.iter().find(|(n, _)| n == name).and_then(|(_, b)| b.as_deref())
+    fn param_bounds(&self, name: &str) -> Vec<Ty> {
+        self.type_params.iter().find(|(n, _)| n == name).map(|(_, b)| b.clone()).unwrap_or_default()
     }
 
-    /// Whether `ty` meets a bound (see the table in SPEC §7, "Generics").
+    /// Whether `ty` meets a built-in bound (see the table in SPEC §7, "Generics").
     fn satisfies(&self, ty: &Ty, bound: &str) -> bool {
-        let param_has = |name: &str, accepted: &[&str]| self.param_bound(name).is_some_and(|b| accepted.contains(&b));
+        let param_has = |name: &str, accepted: &[&str]| {
+            self.param_bounds(name).iter().any(|b| matches!(b, Ty::Iface(n, _) if accepted.contains(&n.as_str())))
+        };
         match (bound, ty) {
             (_, Ty::Error) | ("Clone", _) => true,
             ("Eq", Ty::Int | Ty::Bool | Ty::Str) => true,
@@ -690,10 +801,107 @@ impl Checker {
         }
     }
 
+    /// Whether `ty` meets a bound: a built-in one, or an interface. On failure,
+    /// the reason, for the error message.
+    fn meets(&self, ty: &Ty, bound: &Ty) -> Result<(), String> {
+        let Ty::Iface(name, args) = bound else { return Ok(()) };
+        if is_builtin_bound(name) {
+            return if self.satisfies(ty, name) { Ok(()) } else { Err(String::new()) };
+        }
+        // Only what can become an interface value meets an interface, so a
+        // generic body that converts a `T` to one is valid in every expansion.
+        match ty {
+            _ if ty.has_error() || bound.has_error() => Ok(()),
+            Ty::Param(p) if self.param_bounds(p).contains(bound) => Ok(()),
+            Ty::Param(p) => Err(format!("`{bound}` is not among the bounds of `{p}`")),
+            Ty::Iface(..) if ty == bound => Ok(()),
+            Ty::Iface(..) => Err("an interface value only meets its own interface".to_string()),
+            Ty::Struct(type_name, _) | Ty::Enum(type_name, _) => {
+                let iface = &self.info.interfaces[name];
+                let map = param_map(&iface.params, args);
+                for (method, wanted) in &iface.methods {
+                    let wanted = instantiate_sig(wanted, &map);
+                    let Some(found) = self.info.methods.get(&(type_name.clone(), method.clone())) else {
+                        return Err(format!("it has no method `{method}`"));
+                    };
+                    let found = instantiate_method(found.clone(), ty);
+                    if !same_sig(&found, &wanted) {
+                        return Err(format!(
+                            "its method `{}` does not match `{}`",
+                            show_sig(method, &found),
+                            show_sig(method, &wanted)
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("only structs and enums meet interfaces".to_string()),
+        }
+    }
+
+    /// The signature of `ty.method(...)`: a user method, a built-in one, or
+    /// one from an interface (the type of an interface value, or a bound of a
+    /// type parameter).
+    fn method_sig(&self, ty: &Ty, method: &str) -> Option<MethodSig> {
+        match ty {
+            Ty::Struct(name, _) | Ty::Enum(name, _) => {
+                if let Some(m) = self.info.methods.get(&(name.clone(), method.to_string())) {
+                    return Some(instantiate_method(m.clone(), ty));
+                }
+            }
+            Ty::Iface(name, args) => {
+                if let Some(m) = self.iface_method(name, args, method) {
+                    return Some(m);
+                }
+            }
+            Ty::Param(p) => {
+                for bound in self.param_bounds(p) {
+                    if let Ty::Iface(name, args) = &bound {
+                        if let Some(m) = self.iface_method(name, args, method) {
+                            return Some(m);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        builtin_method(ty, method)
+    }
+
+    fn iface_method(&self, name: &str, args: &[Ty], method: &str) -> Option<MethodSig> {
+        let iface = self.info.interfaces.get(name)?;
+        let (_, sig) = iface.methods.iter().find(|(m, _)| m == method)?;
+        Some(instantiate_sig(sig, &param_map(&iface.params, args)))
+    }
+
+    /// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or
+    /// an interface, possibly generic (`Repository[T]`).
+    fn resolve_bound(&mut self, bound: &TypeExpr) -> Ty {
+        if let TypeKind::Named(name) | TypeKind::App(name, _) = &bound.kind {
+            if is_builtin_bound(name) {
+                return Ty::Iface(name.clone(), Vec::new());
+            }
+            if self.decl_params(name).is_none() && !is_builtin_type(name) && !self.is_type_param(name) {
+                self.error(Diag::new(format!("unknown bound `{name}`"), bound.span)
+                    .with_help("a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`"));
+                return Ty::Error;
+            }
+        }
+        match self.resolve_type(bound) {
+            ty @ Ty::Iface(..) => ty,
+            ty if ty.has_error() => Ty::Error,
+            other => {
+                self.error(Diag::new(format!("`{other}` is not an interface, so it cannot be a bound"), bound.span)
+                    .with_help("a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`"));
+                Ty::Error
+            }
+        }
+    }
+
     /// Validates the type parameters of a declaration and puts them in scope.
     /// Returns the previous scope, to restore with `self.type_params = saved`.
-    fn enter_type_params(&mut self, params: &[TypeParam], bounds_allowed: bool) -> Vec<(String, Option<String>)> {
-        let mut scope: Vec<(String, Option<String>)> = Vec::new();
+    fn enter_type_params(&mut self, params: &[TypeParam], bounds_allowed: bool) -> Vec<(String, Vec<Ty>)> {
+        let mut scope: Vec<(String, Vec<Ty>)> = Vec::new();
         for p in params {
             if scope.iter().any(|(n, _)| n == &p.name) {
                 self.error(Diag::new(format!("type parameter `{}` is declared more than once", p.name), p.span));
@@ -705,18 +913,51 @@ impl Checker {
             if !self.allow_reserved && p.name.contains("__") {
                 self.error(Diag::new(format!("`{}`: identifiers containing `__` are reserved for the compiler", p.name), p.span));
             }
-            if let Some(bound) = &p.bound {
-                if !bounds_allowed {
-                    self.error(Diag::new("bounds are only allowed on the type parameters of functions", p.span)
-                        .with_help(format!("write `{}` here, and the bound on the functions that need it", p.name)));
-                } else if !["Eq", "Ordered", "Hash", "Clone"].contains(&bound.as_str()) {
-                    self.error(Diag::new(format!("unknown bound `{bound}`"), p.span)
-                        .with_help("the bounds are `Eq`, `Ordered`, `Hash` and `Clone`"));
+            if !p.bounds.is_empty() && !bounds_allowed {
+                self.error(Diag::new("bounds are only allowed on the type parameters of functions", p.span)
+                    .with_help(format!("write `{}` here, and the bound on the functions that need it", p.name)));
+            }
+            scope.push((p.name.clone(), Vec::new()));
+        }
+        // Bounds are resolved with every parameter in scope: `[T, R: Repository[T]]`.
+        let saved = std::mem::replace(&mut self.type_params, scope);
+        if bounds_allowed {
+            for p in params {
+                let bounds: Vec<Ty> = p.bounds.iter().map(|b| self.resolve_bound(b)).collect();
+                self.check_bound_conflicts(p, &bounds);
+                if let Some(entry) = self.type_params.iter_mut().find(|(n, _)| n == &p.name) {
+                    entry.1 = bounds;
                 }
             }
-            scope.push((p.name.clone(), p.bound.clone()));
         }
-        std::mem::replace(&mut self.type_params, scope)
+        saved
+    }
+
+    /// `T: A + B` where `A` and `B` declare the same method differently: no
+    /// type could meet both.
+    fn check_bound_conflicts(&mut self, param: &TypeParam, bounds: &[Ty]) {
+        let mut seen: Vec<(String, MethodSig, &Ty)> = Vec::new();
+        for bound in bounds {
+            let Ty::Iface(name, args) = bound else { continue };
+            let Some(iface) = self.info.interfaces.get(name) else { continue };
+            for (method, _) in &iface.methods {
+                let sig = self.iface_method(name, args, method).unwrap();
+                match seen.iter().find(|(m, ..)| m == method) {
+                    Some((_, other, other_bound)) if !same_sig(other, &sig) => {
+                        let message = format!(
+                            "the bounds of `{}` disagree on `{method}`: `{other_bound}` has `{}`, `{bound}` has `{}`",
+                            param.name,
+                            show_sig(method, other),
+                            show_sig(method, &sig)
+                        );
+                        self.error(Diag::new(message, param.span));
+                        return;
+                    }
+                    Some(_) => {}
+                    None => seen.push((method.clone(), sig, bound)),
+                }
+            }
+        }
     }
 
     // --------------------------------------------------------- inference
@@ -735,6 +976,7 @@ impl Checker {
             },
             Ty::Struct(n, a) => Ty::Struct(n.clone(), a.iter().map(|t| self.resolve_vars(t)).collect()),
             Ty::Enum(n, a) => Ty::Enum(n.clone(), a.iter().map(|t| self.resolve_vars(t)).collect()),
+            Ty::Iface(n, a) => Ty::Iface(n.clone(), a.iter().map(|t| self.resolve_vars(t)).collect()),
             Ty::List(t) => Ty::List(Box::new(self.resolve_vars(t))),
             Ty::Optional(t) => Ty::Optional(Box::new(self.resolve_vars(t))),
             Ty::Result(t) => Ty::Result(Box::new(self.resolve_vars(t))),
@@ -757,7 +999,7 @@ impl Checker {
                 self.unify_types(p, q)
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify_types(k1, k2) && self.unify_types(v1, v2),
-            (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) | (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) => {
+            (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) | (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) | (Ty::Iface(n1, a1), Ty::Iface(n2, a2)) => {
                 n1 == n2 && a1.len() == a2.len() && a1.clone().iter().zip(a2.clone().iter()).all(|(x, y)| self.unify_types(x, y))
             }
             _ => a == b,
@@ -812,9 +1054,9 @@ impl Checker {
 
     /// Solves the type arguments of a use, checks their bounds, and records them.
     /// With `quiet`, an unsolved parameter is not reported (the context already has an error).
-    fn finish_inst(&mut self, id: NodeId, what: &str, params: &[(String, Option<String>)], mapping: &HashMap<String, Ty>, span: Span, quiet: bool) -> Vec<Ty> {
+    fn finish_inst(&mut self, id: NodeId, what: &str, params: &[(String, Vec<Ty>)], mapping: &HashMap<String, Ty>, span: Span, quiet: bool) -> Vec<Ty> {
         let mut args = Vec::new();
-        for (name, bound) in params {
+        for (name, _) in params {
             let ty = self.resolve_vars(&mapping[name]);
             if ty.has_vars() {
                 let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
@@ -846,12 +1088,23 @@ impl Checker {
                 args.push(Ty::Error);
                 continue;
             }
-            if let Some(bound) = bound {
-                if !self.satisfies(&ty, bound) {
-                    self.error(Diag::new(format!("`{ty}` does not satisfy the bound `{bound}` of `{name}` in {what}"), span));
+            args.push(ty);
+        }
+        // Bounds may mention the other parameters (`R: Repository[T]`): check
+        // them with every argument known.
+        let names: Vec<String> = params.iter().map(|(n, _)| n.clone()).collect();
+        let solved = param_map(&names, &args);
+        for ((name, bounds), ty) in params.iter().zip(&args) {
+            for bound in bounds {
+                let bound = bound.subst(&solved);
+                if let Err(reason) = self.meets(ty, &bound) {
+                    let mut message = format!("`{ty}` does not satisfy the bound `{bound}` of `{name}` in {what}");
+                    if !reason.is_empty() {
+                        message = format!("{message}: {reason}");
+                    }
+                    self.error(Diag::new(message, span));
                 }
             }
-            args.push(ty);
         }
         self.info.inst_args.insert(id, args.clone());
         args
@@ -925,13 +1178,45 @@ impl Checker {
         self.info.enums.get_mut(&e.name).unwrap().variants = variants;
     }
 
+    fn collect_interface(&mut self, i: &InterfaceDecl) {
+        let saved = self.enter_type_params(&i.type_params, false);
+        let mut methods: Vec<(String, MethodSig)> = Vec::new();
+        for m in &i.methods {
+            self.reserved(&m.name, m.span);
+            if m.name == "clone" {
+                self.error(Diag::new("`clone` is built in for every type and cannot be an interface method", m.span));
+                continue;
+            }
+            if methods.iter().any(|(n, _)| n == &m.name) {
+                self.error(Diag::new(format!("method `{}` is declared more than once in `{}`", m.name, i.name), m.span));
+                continue;
+            }
+            let mut params = Vec::new();
+            let mut seen = HashSet::new();
+            for p in &m.params {
+                if !seen.insert(p.name.clone()) {
+                    self.error(Diag::new(format!("parameter `{}` is declared more than once", p.name), p.span));
+                }
+                params.push((p.name.clone(), p.mode, self.resolve_type(&p.ty)));
+            }
+            let ret = match &m.ret {
+                Some(t) => self.resolve_type(t),
+                None => Ty::Unit,
+            };
+            let sig = FnSig { type_params: Vec::new(), params, ret };
+            methods.push((m.name.clone(), MethodSig { recv_mode: m.mode, sig }));
+        }
+        self.type_params = saved;
+        self.info.interfaces.get_mut(&i.name).unwrap().methods = methods;
+    }
+
     /// The type parameters a method gets from its receiver: `T` in `(s: Stack[T])`.
     fn receiver_type_params(&self, receiver: &Param) -> Vec<TypeParam> {
         let TypeKind::App(_, args) = &receiver.ty.kind else { return Vec::new() };
         args.iter()
             .filter_map(|a| match &a.kind {
                 TypeKind::Named(n) if !is_builtin_type(n) && self.decl_params(n).is_none() => {
-                    Some(TypeParam { name: n.clone(), bound: None, span: a.span })
+                    Some(TypeParam { name: n.clone(), bounds: Vec::new(), span: a.span })
                 }
                 _ => None,
             })
@@ -971,7 +1256,7 @@ impl Checker {
             return;
         }
         let mut sig = self.fn_sig(f);
-        sig.type_params = recv_params.iter().map(|p| (p.name.clone(), None)).collect();
+        sig.type_params = recv_params.iter().map(|p| (p.name.clone(), Vec::new())).collect();
         if sig.params.iter().any(|(n, ..)| n == &receiver.name) {
             self.error(Diag::new(format!("parameter `{}` has the same name as the receiver", receiver.name), receiver.span));
         }
@@ -1162,7 +1447,7 @@ impl Checker {
                 visiting.remove(name);
                 result
             }
-            Ty::Enum(..) | Ty::Unit | Ty::Never | Ty::Result(_) | Ty::ErrorT | Ty::Param(_) | Ty::Var(_) => false,
+            Ty::Enum(..) | Ty::Iface(..) | Ty::Unit | Ty::Never | Ty::Result(_) | Ty::ErrorT | Ty::Param(_) | Ty::Var(_) => false,
         }
     }
 
@@ -1182,7 +1467,7 @@ impl Checker {
             Some(t) => self.resolve_type(t),
             None => Ty::Unit,
         };
-        let type_params = f.type_params.iter().map(|p| (p.name.clone(), p.bound.clone())).collect();
+        let type_params = if saved.is_some() { self.type_params.clone() } else { Vec::new() };
         if let Some(saved) = saved {
             self.type_params = saved;
         }
@@ -1229,7 +1514,7 @@ impl Checker {
                 (sig, None)
             }
             Some(receiver) => {
-                self.type_params = self.receiver_type_params(receiver).iter().map(|p| (p.name.clone(), None)).collect();
+                self.type_params = self.receiver_type_params(receiver).iter().map(|p| (p.name.clone(), Vec::new())).collect();
                 let recv_ty = self.peek_type(&receiver.ty);
                 let key = (recv_ty.type_name().unwrap_or("").to_string(), f.name.clone());
                 match self.info.methods.get(&key) {
@@ -1607,7 +1892,30 @@ impl Checker {
         if matches!(ty, Ty::Error | Ty::Never | Ty::Unit) || ty.fits(target) {
             return ty;
         }
+        let boxable = matches!(ty, Ty::Struct(..) | Ty::Enum(..) | Ty::Param(_));
+        let user_iface = |t: &Ty| matches!(t, Ty::Iface(name, _) if !is_builtin_bound(name));
         let coercion = match target {
+            // A struct or enum (or a type parameter bounded by it) used as an
+            // interface value, possibly inside `?I` or `I!`.
+            Ty::Iface(..) | Ty::Optional(_) | Ty::Result(_) if boxable && user_iface(peel_wrapper(target)) => {
+                let iface = peel_wrapper(target);
+                match self.meets(&ty, iface) {
+                    Ok(()) => match target {
+                        Ty::Optional(_) => Coercion::DynSome(target.clone()),
+                        Ty::Result(_) => Coercion::DynOk(target.clone()),
+                        _ => Coercion::Dyn(target.clone()),
+                    },
+                    Err(reason) => {
+                        self.error(Diag::new(format!("`{ty}` cannot be used as `{iface}`: {reason}"), expr.span));
+                        return target.clone();
+                    }
+                }
+            }
+            Ty::Iface(name, _) if !is_builtin_bound(name) && !matches!(ty, Ty::Iface(..)) => {
+                self.error(Diag::new(format!("expected `{target}`, found `{ty}`"), expr.span)
+                    .with_help("only structs and enums can be used as interface values"));
+                return target.clone();
+            }
             Ty::Optional(inner) if ty.fits(inner) => Coercion::Some(target.clone()),
             // In a `T!` context, a `T` is the success and an `Error` the failure.
             Ty::Result(inner) if ty.fits(inner) => Coercion::Ok(target.clone()),
@@ -2051,7 +2359,7 @@ impl Checker {
         if result.is_error() {
             return Ty::Error;
         }
-        let bounds: Vec<(String, Option<String>)> = info.params.iter().map(|p| (p.clone(), None)).collect();
+        let bounds: Vec<(String, Vec<Ty>)> = info.params.iter().map(|p| (p.clone(), Vec::new())).collect();
         let quiet = expected == Some(&Ty::Error) || self.diags.len() > before;
         let inst = self.finish_inst(expr.id, &format!("`{enum_name}`"), &bounds, &map, span, quiet);
         Ty::Enum(enum_name.clone(), inst)
@@ -2293,12 +2601,7 @@ impl Checker {
             }
             return Ty::Error;
         }
-        let user = recv_ty
-            .type_name()
-            .and_then(|name| self.info.methods.get(&(name.to_string(), method.to_string())))
-            .cloned()
-            .map(|m| instantiate_method(m, &recv_ty));
-        let Some(m) = user.or_else(|| builtin_method(&recv_ty, method)) else {
+        let Some(m) = self.method_sig(&recv_ty, method) else {
             for arg in args {
                 self.check_value(&arg.expr, None);
             }
@@ -2307,6 +2610,9 @@ impl Checker {
                 .and_then(|n| self.info.structs.get(n))
                 .is_some_and(|s| s.field(method).is_some());
             let mut diag = Diag::new(format!("type `{recv_ty}` has no method `{method}`"), span);
+            if let Ty::Param(p) = &recv_ty {
+                diag = diag.with_help(format!("the bounds of `{p}` do not declare `{method}`; add an interface that has it: `{p}: SomeInterface`"));
+            }
             if is_field {
                 diag = diag.with_help(format!("`{method}` is a field; read it with `.{method}` without parentheses"));
             }
@@ -2512,7 +2818,10 @@ impl Checker {
             for f in fields {
                 self.check_value(&f.value, None);
             }
-            let diag = if self.info.enums.contains_key(name) {
+            let diag = if self.info.interfaces.contains_key(name) {
+                Diag::new(format!("`{name}` is an interface, not a struct"), span)
+                    .with_help(format!("create a value of a struct or enum that has the methods of `{name}`"))
+            } else if self.info.enums.contains_key(name) {
                 Diag::new(format!("`{name}` is an enum, not a struct"), span)
                     .with_help(format!("create a value with `{name}.Variant(...)`"))
             } else {
@@ -2582,7 +2891,7 @@ impl Checker {
         }
         let args = match &mapping {
             Some(map) => {
-                let bounds: Vec<(String, Option<String>)> = info.params.iter().map(|p| (p.clone(), None)).collect();
+                let bounds: Vec<(String, Vec<Ty>)> = info.params.iter().map(|p| (p.clone(), Vec::new())).collect();
                 let quiet = expected == Some(&Ty::Error) || self.diags.len() > before;
                 self.finish_inst(expr.id, &what, &bounds, map, span, quiet)
             }

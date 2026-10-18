@@ -1,0 +1,14 @@
+// error: an interface value only meets its own interface
+interface A { fn f() -> int }
+interface AB {
+    fn f() -> int
+    fn g() -> int
+}
+struct S { n: int }
+fn (s: S) f() -> int { return 1 }
+fn (s: S) g() -> int { return 2 }
+fn useA[T: A](x: T) -> int { return x.f() }
+fn main() {
+    let ab: AB = S{ n: 1 }
+    print(useA(ab))
+}

@@ -1,0 +1,48 @@
+// Method names that are C keywords, and structs and enums converted to
+// `?I` and `I!`.
+interface Weird {
+    fn register() -> int
+    fn errno() -> int
+    fn switch(case: int) -> int
+}
+
+struct K { n: int }
+fn (k: K) register() -> int { return k.n }
+fn (k: K) errno() -> int { return k.n * 2 }
+fn (k: K) switch(case: int) -> int { return k.n + case }
+
+interface Shape { fn area() -> int }
+struct Sq { side: int }
+fn (s: Sq) area() -> int { return s.side * s.side }
+enum Dot { Small, Big }
+fn (d: Dot) area() -> int {
+    return match d {
+        Small => 1,
+        Big => 9,
+    }
+}
+
+fn find(side: int) -> ?Shape {
+    if side < 0 { return none }
+    return Sq{ side: side }
+}
+
+fn make(side: int) -> Shape! {
+    if side < 0 { return error("negative side") }
+    return Sq{ side: side }
+}
+
+struct Bag { item: ?Shape }
+
+fn main() -> ! {
+    let w: Weird = K{ n: 5 }
+    let v = w.clone()
+    print(w.register() + w.errno() + v.switch(1))
+    print((find(3) ?? Dot.Big).area())
+    print((find(-1) ?? Dot.Big).area())
+    print(make(4)?.area())
+    let failed = make(-1) or err { print(err.message()); Dot.Small }
+    print(failed.area())
+    let bag = Bag{ item: Dot.Big }
+    if let s = bag.item { print(s.area()) }
+}

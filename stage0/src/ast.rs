@@ -15,6 +15,7 @@ pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Interface(InterfaceDecl),
     Const(ConstDecl),
     /// `import "std/fs"`
     Import { path: String, span: Span },
@@ -32,11 +33,11 @@ pub struct FnDecl {
     pub body: Block,
 }
 
-/// A type parameter: `T` or `T: Ordered`.
+/// A type parameter: `T`, `T: Ordered` or `T: Shape + Eq`.
 #[derive(Debug, Clone)]
 pub struct TypeParam {
     pub name: String,
-    pub bound: Option<String>,
+    pub bounds: Vec<TypeExpr>,
     pub span: Span,
 }
 
@@ -87,6 +88,25 @@ pub struct VariantDecl {
     pub name: String,
     pub span: Span,
     pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct InterfaceDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub type_params: Vec<TypeParam>,
+    pub methods: Vec<InterfaceMethod>,
+}
+
+/// `fn area() -> int` or `fn mut scale(by: int)` inside an interface.
+#[derive(Debug, Clone)]
+pub struct InterfaceMethod {
+    pub name: String,
+    pub span: Span,
+    /// The receiver mode: `Read`, or `Mut` for `fn mut`.
+    pub mode: Mode,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
 }
 
 #[derive(Debug, Clone)]

@@ -1,0 +1,26 @@
+// error: `Repo` is generic and needs type arguments
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+interface Repo[T] {
+    fn get(id: int) -> ?T
+}
+fn main() {
+    let r: Repo = Square{ side: 1 }
+}

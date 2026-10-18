@@ -1,0 +1,25 @@
+// error: cannot apply `==` to `Shape` and `Shape`
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+fn main() {
+    let a: Shape = Square{ side: 1 }
+    let b: Shape = Square{ side: 1 }
+    print(a == b)
+}

@@ -1,0 +1,33 @@
+// error: cannot modify `c`
+interface Shape {
+    fn area() -> int
+}
+struct Square {
+    side: int
+}
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+struct Blob {
+    n: int
+}
+fn (b: Blob) area() -> str {
+    return "big"
+}
+struct Point {
+    x: int
+}
+
+interface Counter {
+    fn mut bump()
+}
+struct C {
+    n: int
+}
+fn (c: mut C) bump() {
+    c.n += 1
+}
+fn main() {
+    let c: Counter = C{}
+    c.bump()
+}

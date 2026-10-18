@@ -1,0 +1,152 @@
+interface Shape {
+    fn area() -> int
+    fn name() -> str
+}
+
+interface Counter {
+    fn mut bump(by: int)
+    fn value() -> int
+}
+
+struct Square {
+    side: int
+}
+
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+
+fn (s: Square) name() -> str {
+    return "square"
+}
+
+struct Rect {
+    w: int
+    h: int
+}
+
+fn (r: Rect) area() -> int {
+    return r.w * r.h
+}
+
+fn (r: Rect) name() -> str {
+    return "rect {r.w}x{r.h}"
+}
+
+enum Dot {
+    Small
+    Big
+}
+
+fn (d: Dot) area() -> int {
+    return match d {
+        Small => 1
+        Big => 4
+    }
+}
+
+fn (d: Dot) name() -> str {
+    return "dot"
+}
+
+struct Clicks {
+    n: int
+}
+
+fn (c: mut Clicks) bump(by: int) {
+    c.n += by
+}
+
+fn (c: Clicks) value() -> int {
+    return c.n
+}
+
+fn total[T: Shape](shapes: []T) -> int {
+    var sum = 0
+    for s in shapes {
+        sum += s.area()
+    }
+    return sum
+}
+
+fn describe(shapes: []Shape) {
+    for s in shapes {
+        print("{s.name()}: {s.area()}")
+    }
+}
+
+fn biggest(shapes: []Shape) -> Shape {
+    var best = shapes[0]
+    for s in shapes {
+        if s.area() > best.area() {
+            best = s
+        }
+    }
+    return best
+}
+
+fn same_size[T: Shape + Eq](a: T, b: T) -> bool {
+    return a == b || a.area() == b.area()
+}
+
+interface Repository[T] {
+    fn get(id: int) -> ?T
+    fn mut save(item: own T) -> int
+}
+
+struct Memory[T] {
+    items: []T
+}
+
+fn (m: Memory[T]) get(id: int) -> ?T {
+    if id < 0 || id >= m.items.len() {
+        return none
+    }
+    return m.items[id]
+}
+
+fn (m: mut Memory[T]) save(item: own T) -> int {
+    m.items.push(item)
+    return m.items.len() - 1
+}
+
+fn store_all[T, R: Repository[T]](repo: mut R, items: []T) -> int {
+    var last = -1
+    for item in items {
+        last = repo.save(item.clone())
+    }
+    return last
+}
+
+struct Canvas {
+    title: str
+    main_shape: Shape
+}
+
+fn main() {
+    print(total([Square{ side: 2 }, Square{ side: 3 }]))
+    print(total([Dot.Small, Dot.Big]))
+    describe([Square{ side: 2 }, Rect{ w: 2, h: 5 }, Dot.Big])
+    print(biggest([Square{ side: 3 }, Rect{ w: 2, h: 5 }]).name())
+
+    var c: Counter = Clicks{}
+    c.bump(2)
+    c.bump(3)
+    print(c.value())
+    let snapshot = c.clone()
+    c.bump(10)
+    print("{snapshot.value()} {c.value()}")
+
+    print(same_size(Dot.Small, Dot.Small))
+    print(same_size(Dot.Small, Dot.Big))
+
+    var repo = Memory[str]{}
+    print(store_all(mut repo, ["a", "b", "c"]))
+    print(repo.get(1) ?? "?")
+    var ids: Repository[int] = Memory[int]{}
+    print(ids.save(42))
+    print(ids.get(0) ?? -1)
+
+    let canvas = Canvas{ title: "art", main_shape: Rect{ w: 3, h: 3 } }
+    print("{canvas.title}: {canvas.main_shape.name()} {canvas.main_shape.area()}")
+}

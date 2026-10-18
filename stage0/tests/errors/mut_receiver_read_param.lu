@@ -1,0 +1,16 @@
+// error: parameters are read-only; declare it as `s: mut T`
+struct S {
+    n: int
+}
+
+fn (s: mut S) inc() {
+    s.n += 1
+}
+
+fn f(s: S) {
+    s.inc()
+}
+
+fn main() {
+    f(S{})
+}

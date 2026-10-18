@@ -1,0 +1,70 @@
+struct Counter {
+    name: str
+    count: int
+}
+
+fn (c: Counter) label() -> str {
+    return "{c.name}={c.count}"
+}
+
+fn (c: mut Counter) bump(by: int) {
+    c.count += by
+}
+
+fn (c: mut Counter) reset() {
+    c.count = 0
+}
+
+fn (c: own Counter) into_count() -> int {
+    return c.count
+}
+
+fn new_counter(name: str) -> Counter {
+    return Counter{ name: name }
+}
+
+fn twice(c: mut Counter) {
+    c.bump(1)
+    c.bump(1)
+}
+
+enum Light {
+    Red
+    Yellow
+    Green
+}
+
+fn (l: Light) next() -> Light {
+    return match l {
+        Red => Light.Green
+        Green => Light.Yellow
+        Yellow => Light.Red
+    }
+}
+
+fn (l: Light) name() -> str {
+    return match l {
+        Red => "red"
+        Yellow => "yellow"
+        Green => "green"
+    }
+}
+
+fn main() {
+    var hits = new_counter("hits")
+    hits.bump(5)
+    twice(mut hits)
+    print(hits.label())
+    hits.reset()
+    print(hits.label())
+    print(new_counter("tmp").label())
+    hits.bump(3)
+    print(hits.into_count())
+
+    var light = Light.Red
+    for _ in 0..4 {
+        print(light.name())
+        light = light.next()
+    }
+    print(Light.Green.next().name())
+}

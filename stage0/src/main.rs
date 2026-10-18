@@ -111,8 +111,14 @@ fn build_binary(c: &str, work: &WorkDir, out: &Path) -> Result<(), String> {
     let c_path = work.path.join("program.c");
     std::fs::write(&c_path, c).map_err(|e| format!("error: cannot write C file: {e}"))?;
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let output = Command::new(&cc)
-        .args(["-std=gnu11", "-O2", "-w", "-o"])
+    let mut command = Command::new(&cc);
+    command.args(["-std=gnu11", "-O2", "-w"]);
+    // Deeply nested Lu expressions become deeply nested C; clang stops at 256 levels by default.
+    if is_clang(&cc) {
+        command.arg("-fbracket-depth=4096");
+    }
+    let output = command
+        .arg("-o")
         .arg(out)
         .arg(&c_path)
         .output()
@@ -124,6 +130,14 @@ fn build_binary(c: &str, work: &WorkDir, out: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+fn is_clang(cc: &str) -> bool {
+    Command::new(cc)
+        .arg("--version")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("clang"))
+        .unwrap_or(false)
 }
 
 /// A temporary directory removed when dropped.

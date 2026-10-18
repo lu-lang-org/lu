@@ -1,0 +1,55 @@
+fn op_name(op: str) -> str {
+    return match op {
+        "+" => "add"
+        "-" => "sub"
+        _ => "unknown"
+    }
+}
+
+fn classify(n: int) -> str {
+    return match n {
+        0 => "zero"
+        1 => "one"
+        -1 => "minus one"
+        _ => "many"
+    }
+}
+
+fn yes_no(b: bool) -> str {
+    return match b {
+        true => "yes"
+        false => "no"
+    }
+}
+
+fn first_even(limit: int) -> int {
+    for i in 1..limit {
+        match i % 2 {
+            0 => return i
+            _ => continue
+        }
+    }
+    return -1
+}
+
+fn main() {
+    print(op_name("+"))
+    print(op_name("*"))
+    print(classify(0))
+    print(classify(-1))
+    print(classify(42))
+    print(yes_no(true))
+    print(yes_no(1 > 2))
+    print(first_even(10))
+
+    var count = 0
+    for {
+        match count {
+            3 => break
+            _ => {
+                count += 1
+            }
+        }
+    }
+    print(count)
+}

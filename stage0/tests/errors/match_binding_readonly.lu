@@ -1,0 +1,12 @@
+// error: cannot modify `r`
+enum Shape {
+    Circle(r: int)
+}
+
+fn main() {
+    match Shape.Circle(1) {
+        Circle(r) => {
+            r = 2
+        }
+    }
+}

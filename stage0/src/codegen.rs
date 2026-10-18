@@ -1,18 +1,23 @@
 //! C code generator for checked Lu0 programs.
 //!
 //! The output is a single GNU C11 file: the runtime header followed by the
-//! program. `if` expressions use GNU statement expressions (`({ ... })`),
-//! supported by both clang and gcc.
+//! program. `if` and `match` expressions use GNU statement expressions
+//! (`({ ... })`), supported by both clang and gcc.
 //!
 //! Lu evaluates operands left to right, but C leaves the order of function
-//! arguments and initializers unspecified. When an operand list contains a
-//! call, every operand is first stored in a temporary, in source order.
+//! arguments and initializers unspecified. When an operand list contains an
+//! operand with effects, every operand is first stored in a temporary, in
+//! source order.
+//!
+//! Enums are tagged unions. Recursive enum fields hold a pointer to a heap
+//! copy; the checker guarantees they are never mutated in place, so copies
+//! of an enum value can safely share them.
 
 use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{Info, Ty};
+use crate::checker::{Info, Ty, VariantInfo};
 
 const RUNTIME: &str = include_str!("../runtime/lu_rt.h");
 
@@ -33,7 +38,7 @@ pub fn generate(program: &Program, info: &Info, path: &str, src: &str) -> String
 
 struct CLocal {
     c_name: String,
-    /// `mut` parameters are pointers to the caller's value.
+    /// `mut` parameters and receivers are pointers to the caller's value.
     is_ptr: bool,
 }
 
@@ -51,9 +56,33 @@ fn c_type(ty: &Ty) -> String {
         Ty::Int => "int64_t".into(),
         Ty::Bool => "bool".into(),
         Ty::Str => "lu_str".into(),
-        Ty::Struct(name) => format!("Lu_{name}"),
+        Ty::Struct(name) | Ty::Enum(name) => format!("Lu_{name}"),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
     }
+}
+
+// Mangled names join a type name and a member name. The type name is
+// length-prefixed so that underscores cannot make two names collide
+// (`A_b` + `c` versus `A` + `b_c`).
+
+fn mangle(type_name: &str, member: &str) -> String {
+    format!("{}{type_name}_{member}", type_name.len())
+}
+
+fn tag(enum_name: &str, variant: &str) -> String {
+    format!("LU_TAG_{}", mangle(enum_name, variant))
+}
+
+fn ctor_name(enum_name: &str, variant: &str) -> String {
+    format!("lu_mk_{}", mangle(enum_name, variant))
+}
+
+fn method_name(type_name: &str, method: &str) -> String {
+    format!("lu_m_{}", mangle(type_name, method))
+}
+
+fn has_value(ty: &Ty) -> bool {
+    !matches!(ty, Ty::Unit | Ty::Never | Ty::Error)
 }
 
 /// Encodes bytes as a C string literal body, escaping anything unusual.
@@ -75,6 +104,12 @@ fn c_string(text: &str) -> String {
     out
 }
 
+/// A C integer literal. `INT64_MIN` has no literal form in C: `-9223372036854775808`
+/// is the negation of a literal that does not fit.
+fn int_literal(v: i64) -> String {
+    if v == i64::MIN { "INT64_MIN".to_string() } else { format!("INT64_C({v})") }
+}
+
 fn str_literal(text: &str) -> String {
     format!("LU_STR(\"{}\", {})", c_string(text), text.len())
 }
@@ -84,7 +119,11 @@ fn str_literal(text: &str) -> String {
 fn has_effects(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => false,
-        ExprKind::Call { .. } | ExprKind::If { .. } | ExprKind::Unary(UnOp::Neg, _) => true,
+        ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::Unary(UnOp::Neg, _) => true,
         ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, ..) => true,
         ExprKind::Str(segments) => segments.iter().any(|s| match s {
             StrSegment::Expr(e) => has_effects(e),
@@ -107,8 +146,8 @@ impl<'a> Gen<'a> {
         self.out.push('\n');
     }
 
-    fn src_line(&self, expr_start: usize) -> usize {
-        match self.line_starts.binary_search(&expr_start) {
+    fn src_line(&self, offset: usize) -> usize {
+        match self.line_starts.binary_search(&offset) {
             Ok(i) => i + 1,
             Err(i) => i,
         }
@@ -137,8 +176,21 @@ impl<'a> Gen<'a> {
             "int" => Ty::Int,
             "bool" => Ty::Bool,
             "str" => Ty::Str,
+            name if self.info.is_enum(name) => Ty::Enum(name.to_string()),
             name => Ty::Struct(name.to_string()),
         }
+    }
+
+    /// Runs `f` into a separate buffer and returns its output as one GNU
+    /// statement expression: `({ ... })`.
+    fn flatten(&mut self, f: impl FnOnce(&mut Self)) -> String {
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_indent = std::mem::replace(&mut self.indent, 0);
+        f(self);
+        let body = std::mem::replace(&mut self.out, saved_out);
+        self.indent = saved_indent;
+        let flat: Vec<&str> = body.lines().map(str::trim).collect();
+        format!("({{ {} }})", flat.join(" "))
     }
 
     // ------------------------------------------------------------ program
@@ -150,27 +202,34 @@ impl<'a> Gen<'a> {
         self.line("");
 
         let info = self.info;
-        for name in &info.struct_order {
+        for name in &info.type_order {
             self.line(&format!("typedef struct Lu_{name} Lu_{name};"));
         }
-        for name in &info.struct_order {
-            self.line(&format!("struct Lu_{name} {{"));
-            let fields = &info.structs[name].fields;
-            if fields.is_empty() {
-                self.line("    char _empty;");
+        for name in &info.type_order {
+            if let Some(e) = info.enums.get(name) {
+                let tags: Vec<String> =
+                    e.variants.iter().enumerate().map(|(i, v)| format!("{} = {i}", tag(name, &v.name))).collect();
+                self.line(&format!("enum {{ {} }};", tags.join(", ")));
             }
-            for (field, ty) in fields {
-                self.line(&format!("    {} f_{field};", c_type(ty)));
-            }
-            self.line("};");
+        }
+        for name in &info.type_order {
+            self.type_definition(name);
         }
         self.line("");
+
+        for name in &info.type_order {
+            if let Some(e) = info.enums.get(name) {
+                for v in &e.variants {
+                    self.constructor(name, v);
+                }
+            }
+        }
 
         for item in &program.items {
             if let Item::Const(c) = item {
                 let ty = &info.consts[&c.name];
                 let value = match &c.value.kind {
-                    ExprKind::Int(v) => format!("INT64_C({v})"),
+                    ExprKind::Int(v) => int_literal(*v),
                     ExprKind::Bool(b) => b.to_string(),
                     ExprKind::Str(segments) => {
                         let text: String = segments
@@ -209,19 +268,83 @@ impl<'a> Gen<'a> {
         self.line("}");
     }
 
-    /// With `declare_params`, also registers the parameters as locals.
+    fn type_definition(&mut self, name: &str) {
+        let info = self.info;
+        self.line(&format!("struct Lu_{name} {{"));
+        if let Some(s) = info.structs.get(name) {
+            if s.fields.is_empty() {
+                self.line("    char _empty;");
+            }
+            for (field, ty) in &s.fields {
+                self.line(&format!("    {} f_{field};", c_type(ty)));
+            }
+        } else {
+            let e = &info.enums[name];
+            self.line("    int tag;");
+            if e.variants.iter().any(|v| !v.fields.is_empty()) {
+                self.line("    union {");
+                for v in e.variants.iter().filter(|v| !v.fields.is_empty()) {
+                    let members: Vec<String> = v
+                        .fields
+                        .iter()
+                        .zip(&v.boxed)
+                        .map(|((field, ty), boxed)| {
+                            let star = if *boxed { " *" } else { " " };
+                            format!("{}{star}f_{field};", c_type(ty))
+                        })
+                        .collect();
+                    self.line(&format!("        struct {{ {} }} v_{};", members.join(" "), v.name));
+                }
+                self.line("    } u;");
+            }
+        }
+        self.line("};");
+    }
+
+    fn constructor(&mut self, enum_name: &str, v: &VariantInfo) {
+        let params: Vec<String> =
+            v.fields.iter().enumerate().map(|(i, (_, ty))| format!("{} a{i}", c_type(ty))).collect();
+        let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+        self.line(&format!("static Lu_{enum_name} {}({params}) {{", ctor_name(enum_name, &v.name)));
+        self.line(&format!("    Lu_{enum_name} v = {{0}};"));
+        self.line(&format!("    v.tag = {};", tag(enum_name, &v.name)));
+        for (i, ((field, ty), boxed)) in v.fields.iter().zip(&v.boxed).enumerate() {
+            let member = format!("v.u.v_{}.f_{field}", v.name);
+            if *boxed {
+                let t = c_type(ty);
+                self.line(&format!("    {{ {t} *p = lu_alloc(sizeof *p); *p = a{i}; {member} = p; }}"));
+            } else {
+                self.line(&format!("    {member} = a{i};"));
+            }
+        }
+        self.line("    return v;");
+        self.line("}");
+    }
+
+    /// With `declare_params`, also registers the receiver and parameters as locals.
     fn prototype(&mut self, f: &FnDecl, declare_params: bool) -> String {
-        let sig = &self.info.fns[&f.name];
-        let ret = c_type(&sig.ret);
+        let info = self.info;
+        let mut entries: Vec<(String, Mode, Ty)> = Vec::new();
+        let (c_name, sig) = match &f.receiver {
+            None => (format!("lu_fn_{}", f.name), &info.fns[&f.name]),
+            Some(receiver) => {
+                let recv_ty = self.resolve(&receiver.ty);
+                let type_name = recv_ty.type_name().unwrap().to_string();
+                let m = &info.methods[&(type_name.clone(), f.name.clone())];
+                entries.push((receiver.name.clone(), receiver.mode, recv_ty));
+                (method_name(&type_name, &f.name), &m.sig)
+            }
+        };
+        entries.extend(sig.params.iter().cloned());
         let mut params = Vec::new();
-        for (name, mode, ty) in &sig.params {
+        for (name, mode, ty) in &entries {
             let is_ptr = *mode == Mode::Mut;
-            let c_name = if declare_params { self.declare(name, is_ptr) } else { format!("l_{name}") };
+            let local = if declare_params { self.declare(name, is_ptr) } else { format!("l_{name}") };
             let star = if is_ptr { " *" } else { " " };
-            params.push(format!("{}{star}{c_name}", c_type(ty)));
+            params.push(format!("{}{star}{local}", c_type(ty)));
         }
         let params = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-        format!("static {ret} lu_fn_{}({params})", f.name)
+        format!("static {} {c_name}({params})", c_type(&sig.ret))
     }
 
     fn function(&mut self, f: &FnDecl) {
@@ -260,14 +383,14 @@ impl<'a> Gen<'a> {
                     Some(t) => self.resolve(t),
                     None => self.info.ty(value).clone(),
                 };
-                if name == "_" || matches!(ty, Ty::Never | Ty::Unit | Ty::Error) {
+                if name == "_" || !has_value(&ty) {
                     self.line(&format!("(void)({value_c});"));
                 } else {
                     let c_name = self.declare(name, false);
                     self.line(&format!("{} {c_name} = {value_c};", c_type(&ty)));
                 }
             }
-            Stmt::Assign { target, op, value, .. } => {
+            Stmt::Assign { target, op, value } => {
                 let place = self.expr(target);
                 let value_c = self.expr(value);
                 let line = self.src_line(value.span.start);
@@ -284,26 +407,37 @@ impl<'a> Gen<'a> {
                 };
                 self.line(&format!("{place} = {rhs};"));
             }
-            Stmt::Expr(e) => {
-                if matches!(e.kind, ExprKind::If { .. }) {
-                    self.if_stmt(e, false);
-                } else {
-                    let c = self.expr(e);
-                    self.line(&format!("{c};"));
-                }
-            }
+            Stmt::Expr(e) => self.discard(e),
             Stmt::Return(Some(v), _) => {
                 let c = self.expr(v);
-                if matches!(self.info.ty(v), Ty::Never) {
-                    self.line(&format!("{c};"));
-                } else {
+                if has_value(self.info.ty(v)) {
                     self.line(&format!("return {c};"));
+                } else {
+                    self.line(&format!("{c};"));
                 }
             }
             Stmt::Return(None, _) => self.line("return;"),
             Stmt::Break(_) => self.line("break;"),
             Stmt::Continue(_) => self.line("continue;"),
             Stmt::For(f) => self.for_stmt(f),
+        }
+    }
+
+    /// Emits an expression whose value is not used.
+    fn discard(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::If { .. } => self.if_stmt(e, false),
+            ExprKind::Match { .. } => {
+                self.line("{");
+                self.indent += 1;
+                self.match_chain(e, None);
+                self.indent -= 1;
+                self.line("}");
+            }
+            _ => {
+                let c = self.expr(e);
+                self.line(&format!("{c};"));
+            }
         }
     }
 
@@ -372,23 +506,35 @@ impl<'a> Gen<'a> {
     /// and a prelude of temporaries (empty when no operand has effects).
     fn sequenced(&mut self, operands: &[&Expr]) -> (String, Vec<String>) {
         let generated: Vec<String> = operands.iter().map(|e| self.expr(e)).collect();
-        if operands.iter().filter(|e| has_effects(e)).count() == 0 || operands.len() < 2 {
+        if operands.len() < 2 || !operands.iter().any(|e| has_effects(e)) {
             return (String::new(), generated);
         }
         let mut prelude = String::new();
         let mut names = Vec::new();
         for (e, c) in operands.iter().zip(generated) {
             let ty = self.info.ty(e).clone();
-            if matches!(ty, Ty::Never | Ty::Unit | Ty::Error) {
-                let _ = write!(prelude, "{c}; ");
-                names.push("0".to_string());
-                continue;
-            }
             let tmp = self.fresh("t");
             let _ = write!(prelude, "{} {tmp} = {c}; ", c_type(&ty));
             names.push(tmp);
         }
         (prelude, names)
+    }
+
+    /// Generates call operands: `mut` ones as addresses (places have no
+    /// effects), the rest in source order.
+    fn call_operands(&mut self, operands: &[(bool, &Expr)]) -> (String, Vec<String>) {
+        let by_value: Vec<&Expr> = operands.iter().filter(|(m, _)| !m).map(|(_, e)| *e).collect();
+        let (prelude, mut values) = self.sequenced(&by_value);
+        values.reverse();
+        let mut cs = Vec::new();
+        for (is_mut, expr) in operands {
+            if *is_mut {
+                cs.push(format!("&{}", self.expr(expr)));
+            } else {
+                cs.push(values.pop().unwrap());
+            }
+        }
+        (prelude, cs)
     }
 
     fn wrap(prelude: String, body: String) -> String {
@@ -402,7 +548,7 @@ impl<'a> Gen<'a> {
     fn expr(&mut self, expr: &Expr) -> String {
         let line = self.src_line(expr.span.start);
         match &expr.kind {
-            ExprKind::Int(v) => format!("INT64_C({v})"),
+            ExprKind::Int(v) => int_literal(*v),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(segments) => self.string(segments),
             ExprKind::Ident(name) => match self.lookup(name) {
@@ -414,7 +560,28 @@ impl<'a> Gen<'a> {
             ExprKind::Unary(UnOp::Not, e) => format!("(!{})", self.expr(e)),
             ExprKind::Binary(op, l, r) => self.binary(*op, l, r, line),
             ExprKind::Call { callee, args, .. } => self.call(callee, args, line),
-            ExprKind::Field(base, field, _) => format!("({}).f_{field}", self.expr(base)),
+            ExprKind::Field(base, field, _) => match self.info.variant_refs.get(&expr.id) {
+                Some((enum_name, index)) => {
+                    let variant = &self.info.enums[enum_name].variants[*index].name;
+                    format!("{}()", ctor_name(enum_name, variant))
+                }
+                None => format!("({}).f_{field}", self.expr(base)),
+            },
+            ExprKind::MethodCall { receiver, method, args, .. } => {
+                if let Some((enum_name, index)) = self.info.variant_refs.get(&expr.id) {
+                    let variant = self.info.enums[enum_name].variants[*index].name.clone();
+                    let enum_name = enum_name.clone();
+                    let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (false, &a.expr)).collect();
+                    let (prelude, cs) = self.call_operands(&operands);
+                    return Self::wrap(prelude, format!("{}({})", ctor_name(&enum_name, &variant), cs.join(", ")));
+                }
+                let type_name = self.info.ty(receiver).type_name().unwrap().to_string();
+                let m = &self.info.methods[&(type_name.clone(), method.clone())];
+                let mut operands: Vec<(bool, &Expr)> = vec![(m.recv_mode == Mode::Mut, receiver)];
+                operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
+                let (prelude, cs) = self.call_operands(&operands);
+                Self::wrap(prelude, format!("{}({})", method_name(&type_name, method), cs.join(", ")))
+            }
             ExprKind::StructLit { name, fields } => {
                 let values: Vec<&Expr> = fields.iter().map(|f| &f.value).collect();
                 let (prelude, cs) = self.sequenced(&values);
@@ -428,6 +595,7 @@ impl<'a> Gen<'a> {
                 Self::wrap(prelude, body)
             }
             ExprKind::If { .. } => self.if_expr(expr),
+            ExprKind::Match { .. } => self.match_expr(expr),
         }
     }
 
@@ -437,18 +605,19 @@ impl<'a> Gen<'a> {
             let (lc, rc) = (self.expr(l), self.expr(r));
             return format!("({lc} {} {rc})", op.symbol());
         }
-        let is_str = *self.info.ty(l) == Ty::Str;
+        let operand_ty = self.info.ty(l).clone();
         let (prelude, cs) = self.sequenced(&[l, r]);
         let (a, b) = (&cs[0], &cs[1]);
-        let body = match op {
-            BinOp::Add if is_str => format!("lu_str_concat({a}, {b})"),
-            BinOp::Add => format!("lu_add({a}, {b}, {line})"),
-            BinOp::Sub => format!("lu_sub({a}, {b}, {line})"),
-            BinOp::Mul => format!("lu_mul({a}, {b}, {line})"),
-            BinOp::Div => format!("lu_div({a}, {b}, {line})"),
-            BinOp::Rem => format!("lu_rem({a}, {b}, {line})"),
-            BinOp::Eq if is_str => format!("lu_str_eq({a}, {b})"),
-            BinOp::Ne if is_str => format!("(!lu_str_eq({a}, {b}))"),
+        let body = match (op, &operand_ty) {
+            (BinOp::Add, Ty::Str) => format!("lu_str_concat({a}, {b})"),
+            (BinOp::Add, _) => format!("lu_add({a}, {b}, {line})"),
+            (BinOp::Sub, _) => format!("lu_sub({a}, {b}, {line})"),
+            (BinOp::Mul, _) => format!("lu_mul({a}, {b}, {line})"),
+            (BinOp::Div, _) => format!("lu_div({a}, {b}, {line})"),
+            (BinOp::Rem, _) => format!("lu_rem({a}, {b}, {line})"),
+            (BinOp::Eq, Ty::Str) => format!("lu_str_eq({a}, {b})"),
+            (BinOp::Ne, Ty::Str) => format!("(!lu_str_eq({a}, {b}))"),
+            (BinOp::Eq | BinOp::Ne, Ty::Enum(_)) => format!("(({a}).tag {} ({b}).tag)", op.symbol()),
             _ => format!("({a} {} {b})", op.symbol()),
         };
         Self::wrap(prelude, body)
@@ -506,18 +675,8 @@ impl<'a> Gen<'a> {
                 format!("lu_panic_str({c}, {line})")
             }
             _ => {
-                // `mut` arguments are places, which have no effects: pass their address.
-                let by_value: Vec<&Expr> = args.iter().filter(|a| !a.mut_mark).map(|a| &a.expr).collect();
-                let (prelude, mut values) = self.sequenced(&by_value);
-                values.reverse();
-                let mut cs = Vec::new();
-                for arg in args {
-                    if arg.mut_mark {
-                        cs.push(format!("&{}", self.expr(&arg.expr)));
-                    } else {
-                        cs.push(values.pop().unwrap());
-                    }
-                }
+                let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (a.mut_mark, &a.expr)).collect();
+                let (prelude, cs) = self.call_operands(&operands);
                 Self::wrap(prelude, format!("lu_fn_{callee}({})", cs.join(", ")))
             }
         }
@@ -526,24 +685,16 @@ impl<'a> Gen<'a> {
     /// `if` as a value: `({ T t; if (c) { ...; t = v; } else { ... } t; })`.
     fn if_expr(&mut self, expr: &Expr) -> String {
         let ty = self.info.ty(expr).clone();
-        let has_value = !matches!(ty, Ty::Never | Ty::Unit | Ty::Error);
-        let tmp = self.fresh("t_if");
-
-        // Generate into a separate buffer, then splice it into one line.
-        let saved_out = std::mem::take(&mut self.out);
-        let saved_indent = std::mem::replace(&mut self.indent, 0);
-        if has_value {
-            self.line(&format!("{} {tmp};", c_type(&ty)));
-        }
-        self.if_value_chain(expr, has_value.then_some(tmp.as_str()));
-        if has_value {
-            self.line(&format!("{tmp};"));
-        }
-        let body = std::mem::replace(&mut self.out, saved_out);
-        self.indent = saved_indent;
-
-        let flat: Vec<&str> = body.lines().map(str::trim).collect();
-        format!("({{ {} }})", flat.join(" "))
+        let tmp = has_value(&ty).then(|| self.fresh("t_if"));
+        self.flatten(|g| {
+            if let Some(tmp) = &tmp {
+                g.line(&format!("{} {tmp};", c_type(&ty)));
+            }
+            g.if_value_chain(expr, tmp.as_deref());
+            if let Some(tmp) = &tmp {
+                g.line(&format!("{tmp};"));
+            }
+        })
     }
 
     fn if_value_chain(&mut self, expr: &Expr, tmp: Option<&str>) {
@@ -566,19 +717,117 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A block whose last expression, if any, is stored in `tmp`.
     fn value_block(&mut self, block: &Block, tmp: Option<&str>) {
         self.scopes.push(HashMap::new());
         if let Some((last, rest)) = block.stmts.split_last() {
             self.stmts(rest);
             match (last, tmp) {
-                (Stmt::Expr(e), Some(tmp)) if !matches!(self.info.ty(e), Ty::Never) => {
-                    let c = self.expr(e);
-                    self.line(&format!("{tmp} = {c};"));
-                }
+                (Stmt::Expr(e), Some(tmp)) => self.assign_value(e, tmp),
                 _ => self.stmt(last),
             }
         }
         self.scopes.pop();
+    }
+
+    fn assign_value(&mut self, e: &Expr, tmp: &str) {
+        if has_value(self.info.ty(e)) {
+            let c = self.expr(e);
+            self.line(&format!("{tmp} = {c};"));
+        } else {
+            self.discard(e);
+        }
+    }
+
+    /// `match` as a value, built on the same chain as the statement form.
+    fn match_expr(&mut self, expr: &Expr) -> String {
+        let ty = self.info.ty(expr).clone();
+        let tmp = has_value(&ty).then(|| self.fresh("t_match"));
+        self.flatten(|g| {
+            if let Some(tmp) = &tmp {
+                g.line(&format!("{} {tmp};", c_type(&ty)));
+            }
+            g.match_chain(expr, tmp.as_deref());
+            if let Some(tmp) = &tmp {
+                g.line(&format!("{tmp};"));
+            }
+        })
+    }
+
+    /// Emits `T s = scrutinee; if (<arm 1>) { ... } else if ...`. Arm values
+    /// go to `tmp` when the match is used as a value.
+    fn match_chain(&mut self, expr: &Expr, tmp: Option<&str>) {
+        let ExprKind::Match { scrutinee, arms } = &expr.kind else { unreachable!() };
+        let scrut_ty = self.info.ty(scrutinee).clone();
+        let scrut_c = self.expr(scrutinee);
+        let s = self.fresh("t_scrut");
+        self.line(&format!("{} {s} = {scrut_c};", c_type(&scrut_ty)));
+
+        let mut ends_with_wildcard = false;
+        for (i, arm) in arms.iter().enumerate() {
+            let cond = match &arm.pattern.kind {
+                PatternKind::Wildcard => None,
+                PatternKind::Int(v) => Some(format!("{s} == {}", int_literal(*v))),
+                PatternKind::Bool(b) => Some(format!("{s} == {b}")),
+                PatternKind::Str(text) => Some(format!("lu_str_eq({s}, {})", str_literal(text))),
+                PatternKind::Variant { name, .. } => {
+                    let enum_name = scrut_ty.type_name().unwrap();
+                    Some(format!("{s}.tag == {}", tag(enum_name, name)))
+                }
+            };
+            let opener = match (&cond, i) {
+                (Some(c), 0) => format!("if ({c}) {{"),
+                (Some(c), _) => format!("}} else if ({c}) {{"),
+                (None, 0) => "{".to_string(),
+                (None, _) => "} else {".to_string(),
+            };
+            ends_with_wildcard = cond.is_none();
+            self.line(&opener);
+            self.indent += 1;
+            self.scopes.push(HashMap::new());
+            self.bind_pattern(&arm.pattern, &scrut_ty, &s);
+            match (&arm.body, tmp) {
+                (ArmBody::Expr(e), Some(tmp)) => self.assign_value(e, tmp),
+                (ArmBody::Expr(e), None) => self.discard(e),
+                (ArmBody::Block(b), Some(_)) => self.value_block(b, tmp),
+                (ArmBody::Block(b), None) => {
+                    // `block` indents by itself.
+                    self.indent -= 1;
+                    self.block(b);
+                    self.indent += 1;
+                }
+            }
+            self.scopes.pop();
+            self.indent -= 1;
+            if ends_with_wildcard {
+                break;
+            }
+        }
+        if ends_with_wildcard {
+            self.line("}");
+        } else {
+            let line = self.src_line(expr.span.start);
+            self.line("} else {");
+            self.line(&format!("    lu_panic(\"unreachable match\", {line});"));
+            self.line("}");
+        }
+    }
+
+    /// Declares the variables bound by a variant pattern.
+    fn bind_pattern(&mut self, pattern: &Pattern, scrut_ty: &Ty, s: &str) {
+        let PatternKind::Variant { name, bindings: Some(bindings) } = &pattern.kind else { return };
+        let info = self.info;
+        let enum_name = scrut_ty.type_name().unwrap();
+        let (_, variant) = info.enums[enum_name].variant(name).unwrap();
+        for ((binding, _), ((field, ty), boxed)) in bindings.iter().zip(variant.fields.iter().zip(&variant.boxed)) {
+            if binding == "_" {
+                continue;
+            }
+            let member = format!("{s}.u.v_{name}.f_{field}");
+            let value = if *boxed { format!("*{member}") } else { member };
+            let c_name = self.declare(binding, false);
+            self.line(&format!("{} {c_name} = {value};", c_type(ty)));
+        }
     }
 }
 

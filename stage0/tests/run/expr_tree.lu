@@ -1,0 +1,56 @@
+enum Expr {
+    Num(value: int)
+    Add(left: Expr, right: Expr)
+    Mul(left: Expr, right: Expr)
+    Neg(inner: Expr)
+}
+
+fn eval(e: Expr) -> int {
+    return match e {
+        Num(v) => v
+        Add(l, r) => eval(l) + eval(r)
+        Mul(l, r) => eval(l) * eval(r)
+        Neg(inner) => -eval(inner)
+    }
+}
+
+fn show(e: Expr) -> str {
+    return match e {
+        Num(v) => "{v}"
+        Add(l, r) => "({show(l)} + {show(r)})"
+        Mul(l, r) => "{show(l)} * {show(r)}"
+        Neg(inner) => "-{show(inner)}"
+    }
+}
+
+fn simplify(e: own Expr) -> Expr {
+    return match e {
+        Mul(l, r) => {
+            let left = simplify(l)
+            let right = simplify(r)
+            match right {
+                Num(v) => if v == 1 { left } else { Expr.Mul(left, right) }
+                _ => Expr.Mul(left, right)
+            }
+        }
+        Add(l, r) => Expr.Add(simplify(l), simplify(r))
+        Neg(inner) => Expr.Neg(simplify(inner))
+        _ => e
+    }
+}
+
+struct Program {
+    name: str
+    body: Expr
+}
+
+fn main() {
+    let e = Expr.Add(Expr.Num(2), Expr.Mul(Expr.Num(3), Expr.Neg(Expr.Num(4))))
+    print(show(e))
+    print(eval(e))
+
+    let p = Program{ name: "demo", body: Expr.Mul(Expr.Add(Expr.Num(1), Expr.Num(2)), Expr.Num(1)) }
+    print("{p.name}: {show(p.body)} = {eval(p.body)}")
+    let s = simplify(p.body)
+    print("simplified: {show(s)}")
+}

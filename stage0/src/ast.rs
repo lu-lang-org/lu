@@ -14,6 +14,7 @@ pub struct Program {
 pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
+    Enum(EnumDecl),
     Const(ConstDecl),
 }
 
@@ -21,6 +22,8 @@ pub enum Item {
 pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
+    /// `Some` for methods: `fn (u: User) greet()`.
+    pub receiver: Option<Param>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -57,6 +60,20 @@ pub struct FieldDecl {
     pub name: String,
     pub ty: TypeExpr,
     pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct EnumDecl {
+    pub name: String,
+    pub name_span: Span,
+    pub variants: Vec<VariantDecl>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VariantDecl {
+    pub name: String,
+    pub span: Span,
+    pub fields: Vec<FieldDecl>,
 }
 
 #[derive(Debug, Clone)]
@@ -215,6 +232,17 @@ pub enum ExprKind {
         args: Vec<Arg>,
     },
     Field(Box<Expr>, String, Span),
+    /// `receiver.method(args)`; also `Enum.Variant(args)`, told apart by the checker.
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        method_span: Span,
+        args: Vec<Arg>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<Arm>,
+    },
     StructLit {
         name: String,
         fields: Vec<FieldInit>,
@@ -230,4 +258,35 @@ pub enum ExprKind {
 pub enum Else {
     Block(Block),
     If(Expr),
+}
+
+#[derive(Debug, Clone)]
+pub struct Arm {
+    pub pattern: Pattern,
+    pub body: ArmBody,
+}
+
+#[derive(Debug, Clone)]
+pub enum ArmBody {
+    Expr(Expr),
+    Block(Block),
+}
+
+#[derive(Debug, Clone)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum PatternKind {
+    Wildcard,
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    /// `Name` or `Name(a, _, c)`. `bindings` is `None` without parentheses.
+    Variant {
+        name: String,
+        bindings: Option<Vec<(String, Span)>>,
+    },
 }

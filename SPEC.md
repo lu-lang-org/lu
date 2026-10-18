@@ -134,6 +134,7 @@ for name in names { print(name) }
 | `push(item)` | | Needs a mutable list. |
 | `pop()` | `?T` | Needs a mutable list. |
 | `clone()` | `[]T` | Every type has `clone()`, which makes an independent deep copy. |
+| `join(separator)` | `str` | Only on `[]str`: concatenates the strings, with the separator between them. |
 
 A list cannot be modified while a `for` loop iterates over it.
 
@@ -920,7 +921,7 @@ test fn researcher_returns_sources() -> ! {
 
 | Module | Function | Result |
 |---|---|---|
-| `std/fs` | `read_file(path)` | `str!` |
+| `std/fs` | `read_file(path)` | `str!`, an error if the file is not valid UTF-8 |
 | | `write_file(path, content)` | `!` |
 | | `exists(path)` | `bool` |
 | | `list_dir(path)` | `[]str!`, names sorted |
@@ -1058,6 +1059,19 @@ stage0 does **not** run the ownership checker: it trusts that programs are valid
 | S4 | `map[K]V`, `T!` with `error(...)`, `?`, `or` and `try`/`catch`, `fn main() -> !`, `import` of `std/fs`, `std/os` and `std/io` | Done |
 
 Not in Lu0: generics, interfaces, closures, typed errors (`T!E`), concurrency, `Shared`, `defer`, `unsafe`. In Lu0, `Error` is a built-in type with a `message()` method, created with `error(message)`.
+
+stage0 compiles one module: a `.lu` file, or a directory whose `.lu` files form one module. In Lu0, `import`s apply to the whole module.
+
+### Building stage1
+
+stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each phase is verified by **differential testing** against stage0: for every `.lu` file in the repository, both compilers must produce the same output. For the lexer, `luc0 lex` and `lu1 lex` print one line per token in the same format, and `cargo test` compares them (`stage0/tests/stage1.rs`).
+
+| stage1 phase | Status |
+|---|---|
+| Lexer | Done |
+| Parser | Planned |
+| Type checker | Planned |
+| C backend | Planned |
 
 ## 18. Implementation roadmap
 

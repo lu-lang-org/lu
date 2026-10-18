@@ -155,6 +155,30 @@ A list cannot be modified while a `for` loop iterates over it.
 
 `chr(code)` returns the one-character string for a Unicode code point.
 
+### Maps
+
+`map[K]V` is a hash map with `int` or `str` keys. It remembers insertion order, so iterating over its keys is deterministic.
+
+```lu
+var ages: map[str]int = {"ana": 31, "bo": 25}
+ages.set("cy", 40)
+let a = ages.get("ana") ?? 0     // ?int
+if ages.has("bo") { ... }
+let gone = ages.remove("bo")     // ?int
+for name in ages.keys() { print(name) }
+```
+
+| Method | Result | Notes |
+|---|---|---|
+| `get(key)` | `?V` | |
+| `set(key, value)` | | Inserts or replaces. Needs a mutable map. |
+| `has(key)` | `bool` | |
+| `remove(key)` | `?V` | Needs a mutable map. |
+| `len()`, `is_empty()` | `int`, `bool` | |
+| `keys()`, `values()` | `[]K`, `[]V` | In insertion order. |
+
+The literal `{k: v, ...}` builds a map; `{}` is an empty map and needs a known type, like `[]`. Maps have a zero value (empty). As the body of a `match` arm, wrap a map literal in parentheses, since `{` there starts a block.
+
 ### Copy, move and handle types
 
 - **Copy types** are duplicated on assignment: primitives, arrays/tuples of copy types, and structs declared with `copy struct` whose fields are all copy.
@@ -190,6 +214,7 @@ From lowest to highest precedence:
 
 | Precedence | Operators |
 |---|---|
+| 0 | `or` |
 | 1 | `\|\|` |
 | 2 | `&&` |
 | 3 | `==` `!=` `<` `<=` `>` `>=` |
@@ -889,7 +914,22 @@ test fn researcher_returns_sources() -> ! {
 - One directory = one module. The project root has a `lu.mod` file with the module path and dependencies.
 - `import "std/fs"`, `import "github.com/user/pkg"`. Items are accessed as `fs.read_file`.
 - Everything is private to its module unless marked `pub`.
-- The entry point is `fn main()` (or `fn main() -> !`) in the root module.
+- The entry point is `fn main()` (or `fn main() -> !`) in the root module. If `main` returns an error, the program prints `error: <message>` to stderr and exits with status 1.
+
+### Standard library (first modules)
+
+| Module | Function | Result |
+|---|---|---|
+| `std/fs` | `read_file(path)` | `str!` |
+| | `write_file(path, content)` | `!` |
+| | `exists(path)` | `bool` |
+| | `list_dir(path)` | `[]str!`, names sorted |
+| `std/os` | `args()` | `[]str`, the arguments after the program name |
+| | `env(name)` | `?str` |
+| | `exit(code)` | does not return |
+| `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
+| | `write(text)` | writes to stdout without a newline |
+| | `eprint(text)` | writes a line to stderr |
 
 ---
 
@@ -1015,9 +1055,9 @@ stage0 does **not** run the ownership checker: it trusts that programs are valid
 | S1 | `fn`, `let`/`var`/`const`, `int`/`bool`/`str`, arithmetic with overflow checks, `if`/`else` (statement and expression), `for` (range, condition, infinite), `break`/`continue`, `struct` literals and fields, `mut`/`own` parameters, `print`, `panic`, string interpolation | Done |
 | S2 | `enum` + `match` (variant, literal and `_` patterns), recursive enums (boxed automatically), methods (receiver syntax) | Done |
 | S3 | `[]T` lists (literals, indexing, `push`/`pop`), `for x in list`, string methods, `?T` with `none`, `if let` and `??`, `clone()` | Done |
-| S4 | `map[K]V`, `T!` with `?` and `or`, file I/O and command-line arguments | Planned |
+| S4 | `map[K]V`, `T!` with `error(...)`, `?`, `or` and `try`/`catch`, `fn main() -> !`, `import` of `std/fs`, `std/os` and `std/io` | Done |
 
-Not in Lu0: generics, interfaces, closures, concurrency, `Shared`, `defer`, `unsafe`.
+Not in Lu0: generics, interfaces, closures, typed errors (`T!E`), concurrency, `Shared`, `defer`, `unsafe`. In Lu0, `Error` is a built-in type with a `message()` method, created with `error(message)`.
 
 ## 18. Implementation roadmap
 

@@ -1,0 +1,33 @@
+// Text helpers.
+
+const HEX_DIGITS = "0123456789abcdef"
+
+/// Two lowercase hex digits for a byte.
+fn hex2(b: int) -> str {
+    return HEX_DIGITS.slice(b / 16, b / 16 + 1) + HEX_DIGITS.slice(b % 16, b % 16 + 1)
+}
+
+/// Escapes quotes, backslashes and control bytes, as in token dumps.
+fn escape(text: str) -> str {
+    var pieces: []str = []
+    var run = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let replacement: ?str = match b {
+            34 => "\\\""
+            92 => "\\\\"
+            10 => "\\n"
+            9 => "\\t"
+            13 => "\\r"
+            0 => "\\0"
+            _ => if b < 32 || b == 127 { "\\x" + hex2(b) } else { none }
+        }
+        if let r = replacement {
+            pieces.push(text.slice(run, i))
+            pieces.push(r)
+            run = i + 1
+        }
+    }
+    pieces.push(text.slice(run, text.len()))
+    return pieces.join("")
+}

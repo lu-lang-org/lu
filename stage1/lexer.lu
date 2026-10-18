@@ -1,0 +1,417 @@
+// Lexer: turns source text into tokens.
+//
+// Statement terminators are inserted automatically at the end of a line,
+// following Go's rule: a newline ends a statement when the last token on the
+// line can end one (an identifier, a literal, `)`, `]`, `}`, `return`...).
+// No terminator is inserted while inside `(...)` or `[...]`.
+
+const MIN_INT = -9223372036854775808
+
+// Byte values used by the lexer.
+const NEWLINE = 10
+const QUOTE = 34
+const PAREN = 40
+const BRACKET = 91
+const BACKSLASH = 92
+const BRACE = 123
+const CLOSE_BRACE = 125
+
+struct LexResult {
+    tokens: []Token
+    error: ?Diagnostic
+}
+
+struct Lexer {
+    src: str
+    pos: int
+    /// Offset added to every span (used when lexing interpolated code).
+    base: int
+    tokens: []Token
+    /// Open brackets: `(`, `[` or `{`, as bytes.
+    nesting: []int
+    /// Set by `fail` when lexing stops at an error.
+    diag: ?Diagnostic
+}
+
+fn lex(src: str) -> LexResult {
+    return lex_at(src, 0)
+}
+
+/// Lexes `src` as if it started at byte `base` of the original file.
+fn lex_at(src: str, base: int) -> LexResult {
+    var l = Lexer{ src: src, base: base }
+    l.run() or err {
+        return LexResult{ error: l.diag }
+    }
+    return LexResult{ tokens: l.tokens }
+}
+
+fn is_digit(c: int) -> bool {
+    return c >= 48 && c <= 57
+}
+
+fn is_alpha(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_ident_byte(c: int) -> bool {
+    return c == 95 || is_digit(c) || is_alpha(c)
+}
+
+/// The value of a digit in bases up to 16, or 99 for anything else.
+fn digit_value(c: int) -> int {
+    if is_digit(c) {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    return 99
+}
+
+/// The length in bytes of the UTF-8 character starting with byte `lead`.
+fn utf8_len(lead: int) -> int {
+    if lead < 128 {
+        return 1
+    }
+    if lead >= 240 {
+        return 4
+    }
+    if lead >= 224 {
+        return 3
+    }
+    return 2
+}
+
+fn (l: Lexer) peek() -> int {
+    if l.pos < l.src.len() {
+        return l.src.byte(l.pos)
+    }
+    return 0
+}
+
+fn (l: Lexer) peek_at(offset: int) -> int {
+    if l.pos + offset < l.src.len() {
+        return l.src.byte(l.pos + offset)
+    }
+    return 0
+}
+
+/// Records a diagnostic and returns the error that stops lexing.
+fn (l: mut Lexer) fail(message: str, start: int, end: int) -> Error {
+    l.diag = Diagnostic{ message: message, start: l.base + start, end: l.base + end }
+    return error(message)
+}
+
+fn (l: mut Lexer) fail_help(message: str, start: int, end: int, help: str) -> Error {
+    l.diag = Diagnostic{ message: message, help: help, start: l.base + start, end: l.base + end }
+    return error(message)
+}
+
+fn (l: mut Lexer) push(kind: Kind, start: int) {
+    l.tokens.push(Token{ kind: kind, start: l.base + start, end: l.base + l.pos })
+}
+
+fn (l: mut Lexer) newline(at: int) {
+    let depth = l.nesting.len()
+    if depth > 0 {
+        let top = l.nesting[depth - 1]
+        if top == PAREN || top == BRACKET {
+            return
+        }
+    }
+    let count = l.tokens.len()
+    if count > 0 && l.tokens[count - 1].kind.ends_statement() {
+        l.tokens.push(Token{ kind: Kind.Semi, start: l.base + at, end: l.base + at })
+    }
+}
+
+fn (l: mut Lexer) run() -> ! {
+    for {
+        let start = l.pos
+        if l.pos >= l.src.len() {
+            l.newline(start)
+            l.push(Kind.Eof, start)
+            return
+        }
+        let c = l.peek()
+        if c == NEWLINE {
+            l.newline(start)
+            l.pos += 1
+        } else if c == 32 || c == 9 || c == 13 {
+            l.pos += 1
+        } else if c == 47 && l.peek_at(1) == 47 {
+            for l.pos < l.src.len() && l.peek() != NEWLINE {
+                l.pos += 1
+            }
+        } else if c == 47 && l.peek_at(1) == 42 {
+            l.block_comment()?
+        } else if c == QUOTE {
+            l.string()?
+        } else if is_digit(c) {
+            l.number()?
+        } else if c == 95 || is_alpha(c) {
+            l.ident()
+        } else {
+            l.punct()?
+        }
+    }
+}
+
+fn (l: mut Lexer) block_comment() -> ! {
+    let start = l.pos
+    l.pos += 2
+    var saw_newline = false
+    for {
+        if l.pos >= l.src.len() {
+            return l.fail("unterminated block comment", start, start + 2)
+        }
+        if l.peek() == 42 && l.peek_at(1) == 47 {
+            l.pos += 2
+            break
+        }
+        if l.peek() == NEWLINE {
+            saw_newline = true
+        }
+        l.pos += 1
+    }
+    if saw_newline {
+        l.newline(start)
+    }
+}
+
+fn (l: mut Lexer) ident() {
+    let start = l.pos
+    for is_ident_byte(l.peek()) {
+        l.pos += 1
+    }
+    let word = l.src.slice(start, l.pos)
+    if let kind = keyword(word) {
+        l.push(kind, start)
+    } else {
+        l.tokens.push(Token{ kind: Kind.Ident, start: l.base + start, end: l.base + l.pos, text: word })
+    }
+}
+
+fn (l: mut Lexer) number() -> ! {
+    let start = l.pos
+    var radix = 10
+    if l.peek() == 48 && (l.peek_at(1) == 120 || l.peek_at(1) == 88) {
+        l.pos += 2
+        radix = 16
+    }
+    let digits_start = l.pos
+    for is_ident_byte(l.peek()) {
+        l.pos += 1
+    }
+    var digits = 0
+    for i in digits_start..l.pos {
+        if l.src.byte(i) != 95 {
+            digits += 1
+        }
+    }
+    if digits == 0 {
+        return l.fail("integer literal has no digits", start, l.pos)
+    }
+    // Digit by digit, stopping at the first problem: an invalid digit, or a
+    // magnitude above 2^63. The magnitude is kept negative so 2^63 fits.
+    var value = 0
+    for i in digits_start..l.pos {
+        let c = l.src.byte(i)
+        if c == 95 {
+            continue
+        }
+        let d = digit_value(c)
+        if d >= radix {
+            let literal = l.src.slice(start, l.pos)
+            return l.fail("invalid integer literal `{literal}`", start, l.pos)
+        }
+        if value < MIN_INT / radix {
+            return l.fail("integer literal is too large for `int`", start, l.pos)
+        }
+        let scaled = value * radix
+        if scaled < MIN_INT + d {
+            return l.fail("integer literal is too large for `int`", start, l.pos)
+        }
+        value = scaled - d
+    }
+    l.tokens.push(Token{ kind: Kind.Int, start: l.base + start, end: l.base + l.pos, neg_value: value })
+}
+
+/// The text an escape sequence stands for: `\n` is a newline...
+fn escape_value(c: int) -> ?str {
+    return match c {
+        110 => "\n"
+        116 => "\t"
+        114 => "\r"
+        48 => chr(0)
+        92 => "\\"
+        34 => "\""
+        123 => "\{"
+        125 => "\}"
+        _ => none
+    }
+}
+
+fn (l: mut Lexer) string() -> ! {
+    let start = l.pos
+    l.pos += 1 // opening quote
+    var parts: []StrPart = []
+    // The current text, as pieces joined once (repeated `+=` would be quadratic).
+    var pieces: []str = []
+    // Plain bytes are copied in runs, from `run` to the current position.
+    var run = l.pos
+    for {
+        if l.pos >= l.src.len() || l.peek() == NEWLINE {
+            return l.fail("unterminated string literal", start, start + 1)
+        }
+        let c = l.peek()
+        if c == QUOTE {
+            pieces.push(l.src.slice(run, l.pos))
+            l.pos += 1
+            break
+        } else if c == BACKSLASH {
+            pieces.push(l.src.slice(run, l.pos))
+            let esc_start = l.pos
+            l.pos += 1
+            if let value = escape_value(l.peek()) {
+                pieces.push(value)
+                l.pos += 1
+            } else {
+                var end = l.pos + 1
+                if end > l.src.len() {
+                    end = l.src.len()
+                }
+                return l.fail_help("unknown escape sequence", esc_start, end,
+                    "valid escapes are \\n \\t \\r \\0 \\\\ \\\" \\\{ \\\}")
+            }
+            run = l.pos
+        } else if c == BRACE {
+            pieces.push(l.src.slice(run, l.pos))
+            let text = pieces.join("")
+            if !text.is_empty() {
+                parts.push(StrPart.Text(text))
+            }
+            pieces = []
+            parts.push(l.interpolation()?)
+            run = l.pos
+        } else if c == CLOSE_BRACE {
+            return l.fail_help("unmatched `\}` in string literal", l.pos, l.pos + 1, "write a literal brace as `\\\}`")
+        } else {
+            l.pos += 1
+        }
+    }
+    let text = pieces.join("")
+    if !text.is_empty() || parts.is_empty() {
+        parts.push(StrPart.Text(text))
+    }
+    l.tokens.push(Token{ kind: Kind.Str, start: l.base + start, end: l.base + l.pos, parts: parts })
+}
+
+/// Scans `{ code }` inside a string. The cursor is on the `{`.
+fn (l: mut Lexer) interpolation() -> StrPart! {
+    let open = l.pos
+    l.pos += 1
+    let code_start = l.pos
+    var depth = 1
+    for {
+        if l.pos >= l.src.len() || l.peek() == NEWLINE {
+            return l.fail("unterminated interpolation in string", open, open + 1)
+        }
+        let c = l.peek()
+        if c == BRACE {
+            depth += 1
+        } else if c == CLOSE_BRACE {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        } else if c == QUOTE {
+            l.skip_nested_string(open)?
+        }
+        l.pos += 1
+    }
+    let code = l.src.slice(code_start, l.pos)
+    l.pos += 1 // closing brace
+    if code.trim().is_empty() {
+        return l.fail("empty interpolation in string", open, l.pos)
+    }
+    return StrPart.Code(code, l.base + code_start)
+}
+
+/// Skips a string literal nested inside an interpolation, leaving the
+/// cursor on its closing quote.
+fn (l: mut Lexer) skip_nested_string(open: int) -> ! {
+    l.pos += 1
+    for {
+        if l.pos >= l.src.len() || l.peek() == NEWLINE {
+            return l.fail("unterminated interpolation in string", open, open + 1)
+        }
+        let c = l.peek()
+        if c == BACKSLASH {
+            l.pos += 2
+        } else if c == QUOTE {
+            return
+        } else {
+            l.pos += 1
+        }
+    }
+}
+
+/// The punctuation or operator token starting with bytes `c` and `n`.
+fn punct_kind(c: int, n: int) -> ?Kind {
+    return match c {
+        40 => Kind.LParen
+        41 => Kind.RParen
+        123 => Kind.LBrace
+        125 => Kind.RBrace
+        91 => Kind.LBracket
+        93 => Kind.RBracket
+        44 => Kind.Comma
+        58 => Kind.Colon
+        59 => Kind.Semi
+        46 => if n == 46 { Kind.DotDot } else { Kind.Dot }
+        45 => if n == 62 { Kind.Arrow } else if n == 61 { Kind.MinusAssign } else { Kind.Minus }
+        61 => if n == 62 { Kind.FatArrow } else if n == 61 { Kind.EqEq } else { Kind.Assign }
+        63 => if n == 63 { Kind.QuestionQuestion } else { Kind.Question }
+        60 => if n == 45 { Kind.ChanArrow } else if n == 61 { Kind.LtEq } else { Kind.Lt }
+        62 => if n == 61 { Kind.GtEq } else { Kind.Gt }
+        43 => if n == 61 { Kind.PlusAssign } else { Kind.Plus }
+        42 => if n == 61 { Kind.StarAssign } else { Kind.Star }
+        47 => if n == 61 { Kind.SlashAssign } else { Kind.Slash }
+        37 => if n == 61 { Kind.PercentAssign } else { Kind.Percent }
+        33 => if n == 61 { Kind.NotEq } else { Kind.Bang }
+        38 => if n == 38 { Kind.AndAnd } else { none }
+        124 => if n == 124 { Kind.OrOr } else { none }
+        _ => none
+    }
+}
+
+fn (l: mut Lexer) punct() -> ! {
+    let start = l.pos
+    let c = l.peek()
+    if let k = punct_kind(c, l.peek_at(1)) {
+        l.pos += k.width()
+        match k {
+            LParen => l.nesting.push(PAREN)
+            LBracket => l.nesting.push(BRACKET)
+            LBrace => l.nesting.push(BRACE)
+            RParen => l.close()
+            RBracket => l.close()
+            RBrace => l.close()
+            _ => {}
+        }
+        l.push(k, start)
+        return
+    }
+    let width = utf8_len(c)
+    let ch = l.src.slice(start, start + width)
+    return l.fail("unexpected character `{ch}`", start, start + width)
+}
+
+fn (l: mut Lexer) close() {
+    let _ = l.nesting.pop()
+}

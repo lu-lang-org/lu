@@ -1,0 +1,288 @@
+// Tokens produced by the lexer.
+
+/// Token kinds. `Ident`, `Int` and `Str` carry a payload in `Token`.
+enum Kind {
+    Ident
+    Int
+    Str
+
+    // Keywords
+    Fn
+    Let
+    Var
+    Const
+    Struct
+    Enum
+    Interface
+    Type
+    Pub
+    Import
+    If
+    Else
+    For
+    In
+    Match
+    Return
+    Break
+    Continue
+    Defer
+    Spawn
+    Scope
+    Select
+    Chan
+    Own
+    Mut
+    Copy
+    Unsafe
+    Or
+    True
+    False
+    None
+    Tool
+    Agent
+    Uses
+    Test
+    Try
+    Catch
+
+    // Punctuation
+    LParen
+    RParen
+    LBrace
+    RBrace
+    LBracket
+    RBracket
+    Comma
+    Colon
+    Dot
+    DotDot
+    Arrow
+    FatArrow
+    Question
+    QuestionQuestion
+    ChanArrow
+
+    // Operators
+    Assign
+    PlusAssign
+    MinusAssign
+    StarAssign
+    SlashAssign
+    PercentAssign
+    Plus
+    Minus
+    Star
+    Slash
+    Percent
+    Bang
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    AndAnd
+    OrOr
+
+    /// Statement terminator: an explicit `;` or an inserted newline.
+    Semi
+    Eof
+}
+
+/// A piece of a string literal: text, or the source of an interpolated
+/// expression with its byte offset in the file.
+enum StrPart {
+    Text(text: str)
+    Code(code: str, offset: int)
+}
+
+struct Token {
+    kind: Kind
+    /// Byte offsets in the file.
+    start: int
+    end: int
+    /// The name of an identifier.
+    text: str
+    /// The magnitude of an integer, as a negative number so that 2^63 fits.
+    neg_value: int
+    /// The pieces of a string literal.
+    parts: []StrPart
+}
+
+/// An error with the source range it refers to.
+struct Diagnostic {
+    message: str
+    help: ?str
+    start: int
+    end: int
+}
+
+fn keyword(word: str) -> ?Kind {
+    return match word {
+        "fn" => Kind.Fn
+        "let" => Kind.Let
+        "var" => Kind.Var
+        "const" => Kind.Const
+        "struct" => Kind.Struct
+        "enum" => Kind.Enum
+        "interface" => Kind.Interface
+        "type" => Kind.Type
+        "pub" => Kind.Pub
+        "import" => Kind.Import
+        "if" => Kind.If
+        "else" => Kind.Else
+        "for" => Kind.For
+        "in" => Kind.In
+        "match" => Kind.Match
+        "return" => Kind.Return
+        "break" => Kind.Break
+        "continue" => Kind.Continue
+        "defer" => Kind.Defer
+        "spawn" => Kind.Spawn
+        "scope" => Kind.Scope
+        "select" => Kind.Select
+        "chan" => Kind.Chan
+        "own" => Kind.Own
+        "mut" => Kind.Mut
+        "copy" => Kind.Copy
+        "unsafe" => Kind.Unsafe
+        "or" => Kind.Or
+        "true" => Kind.True
+        "false" => Kind.False
+        "none" => Kind.None
+        "tool" => Kind.Tool
+        "agent" => Kind.Agent
+        "uses" => Kind.Uses
+        "test" => Kind.Test
+        "try" => Kind.Try
+        "catch" => Kind.Catch
+        _ => none
+    }
+}
+
+/// Whether a newline after a token of this kind ends the statement.
+fn (k: Kind) ends_statement() -> bool {
+    return match k {
+        Ident => true
+        Int => true
+        Str => true
+        True => true
+        False => true
+        None => true
+        Return => true
+        Break => true
+        Continue => true
+        RParen => true
+        RBracket => true
+        RBrace => true
+        Question => true
+        Bang => true
+        _ => false
+    }
+}
+
+/// The number of source bytes of a punctuation or operator token.
+fn (k: Kind) width() -> int {
+    return match k {
+        DotDot => 2
+        Arrow => 2
+        FatArrow => 2
+        QuestionQuestion => 2
+        ChanArrow => 2
+        PlusAssign => 2
+        MinusAssign => 2
+        StarAssign => 2
+        SlashAssign => 2
+        PercentAssign => 2
+        EqEq => 2
+        NotEq => 2
+        LtEq => 2
+        GtEq => 2
+        AndAnd => 2
+        OrOr => 2
+        _ => 1
+    }
+}
+
+/// The kind's name, as used in token dumps.
+fn (k: Kind) name() -> str {
+    return match k {
+        Ident => "Ident"
+        Int => "Int"
+        Str => "Str"
+        Fn => "Fn"
+        Let => "Let"
+        Var => "Var"
+        Const => "Const"
+        Struct => "Struct"
+        Enum => "Enum"
+        Interface => "Interface"
+        Type => "Type"
+        Pub => "Pub"
+        Import => "Import"
+        If => "If"
+        Else => "Else"
+        For => "For"
+        In => "In"
+        Match => "Match"
+        Return => "Return"
+        Break => "Break"
+        Continue => "Continue"
+        Defer => "Defer"
+        Spawn => "Spawn"
+        Scope => "Scope"
+        Select => "Select"
+        Chan => "Chan"
+        Own => "Own"
+        Mut => "Mut"
+        Copy => "Copy"
+        Unsafe => "Unsafe"
+        Or => "Or"
+        True => "True"
+        False => "False"
+        None => "None"
+        Tool => "Tool"
+        Agent => "Agent"
+        Uses => "Uses"
+        Test => "Test"
+        Try => "Try"
+        Catch => "Catch"
+        LParen => "LParen"
+        RParen => "RParen"
+        LBrace => "LBrace"
+        RBrace => "RBrace"
+        LBracket => "LBracket"
+        RBracket => "RBracket"
+        Comma => "Comma"
+        Colon => "Colon"
+        Dot => "Dot"
+        DotDot => "DotDot"
+        Arrow => "Arrow"
+        FatArrow => "FatArrow"
+        Question => "Question"
+        QuestionQuestion => "QuestionQuestion"
+        ChanArrow => "ChanArrow"
+        Assign => "Assign"
+        PlusAssign => "PlusAssign"
+        MinusAssign => "MinusAssign"
+        StarAssign => "StarAssign"
+        SlashAssign => "SlashAssign"
+        PercentAssign => "PercentAssign"
+        Plus => "Plus"
+        Minus => "Minus"
+        Star => "Star"
+        Slash => "Slash"
+        Percent => "Percent"
+        Bang => "Bang"
+        EqEq => "EqEq"
+        NotEq => "NotEq"
+        Lt => "Lt"
+        LtEq => "LtEq"
+        Gt => "Gt"
+        GtEq => "GtEq"
+        AndAnd => "AndAnd"
+        OrOr => "OrOr"
+        Semi => "Semi"
+        Eof => "Eof"
+    }
+}

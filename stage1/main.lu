@@ -1,0 +1,65 @@
+// lu1: the Lu compiler, written in Lu (stage1 of the bootstrap).
+
+import "std/fs"
+import "std/io"
+import "std/os"
+
+const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>   print the tokens of a file"
+
+fn main() -> ! {
+    let args = os.args()
+    if args.len() != 2 {
+        io.eprint(USAGE)
+        os.exit(2)
+    }
+    let command = args[0]
+    let path = args[1]
+    match command {
+        "lex" => {
+            let src = fs.read_file(path)?
+            print_tokens(lex(src))
+        }
+        _ => {
+            io.eprint("error: unknown command `{command}`\n\n{USAGE}")
+            os.exit(2)
+        }
+    }
+}
+
+/// One line per token: `<Kind> <start> <end>[ <payload>]`, the same format
+/// as `luc0 lex`, so the two lexers can be compared.
+fn print_tokens(result: LexResult) {
+    if let d = result.error {
+        print("error {d.start} {d.end} {d.message}")
+        return
+    }
+    for t in result.tokens {
+        var line = "{t.kind.name()} {t.start} {t.end}"
+        match t.kind {
+            Ident => {
+                line += " " + t.text
+            }
+            Int => {
+                line += " " + magnitude(t.neg_value)
+            }
+            Str => {
+                for part in t.parts {
+                    line += match part {
+                        Text(text) => " text:\"" + escape(text) + "\""
+                        Code(code, offset) => " code@{offset}:\"" + escape(code) + "\""
+                    }
+                }
+            }
+            _ => {}
+        }
+        print(line)
+    }
+}
+
+/// The decimal magnitude of an integer token (stored negated).
+fn magnitude(neg: int) -> str {
+    if neg == MIN_INT {
+        return "9223372036854775808"
+    }
+    return "{-neg}"
+}

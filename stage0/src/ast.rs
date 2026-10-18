@@ -41,7 +41,7 @@ pub struct TypeParam {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
     /// Read-only borrow (the default).
     Read,
@@ -137,6 +137,8 @@ pub enum TypeKind {
     Map(Box<TypeExpr>, Box<TypeExpr>),
     /// `T!`, or `!` alone (`None`) for "nothing, may fail"
     Result(Option<Box<TypeExpr>>),
+    /// `fn(A, mut B) -> R`; no result type means nothing is returned.
+    Fn(Vec<(Mode, TypeExpr)>, Option<Box<TypeExpr>>),
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +343,28 @@ pub enum ExprKind {
         then: Block,
         otherwise: Option<Box<Else>>,
     },
+    /// `fn(x: int, y) -> int { ... }`
+    Closure(Box<Closure>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Closure {
+    pub params: Vec<ClosureParam>,
+    /// Whether the closure escapes, decided when checking the generic
+    /// program and kept by its expansion (`None` until then).
+    pub escapes: Option<bool>,
+    /// `None` when not written: taken from the context, or nothing.
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+/// A closure parameter; its type (and mode) may come from the context.
+#[derive(Debug, Clone)]
+pub struct ClosureParam {
+    pub name: String,
+    pub mode: Mode,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]

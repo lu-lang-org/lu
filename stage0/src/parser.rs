@@ -175,31 +175,63 @@ impl Parser {
             }
         }
         self.expect(&Tok::RParen, "to close the parameter list")?;
-        let ret = if self.eat(&Tok::Arrow) {
-            if self.at(&Tok::Bang) {
-                // `-> !`: returns nothing, may fail.
-                let span = self.bump().span;
-                Some(TypeExpr { kind: TypeKind::Result(None), span })
-            } else {
-                Some(self.type_expr()?)
-            }
-        } else {
-            None
-        };
+        let ret = self.ret_type()?;
         let body = self.block()?;
         Ok(FnDecl { name, name_span, type_params, receiver, params, ret, body })
     }
 
-    fn param(&mut self) -> PResult<Param> {
-        let (name, start) = self.ident("parameter name")?;
-        self.expect(&Tok::Colon, "after the parameter name")?;
-        let mode = if self.eat(&Tok::Mut) {
+    /// An optional `-> T`, where `-> !` means "nothing, may fail".
+    fn ret_type(&mut self) -> PResult<Option<TypeExpr>> {
+        if !self.eat(&Tok::Arrow) {
+            return Ok(None);
+        }
+        if self.at(&Tok::Bang) {
+            let span = self.bump().span;
+            return Ok(Some(TypeExpr { kind: TypeKind::Result(None), span }));
+        }
+        Ok(Some(self.type_expr()?))
+    }
+
+    fn mode(&mut self) -> Mode {
+        if self.eat(&Tok::Mut) {
             Mode::Mut
         } else if self.eat(&Tok::Own) {
             Mode::Own
         } else {
             Mode::Read
-        };
+        }
+    }
+
+    /// `fn(x: int, y) -> int { ... }`
+    fn closure(&mut self) -> PResult<Expr> {
+        let start = self.expect(&Tok::Fn, "")?;
+        self.expect(&Tok::LParen, "after `fn` in a closure")?;
+        let mut params = Vec::new();
+        while !self.at(&Tok::RParen) {
+            let (name, span) = self.ident("parameter name")?;
+            let (mode, ty) = if self.eat(&Tok::Colon) {
+                let mode = self.mode();
+                (mode, Some(self.type_expr()?))
+            } else {
+                (Mode::Read, None)
+            };
+            let span = ty.as_ref().map_or(span, |t| span.to(t.span));
+            params.push(ClosureParam { name, mode, ty, span });
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen, "to close the parameter list")?;
+        let ret = self.ret_type()?;
+        let body = self.block()?;
+        let span = start.to(body.span);
+        Ok(self.new_expr(ExprKind::Closure(Box::new(Closure { params, escapes: None, ret, body })), span))
+    }
+
+    fn param(&mut self) -> PResult<Param> {
+        let (name, start) = self.ident("parameter name")?;
+        self.expect(&Tok::Colon, "after the parameter name")?;
+        let mode = self.mode();
         let ty = self.type_expr()?;
         let span = start.to(ty.span);
         Ok(Param { name, mode, ty, span })
@@ -383,7 +415,24 @@ impl Parser {
             Tok::QuestionQuestion => Err(Diag::new("nested optional types are not supported", self.span())
                 .with_help("use a single `?T`")),
             Tok::LParen => Err(unsupported("tuple types", self.span())),
-            Tok::Fn => Err(unsupported("function types", self.span())),
+            Tok::Fn => {
+                let start = self.bump().span;
+                self.expect(&Tok::LParen, "after `fn` in a function type")?;
+                let mut params = Vec::new();
+                while !self.at(&Tok::RParen) {
+                    let mode = self.mode();
+                    params.push((mode, self.type_expr()?));
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                let mut end = self.expect(&Tok::RParen, "to close the parameter types")?;
+                let ret = self.ret_type()?;
+                if let Some(r) = &ret {
+                    end = r.span;
+                }
+                Ok(TypeExpr { kind: TypeKind::Fn(params, ret.map(Box::new)), span: start.to(end) })
+            }
             Tok::Chan => Err(unsupported("channels", self.span())),
             _ => Err(self.error_expected("a type")),
         }
@@ -686,7 +735,7 @@ impl Parser {
             Tok::Match => self.match_expr(),
             Tok::Try => self.try_catch(),
             Tok::LBrace => self.map_lit(),
-            Tok::Fn => Err(unsupported("closures", span)),
+            Tok::Fn => self.closure(),
             Tok::LBracket => self.list_lit(),
             Tok::Spawn => Err(unsupported("`spawn`", span)),
             _ => Err(self.error_expected("an expression")),
@@ -999,6 +1048,7 @@ fn looks_like_type(ty: &TypeExpr) -> bool {
         TypeKind::List(t) | TypeKind::Optional(t) => looks_like_type(t),
         TypeKind::Result(t) => t.as_deref().is_none_or(looks_like_type),
         TypeKind::Map(k, v) => looks_like_type(k) && looks_like_type(v),
+        TypeKind::Fn(..) => true,
     }
 }
 

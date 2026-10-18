@@ -1,0 +1,43 @@
+// Closures passed to a parameter declared as `T` escape, even when `T` is
+// a function type: they must survive the call that created them.
+fn both[T](a: T, b: T) -> []T {
+    return [a.clone(), b.clone()]
+}
+
+struct Bag[T] { items: []T }
+
+fn (b: mut Bag[T]) add_copy(x: T) {
+    b.items.push(x.clone())
+}
+
+// Overwrites the stack where a dangling environment would point.
+fn clobber() -> int {
+    var junk = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var i = 0
+    var s = 0
+    for i < 16 {
+        junk[i] = 99999 + i
+        s += junk[i]
+        i += 1
+    }
+    return s
+}
+
+fn mk(n: int) -> []fn() -> int {
+    return both(fn() -> int { return 1 }, fn() -> int { return n + 1 })
+}
+
+fn fill(b: mut Bag[fn() -> int], n: int) {
+    b.add_copy(fn() -> int { return n * 2 })
+}
+
+fn main() {
+    let fs = mk(41)
+    var b: Bag[fn() -> int] = Bag{ items: [] }
+    fill(mut b, 21)
+    print(clobber() > 0)
+    let f1 = fs[1]
+    let f2 = b.items[0]
+    print(f1())
+    print(f2())
+}

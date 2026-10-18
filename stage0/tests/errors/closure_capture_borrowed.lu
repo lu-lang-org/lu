@@ -1,0 +1,5 @@
+// error: the borrowed function `f` cannot be used by a closure that escapes
+fn wrap(f: fn(int) -> int) -> fn(int) -> int {
+    return fn(x: int) -> int { return f(x) + 1 }
+}
+fn main() { }

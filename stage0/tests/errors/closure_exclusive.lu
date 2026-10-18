@@ -1,0 +1,8 @@
+// error: `xs` is borrowed and also modified by another argument
+fn apply(xs: []int, f: fn(int) -> int) -> int {
+    return f(xs.len())
+}
+fn main() {
+    var xs = [1, 2]
+    print(apply(xs, fn(n) { xs.push(n); return n }))
+}

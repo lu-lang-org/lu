@@ -1,0 +1,94 @@
+struct User {
+    name: str
+    age: int
+}
+
+struct Button {
+    label: str
+    on_click: fn(str) -> str
+}
+
+fn apply(xs: []int, f: fn(int) -> int) -> []int {
+    var out: []int = []
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
+
+fn each(xs: []int, f: fn(int)) {
+    for x in xs {
+        f(x)
+    }
+}
+
+fn twice(f: fn(int) -> int, x: int) -> int {
+    return f(f(x))
+}
+
+fn adder(base: int) -> fn(int) -> int {
+    return fn(x: int) -> int { return x + base }
+}
+
+fn double(x: int) -> int {
+    return x * 2
+}
+
+fn map2[T, U](xs: []T, f: fn(T) -> U) -> []U {
+    var out: []U = []
+    for x in xs {
+        out.push(f(x))
+    }
+    return out
+}
+
+fn bump(n: mut int, by: fn(int) -> int) {
+    n = by(n)
+}
+
+fn main() {
+    let base = 10
+    let ys = apply([1, 2, 3], fn(x: int) -> int { return x + base })
+    print("{ys[0]} {ys[1]} {ys[2]}")
+
+    var total = 0
+    each([1, 2, 3, 4], fn(n) { total += n })
+    print(total)
+
+    let add5 = adder(5)
+    print(add5(1))
+    print(twice(add5, 0))
+    print(twice(double, 3))
+    print(apply([4], double)[0])
+
+    let users = [User{ name: "Ana", age: 30 }, User{ name: "Eva", age: 17 }, User{ name: "Bob", age: 45 }]
+    let names = users.map(fn(u) { return u.name })
+    print(names.join(", "))
+    let adults = users.filter(fn(u) { return u.age >= 18 })
+    print(adults.len())
+    print(users.any(fn(u) { return u.age > 40 }))
+    print(users.all(fn(u) { return u.age > 40 }))
+    let found = users.find(fn(u) { return u.name.starts_with("E") })
+    if let u = found { print(u.name) }
+    let lens = map2(names, fn(n) { return n.len() })
+    print(lens[0] + lens[1] + lens[2])
+
+    let b = Button{ label: "ok", on_click: fn(who: str) -> str { return "clicked by {who}" } }
+    print(b.on_click("Ana"))
+
+    var n = 3
+    bump(mut n, fn(x) { return x * x })
+    print(n)
+
+    let fs = [adder(1), adder(2), double]
+    var acc = 0
+    for f in fs {
+        acc = f(acc)
+    }
+    print(acc)
+
+    var counter = 0
+    let inc = fn() -> int { return counter + 1 }
+    counter = 100
+    print(inc())
+}

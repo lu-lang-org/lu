@@ -17,12 +17,18 @@
 //! program gets its own C struct and helper functions. A list is a header
 //! `{ptr, len, cap}`; copying the header shares the buffer, which is safe
 //! because Lu moves values instead of copying them (`clone()` deep-copies).
+//!
+//! A function value is `{env, call}`: `call(env, args...)` runs it. Each
+//! closure literal becomes a C function taking its environment, the struct
+//! of its captures. A closure that does not escape points to the captured
+//! variables, in a compound literal that lives until the call returns; one
+//! that escapes owns a heap copy of them.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{builtin_method, Coercion, Info, Ty, VariantInfo};
+use crate::checker::{builtin_method, ClosureInfo, Coercion, Info, Ty, VariantInfo};
 use crate::source::SourceMap;
 
 const RUNTIME: &str = include_str!("../runtime/lu_rt.h");
@@ -42,6 +48,8 @@ pub fn generate(program: &Program, info: &Info, map: &SourceMap) -> String {
         map,
         current_ret: Ty::Unit,
         try_stack: Vec::new(),
+        lifted: String::new(),
+        fn_ref_thunks: HashSet::new(),
     };
     gen.program(program);
     gen.out
@@ -66,6 +74,11 @@ struct Gen<'a> {
     current_ret: Ty,
     /// Enclosing `try` blocks: (catch label, error variable). `?` jumps to the last one.
     try_stack: Vec<(String, String)>,
+    /// Closure functions and environments of the function being generated,
+    /// emitted before it.
+    lifted: String,
+    /// Functions used as values that already have an adapter.
+    fn_ref_thunks: HashSet<String>,
 }
 
 // ---------------------------------------------------------------- naming
@@ -112,10 +125,29 @@ fn type_key(ty: &Ty) -> String {
         Ty::Optional(inner) => format!("O{}", type_key(inner)),
         Ty::Map(k, v) => format!("M{}{}", type_key(k), type_key(v)),
         Ty::Result(inner) => format!("R{}", type_key(inner)),
+        // `F`, the parameter count, a mode letter and key per parameter, the result.
+        Ty::Fn(params, ret) => {
+            let keys: String = params.iter().map(|(m, t)| format!("{}{}", mode_key(*m), type_key(t))).collect();
+            format!("F{}{keys}{}", params.len(), type_key(ret))
+        }
         Ty::ErrorT => "e".into(),
         Ty::Unit | Ty::Never | Ty::Error => "v".into(),
         Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
     }
+}
+
+fn mode_key(mode: Mode) -> char {
+    match mode {
+        Mode::Read => 'r',
+        Mode::Mut => 'm',
+        Mode::Own => 'o',
+    }
+}
+
+/// The C parameter for a Lu parameter: `mut` ones are pointers.
+fn c_param(mode: Mode, ty: &Ty, name: &str) -> String {
+    let star = if mode == Mode::Mut { " *" } else { " " };
+    format!("{}{star}{name}", c_type(ty))
 }
 
 fn c_type(ty: &Ty) -> String {
@@ -124,7 +156,7 @@ fn c_type(ty: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Str => "lu_str".into(),
         Ty::Struct(name, _) | Ty::Enum(name, _) | Ty::Iface(name, _) => format!("Lu_{name}"),
-        Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_) => format!("lu_{}", type_key(ty)),
+        Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_) | Ty::Fn(..) => format!("lu_{}", type_key(ty)),
         Ty::ErrorT => "lu_error".into(),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
         Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
@@ -182,7 +214,7 @@ fn str_literal(text: &str) -> String {
 fn has_effects(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::TypePath(..) => false,
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) | ExprKind::Closure(_) => false,
         ExprKind::Call { .. }
         | ExprKind::Propagate(_)
         | ExprKind::Or { .. }
@@ -238,6 +270,14 @@ fn composite_types(info: &Info) -> Vec<Ty> {
                     add(&Ty::List(k.clone()), set);
                     add(&Ty::List(v.clone()), set);
                     add(&Ty::Optional(v.clone()), set);
+                }
+            }
+            Ty::Fn(params, ret) => {
+                if set.insert(ty.clone()) {
+                    for (_, t) in params {
+                        add(t, set);
+                    }
+                    add(ret, set);
                 }
             }
             _ => {}
@@ -342,6 +382,10 @@ impl<'a> Gen<'a> {
             TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
             TypeKind::Result(Some(inner)) => Ty::Result(Box::new(self.resolve(inner))),
             TypeKind::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            TypeKind::Fn(params, ret) => Ty::Fn(
+                params.iter().map(|(m, t)| (*m, self.resolve(t))).collect(),
+                Box::new(ret.as_ref().map_or(Ty::Unit, |r| self.resolve(r))),
+            ),
             TypeKind::App(..) => unreachable!("generic types are expanded before code generation"),
             TypeKind::Named(name) => match name.as_str() {
                 "Error" => Ty::ErrorT,
@@ -421,6 +465,11 @@ impl<'a> Gen<'a> {
                     c_type(k),
                     c_type(v)
                 )),
+                Ty::Fn(params, ret) => {
+                    let mut ps = vec!["void *env".to_string()];
+                    ps.extend(params.iter().enumerate().map(|(i, (m, t))| c_param(*m, t, &format!("a{i}"))));
+                    self.line(&format!("struct {} {{ void *env; {} (*call)({}); }};", c_type(ty), c_type(ret), ps.join(", ")));
+                }
                 _ => {}
             }
         }
@@ -994,6 +1043,15 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
     }
 
     fn function(&mut self, f: &FnDecl) {
+        let saved_out = std::mem::take(&mut self.out);
+        self.function_body(f);
+        let body = std::mem::replace(&mut self.out, saved_out);
+        let lifted = std::mem::take(&mut self.lifted);
+        self.out.push_str(&lifted);
+        self.out.push_str(&body);
+    }
+
+    fn function_body(&mut self, f: &FnDecl) {
         self.scopes.push(HashMap::new());
         let proto = self.prototype(f, true);
         self.current_ret = match &f.receiver {
@@ -1413,14 +1471,25 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                     items.len()
                 )
             }
+            ExprKind::Ident(name) if self.info.fn_refs.contains(&expr.id) => self.fn_ref(name),
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(local) if local.is_ptr => format!("(*{})", local.c_name),
                 Some(local) => local.c_name.clone(),
                 None => format!("lu_c_{name}"),
             },
+            ExprKind::Closure(c) => self.closure(expr, c),
             ExprKind::Unary(UnOp::Neg, e) => format!("lu_neg({}, {line})", self.expr(e)),
             ExprKind::Unary(UnOp::Not, e) => format!("(!{})", self.expr(e)),
             ExprKind::Binary(op, l, r) => self.binary(expr, *op, l, r, line),
+            ExprKind::Call { callee, args, .. } if self.info.fn_calls.contains_key(&expr.id) => {
+                let value = match self.lookup(callee) {
+                    Some(local) if local.is_ptr => format!("(*{})", local.c_name),
+                    Some(local) => local.c_name.clone(),
+                    None => unreachable!("function values are local variables"),
+                };
+                let fn_ty = self.info.fn_calls[&expr.id].clone();
+                self.value_call(&fn_ty, value, args)
+            }
             ExprKind::Call { callee, args, .. } => self.call(callee, args, line),
             ExprKind::Field(base, field, _) => match self.info.variant_refs.get(&expr.id) {
                 Some((enum_name, index)) => {
@@ -1453,6 +1522,19 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
     }
 
     fn method_call(&mut self, expr: &Expr, receiver: &Expr, method: &str, args: &[Arg], line: u64) -> String {
+        if self.info.field_calls.contains(&expr.id) {
+            let Ty::Struct(s, _) = self.info.ty(receiver) else { unreachable!() };
+            let fn_ty = self.info.structs[s].field(method).unwrap().clone();
+            let value = format!("({}).f_{method}", self.expr(receiver));
+            return self.value_call(&fn_ty, value, args);
+        }
+        if let (Ty::List(item), "map") = (self.info.ty(receiver).clone(), method) {
+            let result = self.info.ty(expr).clone();
+            let operands: Vec<(bool, &Expr)> = vec![(false, receiver), (false, &args[0].expr)];
+            let (prelude, cs) = self.call_operands(&operands);
+            let body = self.list_loop(&item, "map", &result, &cs);
+            return Self::wrap(prelude, body);
+        }
         if let Ty::Iface(iface, _) = self.info.ty(receiver).clone() {
             if method != "clone" {
                 return self.dynamic_call(&iface, receiver, method, args);
@@ -1490,6 +1572,154 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         Self::wrap(prelude, body)
     }
 
+    /// `xs.map(f)`, `filter`, `find`, `any` and `all`: a loop calling `f` on
+    /// each item. `cs` holds the list and the function; `result` is the type
+    /// of `map`'s result (or the list type).
+    fn list_loop(&mut self, item: &Ty, method: &str, result: &Ty, cs: &[String]) -> String {
+        let list = c_type(&Ty::List(Box::new(item.clone())));
+        let f_ty = match method {
+            "map" => {
+                let Ty::List(out_item) = result else { unreachable!() };
+                Ty::Fn(vec![(Mode::Read, item.clone())], out_item.clone())
+            }
+            _ => Ty::Fn(vec![(Mode::Read, item.clone())], Box::new(Ty::Bool)),
+        };
+        let (l, f, i, r) = (self.fresh("t_l"), self.fresh("t_f"), self.fresh("t_i"), self.fresh("t_r"));
+        let head = format!("{list} {l} = {}; {} {f} = {}; ", cs[0], c_type(&f_ty), cs[1]);
+        let each = format!("for (int64_t {i} = 0; {i} < {l}.len; {i}++)");
+        let call = format!("{f}.call({f}.env, {l}.ptr[{i}])");
+        let copy = clone_expr(item, &format!("{l}.ptr[{i}]"));
+        match method {
+            "map" => {
+                let out = c_type(result);
+                format!("({{ {head}{out} {r} = {{0}}; {each} {{ {out}_push(&{r}, {call}); }} {r}; }})")
+            }
+            "filter" => format!("({{ {head}{list} {r} = {{0}}; {each} {{ if ({call}) {list}_push(&{r}, {copy}); }} {r}; }})"),
+            "find" => {
+                let opt = c_type(&Ty::Optional(Box::new(item.clone())));
+                format!("({{ {head}{opt} {r} = {{0}}; {each} {{ if ({call}) {{ {r} = ({opt}){{true, {copy}}}; break; }} }} {r}; }})")
+            }
+            "any" => format!("({{ {head}bool {r} = false; {each} {{ if ({call}) {{ {r} = true; break; }} }} {r}; }})"),
+            "all" => format!("({{ {head}bool {r} = true; {each} {{ if (!{call}) {{ {r} = false; break; }} }} {r}; }})"),
+            _ => unreachable!(),
+        }
+    }
+
+    /// A call of a function value: the function first, then the arguments
+    /// in order: `({ F t = f; t.call(t.env, args); })`.
+    fn value_call(&mut self, fn_ty: &Ty, value: String, args: &[Arg]) -> String {
+        let t = self.fresh("t_fn");
+        let head = format!("{} {t} = {value}; ", c_type(fn_ty));
+        let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (a.mut_mark, &a.expr)).collect();
+        let (prelude, cs) = self.call_operands(&operands);
+        let mut call_args = vec![format!("{t}.env")];
+        call_args.extend(cs);
+        format!("({{ {head}{prelude}{t}.call({}); }})", call_args.join(", "))
+    }
+
+    /// A named function used as a value: `{NULL, adapter}`.
+    fn fn_ref(&mut self, name: &str) -> String {
+        let sig = self.info.fns[name].clone();
+        let ty = Ty::Fn(sig.params.iter().map(|(_, m, t)| (*m, t.clone())).collect(), Box::new(sig.ret.clone()));
+        let thunk = format!("lu_ref_{name}");
+        if self.fn_ref_thunks.insert(name.to_string()) {
+            let mut params = vec!["void *env".to_string()];
+            let mut args = Vec::new();
+            for (i, (_, m, t)) in sig.params.iter().enumerate() {
+                params.push(c_param(*m, t, &format!("a{i}")));
+                args.push(format!("a{i}"));
+            }
+            let call = format!("lu_fn_{name}({})", args.join(", "));
+            let body = if has_value(&sig.ret) { format!("(void)env; return {call};") } else { format!("(void)env; {call};") };
+            let _ = writeln!(self.lifted, "static {} {thunk}({}) {{ {body} }}", c_type(&sig.ret), params.join(", "));
+        }
+        format!("(({}){{NULL, {thunk}}})", c_type(&ty))
+    }
+
+    /// A closure literal: its function (and environment struct) are lifted
+    /// before the enclosing function; the value points to its captures.
+    fn closure(&mut self, expr: &Expr, c: &Closure) -> String {
+        let all: &'a Info = self.info;
+        let info: &ClosureInfo = &all.closures[&expr.id];
+        let n = self.fresh("closure");
+        let env = format!("lu_env_{n}");
+        let fn_name = format!("lu_{n}");
+        let fn_ty = self.info.ty(expr).clone();
+
+        // The environment: pointers to the captured variables, or copies of them.
+        let star = if info.escaping { " " } else { " *" };
+        if !info.captures.is_empty() {
+            let fields: Vec<String> =
+                info.captures.iter().enumerate().map(|(i, (_, t))| format!("{}{star}c{i};", c_type(t))).collect();
+            let _ = writeln!(self.lifted, "struct {env} {{ {} }};", fields.join(" "));
+        }
+
+        // The function, generated with fresh state; nested closures land in `lifted` first.
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_indent = std::mem::replace(&mut self.indent, 0);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_ret = std::mem::replace(&mut self.current_ret, info.ret.clone());
+        let saved_try = std::mem::take(&mut self.try_stack);
+        let mut scope = HashMap::new();
+        for (i, (name, _)) in info.captures.iter().enumerate() {
+            scope.insert(name.clone(), CLocal { c_name: format!("env->c{i}"), is_ptr: !info.escaping });
+        }
+        self.scopes.push(scope);
+        self.scopes.push(HashMap::new());
+        let mut params = vec!["void *env_".to_string()];
+        for (name, mode, ty) in &info.params {
+            let local = self.declare(name, *mode == Mode::Mut);
+            params.push(c_param(*mode, ty, &local));
+        }
+        self.line(&format!("static {} {fn_name}({}) {{", c_type(&info.ret), params.join(", ")));
+        self.indent += 1;
+        if info.captures.is_empty() {
+            self.line("(void)env_;");
+        } else {
+            self.line(&format!("struct {env} *env = env_;"));
+        }
+        self.stmts(&c.body.stmts);
+        if info.ret == Ty::Result(Box::new(Ty::Unit)) {
+            let ok = self.ok_unit();
+            self.line(&format!("return {ok};"));
+        }
+        self.indent -= 1;
+        self.line("}");
+        let function = std::mem::replace(&mut self.out, saved_out);
+        self.lifted.push_str(&function);
+        self.indent = saved_indent;
+        self.scopes = saved_scopes;
+        self.current_ret = saved_ret;
+        self.try_stack = saved_try;
+
+        // The value.
+        let fn_c = c_type(&fn_ty);
+        if info.captures.is_empty() {
+            return format!("(({fn_c}){{NULL, {fn_name}}})");
+        }
+        let captured: Vec<(String, bool)> = info
+            .captures
+            .iter()
+            .map(|(name, _)| {
+                let local = self.lookup(name).expect("captured variable in scope");
+                (local.c_name.clone(), local.is_ptr)
+            })
+            .collect();
+        if info.escaping {
+            let e = self.fresh("t_env");
+            let mut init = format!("struct {env} *{e} = lu_alloc(sizeof *{e}); ");
+            for (i, ((c_name, is_ptr), (_, ty))) in captured.iter().zip(&info.captures).enumerate() {
+                let value = if *is_ptr { format!("(*{c_name})") } else { c_name.clone() };
+                let _ = write!(init, "{e}->c{i} = {}; ", clone_expr(ty, &value));
+            }
+            format!("({{ {init}({fn_c}){{{e}, {fn_name}}}; }})")
+        } else {
+            let addrs: Vec<String> =
+                captured.iter().map(|(c_name, is_ptr)| if *is_ptr { c_name.clone() } else { format!("&{c_name}") }).collect();
+            format!("(({fn_c}){{&(struct {env}){{{}}}, {fn_name}}})", addrs.join(", "))
+        }
+    }
+
     /// A method call through an interface value: `t.vt->method(t.data, args)`.
     /// The interface value is copied, which shares the boxed value, so a `mut`
     /// method changes the value every copy sees (Lu moves values, so there is
@@ -1519,6 +1749,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             (Ty::List(_), "push") => format!("{}_push({r}, {})", c_type(recv_ty), cs[1]),
             (Ty::List(_), "pop") => format!("{}_pop({r})", c_type(recv_ty)),
             (Ty::List(_), "join") => format!("lu_str_list_join({r}, {})", cs[1]),
+            (Ty::List(item), "filter" | "find" | "any" | "all") => self.list_loop(item, method, recv_ty, cs),
             (Ty::Str, "byte") => format!("lu_str_byte({r}, {}, {line})", cs[1]),
             (Ty::Str, "slice") => format!("lu_str_slice({r}, {}, {}, {line})", cs[1], cs[2]),
             (Ty::Str, "contains") => format!("lu_str_contains({r}, {})", cs[1]),

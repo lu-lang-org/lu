@@ -1,0 +1,105 @@
+struct Box[T] {
+    value: T
+}
+
+fn keep[T](x: T) -> Box[T] {
+    return Box{ value: x }
+}
+
+fn each(xs: []int, f: fn(int)) {
+    for x in xs {
+        f(x)
+    }
+}
+
+fn run(f: fn() -> int!) -> int! {
+    let v = f()?
+    return v + 1
+}
+
+fn parse(s: str) -> int! {
+    if let n = s.parse_int() {
+        return n
+    }
+    return error("not a number: {s}")
+}
+
+fn register(handlers: mut []fn(str) -> str, h: own fn(str) -> str) {
+    handlers.push(h)
+}
+
+fn compose(f: own fn(int) -> int, g: own fn(int) -> int) -> fn(int) -> int {
+    return fn(x: int) -> int { return g(f(x)) }
+}
+
+fn sum_into(total: mut int, xs: []int) {
+    each(xs, fn(x) { total += x })
+}
+
+interface Visitor {
+    fn visit(f: fn(int)) -> int
+}
+
+struct Nums { items: []int }
+
+fn (n: Nums) visit(f: fn(int)) -> int {
+    for x in n.items {
+        f(x)
+    }
+    return n.items.len()
+}
+
+fn main() -> ! {
+    // T = a function type: the closure escapes into the box.
+    let b = keep(fn(x: int) -> int { return x * 3 })
+    let triple = b.value
+    print(triple(5))
+
+    // Nested closures: the inner one modifies a variable two levels up.
+    var count = 0
+    each([1, 2], fn(x) {
+        each([10, 20], fn(y) { count += x * y })
+    })
+    print(count)
+
+    // `?` inside a closure returns from the closure.
+    print(run(fn() -> int! { return parse("41")? })?)
+    let failed = run(fn() -> int! { return parse("x")? }) or err { print(err.message()); 0 }
+    print(failed)
+
+    var handlers: []fn(str) -> str = []
+    let greeting = "hola"
+    register(mut handlers, fn(s: str) -> str { return "{greeting} {s}" })
+    register(mut handlers, fn(s: str) -> str { return s.repeat(2) })
+    for h in handlers {
+        print(h("lu"))
+    }
+
+    let inc_then_double = compose(fn(x: int) -> int { return x + 1 }, fn(x: int) -> int { return x * 2 })
+    print(inc_then_double(4))
+
+    var t = 5
+    sum_into(mut t, [1, 2, 3])
+    print(t)
+
+    let v: Visitor = Nums{ items: [3, 4] }
+    var seen = 0
+    let n = v.visit(fn(x) { seen += x })
+    print("{n} {seen}")
+
+    let maybe: ?fn(int) -> int = fn(x: int) -> int { return -x }
+    if let f = maybe { print(f(7)) }
+
+    let dup = handlers.clone()
+    print(dup.len())
+
+    var labels: []str = []
+    for i in 0..3 {
+        each([i], fn(x) { labels.push("n{x}") })
+    }
+    print(labels.join(","))
+
+    let words = ["a", "bb", "ccc"]
+    let total_len = words.map(fn(w) { return w.len() }).filter(fn(n) { return n > 1 })
+    print(total_len.len())
+}

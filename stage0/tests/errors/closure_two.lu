@@ -1,0 +1,7 @@
+// error: `n` is modified by one closure argument and also used by another
+fn two(a: fn(), b: fn()) { a(); b() }
+fn main() {
+    var n = 0
+    two(fn() { n += 1 }, fn() { n += 2 })
+    print(n)
+}

@@ -1,0 +1,14 @@
+// error: declares parameter 1 with a type parameter where `Sink` takes a function
+interface Sink {
+    fn take(f: fn() -> int) -> int
+}
+struct Keeper[T] { items: []T }
+fn (k: Keeper[T]) take(f: T) -> int {
+    var all = k.items.clone()
+    all.push(f.clone())
+    return all.len()
+}
+fn main() {
+    let s: Sink = Keeper[fn() -> int]{ items: [] }
+    print(s.take(fn() -> int { return 1 }))
+}

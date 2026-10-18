@@ -29,6 +29,8 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     /// `T!`; the inner type is `Unit` for `!`.
     Result(Box<Ty>),
+    /// `fn(A, mut B) -> R`: parameter modes and types, and the result (`Unit` for none).
+    Fn(Vec<(Mode, Ty)>, Box<Ty>),
     /// The built-in `Error` type.
     ErrorT,
     /// The type of expressions that never produce a value (`return`, `panic`).
@@ -56,6 +58,14 @@ impl fmt::Display for Ty {
             Ty::Map(k, v) => write!(f, "map[{k}]{v}"),
             Ty::Result(inner) if **inner == Ty::Unit => write!(f, "!"),
             Ty::Result(inner) => write!(f, "{inner}!"),
+            Ty::Fn(params, ret) => {
+                let params: Vec<String> = params.iter().map(|(m, t)| format!("{}{t}", mode_prefix(*m))).collect();
+                write!(f, "fn({})", params.join(", "))?;
+                if **ret != Ty::Unit {
+                    write!(f, " -> {ret}")?;
+                }
+                Ok(())
+            }
             Ty::ErrorT => write!(f, "Error"),
             Ty::Never => write!(f, "never"),
             Ty::Error => write!(f, "<error>"),
@@ -76,6 +86,9 @@ impl Ty {
             (Ty::Error, _) | (_, Ty::Error) => true,
             (Ty::List(a), Ty::List(b)) | (Ty::Optional(a), Ty::Optional(b)) | (Ty::Result(a), Ty::Result(b)) => a.fits(b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.fits(k2) && v1.fits(v2),
+            (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
+                p1.len() == p2.len() && p1.iter().zip(p2).all(|((m1, t1), (m2, t2))| m1 == m2 && t1.fits(t2) && t2.fits(t1)) && r1.fits(r2) && r2.fits(r1)
+            }
             (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) | (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) | (Ty::Iface(n1, a1), Ty::Iface(n2, a2)) => {
                 n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| x.fits(y))
             }
@@ -106,6 +119,7 @@ impl Ty {
             Ty::Optional(inner) => Ty::Optional(Box::new(inner.subst(args))),
             Ty::Result(inner) => Ty::Result(Box::new(inner.subst(args))),
             Ty::Map(k, v) => Ty::Map(Box::new(k.subst(args)), Box::new(v.subst(args))),
+            Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(|(m, t)| (*m, t.subst(args))).collect(), Box::new(r.subst(args))),
             other => other.clone(),
         }
     }
@@ -116,6 +130,7 @@ impl Ty {
             Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_vars),
             Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => t.has_vars(),
             Ty::Map(k, v) => k.has_vars() || v.has_vars(),
+            Ty::Fn(ps, r) => ps.iter().any(|(_, t)| t.has_vars()) || r.has_vars(),
             _ => false,
         }
     }
@@ -127,6 +142,7 @@ impl Ty {
             Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_error),
             Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => t.has_error(),
             Ty::Map(k, v) => k.has_error() || v.has_error(),
+            Ty::Fn(ps, r) => ps.iter().any(|(_, t)| t.has_error()) || r.has_error(),
             _ => false,
         }
     }
@@ -140,17 +156,29 @@ fn peel_wrapper(ty: &Ty) -> &Ty {
     }
 }
 
+/// Parameters that borrow a function: read-only, with a function type as
+/// declared. Only those receive closures that do not escape.
+fn fn_borrows(params: &[(String, Mode, Ty)]) -> Vec<bool> {
+    params.iter().map(|(_, m, t)| *m == Mode::Read && matches!(t, Ty::Fn(..))).collect()
+}
+
+/// `` `name` `` for a named parameter, the position for a function value's.
+fn show_param(name: &str) -> String {
+    if name.starts_with(|c: char| c.is_ascii_digit()) { name.to_string() } else { format!("`{name}`") }
+}
+
+fn mode_prefix(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Read => "",
+        Mode::Mut => "mut ",
+        Mode::Own => "own ",
+    }
+}
+
 /// `fn [mut ]name(a: T, mut b: U) -> R`, for error messages.
 fn show_sig(name: &str, m: &MethodSig) -> String {
     let recv = if m.recv_mode == Mode::Mut { "mut " } else { "" };
-    let params: Vec<String> = m.sig.params.iter().map(|(n, mode, ty)| {
-        let mode = match mode {
-            Mode::Read => "",
-            Mode::Mut => "mut ",
-            Mode::Own => "own ",
-        };
-        format!("{n}: {mode}{ty}")
-    }).collect();
+    let params: Vec<String> = m.sig.params.iter().map(|(n, mode, ty)| format!("{n}: {}{ty}", mode_prefix(*mode))).collect();
     let ret = if m.sig.ret == Ty::Unit { String::new() } else { format!(" -> {}", m.sig.ret) };
     format!("fn {recv}{name}({}){ret}", params.join(", "))
 }
@@ -255,6 +283,13 @@ pub struct EnumInfo {
     pub variants: Vec<VariantInfo>,
 }
 
+impl InterfaceInfo {
+    /// The declared signature of one of the interface's methods.
+    pub fn methods_sig(&self, method: &str) -> &MethodSig {
+        &self.methods.iter().find(|(n, _)| n == method).unwrap().1
+    }
+}
+
 impl EnumInfo {
     pub fn variant(&self, name: &str) -> Option<(usize, &VariantInfo)> {
         self.variants.iter().enumerate().find(|(_, v)| v.name == name)
@@ -291,6 +326,35 @@ pub struct Info {
     /// Type arguments of generic calls, struct literals and variant references.
     /// They may mention the type parameters of the enclosing declaration.
     pub inst_args: HashMap<NodeId, Vec<Ty>>,
+    /// Closure literals.
+    pub closures: HashMap<NodeId, ClosureInfo>,
+    /// Names of top-level functions used as values.
+    pub fn_refs: HashSet<NodeId>,
+    /// Calls `f(...)` of a local variable holding a function value, with its type.
+    pub fn_calls: HashMap<NodeId, Ty>,
+    /// Calls `s.f(...)` of a struct field holding a function value.
+    pub field_calls: HashSet<NodeId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClosureInfo {
+    pub params: Vec<(String, Mode, Ty)>,
+    pub ret: Ty,
+    /// Variables of enclosing functions the closure uses, in order of first use.
+    pub captures: Vec<(String, Ty)>,
+    /// Captured variables the closure modifies (only when it does not escape).
+    pub mutated: HashSet<String>,
+    /// An escaping closure copies its captures; one that does not escape borrows them.
+    pub escaping: bool,
+}
+
+/// A closure being checked.
+struct ClosureCtx {
+    /// Scopes from this index on belong to the closure; older ones are captured.
+    scope_base: usize,
+    escaping: bool,
+    captures: Vec<(String, Ty)>,
+    mutated: HashSet<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -411,6 +475,15 @@ pub fn builtin_method(recv: &Ty, name: &str) -> Option<MethodSig> {
             sig: FnSig { type_params: Vec::new(), params: vec![], ret: Ty::Optional(item.clone()) },
         }),
         (Ty::List(item), "join") if **item == Ty::Str => Some(read(vec![("separator", Ty::Str)], Ty::Str)),
+        (Ty::List(item), "filter" | "find" | "any" | "all") => {
+            let pred = Ty::Fn(vec![(Mode::Read, (**item).clone())], Box::new(Ty::Bool));
+            let ret = match name {
+                "filter" => recv.clone(),
+                "find" => Ty::Optional(item.clone()),
+                _ => Ty::Bool,
+            };
+            Some(read(vec![("f", pred)], ret))
+        }
         (Ty::Str, "byte") => Some(read(vec![("index", Ty::Int)], Ty::Int)),
         (Ty::Str, "slice") => Some(read(vec![("start", Ty::Int), ("end", Ty::Int)], Ty::Str)),
         (Ty::Str, "contains" | "starts_with" | "ends_with") => Some(read(vec![("text", Ty::Str)], Ty::Bool)),
@@ -462,6 +535,12 @@ impl Local {
     fn mutable(&self) -> bool {
         matches!(self.kind, LocalKind::Var | LocalKind::Param(Mode::Mut))
     }
+
+    /// A function-typed parameter: a borrow of a closure that may live on the
+    /// caller's stack, so it must not be stored.
+    fn is_borrowed_fn(&self) -> bool {
+        matches!(self.kind, LocalKind::Param(Mode::Read)) && matches!(self.ty, Ty::Fn(..))
+    }
 }
 
 struct Checker {
@@ -485,6 +564,12 @@ struct Checker {
     next_var: u32,
     /// Allows compiler-generated names containing `__` (expanded programs).
     allow_reserved: bool,
+    /// Closures being checked, outermost first.
+    closures: Vec<ClosureCtx>,
+    /// Closure literals passed directly to a function-typed parameter.
+    nonescaping: HashSet<NodeId>,
+    /// Borrowed functions passed directly to a function-typed parameter.
+    fn_borrow_ok: HashSet<NodeId>,
 }
 
 /// Checks a program as written, generic declarations included.
@@ -513,6 +598,9 @@ fn check_with(program: &Program, allow_reserved: bool) -> Result<Info, Vec<Diag>
         vars: HashMap::new(),
         next_var: 0,
         allow_reserved,
+        closures: Vec::new(),
+        nonescaping: HashSet::new(),
+        fn_borrow_ok: HashSet::new(),
     };
     checker.collect(program);
     // Constants first, so functions can use constants declared after them.
@@ -666,6 +754,11 @@ impl Checker {
                 }
                 Ty::Map(Box::new(key_ty), Box::new(self.resolve_type(value)))
             }
+            TypeKind::Fn(params, ret) => {
+                let params = params.iter().map(|(m, t)| (*m, self.resolve_type(t))).collect();
+                let ret = ret.as_ref().map_or(Ty::Unit, |r| self.resolve_type(r));
+                Ty::Fn(params, Box::new(ret))
+            }
             TypeKind::App(name, args) => {
                 let args: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
                 let params = self.decl_params(name);
@@ -733,6 +826,10 @@ impl Checker {
             TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
             TypeKind::Result(Some(inner)) => Ty::Result(Box::new(self.peek_type(inner))),
             TypeKind::Map(key, value) => Ty::Map(Box::new(self.peek_type(key)), Box::new(self.peek_type(value))),
+            TypeKind::Fn(params, ret) => Ty::Fn(
+                params.iter().map(|(m, t)| (*m, self.peek_type(t))).collect(),
+                Box::new(ret.as_ref().map_or(Ty::Unit, |r| self.peek_type(r))),
+            ),
             TypeKind::App(name, args) => {
                 let args: Vec<Ty> = args.iter().map(|a| self.peek_type(a)).collect();
                 if self.decl_params(name).is_some_and(|p| p.len() == args.len()) {
@@ -824,6 +921,15 @@ impl Checker {
                     let Some(found) = self.info.methods.get(&(type_name.clone(), method.clone())) else {
                         return Err(format!("it has no method `{method}`"));
                     };
+                    // Callers pass closures that do not escape where the interface
+                    // takes a function; the method must not keep them.
+                    let (iface_borrows, own_borrows) = (fn_borrows(&iface.methods_sig(method).sig.params), fn_borrows(&found.sig.params));
+                    if let Some(i) = (0..iface_borrows.len()).find(|&i| iface_borrows[i] && !own_borrows.get(i).copied().unwrap_or(false)) {
+                        return Err(format!(
+                            "its method `{method}` declares parameter {} with a type parameter where `{name}` takes a function; declare it with the function type",
+                            i + 1
+                        ));
+                    }
                     let found = instantiate_method(found.clone(), ty);
                     if !same_sig(&found, &wanted) {
                         return Err(format!(
@@ -981,6 +1087,7 @@ impl Checker {
             Ty::Optional(t) => Ty::Optional(Box::new(self.resolve_vars(t))),
             Ty::Result(t) => Ty::Result(Box::new(self.resolve_vars(t))),
             Ty::Map(k, v) => Ty::Map(Box::new(self.resolve_vars(k)), Box::new(self.resolve_vars(v))),
+            Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(|(m, t)| (*m, self.resolve_vars(t))).collect(), Box::new(self.resolve_vars(r))),
             other => other.clone(),
         }
     }
@@ -999,6 +1106,11 @@ impl Checker {
                 self.unify_types(p, q)
             }
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify_types(k1, k2) && self.unify_types(v1, v2),
+            (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2).all(|((m1, t1), (m2, t2))| m1 == m2 && self.unify_types(t1, t2))
+                    && self.unify_types(r1, r2)
+            }
             (Ty::Struct(n1, a1), Ty::Struct(n2, a2)) | (Ty::Enum(n1, a1), Ty::Enum(n2, a2)) | (Ty::Iface(n1, a1), Ty::Iface(n2, a2)) => {
                 n1 == n2 && a1.len() == a2.len() && a1.clone().iter().zip(a2.clone().iter()).all(|(x, y)| self.unify_types(x, y))
             }
@@ -1437,6 +1549,7 @@ impl Checker {
     fn has_zero_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Int | Ty::Bool | Ty::Str | Ty::Error | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) => true,
+            Ty::Fn(..) => false,
             Ty::Struct(name, args) => {
                 if !visiting.insert(name.clone()) {
                     return true;
@@ -1639,12 +1752,33 @@ impl Checker {
             Stmt::Assign { target, op, value } => self.check_assign(target, *op, value),
             Stmt::Expr(e) => self.check_stmt_expr(e, true),
             Stmt::Return(value, span) => {
-                let expected = self.ret.clone();
+                let expected = self.resolve_vars(&self.ret.clone());
+                if expected.has_vars() {
+                    // A closure whose result comes from what it returns (`xs.map(fn(x) { ... })`).
+                    // An open result (`_`) gives no hint: `none` or `[]` need a written type.
+                    let hint = if matches!(expected, Ty::Var(_)) { None } else { Some(&expected) };
+                    let ty = match value {
+                        Some(v) => self.check_value(v, hint),
+                        None => Ty::Unit,
+                    };
+                    if !self.unify_value(&expected, &ty) {
+                        let shown = self.resolve_vars(&expected);
+                        let span = value.as_ref().map_or(*span, |v| v.span);
+                        self.error(Diag::new(format!("expected `{shown}`, found `{ty}`"), span));
+                    }
+                    return;
+                }
                 match value {
                     Some(v) => {
                         if expected == Ty::Unit {
                             self.check_value(v, None);
-                            self.error(Diag::new("this function does not return a value", v.span));
+                            let diag = if self.closures.is_empty() {
+                                Diag::new("this function does not return a value", v.span)
+                            } else {
+                                Diag::new("this closure does not return a value", v.span)
+                                    .with_help("declare its result: `fn(...) -> T { ... }`")
+                            };
+                            self.error(diag);
                         } else {
                             self.check_against(v, &expected);
                         }
@@ -1800,7 +1934,7 @@ impl Checker {
 
     /// Checks that `expr` is a place rooted in a mutable binding, and not
     /// borrowed by an enclosing `for` loop.
-    fn check_place(&self, expr: &Expr) -> Result<(), Diag> {
+    fn check_place(&mut self, expr: &Expr) -> Result<(), Diag> {
         if let Some(path) = place_path(expr) {
             for (borrow, scope) in &self.iter_borrows {
                 let borrow: Vec<&str> = borrow.iter().map(String::as_str).collect();
@@ -1813,7 +1947,53 @@ impl Checker {
                 }
             }
         }
-        self.check_place_root(expr)
+        self.check_place_root(expr)?;
+        match place_path(expr) {
+            Some(path) => self.note_capture_mutation(path[0], expr.span),
+            None => Ok(()),
+        }
+    }
+
+    /// A closure modifying a variable it captures: only allowed when the
+    /// closure does not escape (it borrows the variable then).
+    fn note_capture_mutation(&mut self, name: &str, span: Span) -> Result<(), Diag> {
+        let Some(index) = self.binding_scope(name) else { return Ok(()) };
+        for ctx in self.closures.iter_mut().rev() {
+            if ctx.scope_base <= index {
+                break;
+            }
+            if ctx.escaping {
+                return Err(Diag::new(format!("cannot modify `{name}` inside a closure that escapes"), span).with_help(format!(
+                    "a closure stored, returned or passed as `own` keeps its own copy of `{name}`; only one passed directly to a function-typed parameter (`f: fn(...)`) can modify it"
+                )));
+            }
+            ctx.mutated.insert(name.to_string());
+        }
+        Ok(())
+    }
+
+    /// Looks up a variable for a use, recording it as a capture of every
+    /// closure between the use and the variable's declaration.
+    fn use_local(&mut self, name: &str, span: Span) -> Option<Local> {
+        let index = self.binding_scope(name)?;
+        let local = self.scopes[index][name].clone();
+        let mut borrowed_capture = false;
+        for ctx in self.closures.iter_mut().rev() {
+            if ctx.scope_base <= index {
+                break;
+            }
+            borrowed_capture |= ctx.escaping && local.is_borrowed_fn();
+            if !ctx.captures.iter().any(|(n, _)| n == name) {
+                ctx.captures.push((name.to_string(), local.ty.clone()));
+            }
+        }
+        if borrowed_capture && !self.allow_reserved {
+            self.error(
+                Diag::new(format!("the borrowed function `{name}` cannot be used by a closure that escapes"), span)
+                    .with_help(format!("take it as `own` to keep it: `{name}: own {}`", local.ty)),
+            );
+        }
+        Some(local)
     }
 
     fn check_place_root(&self, expr: &Expr) -> Result<(), Diag> {
@@ -1967,7 +2147,8 @@ impl Checker {
             ExprKind::Propagate(inner) => self.check_propagate(inner, expr.span),
             ExprKind::Or { .. } => self.check_or(expr, true, expected),
             ExprKind::TryCatch { .. } => self.check_try(expr, true, expected),
-            ExprKind::Ident(name) => self.check_ident(name, expr.span),
+            ExprKind::Ident(name) => self.check_ident(expr, name),
+            ExprKind::Closure(c) => self.check_closure(expr, c, expected),
             ExprKind::Unary(op, operand) => {
                 let expected = if *op == UnOp::Neg { Ty::Int } else { Ty::Bool };
                 self.check_against(operand, &expected);
@@ -2012,7 +2193,7 @@ impl Checker {
                 } else if self.is_variant_ref(receiver) {
                     self.check_variant(expr, receiver, method, *method_span, Some(args), expected)
                 } else {
-                    self.check_method_call(receiver, method, *method_span, args)
+                    self.check_method_call(expr, receiver, method, *method_span, args)
                 }
             }
             ExprKind::StructLit { name, type_args, fields } => {
@@ -2031,6 +2212,7 @@ impl Checker {
             ExprKind::List(items) => items.is_empty(),
             ExprKind::Map(entries) => entries.is_empty(),
             ExprKind::None => true,
+            ExprKind::Closure(c) => c.ret.is_none() || c.params.iter().any(|p| p.ty.is_none()),
             // A unit variant (`Maybe.Nothing`); with arguments, those type it.
             ExprKind::Field(base, ..) => matches!(
                 &base.kind,
@@ -2245,19 +2427,37 @@ impl Checker {
             self.error(Diag::new(format!("module `std/{module}` has no function `{name}`"), span));
             return Ty::Error;
         };
-        self.check_args(&format!("`{module}.{name}`"), span, &sig.params, args);
+        self.check_args(&format!("`{module}.{name}`"), span, &sig.params, &[], args);
         self.info.module_calls.insert(expr.id);
         sig.ret
     }
 
-    fn check_ident(&mut self, name: &str, span: Span) -> Ty {
-        if let Some(local) = self.lookup(name) {
-            return local.ty.clone();
+    fn check_ident(&mut self, expr: &Expr, name: &str) -> Ty {
+        let span = expr.span;
+        if let Some(local) = self.use_local(name, span) {
+            if local.is_borrowed_fn() && !self.allow_reserved && !self.fn_borrow_ok.contains(&expr.id) {
+                self.error(
+                    Diag::new(format!("`{name}` is a borrowed function: it can only be called or passed to a function parameter"), span)
+                        .with_help(format!("to keep it, take it as `own`: `{name}: own {}`", local.ty)),
+                );
+            }
+            return local.ty;
         }
         if let Some(ty) = self.info.consts.get(name) {
             return ty.clone();
         }
-        let diag = if self.info.fns.contains_key(name) || BUILTINS.contains(&name) {
+        // A named function used as a value.
+        if let Some(sig) = self.info.fns.get(name) {
+            if sig.type_params.is_empty() {
+                let ty = Ty::Fn(sig.params.iter().map(|(_, m, t)| (*m, t.clone())).collect(), Box::new(sig.ret.clone()));
+                self.info.fn_refs.insert(expr.id);
+                return ty;
+            }
+            self.error(Diag::new(format!("`{name}` is generic, so it cannot be used as a value"), span)
+                .with_help(format!("wrap it in a closure that calls it with the types you need: `fn(x: int) -> int {{ return {name}(x) }}`")));
+            return Ty::Error;
+        }
+        let diag = if BUILTINS.contains(&name) {
             Diag::new(format!("`{name}` is a function; call it with `{name}(...)`"), span)
         } else if self.info.structs.contains_key(name) {
             Diag::new(format!("`{name}` is a type, not a value"), span)
@@ -2277,6 +2477,87 @@ impl Checker {
         };
         self.error(diag);
         Ty::Error
+    }
+
+    /// `fn(x: int, y) -> int { ... }`. Parameter types and the result missing
+    /// from the literal come from the expected function type.
+    fn check_closure(&mut self, expr: &Expr, c: &Closure, expected: Option<&Ty>) -> Ty {
+        let mut mismatch = false;
+        let mut expected_fn = match peel(expected).map(|t| self.resolve_vars(t)) {
+            Some(Ty::Fn(params, ret)) => Some((params, *ret)),
+            _ => None,
+        };
+        if let Some((params, _)) = &expected_fn {
+            if params.len() != c.params.len() {
+                let wanted = expected.map(|t| self.resolve_vars(t)).unwrap();
+                self.error(Diag::new(
+                    format!(
+                        "this closure takes {} parameter{}, but `{wanted}` takes {}",
+                        c.params.len(),
+                        if c.params.len() == 1 { "" } else { "s" },
+                        params.len()
+                    ),
+                    expr.span,
+                ));
+                expected_fn = None;
+                mismatch = true;
+            }
+        }
+        let mut params: Vec<(String, Mode, Ty)> = Vec::new();
+        for (i, p) in c.params.iter().enumerate() {
+            let (mode, ty) = match (&p.ty, &expected_fn) {
+                (Some(t), _) => (p.mode, self.resolve_type(t)),
+                (None, Some((wanted, _))) if !wanted[i].1.has_vars() => wanted[i].clone(),
+                (None, _) => {
+                    self.error(Diag::new(format!("cannot infer the type of the parameter `{}`", p.name), p.span)
+                        .with_help(format!("write its type: `fn({}: int)`", p.name)));
+                    (Mode::Read, Ty::Error)
+                }
+            };
+            params.push((p.name.clone(), mode, ty));
+        }
+        let ret = match (&c.ret, &expected_fn) {
+            (Some(t), _) => self.resolve_type(t),
+            (None, Some((_, ret))) => ret.clone(),
+            (None, None) => Ty::Unit,
+        };
+        let escaping = c.escapes.unwrap_or_else(|| !self.nonescaping.contains(&expr.id));
+
+        // The body is a function of its own: `return`, `?`, `break` and
+        // `try` refer to it, not to the enclosing function.
+        let saved_ret = std::mem::replace(&mut self.ret, ret.clone());
+        let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
+        let saved_header = std::mem::replace(&mut self.in_loop_header, false);
+        let saved_try = std::mem::replace(&mut self.try_depth, 0);
+        self.closures.push(ClosureCtx { scope_base: self.scopes.len(), escaping, captures: Vec::new(), mutated: HashSet::new() });
+        self.scopes.push(HashMap::new());
+        for ((name, mode, ty), p) in params.iter().zip(&c.params) {
+            self.declare_local(name, p.span, Local { ty: ty.clone(), kind: LocalKind::Param(*mode) });
+        }
+        self.check_block(&c.body);
+        self.scopes.pop();
+        let ctx = self.closures.pop().unwrap();
+        self.ret = saved_ret;
+        self.loop_depth = saved_loop;
+        self.in_loop_header = saved_header;
+        self.try_depth = saved_try;
+
+        // A result left open by the context and never returned is nothing.
+        if let Ty::Var(_) = self.resolve_vars(&ret) {
+            self.unify_types(&ret, &Ty::Unit);
+        }
+        let ret = self.resolve_vars(&ret);
+        let implicit_ok = ret == Ty::Result(Box::new(Ty::Unit));
+        if ret != Ty::Unit && !implicit_ok && !ret.has_error() && !ret.has_vars() && !block_diverges(&c.body, &self.info) {
+            self.error(Diag::new(format!("this closure may finish without returning a `{ret}`"), expr.span)
+                .with_help("add a `return` at the end"));
+        }
+        let ty = Ty::Fn(params.iter().map(|(_, m, t)| (*m, t.clone())).collect(), Box::new(ret.clone()));
+        self.info.closures.insert(
+            expr.id,
+            ClosureInfo { params, ret, captures: ctx.captures, mutated: ctx.mutated, escaping },
+        );
+        if mismatch { Ty::Error } else { ty }
     }
 
     fn check_field(&mut self, base: &Expr, field: &str, field_span: Span) -> Ty {
@@ -2396,7 +2677,7 @@ impl Checker {
                 } else {
                     let params: Vec<(String, Mode, Ty)> =
                         v.fields.iter().map(|(n, t)| (n.clone(), Mode::Own, t.clone())).collect();
-                    self.check_args(&format!("{enum_name}.{variant}"), span, &params, args);
+                    self.check_args(&format!("{enum_name}.{variant}"), span, &params, &[], args);
                 }
             }
         }
@@ -2537,6 +2818,28 @@ impl Checker {
             }
             return self.check_builtin(callee, callee_span, args);
         }
+        // A variable holding a function value.
+        if let Some(Local { ty: ty @ (Ty::Fn(..) | Ty::Error), .. }) = self.lookup(callee).cloned() {
+            self.use_local(callee, callee_span);
+            if !type_args.is_empty() {
+                self.error(Diag::new(format!("`{callee}` is a function value, so it takes no type arguments"), callee_span));
+            }
+            let Ty::Fn(params, ret) = ty.clone() else {
+                for arg in args {
+                    self.check_value(&arg.expr, None);
+                }
+                return Ty::Error;
+            };
+            let params: Vec<(String, Mode, Ty)> =
+                params.iter().enumerate().map(|(i, (m, t))| ((i + 1).to_string(), *m, t.clone())).collect();
+            // Which function runs is only known at run time: it may keep what
+            // it is given, so closures passed to it escape.
+            self.check_args(&format!("`{callee}`"), callee_span, &params, &[], args);
+            let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (a.mut_mark, &a.expr)).collect();
+            self.check_exclusivity(&operands);
+            self.info.fn_calls.insert(expr.id, ty);
+            return *ret;
+        }
         let Some(sig) = self.info.fns.get(callee).cloned() else {
             for arg in args {
                 self.check_value(&arg.expr, None);
@@ -2561,7 +2864,7 @@ impl Checker {
                 self.error(Diag::new(format!("`{callee}` is not generic"), callee_span)
                     .with_help(format!("call it as `{callee}(...)`")));
             }
-            self.check_args(&what, callee_span, &sig.params, args);
+            self.check_args(&what, callee_span, &sig.params, &fn_borrows(&sig.params), args);
             let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (a.mut_mark, &a.expr)).collect();
             self.check_exclusivity(&operands);
             return sig.ret;
@@ -2584,7 +2887,9 @@ impl Checker {
             self.unify_expected(&ret, expected);
         }
         let before = self.diags.len();
-        self.check_args(&what, callee_span, &params, args);
+        // Whether a parameter borrows a function depends on its declared type:
+        // a `T` may keep its argument, even when `T` turns out to be a function.
+        self.check_args(&what, callee_span, &params, &fn_borrows(&sig.params), args);
         self.unify_expected(&ret, expected);
         let quiet = expected == Some(&Ty::Error) || self.diags.len() > before;
         let inst = self.finish_inst(expr.id, &what, &sig.type_params, &map, callee_span, quiet);
@@ -2593,7 +2898,7 @@ impl Checker {
         sig.ret.subst(&param_map(&names, &inst))
     }
 
-    fn check_method_call(&mut self, receiver: &Expr, method: &str, span: Span, args: &[Arg]) -> Ty {
+    fn check_method_call(&mut self, expr: &Expr, receiver: &Expr, method: &str, span: Span, args: &[Arg]) -> Ty {
         let recv_ty = self.check_value(receiver, None);
         if recv_ty.is_error() {
             for arg in args {
@@ -2601,7 +2906,44 @@ impl Checker {
             }
             return Ty::Error;
         }
-        let Some(m) = self.method_sig(&recv_ty, method) else {
+        // `xs.map(f)`: the item type of the result comes from `f`.
+        let mapped = match (&recv_ty, method) {
+            (Ty::List(item), "map") => Some((**item).clone()),
+            _ => None,
+        };
+        let found = match &mapped {
+            Some(item) => {
+                let result = self.fresh_var();
+                let f = Ty::Fn(vec![(Mode::Read, item.clone())], Box::new(result.clone()));
+                Some(MethodSig {
+                    recv_mode: Mode::Read,
+                    sig: FnSig { type_params: Vec::new(), params: vec![("f".to_string(), Mode::Read, f)], ret: Ty::List(Box::new(result)) },
+                })
+            }
+            None => self.method_sig(&recv_ty, method),
+        };
+        // `handler.on_event(e)`: a struct field holding a function value.
+        let field_fn = match (&found, &recv_ty) {
+            (None, Ty::Struct(name, targs)) => {
+                let info = &self.info.structs[name];
+                match info.field(method).map(|t| t.subst(&param_map(&info.params, targs))) {
+                    Some(Ty::Fn(params, ret)) => Some((params, *ret)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((params, ret)) = field_fn {
+            let params: Vec<(String, Mode, Ty)> =
+                params.iter().enumerate().map(|(i, (m, t))| ((i + 1).to_string(), *m, t.clone())).collect();
+            self.check_args(&format!("`{recv_ty}.{method}`"), span, &params, &[], args);
+            let mut operands: Vec<(bool, &Expr)> = vec![(false, receiver)];
+            operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
+            self.check_exclusivity(&operands);
+            self.info.field_calls.insert(expr.id);
+            return ret;
+        }
+        let Some(m) = found else {
             for arg in args {
                 self.check_value(&arg.expr, None);
             }
@@ -2629,17 +2971,50 @@ impl Checker {
                 self.error(diag);
             }
         }
-        self.check_args(&format!("`{recv_ty}.{method}`"), span, &m.sig.params, args);
+        let borrows = if mapped.is_some() { vec![true] } else { self.method_fn_borrows(&recv_ty, method, &m) };
+        self.check_args(&format!("`{recv_ty}.{method}`"), span, &m.sig.params, &borrows, args);
         let mut operands: Vec<(bool, &Expr)> = vec![(m.recv_mode == Mode::Mut, receiver)];
         operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
         // Two-phase borrow: the arguments are evaluated before the method takes
         // its receiver mutably, so they may read it (`m.set(k, m.get(k) ?? 0)`).
         self.check_exclusivity_with(&operands, true);
+        if mapped.is_some() {
+            let ret = self.resolve_vars(&m.sig.ret);
+            if ret == Ty::List(Box::new(Ty::Unit)) {
+                self.error(Diag::new("the function passed to `map` must return a value", span));
+                return Ty::Error;
+            }
+            if ret.has_vars() {
+                self.error(Diag::new("cannot infer what the function passed to `map` returns", span)
+                    .with_help("write its result type: `fn(x) -> int { ... }`"));
+                return Ty::Error;
+            }
+            return ret;
+        }
         m.sig.ret
     }
 
+    /// Which parameters of a method borrow a function, from the method as
+    /// declared (before the receiver's type arguments are substituted).
+    fn method_fn_borrows(&self, recv_ty: &Ty, method: &str, m: &MethodSig) -> Vec<bool> {
+        let iface_sig = |name: &str| {
+            self.info.interfaces.get(name).and_then(|i| i.methods.iter().find(|(n, _)| n == method)).map(|(_, s)| s)
+        };
+        let declared = match recv_ty {
+            Ty::Struct(name, _) | Ty::Enum(name, _) => self.info.methods.get(&(name.clone(), method.to_string())),
+            Ty::Iface(name, _) => iface_sig(name),
+            Ty::Param(p) => self.param_bounds(p).iter().find_map(|b| match b {
+                Ty::Iface(name, _) => iface_sig(name),
+                _ => None,
+            }),
+            _ => None,
+        };
+        fn_borrows(&declared.unwrap_or(m).sig.params)
+    }
+
     /// Checks argument count, types and `mut` markers against `params`.
-    fn check_args(&mut self, callee: &str, span: Span, params: &[(String, Mode, Ty)], args: &[Arg]) {
+    /// `borrows[i]` says whether parameter `i` borrows a function (see `fn_borrows`).
+    fn check_args(&mut self, callee: &str, span: Span, params: &[(String, Mode, Ty)], borrows: &[bool], args: &[Arg]) {
         if args.len() != params.len() {
             self.error(Diag::new(
                 format!(
@@ -2665,9 +3040,21 @@ impl Checker {
                 continue;
             };
             let pty = self.resolve_vars(pty);
+            let is_closure = matches!(arg.expr.kind, ExprKind::Closure(_));
+            // A function passed directly to a function-typed parameter is only
+            // borrowed for the call.
+            if borrows.get(i).copied().unwrap_or(false) {
+                if is_closure {
+                    self.nonescaping.insert(arg.expr.id);
+                } else if matches!(arg.expr.kind, ExprKind::Ident(_)) {
+                    self.fn_borrow_ok.insert(arg.expr.id);
+                }
+            }
             if pty.has_vars() {
                 // A generic parameter still unsolved: the argument's type solves it.
-                let ty = self.check_value(&arg.expr, None);
+                // A closure takes what is already known (its parameter types).
+                let hint = if is_closure { Some(&pty) } else { None };
+                let ty = self.check_value(&arg.expr, hint);
                 if !self.unify_value(&pty, &ty) {
                     let shown = self.resolve_vars(&pty);
                     self.error(Diag::new(format!("expected `{shown}`, found `{ty}`"), arg.expr.span));
@@ -2681,7 +3068,7 @@ impl Checker {
             }
             match (mode, arg.mut_mark) {
                 (Mode::Mut, false) => self.error(
-                    Diag::new(format!("parameter `{pname}` of {callee} is `mut`"), arg.expr.span)
+                    Diag::new(format!("parameter {} of {callee} is `mut`", show_param(pname)), arg.expr.span)
                         .with_help("mark the argument: `mut x`"),
                 ),
                 (Mode::Mut, true) => {
@@ -2690,7 +3077,7 @@ impl Checker {
                     }
                 }
                 (_, true) => self.error(
-                    Diag::new(format!("parameter `{pname}` of {callee} is not `mut`"), arg.expr.span)
+                    Diag::new(format!("parameter {} of {callee} is not `mut`", show_param(pname)), arg.expr.span)
                         .with_help("remove `mut` from the argument"),
                 ),
                 _ => {}
@@ -2706,6 +3093,21 @@ impl Checker {
 
     /// With `two_phase`, the first operand (a receiver) may be read by the others.
     fn check_exclusivity_with(&mut self, operands: &[(bool, &Expr)], two_phase: bool) {
+        // Closures that do not escape borrow what they use for the whole call:
+        // one that modifies a variable conflicts with any other closure using it.
+        for (i, (_, a)) in operands.iter().enumerate() {
+            for (_, b) in &operands[i + 1..] {
+                let conflict = [(a, b), (b, a)].into_iter().find_map(|(x, y)| {
+                    let modified = &self.info.closures.get(&x.id).filter(|c| !c.escaping)?.mutated;
+                    let mut names: Vec<&String> = modified.iter().filter(|n| mentions(y, n)).collect();
+                    names.sort();
+                    names.first().map(|n| n.to_string())
+                });
+                if let (Some(name), ExprKind::Closure(_), ExprKind::Closure(_)) = (conflict, &a.kind, &b.kind) {
+                    self.error(Diag::new(format!("`{name}` is modified by one closure argument and also used by another"), b.span));
+                }
+            }
+        }
         for (i, (is_mut, expr)) in operands.iter().enumerate() {
             let Some(path) = place_path(expr) else { continue };
             for (j, (other_mut, other)) in operands.iter().enumerate() {
@@ -2771,6 +3173,8 @@ impl Checker {
             ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Or { .. } | ExprKind::TryCatch { .. } => {
                 mentions(expr, path[0])
             }
+            // A closure that does not escape runs during the call, with its captures borrowed.
+            ExprKind::Closure(_) => self.info.closures.get(&expr.id).is_some_and(|c| !c.escaping && c.mutated.contains(path[0])),
         }
     }
 
@@ -3259,7 +3663,9 @@ fn reads_overlap(expr: &Expr, path: &[&str]) -> bool {
         ExprKind::Map(entries) => entries.iter().any(|(k, v)| reads_overlap(k, path) || reads_overlap(v, path)),
         ExprKind::Propagate(inner) => reads_overlap(inner, path),
         // Conservative: any mention of the root variable counts.
-        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Or { .. } | ExprKind::TryCatch { .. } => mentions(expr, path[0]),
+        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Or { .. } | ExprKind::TryCatch { .. } | ExprKind::Closure(_) => {
+            mentions(expr, path[0])
+        }
     }
 }
 
@@ -3280,6 +3686,7 @@ fn mentions(expr: &Expr, name: &str) -> bool {
             block_mentions(body, name) || (binding.0 != name && block_mentions(handler, name))
         }
         ExprKind::Ident(n) => n == name,
+        ExprKind::Closure(c) => !c.params.iter().any(|p| p.name == name) && block_mentions(&c.body, name),
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::TypePath(..) => false,
         ExprKind::Str(segments) => segments.iter().any(|s| match s {
             StrSegment::Expr(e) => mentions(e, name),
@@ -3448,7 +3855,10 @@ fn expr_breaks(expr: &Expr) -> bool {
             StrSegment::Expr(e) => expr_breaks(e),
             StrSegment::Text(_) => false,
         }),
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) | ExprKind::TypePath(..) => false,
+        // A `break` inside a closure belongs to the closure.
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) | ExprKind::TypePath(..) | ExprKind::Closure(_) => {
+            false
+        }
     }
 }
 

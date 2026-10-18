@@ -140,6 +140,7 @@ fn size(ty: &Ty) -> usize {
         Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => size(t),
         Ty::Map(k, v) => size(k) + size(v),
         Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(size).sum(),
+        Ty::Fn(params, ret) => params.iter().map(|(_, t)| size(t)).sum::<usize>() + size(ret),
         _ => 0,
     }
 }
@@ -150,6 +151,7 @@ fn depth(ty: &Ty) -> usize {
         Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => depth(t),
         Ty::Map(k, v) => depth(k).max(depth(v)),
         Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(depth).max().unwrap_or(0),
+        Ty::Fn(params, ret) => params.iter().map(|(_, t)| depth(t)).max().unwrap_or(0).max(depth(ret)),
         _ => 0,
     }
 }
@@ -171,7 +173,20 @@ fn type_code(ty: &Ty) -> String {
             let full = if args.is_empty() { name.clone() } else { mangle(name, args) };
             format!("T{}{full}", full.len())
         }
+        // `F`, the parameter count, a mode letter and code per parameter, the result.
+        Ty::Fn(params, ret) => {
+            let codes: String = params.iter().map(|(m, t)| format!("{}{}", mode_code(*m), type_code(t))).collect();
+            format!("F{}{codes}{}", params.len(), type_code(ret))
+        }
         Ty::Param(_) | Ty::Var(_) | Ty::Never | Ty::Error => unreachable!("not a concrete type: {ty:?}"),
+    }
+}
+
+fn mode_code(mode: Mode) -> char {
+    match mode {
+        Mode::Read => 'r',
+        Mode::Mut => 'm',
+        Mode::Own => 'o',
     }
 }
 
@@ -309,6 +324,10 @@ impl<'a> Mono<'a> {
             TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
             TypeKind::Result(Some(t)) => Ty::Result(Box::new(self.ty_of(t, env))),
             TypeKind::Map(k, v) => Ty::Map(Box::new(self.ty_of(k, env)), Box::new(self.ty_of(v, env))),
+            TypeKind::Fn(params, ret) => Ty::Fn(
+                params.iter().map(|(m, t)| (*m, self.ty_of(t, env))).collect(),
+                Box::new(ret.as_ref().map_or(Ty::Unit, |r| self.ty_of(r, env))),
+            ),
         }
     }
 
@@ -326,6 +345,10 @@ impl<'a> Mono<'a> {
             Ty::Result(t) if **t == Ty::Unit => TypeKind::Result(None),
             Ty::Result(t) => TypeKind::Result(Some(Box::new(self.type_expr_of(t, span)))),
             Ty::Map(k, v) => TypeKind::Map(Box::new(self.type_expr_of(k, span)), Box::new(self.type_expr_of(v, span))),
+            Ty::Fn(params, ret) => TypeKind::Fn(
+                params.iter().map(|(m, t)| (*m, self.type_expr_of(t, span))).collect(),
+                if **ret == Ty::Unit { None } else { Some(Box::new(self.type_expr_of(ret, span))) },
+            ),
             other => unreachable!("not a concrete type: {other:?}"),
         };
         TypeExpr { kind, span }
@@ -514,7 +537,7 @@ impl<'a> Mono<'a> {
                 ExprKind::Binary(*op, Box::new(self.expr(l, env)), Box::new(self.expr(r, env)))
             }
             ExprKind::Call { callee, callee_span, args, .. } => {
-                let callee = if self.generic_fns.contains_key(callee) {
+                let callee = if self.generic_fns.contains_key(callee) && !self.info.fn_calls.contains_key(&e.id) {
                     let type_args = self.args_of(e.id, env);
                     self.request(callee, type_args, true)
                 } else {
@@ -589,6 +612,23 @@ impl<'a> Mono<'a> {
                 binding: binding.clone(),
                 handler: self.block(handler, env),
             },
+            // The expansion keeps whether the closure escapes, as decided for the
+            // generic code (a `T` parameter may become a function type).
+            ExprKind::Closure(c) => ExprKind::Closure(Box::new(Closure {
+                params: c
+                    .params
+                    .iter()
+                    .map(|p| ClosureParam {
+                        name: p.name.clone(),
+                        mode: p.mode,
+                        ty: p.ty.as_ref().map(|t| self.type_expr(t, env)),
+                        span: p.span,
+                    })
+                    .collect(),
+                escapes: Some(self.info.closures[&e.id].escaping),
+                ret: c.ret.as_ref().map(|t| self.type_expr(t, env)),
+                body: self.block(&c.body, env),
+            })),
         };
         Expr { id: self.fresh_id(), kind, span: e.span }
     }

@@ -1,8 +1,10 @@
 //! Golden tests for luc0.
 //!
 //! - `tests/run/*.lu` are compiled and run. Stdout must equal the matching
-//!   `.out` file. A first line `// panic: <text>` means the program must
-//!   panic (exit code 101) with `<text>` on stderr.
+//!   `.out` file. Leading comment lines can set expectations:
+//!   - `// panic: <text>`: the program panics (exit code 101) with `<text>` on stderr.
+//!   - `// exit: <code> <text>`: the program exits with `<code>` and `<text>` on stderr.
+//!   - `// args: a b c`: arguments passed to the program.
 //! - `tests/errors/*.lu` must fail to compile. The first line is
 //!   `// error: <text>`, and `<text>` must appear in the compiler output.
 
@@ -23,9 +25,11 @@ fn cases(dir: &str) -> Vec<PathBuf> {
     files
 }
 
+/// The value of a `// key: value` line among the leading comment lines.
 fn header(src: &str, key: &str) -> Option<String> {
-    let first = src.lines().next()?;
-    first.strip_prefix(&format!("// {key}: ")).map(|s| s.trim().to_string())
+    src.lines()
+        .take_while(|l| l.starts_with("//"))
+        .find_map(|l| l.strip_prefix(&format!("// {key}: ")).map(|s| s.trim().to_string()))
 }
 
 fn name(path: &Path) -> String {
@@ -40,7 +44,10 @@ fn run_cases() {
         let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
             panic!("missing {}", path.with_extension("out").display());
         });
-        let output = Command::new(LUC0).arg("run").arg(&path).output().unwrap();
+        let args: Vec<String> = header(&src, "args")
+            .map(|a| a.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        let output = Command::new(LUC0).arg("run").arg(&path).args(&args).output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -48,8 +55,20 @@ fn run_cases() {
         if stdout != expected {
             problems.push(format!("stdout differs\n--- expected\n{expected}--- actual\n{stdout}"));
         }
-        match header(&src, "panic") {
-            Some(message) => {
+        let expected_exit = header(&src, "exit").map(|e| {
+            let (code, text) = e.split_once(' ').unwrap_or((&e, ""));
+            (code.parse::<i32>().expect("exit code"), text.to_string())
+        });
+        match (header(&src, "panic"), expected_exit) {
+            (_, Some((code, message))) => {
+                if output.status.code() != Some(code) {
+                    problems.push(format!("expected exit code {code}, got {:?}", output.status.code()));
+                }
+                if !stderr.contains(&message) {
+                    problems.push(format!("stderr does not contain `{message}`:\n{stderr}"));
+                }
+            }
+            (Some(message), None) => {
                 if output.status.code() != Some(101) {
                     problems.push(format!("expected panic exit code 101, got {:?}", output.status.code()));
                 }
@@ -57,7 +76,7 @@ fn run_cases() {
                     problems.push(format!("stderr does not contain `{message}`:\n{stderr}"));
                 }
             }
-            None => {
+            (None, None) => {
                 if !output.status.success() {
                     problems.push(format!("exited with {:?}\n{stderr}", output.status.code()));
                 }

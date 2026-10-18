@@ -57,6 +57,8 @@ pub enum Tok {
     Agent,
     Uses,
     Test,
+    Try,
+    Catch,
 
     // Punctuation
     LParen,
@@ -151,6 +153,8 @@ impl Tok {
             Tok::Agent => "agent",
             Tok::Uses => "uses",
             Tok::Test => "test",
+            Tok::Try => "try",
+            Tok::Catch => "catch",
             Tok::LParen => "(",
             Tok::RParen => ")",
             Tok::LBrace => "{",
@@ -207,6 +211,7 @@ impl Tok {
                 | Tok::RBracket
                 | Tok::RBrace
                 | Tok::Question
+                | Tok::Bang // a fallible type such as `int!` can end a line
         )
     }
 }
@@ -248,6 +253,8 @@ fn keyword(word: &str) -> Option<Tok> {
         "agent" => Tok::Agent,
         "uses" => Tok::Uses,
         "test" => Tok::Test,
+        "try" => Tok::Try,
+        "catch" => Tok::Catch,
         _ => return None,
     })
 }

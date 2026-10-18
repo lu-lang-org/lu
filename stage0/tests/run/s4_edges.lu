@@ -1,0 +1,65 @@
+fn opt(n: int) -> ?int! {
+    if n < 0 {
+        return error("negative")
+    }
+    if n == 0 {
+        return none
+    }
+    return n
+}
+
+fn evens(limit: int) -> []int! {
+    if limit < 0 {
+        return error("bad limit")
+    }
+    if limit == 0 {
+        return []
+    }
+    var out: []int = []
+    for i in 0..limit {
+        if i % 2 == 0 {
+            out.push(i)
+        }
+    }
+    return out
+}
+
+fn fail() -> int! {
+    return error("no")
+}
+
+fn pick(flag: bool) -> int! {
+    try {
+        if flag {
+            return 1
+        }
+        let x = fail()?
+        return x
+    } catch e {
+        return 2
+    }
+}
+
+fn main() -> ! {
+    print(opt(5)? ?? -1)
+    print(opt(0)? ?? -1)
+    print((opt(-1) or 7) ?? -1)
+    print(evens(0)?.len())
+    print(evens(5)?.len())
+    print(pick(true)? + pick(false)?)
+    print(opt(3)? ?? panic("missing"))
+
+    var lists: map[str][]int = {"k": [1, 2, 3]}
+    var l = lists.get("k") ?? []
+    l[0] = 99
+    print((lists.get("k") ?? [])[0])
+    for values in lists.values() {
+        print(values.len())
+    }
+
+    var counts: map[str]int = {}
+    for w in "a b a".split(" ") {
+        counts.set(w, (counts.get(w) ?? 0) + 1)
+    }
+    print(counts.get("a") ?? 0)
+}

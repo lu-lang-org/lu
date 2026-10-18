@@ -1,0 +1,14 @@
+// error: `bags[_].items` is borrowed with `mut` and also used by another argument
+struct Bag {
+    items: []int
+}
+
+fn grow(bags: mut []Bag) -> int {
+    bags.push(Bag{})
+    return 7
+}
+
+fn main() {
+    var bags = [Bag{}]
+    bags[0].items.push(grow(mut bags))
+}

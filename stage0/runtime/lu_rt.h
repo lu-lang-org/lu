@@ -4,11 +4,14 @@
  * The generated file defines LU_FILE (the source path) before this header.
  * Heap memory is never freed: Lu0 programs are short-lived (see SPEC §17).
  */
+#include <dirent.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #define LU_PANIC_EXIT 101
 
@@ -250,4 +253,186 @@ static lu_str lu_chr(int64_t code, int64_t line) {
 static void lu_print(lu_str s) {
     if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
     fputc('\n', stdout);
+}
+
+/* -------------------------------------------------------------- errors */
+
+typedef struct {
+    lu_str message;
+} lu_error;
+
+static lu_error lu_error_from_errno(const char *what, lu_str path) {
+    const char *reason = strerror(errno);
+    int64_t n = (int64_t)strlen(what) + path.len + (int64_t)strlen(reason) + 8;
+    char *buf = lu_alloc(n);
+    int len = snprintf(buf, (size_t)n, "%s `%.*s`: %s", what, (int)path.len, (const char *)path.ptr, reason);
+    return (lu_error){{(const uint8_t *)buf, len}};
+}
+
+/* ---------------------------------------------------------- std/fs, os */
+
+static int lu_argc;
+static char **lu_argv;
+
+/* A NUL-terminated copy, for C library calls. */
+static char *lu_cstr(lu_str s) {
+    char *buf = lu_alloc(s.len + 1);
+    if (s.len > 0) memcpy(buf, s.ptr, (size_t)s.len);
+    buf[s.len] = '\0';
+    return buf;
+}
+
+static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
+    FILE *f = fopen(lu_cstr(path), "rb");
+    if (!f) {
+        *err = lu_error_from_errno("cannot read", path);
+        return false;
+    }
+    int64_t cap = 4096, len = 0;
+    uint8_t *buf = lu_alloc(cap);
+    size_t got;
+    while ((got = fread(buf + len, 1, (size_t)(cap - len), f)) > 0) {
+        len += (int64_t)got;
+        if (len == cap) {
+            uint8_t *bigger = lu_alloc(cap * 2);
+            memcpy(bigger, buf, (size_t)len);
+            buf = bigger;
+            cap *= 2;
+        }
+    }
+    bool failed = ferror(f);
+    fclose(f);
+    if (failed) {
+        *err = lu_error_from_errno("cannot read", path);
+        return false;
+    }
+    *out = (lu_str){buf, len};
+    return true;
+}
+
+static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
+    FILE *f = fopen(lu_cstr(path), "wb");
+    if (!f) {
+        *err = lu_error_from_errno("cannot write", path);
+        return false;
+    }
+    bool ok = content.len == 0 || fwrite(content.ptr, 1, (size_t)content.len, f) == (size_t)content.len;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) *err = lu_error_from_errno("cannot write", path);
+    return ok;
+}
+
+static bool lu_fs_exists(lu_str path) {
+    struct stat st;
+    return stat(lu_cstr(path), &st) == 0;
+}
+
+static int lu_compare_str(const void *a, const void *b) {
+    const lu_str *x = a, *y = b;
+    int64_t n = x->len < y->len ? x->len : y->len;
+    int c = n > 0 ? memcmp(x->ptr, y->ptr, (size_t)n) : 0;
+    if (c != 0) return c;
+    return (x->len > y->len) - (x->len < y->len);
+}
+
+/* Entry names, without `.` and `..`, sorted so the result is deterministic. */
+static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error *err) {
+    DIR *dir = opendir(lu_cstr(path));
+    if (!dir) {
+        *err = lu_error_from_errno("cannot list", path);
+        return false;
+    }
+    int64_t cap = 16, n = 0;
+    lu_str *items = lu_alloc(cap * (int64_t)sizeof(lu_str));
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        if (n == cap) {
+            lu_str *bigger = lu_alloc(cap * 2 * (int64_t)sizeof(lu_str));
+            memcpy(bigger, items, (size_t)n * sizeof(lu_str));
+            items = bigger;
+            cap *= 2;
+        }
+        int64_t len = (int64_t)strlen(entry->d_name);
+        char *copy = lu_alloc(len);
+        memcpy(copy, entry->d_name, (size_t)len);
+        items[n++] = (lu_str){(const uint8_t *)copy, len};
+    }
+    closedir(dir);
+    qsort(items, (size_t)n, sizeof(lu_str), lu_compare_str);
+    *names = items;
+    *count = n;
+    return true;
+}
+
+static bool lu_os_env(lu_str name, lu_str *out) {
+    const char *value = getenv(lu_cstr(name));
+    if (!value) return false;
+    *out = (lu_str){(const uint8_t *)value, (int64_t)strlen(value)};
+    return true;
+}
+
+__attribute__((noreturn)) static void lu_os_exit(int64_t code) {
+    fflush(stdout);
+    exit((int)code);
+}
+
+/* ---------------------------------------------------------------- std/io */
+
+static bool lu_io_read_line(lu_str *out) {
+    int64_t cap = 128, len = 0;
+    uint8_t *buf = lu_alloc(cap);
+    int c;
+    while ((c = getchar()) != EOF && c != '\n') {
+        if (len == cap) {
+            uint8_t *bigger = lu_alloc(cap * 2);
+            memcpy(bigger, buf, (size_t)len);
+            buf = bigger;
+            cap *= 2;
+        }
+        buf[len++] = (uint8_t)c;
+    }
+    if (c == EOF && len == 0) return false;
+    if (len > 0 && buf[len - 1] == '\r') len--;
+    *out = (lu_str){buf, len};
+    return true;
+}
+
+static void lu_io_write(lu_str s) {
+    if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+}
+
+static void lu_io_eprint(lu_str s) {
+    fflush(stdout);
+    if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stderr);
+    fputc('\n', stderr);
+}
+
+/* ---------------------------------------------------------------- hashing */
+
+static uint64_t lu_hash_i(int64_t k) {
+    uint64_t x = (uint64_t)k;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return x;
+}
+
+static uint64_t lu_hash_s(lu_str s) {
+    uint64_t h = 1469598103934665603ULL; /* FNV-1a */
+    for (int64_t i = 0; i < s.len; i++) {
+        h ^= s.ptr[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static bool lu_eq_i(int64_t a, int64_t b) {
+    return a == b;
+}
+
+static bool lu_eq_s(lu_str a, lu_str b) {
+    return lu_str_eq(a, b);
 }

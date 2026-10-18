@@ -117,7 +117,20 @@ impl Parser {
             Tok::Const => Ok(Item::Const(self.const_decl()?)),
             Tok::Enum => Ok(Item::Enum(self.enum_decl()?)),
             Tok::Interface => Err(unsupported("`interface`", self.span())),
-            Tok::Import => Err(unsupported("`import`", self.span())),
+            Tok::Import => {
+                let start = self.bump().span;
+                match self.peek().clone() {
+                    Tok::Str(parts) => match parts.as_slice() {
+                        [StrPart::Text(path)] => {
+                            let end = self.bump().span;
+                            self.end_of_statement()?;
+                            Ok(Item::Import { path: path.clone(), span: start.to(end) })
+                        }
+                        _ => Err(Diag::new("an import path cannot use interpolation", self.span())),
+                    },
+                    _ => Err(self.error_expected("a module path such as `\"std/fs\"`")),
+                }
+            }
             Tok::Type => Err(unsupported("`type` aliases", self.span())),
             Tok::Tool => Err(unsupported("`tool`", self.span())),
             Tok::Agent => Err(unsupported("`agent`", self.span())),
@@ -151,9 +164,12 @@ impl Parser {
         self.expect(&Tok::RParen, "to close the parameter list")?;
         let ret = if self.eat(&Tok::Arrow) {
             if self.at(&Tok::Bang) {
-                return Err(unsupported("fallible return types (`!`)", self.span()));
+                // `-> !`: returns nothing, may fail.
+                let span = self.bump().span;
+                Some(TypeExpr { kind: TypeKind::Result(None), span })
+            } else {
+                Some(self.type_expr()?)
             }
-            Some(self.type_expr()?)
         } else {
             None
         };
@@ -255,8 +271,33 @@ impl Parser {
         Ok(ConstDecl { name, name_span, ty, value })
     }
 
+    /// A type, optionally fallible: `T!` applies to the whole type (`[]str!`
+    /// is a fallible list).
     fn type_expr(&mut self) -> PResult<TypeExpr> {
+        let base = self.base_type()?;
+        if self.at(&Tok::Bang) {
+            let end = self.bump().span;
+            if matches!(self.peek(), Tok::Ident(_)) {
+                return Err(unsupported("typed errors (`T!E`)", self.span())
+                    .with_help("Lu0 uses the built-in `Error` type: write `T!`"));
+            }
+            let span = base.span.to(end);
+            return Ok(TypeExpr { kind: TypeKind::Result(Some(Box::new(base))), span });
+        }
+        Ok(base)
+    }
+
+    fn base_type(&mut self) -> PResult<TypeExpr> {
         match self.peek() {
+            Tok::Ident(name) if name == "map" && self.peek_at(1) == &Tok::LBracket => {
+                let start = self.bump().span;
+                self.bump(); // [
+                let key = self.base_type()?;
+                self.expect(&Tok::RBracket, "after the map key type")?;
+                let value = self.base_type()?;
+                let span = start.to(value.span);
+                Ok(TypeExpr { kind: TypeKind::Map(Box::new(key), Box::new(value)), span })
+            }
             Tok::Ident(_) => {
                 let (name, span) = self.ident("a type")?;
                 if self.at(&Tok::LBracket) {
@@ -271,13 +312,13 @@ impl Parser {
                         .with_help("use a list: `[]T`"));
                 }
                 self.bump();
-                let inner = self.type_expr()?;
+                let inner = self.base_type()?;
                 let span = start.to(inner.span);
                 Ok(TypeExpr { kind: TypeKind::List(Box::new(inner)), span })
             }
             Tok::Question => {
                 let start = self.bump().span;
-                let inner = self.type_expr()?;
+                let inner = self.base_type()?;
                 let span = start.to(inner.span);
                 Ok(TypeExpr { kind: TypeKind::Optional(Box::new(inner)), span })
             }
@@ -330,6 +371,10 @@ impl Parser {
             Tok::Match => {
                 // Like `if`, a `match` statement ends at its closing brace.
                 let expr = self.match_expr()?;
+                return Ok(Stmt::Expr(expr));
+            }
+            Tok::Try => {
+                let expr = self.try_catch()?;
                 return Ok(Stmt::Expr(expr));
             }
             Tok::Defer => return Err(unsupported("`defer`", self.span())),
@@ -420,7 +465,27 @@ impl Parser {
     // ------------------------------------------------------------ expressions
 
     fn expr(&mut self) -> PResult<Expr> {
-        self.binary(0)
+        let mut value = self.binary(0)?;
+        // `or` binds loosest: `read() or 0 + 1` is `read() or (0 + 1)`.
+        while self.at(&Tok::Or) {
+            self.bump();
+            let is_handler = !self.no_struct_lit
+                && matches!(self.peek(), Tok::Ident(name) if name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_'))
+                && self.peek_at(1) == &Tok::LBrace;
+            let (binding, handler, end) = if is_handler {
+                let binding = self.ident("error name")?;
+                let block = self.block()?;
+                let end = block.span;
+                (Some(binding), OrHandler::Block(block), end)
+            } else {
+                let fallback = self.binary(0)?;
+                let end = fallback.span;
+                (None, OrHandler::Value(Box::new(fallback)), end)
+            };
+            let span = value.span.to(end);
+            value = self.new_expr(ExprKind::Or { value: Box::new(value), binding, handler }, span);
+        }
+        Ok(value)
     }
 
     fn binary(&mut self, min_prec: u8) -> PResult<Expr> {
@@ -490,7 +555,11 @@ impl Parser {
                     let span = expr.span.to(end);
                     expr = self.new_expr(ExprKind::Index(Box::new(expr), Box::new(index)), span);
                 }
-                Tok::Question => return Err(unsupported("the `?` operator", self.span())),
+                Tok::Question => {
+                    let end = self.bump().span;
+                    let span = expr.span.to(end);
+                    expr = self.new_expr(ExprKind::Propagate(Box::new(expr)), span);
+                }
                 _ => break,
             }
         }
@@ -542,6 +611,8 @@ impl Parser {
                 Ok(self.new_expr(ExprKind::None, span))
             }
             Tok::Match => self.match_expr(),
+            Tok::Try => self.try_catch(),
+            Tok::LBrace => self.map_lit(),
             Tok::Fn => Err(unsupported("closures", span)),
             Tok::LBracket => self.list_lit(),
             Tok::Spawn => Err(unsupported("`spawn`", span)),
@@ -570,6 +641,39 @@ impl Parser {
         let end = self.expect(&Tok::RParen, "to close the argument list")?;
         self.no_struct_lit = saved;
         Ok((args, end))
+    }
+
+    /// `{key: value, ...}`; `{}` is the empty map.
+    fn map_lit(&mut self) -> PResult<Expr> {
+        let start = self.expect(&Tok::LBrace, "")?;
+        let saved = std::mem::replace(&mut self.no_struct_lit, false);
+        let mut entries = Vec::new();
+        loop {
+            while self.eat(&Tok::Semi) || self.eat(&Tok::Comma) {}
+            if self.at(&Tok::RBrace) {
+                break;
+            }
+            let key = self.expr()?;
+            self.expect(&Tok::Colon, "between a map key and its value")?;
+            let value = self.expr()?;
+            entries.push((key, value));
+            if !matches!(self.peek(), Tok::Semi | Tok::Comma | Tok::RBrace) {
+                return Err(self.error_expected("`,` or `}` after the map entry"));
+            }
+        }
+        let end = self.expect(&Tok::RBrace, "to close the map")?;
+        self.no_struct_lit = saved;
+        Ok(self.new_expr(ExprKind::Map(entries), start.to(end)))
+    }
+
+    fn try_catch(&mut self) -> PResult<Expr> {
+        let start = self.expect(&Tok::Try, "")?;
+        let body = self.block()?;
+        self.expect(&Tok::Catch, "after the `try` block")?;
+        let binding = self.ident("a name for the error after `catch`")?;
+        let handler = self.block()?;
+        let span = start.to(handler.span);
+        Ok(self.new_expr(ExprKind::TryCatch { body, binding, handler }, span))
     }
 
     fn list_lit(&mut self) -> PResult<Expr> {

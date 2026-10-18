@@ -1,0 +1,14 @@
+// error: `xs` is borrowed and also modified by another argument
+fn first(xs: []int, n: int) -> int {
+    return xs[0] + n
+}
+
+fn grow(xs: mut []int) -> int {
+    xs.push(1)
+    return 0
+}
+
+fn main() {
+    var xs = [1]
+    print(first(xs, grow(mut xs) + 1))
+}

@@ -1,0 +1,115 @@
+// exit: 1 error: `abc` is not a number
+import "std/fs"
+import "std/os"
+
+struct Config {
+    name: str
+    port: int
+}
+
+fn parse_port(text: str) -> int! {
+    if let n = text.parse_int() {
+        if n <= 0 || n > 65535 {
+            return error("port {n} is out of range")
+        }
+        return n
+    }
+    return error("`{text}` is not a number")
+}
+
+fn parse_config(text: str) -> Config! {
+    var cfg = Config{ name: "app", port: 80 }
+    for line in text.split("\n") {
+        let line = line.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("name=") {
+            cfg.name = line.slice(5, line.len())
+        } else if line.starts_with("port=") {
+            cfg.port = parse_port(line.slice(5, line.len()))?
+        } else {
+            return error("unknown setting `{line}`")
+        }
+    }
+    return cfg
+}
+
+fn describe(text: str) -> str {
+    let cfg = parse_config(text) or err {
+        return "invalid: {err.message()}"
+    }
+    return "{cfg.name}:{cfg.port}"
+}
+
+fn first_valid(texts: []str) -> int! {
+    for t in texts {
+        let port = parse_port(t) or err {
+            print("skip: {err.message()}")
+            continue
+        }
+        return port
+    }
+    return error("no valid port")
+}
+
+fn all_ports(texts: []str) -> []int! {
+    var ports: []int = []
+    for t in texts {
+        ports.push(parse_port(t)?)
+    }
+    return ports
+}
+
+fn save_and_load(path: str, content: str) -> str! {
+    fs.write_file(path, content)?
+    return fs.read_file(path)?
+}
+
+fn main() -> ! {
+    print(describe("name=api\nport=8080"))
+    print(describe("port=99999"))
+    print(describe("color=red"))
+    print(parse_port("x") or 0)
+    print(first_valid(["a", "0", "443"]) or -1)
+
+    let ports = try {
+        all_ports(["1", "2"])?
+    } catch err {
+        print("never")
+        []
+    }
+    print(ports.len())
+
+    let total = try {
+        let a = all_ports(["10", "20"])?
+        let b = all_ports(["30", "oops"])?
+        a.len() + b.len()
+    } catch err {
+        print("caught: {err.message()}")
+        -1
+    }
+    print(total)
+
+    try {
+        let n = parse_port("7")?
+        print("got {n}")
+        let m = parse_port("no")?
+        print("unreachable {m}")
+    } catch e {
+        print("stopped: {e.message()}")
+    }
+
+    let dir = os.env("TMPDIR") ?? "/tmp"
+    let path = "{dir}/luc0_errors_test.txt"
+    print(save_and_load(path, "hello file")?)
+    print(fs.exists(path))
+    let missing = fs.read_file("/definitely/not/here.txt") or err {
+        print(err.message().starts_with("cannot read"))
+        ""
+    }
+    print(missing.is_empty())
+    print(error("custom").message())
+    parse_port("abc")?
+    print("not printed")
+}

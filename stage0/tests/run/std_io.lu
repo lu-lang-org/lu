@@ -1,0 +1,29 @@
+// args: alpha beta
+// exit: 3 to stderr
+import "std/os"
+import "std/io"
+import "std/fs"
+
+fn main() {
+    let args = os.args()
+    print(args.len())
+    for a in args {
+        print(a)
+    }
+    print(os.env("LU_SURELY_UNSET_VAR").is_none())
+    print(os.env("PATH").is_some())
+    if let line = io.read_line() {
+        print("read {line}")
+    } else {
+        print("no input")
+    }
+    let names = fs.list_dir(".") or err {
+        print(err.message())
+        []
+    }
+    print(names.len() > 0)
+    io.write("no newline")
+    io.write("\n")
+    io.eprint("to stderr")
+    os.exit(3)
+}

@@ -1,0 +1,44 @@
+fn word_counts(text: str) -> map[str]int {
+    var counts: map[str]int = {}
+    for word in text.split(" ") {
+        if word.is_empty() {
+            continue
+        }
+        counts.set(word, (counts.get(word) ?? 0) + 1)
+    }
+    return counts
+}
+
+fn main() {
+    let counts = word_counts("the cat and the  hat and the bat")
+    for word in counts.keys() {
+        print("{word}: {counts.get(word) ?? 0}")
+    }
+    print(counts.len())
+
+    var ids = {1: "one", 2: "two", 3: "three"}
+    print(ids.has(2))
+    let removed = ids.remove(2) ?? "?"
+    print(removed)
+    print(ids.has(2))
+    ids.set(4, "four")
+    ids.set(2, "two again")
+    for v in ids.values() {
+        print(v)
+    }
+
+    var big: map[int]int = {}
+    for i in 0..1000 {
+        big.set(i, i * i)
+    }
+    for i in 0..500 {
+        let _ = big.remove(i * 2)
+    }
+    print("{big.len()} {big.get(999) ?? -1} {big.get(998) ?? -1}")
+
+    let copied = ids.clone()
+    ids.set(1, "uno")
+    print("{copied.get(1) ?? "?"} {ids.get(1) ?? "?"}")
+    let empty: map[str]int = {}
+    print(empty.is_empty())
+}

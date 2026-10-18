@@ -14,7 +14,7 @@ use std::process::{Command, ExitCode};
 const USAGE: &str = "luc0 - Lu0 bootstrap compiler
 
 usage:
-  luc0 run <file.lu>              compile and run
+  luc0 run <file.lu> [args...]    compile and run, passing the arguments
   luc0 build <file.lu> [-o out]   compile to a native binary
   luc0 emit-c <file.lu>           print the generated C
   luc0 check <file.lu>            check for errors only
@@ -55,11 +55,13 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         "run" => {
-            let c = compile_to_c(single_file(rest)?)?;
+            let (file, program_args) = rest.split_first().ok_or_else(|| USAGE.to_string())?;
+            let c = compile_to_c(Path::new(file))?;
             let work = WorkDir::new()?;
             let exe = work.path.join("program");
             build_binary(&c, &work, &exe)?;
             let status = Command::new(&exe)
+                .args(program_args)
                 .status()
                 .map_err(|e| format!("error: cannot run the program: {e}"))?;
             let code = status.code().unwrap_or(1);

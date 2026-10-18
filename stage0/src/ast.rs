@@ -16,6 +16,8 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     Const(ConstDecl),
+    /// `import "std/fs"`
+    Import { path: String, span: Span },
 }
 
 #[derive(Debug, Clone)]
@@ -98,6 +100,10 @@ pub enum TypeKind {
     List(Box<TypeExpr>),
     /// `?T`
     Optional(Box<TypeExpr>),
+    /// `map[K]V`
+    Map(Box<TypeExpr>, Box<TypeExpr>),
+    /// `T!`, or `!` alone (`None`) for "nothing, may fail"
+    Result(Option<Box<TypeExpr>>),
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +253,22 @@ pub enum ExprKind {
     None,
     /// `[a, b, c]`
     List(Vec<Expr>),
+    /// `{key: value, ...}`
+    Map(Vec<(Expr, Expr)>),
+    /// `fallible?`: the value, or propagate the error
+    Propagate(Box<Expr>),
+    /// `fallible or fallback` and `fallible or err { ... }`
+    Or {
+        value: Box<Expr>,
+        binding: Option<(String, Span)>,
+        handler: OrHandler,
+    },
+    /// `try { ... } catch err { ... }`
+    TryCatch {
+        body: Block,
+        binding: (String, Span),
+        handler: Block,
+    },
     Ident(String),
     /// `list[index]`
     Index(Box<Expr>, Box<Expr>),
@@ -317,4 +339,12 @@ pub enum PatternKind {
         name: String,
         bindings: Option<Vec<(String, Span)>>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub enum OrHandler {
+    /// `or 0`
+    Value(Box<Expr>),
+    /// `or err { ... }`
+    Block(Block),
 }

@@ -960,7 +960,7 @@ agent Greeter {            // no `-> T`: the output is plain text (`str`)
 | `max_turns` | `int` | no | Maximum model round-trips per `ask` (default 10). |
 | `timeout` | `Duration` | no | Deadline for a whole `ask` (default none). |
 
-The agent name is a value with that default configuration. A literal overrides fields: `Researcher{ model: "openai/gpt-5" }`.
+The agent name is a value with that default configuration. A literal overrides fields: `Researcher{ model: "openai/gpt-5" }`. In stage0, the fields of such a literal are evaluated in the order of the table above, whatever their order in the literal.
 
 ### Typed agents: `Agent[T]`
 
@@ -1072,6 +1072,27 @@ tool delete_file(path: str) -> ! uses fs.write("./workspace") {
 
 A tool with no `uses` clause is pure: it cannot touch the network, the filesystem or processes. An agent's total permissions are the union of its tools' capabilities, visible in one place.
 
+### In stage0
+
+- **Available:** `tool`, `agent` (with `model`, `instructions`, `tools` and `max_turns`), `Agent[T]`, `ask`, tools running in parallel, the `Model` interface with only `complete`, and the providers and mock below.
+- **Not yet:** `chat()` and `Conversation`, `stream` (with M9's server-sent events), `timeout`, capabilities (M8) and `test fn`.
+- `std/ai` is written in Lu (`stage0/std/ai.lu`). The provider-neutral types are:
+
+```lu
+struct ToolCall { id: str, name: str, input: Json }
+struct Message { role: str, content: str, tool_calls: []ToolCall, tool_call_id: str }   // "user", "assistant", "tool"
+struct ToolSpec { name: str, description: str, schema: Json }
+struct Request { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json }
+struct Response { text: str, tool_calls: []ToolCall }
+interface Model { fn complete(request: Request) -> Response! }
+struct Tool { spec: ToolSpec, run: fn(Json) -> str! }
+struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int }
+```
+
+- **Providers** read their settings from the environment: `ANTHROPIC_API_KEY` (and `ANTHROPIC_BASE_URL`) for `anthropic/...` (the Messages API), `OPENAI_API_KEY` (and `OPENAI_BASE_URL`) for `openai/...` (Chat Completions), and `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) for `ollama/...`. An unknown provider gives a model whose `complete` fails, saying why. HTTP goes through `curl`.
+- **Structured output** works with every provider: the schema of `T` is added to the instructions, the answer is decoded (also inside a ```json fence), and an invalid answer is sent back with the error, at most twice.
+- A tool's input is decoded from the JSON the model sends; if that fails, or the tool returns an error, the model gets `error: <message>` as the tool's result.
+
 ### Testing agents
 
 `std/ai/mock` provides a deterministic model, so agent logic can be tested without network calls:
@@ -1079,12 +1100,15 @@ A tool with no `uses` clause is pure: it cannot touch the network, the filesyste
 ```lu
 test fn researcher_returns_sources() -> ! {
     let model = mock.model([
+        mock.tool_call("search_web", "\{\"query\": \"fusion\", \"limit\": 2\}"),
         mock.answer(Answer{ summary: "...", sources: ["https://example.org"] }),
     ])
     let answer = Researcher{ model: model }.ask("fusion")?
     assert(answer.sources.len() > 0)
 }
 ```
+
+Any type with `fn complete(request: Request) -> Response!` is a model, so a test can also check what the agent sends.
 
 ---
 
@@ -1109,6 +1133,28 @@ test fn researcher_returns_sources() -> ! {
 | `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
 | | `write(text)` | writes to stdout without a newline |
 | | `eprint(text)` | writes a line to stderr |
+| `std/time` | `sleep(ms)` | pauses the task |
+| | `now_ms()` | `int`, milliseconds since 1970 |
+| `std/http` | `get(url, headers)` | `str!`, the body; an error unless the status is 2xx |
+| | `post(url, headers, body)` | `str!`; `headers` are `"Name: value"` strings |
+| `std/ai` | `model(name)` | `Model` for `"anthropic/..."`, `"openai/..."` or `"ollama/..."` (see §10) |
+| `std/ai/mock` | `model(replies)` | a `Model` that gives `replies` in order |
+| | `text(t)`, `answer(value)`, `tool_call(name, input)` | `Response`s for it |
+
+### JSON
+
+The built-in functions below convert values of **JSON types**: `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads (as their variant names) and structs of those (as objects).
+
+| Function | Result |
+|---|---|
+| `to_json(value)` | `str` |
+| `from_json[T](text)` | `T!`, an error saying where the text does not fit `T` |
+| `json_schema[T]()` | `Json`: the JSON Schema of `T`, with the doc comments of the struct and its fields as descriptions |
+| `json(text)` | `Json!`: any JSON value, checked and kept as text (`.text()` gives it back) |
+
+- A field whose name ends with `_` stands for the key without it, so `type_: str` reads and writes `"type"` (a Lu keyword).
+- A `none` field is left out when encoding. When decoding, a missing optional, list or map field is `none` or empty, and any other missing field is an error. Unknown keys are ignored.
+- Numbers must be integers (`3.0` is accepted as `3`) until Lu has `f64`.
 
 ---
 
@@ -1264,7 +1310,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M4 | Typed errors (`T!E`) and full `try`/`catch` | Done |
 | M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Done |
 | M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Done |
-| M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Planned |
+| M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Done |
 | M8 | Capabilities: `uses` checking and runtime enforcement | Planned |
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Planned |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Planned |

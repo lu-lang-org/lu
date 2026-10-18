@@ -96,13 +96,14 @@ fn type_key(ty: &Ty) -> String {
         Ty::Int => "i".into(),
         Ty::Bool => "b".into(),
         Ty::Str => "s".into(),
-        Ty::Struct(name) | Ty::Enum(name) => format!("T{}{name}", name.len()),
+        Ty::Struct(name, _) | Ty::Enum(name, _) => format!("T{}{name}", name.len()),
         Ty::List(inner) => format!("L{}", type_key(inner)),
         Ty::Optional(inner) => format!("O{}", type_key(inner)),
         Ty::Map(k, v) => format!("M{}{}", type_key(k), type_key(v)),
         Ty::Result(inner) => format!("R{}", type_key(inner)),
         Ty::ErrorT => "e".into(),
         Ty::Unit | Ty::Never | Ty::Error => "v".into(),
+        Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
     }
 }
 
@@ -111,10 +112,11 @@ fn c_type(ty: &Ty) -> String {
         Ty::Int => "int64_t".into(),
         Ty::Bool => "bool".into(),
         Ty::Str => "lu_str".into(),
-        Ty::Struct(name) | Ty::Enum(name) => format!("Lu_{name}"),
+        Ty::Struct(name, _) | Ty::Enum(name, _) => format!("Lu_{name}"),
         Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_) => format!("lu_{}", type_key(ty)),
         Ty::ErrorT => "lu_error".into(),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
+        Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
     }
 }
 
@@ -124,7 +126,7 @@ fn has_value(ty: &Ty) -> bool {
 
 /// Whether `clone()` on this type needs a generated function.
 fn needs_clone_fn(ty: &Ty) -> bool {
-    matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_))
+    matches!(ty, Ty::Struct(..) | Ty::Enum(..) | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_))
 }
 
 fn clone_expr(ty: &Ty, c: &str) -> String {
@@ -168,6 +170,7 @@ fn str_literal(text: &str) -> String {
 /// operations that may panic (the first panic must be the leftmost one).
 fn has_effects(expr: &Expr) -> bool {
     match &expr.kind {
+        ExprKind::TypePath(..) => false,
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) => false,
         ExprKind::Call { .. }
         | ExprKind::Propagate(_)
@@ -275,7 +278,7 @@ enum Node {
 /// The struct definitions a value of type `ty` needs to be complete.
 fn value_nodes(ty: &Ty) -> Vec<Node> {
     match ty {
-        Ty::Struct(name) | Ty::Enum(name) => vec![Node::User(name.clone())],
+        Ty::Struct(name, _) | Ty::Enum(name, _) => vec![Node::User(name.clone())],
         Ty::Optional(_) | Ty::Result(_) => vec![Node::Wrapper(ty.clone())],
         _ => Vec::new(), // lists and maps are defined first and hold only pointers
     }
@@ -328,13 +331,14 @@ impl<'a> Gen<'a> {
             TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
             TypeKind::Result(Some(inner)) => Ty::Result(Box::new(self.resolve(inner))),
             TypeKind::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
+            TypeKind::App(..) => unreachable!("generic types are expanded before code generation"),
             TypeKind::Named(name) => match name.as_str() {
                 "Error" => Ty::ErrorT,
                 "int" => Ty::Int,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
-                name if self.info.is_enum(name) => Ty::Enum(name.to_string()),
-                name => Ty::Struct(name.to_string()),
+                name if self.info.is_enum(name) => Ty::Enum(name.to_string(), Vec::new()),
+                name => Ty::Struct(name.to_string(), Vec::new()),
             },
         }
     }
@@ -623,7 +627,7 @@ static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
         let mut types: Vec<Ty> = info
             .type_order
             .iter()
-            .map(|n| if info.is_enum(n) { Ty::Enum(n.clone()) } else { Ty::Struct(n.clone()) })
+            .map(|n| if info.is_enum(n) { Ty::Enum(n.clone(), Vec::new()) } else { Ty::Struct(n.clone(), Vec::new()) })
             .collect();
         types.extend(composites.iter().cloned());
         types
@@ -637,7 +641,7 @@ static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
             self.line(&format!("static {c} lu_clone_{}({c} v) {{", type_key(ty)));
             self.line(&format!("    {c} r = v;"));
             match ty {
-                Ty::Struct(name) => {
+                Ty::Struct(name, _) => {
                     for (field, fty) in &info.structs[name].fields {
                         if needs_clone_fn(fty) {
                             let value = clone_expr(fty, &format!("v.f_{field}"));
@@ -645,7 +649,7 @@ static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
                         }
                     }
                 }
-                Ty::Enum(name) => {
+                Ty::Enum(name, _) => {
                     for variant in &info.enums[name].variants {
                         let fields: Vec<_> = variant
                             .fields
@@ -1267,6 +1271,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
     fn raw_expr(&mut self, expr: &Expr) -> String {
         let line = self.src_line(expr.span.start);
         match &expr.kind {
+            ExprKind::TypePath(..) => unreachable!("type paths are expanded before code generation"),
             ExprKind::Int(v) => int_literal(*v),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(segments) => self.string(segments),
@@ -1326,7 +1331,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 Self::wrap(prelude, format!("{list}_get({}, {}, {line})", cs[0], cs[1]))
             }
             ExprKind::MethodCall { receiver, method, args, .. } => self.method_call(expr, receiver, method, args, line),
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit { name, fields, .. } => {
                 let values: Vec<&Expr> = fields.iter().map(|f| &f.value).collect();
                 let (prelude, cs) = self.sequenced(&values);
                 let inits: Vec<String> =
@@ -1451,7 +1456,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             (BinOp::Rem, _) => format!("lu_rem({a}, {b}, {line})"),
             (BinOp::Eq, Ty::Str) => format!("lu_str_eq({a}, {b})"),
             (BinOp::Ne, Ty::Str) => format!("(!lu_str_eq({a}, {b}))"),
-            (BinOp::Eq | BinOp::Ne, Ty::Enum(_)) => format!("(({a}).tag {} ({b}).tag)", op.symbol()),
+            (BinOp::Eq | BinOp::Ne, Ty::Enum(..)) => format!("(({a}).tag {} ({b}).tag)", op.symbol()),
             _ => format!("({a} {} {b})", op.symbol()),
         };
         Self::wrap(prelude, body)
@@ -1872,6 +1877,6 @@ mod tests {
     #[test]
     fn type_keys_are_unique_and_readable() {
         assert_eq!(type_key(&Ty::List(Box::new(Ty::Optional(Box::new(Ty::Str))))), "LOs");
-        assert_eq!(type_key(&Ty::Struct("A_b".into())), "T3A_b");
+        assert_eq!(type_key(&Ty::Struct("A_b".into(), Vec::new())), "T3A_b");
     }
 }

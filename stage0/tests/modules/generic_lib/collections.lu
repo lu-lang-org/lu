@@ -1,0 +1,21 @@
+struct Queue[T] {
+    items: []T
+    head: int
+}
+
+fn (q: mut Queue[T]) put(item: own T) {
+    q.items.push(item)
+}
+
+fn (q: mut Queue[T]) take() -> ?T {
+    if q.head >= q.items.len() {
+        return none
+    }
+    let item = q.items[q.head]
+    q.head += 1
+    return item
+}
+
+fn new_queue[T]() -> Queue[T] {
+    return Queue{}
+}

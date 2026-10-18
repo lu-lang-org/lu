@@ -1,0 +1,118 @@
+enum Color {
+    Red
+    Green
+}
+
+fn count[T: Eq](items: []T, target: T) -> int {
+    var n = 0
+    for x in items {
+        if x == target {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn tally[K: Hash](keys: []K) -> map[K]int {
+    var counts: map[K]int = {}
+    for k in keys {
+        counts.set(k, (counts.get(k) ?? 0) + 1)
+    }
+    return counts
+}
+
+fn parse_all[T](items: []str, parse: bool, fallback: T) -> []T! {
+    var out: []T = []
+    for s in items {
+        if s.is_empty() {
+            return error("empty item")
+        }
+        out.push(fallback.clone())
+    }
+    return out
+}
+
+enum Maybe[T] {
+    Nothing
+    Just(value: T)
+}
+
+fn (m: Maybe[T]) or_else(fallback: T) -> T {
+    return match m {
+        Nothing => fallback
+        Just(v) => v
+    }
+}
+
+fn (m: Maybe[T]) is_just() -> bool {
+    return match m {
+        Nothing => false
+        Just(_) => true
+    }
+}
+
+fn wrap[T](x: T) -> Maybe[T] {
+    return Maybe.Just(x)
+}
+
+struct Pair[A, B] {
+    first: A
+    second: B
+}
+
+struct Stack[T] {
+    items: []T
+}
+
+fn (s: mut Stack[T]) push(item: own T) {
+    s.items.push(item)
+}
+
+fn largest[T: Ordered](items: []T) -> ?T {
+    var best: ?T = none
+    for x in items {
+        if let b = best {
+            if x > b {
+                best = x
+            }
+        } else {
+            best = x
+        }
+    }
+    return best
+}
+
+fn main() -> ! {
+    print(count([1, 2, 1, 3, 1], 1))
+    print(count(["a", "b", "a"], "a"))
+    print(count([Color.Red, Color.Green, Color.Red], Color.Green))
+
+    let counts = tally(["x", "y", "x"])
+    print(counts.get("x") ?? 0)
+    let by_num = tally([7, 7, 7, 8])
+    print(by_num.get(7) ?? 0)
+
+    let parsed = parse_all(["a", "b"], true, 0)?
+    print(parsed.len())
+    let failed = parse_all(["a", ""], true, "z") or err {
+        print("failed: {err.message()}")
+        []
+    }
+    print(failed.len())
+
+    let m: Maybe[int] = Maybe.Nothing
+    print(m.or_else(5))
+    print(wrap("hi").or_else("no"))
+    print(wrap(3).is_just())
+
+    var stack = Stack[Pair[int, str]]{}
+    stack.push(Pair{ first: 1, second: "one" })
+    stack.push(Pair{ first: 2, second: "two" })
+    let copied = stack.clone()
+    stack.items[0].second = "uno"
+    print("{copied.items[0].second} {stack.items[0].second} {copied.items.len()}")
+
+    print(largest([3, 9, 4]) ?? -1)
+    let none_found: []int = []
+    print(largest(none_found) ?? -1)
+}

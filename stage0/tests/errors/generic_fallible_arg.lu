@@ -1,0 +1,12 @@
+// error: a fallible value (`T!`) cannot be the type `T`
+fn risky() -> int! {
+    return 1
+}
+
+fn wrap[T](x: T) -> []T {
+    return [x]
+}
+
+fn main() {
+    let xs = wrap(risky())
+}

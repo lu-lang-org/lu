@@ -6,6 +6,7 @@ mod checker;
 mod codegen;
 mod diag;
 mod lexer;
+mod mono;
 mod parser;
 mod source;
 
@@ -130,13 +131,20 @@ fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
 fn compile_to_c(path: &Path) -> Result<String, String> {
     let map = SourceMap::load(path)?;
     let program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
-    let info = checker::check(&program).map_err(|diags| {
+    let report = |diags: Vec<diag::Diag>| {
         let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
         let n = diags.len();
         out.push_str(&format!("{n} error{} found", if n == 1 { "" } else { "s" }));
         out
+    };
+    let info = checker::check(&program).map_err(report)?;
+    // Generics are expanded into concrete code, which is checked again; an
+    // error there is a compiler bug, since the generic code was already checked.
+    let expanded = mono::expand(&program, &info)?;
+    let info = checker::check_expanded(&expanded).map_err(|diags| {
+        format!("internal error: the expansion of generics produced invalid code (this is a luc0 bug)\n{}", report(diags))
     })?;
-    Ok(codegen::generate(&program, &info, &map))
+    Ok(codegen::generate(&expanded, &info, &map))
 }
 
 fn build_binary(c: &str, work: &WorkDir, out: &Path) -> Result<(), String> {

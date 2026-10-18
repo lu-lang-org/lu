@@ -16,7 +16,7 @@ pub fn parse_module(map: &crate::source::SourceMap) -> Result<Program, Diag> {
     let mut next_id = 0;
     for file in &map.files {
         let tokens = lexer::lex_at(&file.src, file.base)?;
-        let mut parser = Parser { tokens, pos: 0, next_id, no_struct_lit: false };
+        let mut parser = Parser { tokens, pos: 0, type_args_start: 0, next_id, no_struct_lit: false };
         items.extend(parser.program()?.items);
         next_id = parser.next_id;
     }
@@ -26,6 +26,8 @@ pub fn parse_module(map: &crate::source::SourceMap) -> Result<Program, Diag> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Where the last speculative type argument list started.
+    type_args_start: usize,
     next_id: NodeId,
     /// Set while parsing `if`/`for` headers, where `Name {` opens the body.
     no_struct_lit: bool,
@@ -163,9 +165,7 @@ impl Parser {
         };
         let what = if receiver.is_some() { "method name" } else { "function name" };
         let (name, name_span) = self.ident(what)?;
-        if self.at(&Tok::LBracket) {
-            return Err(unsupported("generics", self.span()));
-        }
+        let type_params = self.type_params()?;
         self.expect(&Tok::LParen, "after the function name")?;
         let mut params = Vec::new();
         while !self.at(&Tok::RParen) {
@@ -187,7 +187,7 @@ impl Parser {
             None
         };
         let body = self.block()?;
-        Ok(FnDecl { name, name_span, receiver, params, ret, body })
+        Ok(FnDecl { name, name_span, type_params, receiver, params, ret, body })
     }
 
     fn param(&mut self) -> PResult<Param> {
@@ -209,9 +209,7 @@ impl Parser {
         let is_copy = self.eat(&Tok::Copy);
         self.expect(&Tok::Struct, "after `copy`")?;
         let (name, name_span) = self.ident("struct name")?;
-        if self.at(&Tok::LBracket) {
-            return Err(unsupported("generics", self.span()));
-        }
+        let type_params = self.type_params()?;
         self.expect(&Tok::LBrace, "to open the struct body")?;
         let mut fields = Vec::new();
         loop {
@@ -230,15 +228,13 @@ impl Parser {
             }
         }
         self.expect(&Tok::RBrace, "to close the struct body")?;
-        Ok(StructDecl { name, name_span, is_copy, fields })
+        Ok(StructDecl { name, name_span, type_params, is_copy, fields })
     }
 
     fn enum_decl(&mut self) -> PResult<EnumDecl> {
         self.expect(&Tok::Enum, "")?;
         let (name, name_span) = self.ident("enum name")?;
-        if self.at(&Tok::LBracket) {
-            return Err(unsupported("generics", self.span()));
-        }
+        let type_params = self.type_params()?;
         self.expect(&Tok::LBrace, "to open the enum body")?;
         let mut variants = Vec::new();
         loop {
@@ -271,7 +267,7 @@ impl Parser {
             }
         }
         self.expect(&Tok::RBrace, "to close the enum body")?;
-        Ok(EnumDecl { name, name_span, variants })
+        Ok(EnumDecl { name, name_span, type_params, variants })
     }
 
     fn const_decl(&mut self) -> PResult<ConstDecl> {
@@ -314,7 +310,8 @@ impl Parser {
             Tok::Ident(_) => {
                 let (name, span) = self.ident("a type")?;
                 if self.at(&Tok::LBracket) {
-                    return Err(unsupported("generic types", self.span()));
+                    let (args, end) = self.type_args()?;
+                    return Ok(TypeExpr { kind: TypeKind::App(name, args), span: span.to(end) });
                 }
                 Ok(TypeExpr { kind: TypeKind::Named(name), span })
             }
@@ -599,11 +596,26 @@ impl Parser {
             Tok::Ident(name) => {
                 self.bump();
                 if self.at(&Tok::LParen) {
-                    return self.call(name, span);
+                    return self.call(name, span, Vec::new());
                 }
                 let is_type_name = name.starts_with(|c: char| c.is_ascii_uppercase());
+                if self.at(&Tok::LBracket) {
+                    // `f[int](x)`, `Stack[int]{}` or `Tree[int].Leaf`; anything else is indexing.
+                    if let Some((type_args, end)) = self.speculative_type_args() {
+                        if self.at(&Tok::LParen) {
+                            return self.call(name, span, type_args);
+                        }
+                        if is_type_name && !self.no_struct_lit && self.at(&Tok::LBrace) {
+                            return self.struct_lit(name, span, type_args);
+                        }
+                        if is_type_name && self.at(&Tok::Dot) {
+                            return Ok(self.new_expr(ExprKind::TypePath(name, type_args), span.to(end)));
+                        }
+                        self.pos = self.type_args_start;
+                    }
+                }
                 if is_type_name && !self.no_struct_lit && self.at(&Tok::LBrace) {
-                    return self.struct_lit(name, span);
+                    return self.struct_lit(name, span, Vec::new());
                 }
                 Ok(self.new_expr(ExprKind::Ident(name), span))
             }
@@ -633,9 +645,56 @@ impl Parser {
         }
     }
 
-    fn call(&mut self, callee: String, callee_span: Span) -> PResult<Expr> {
+    fn call(&mut self, callee: String, callee_span: Span, type_args: Vec<TypeExpr>) -> PResult<Expr> {
         let (args, end) = self.args()?;
-        Ok(self.new_expr(ExprKind::Call { callee, callee_span, args }, callee_span.to(end)))
+        Ok(self.new_expr(ExprKind::Call { callee, callee_span, type_args, args }, callee_span.to(end)))
+    }
+
+    /// `[T, U: Bound]` after a declaration name, if present.
+    fn type_params(&mut self) -> PResult<Vec<TypeParam>> {
+        let mut params = Vec::new();
+        if !self.eat(&Tok::LBracket) {
+            return Ok(params);
+        }
+        loop {
+            let (name, span) = self.ident("a type parameter name")?;
+            let bound = if self.eat(&Tok::Colon) { Some(self.ident("a bound such as `Ordered`")?.0) } else { None };
+            params.push(TypeParam { name, bound, span });
+            if !self.eat(&Tok::Comma) || self.at(&Tok::RBracket) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBracket, "to close the type parameters")?;
+        Ok(params)
+    }
+
+    /// `[T, U]` after a generic type name; returns the span of the `]`.
+    fn type_args(&mut self) -> PResult<(Vec<TypeExpr>, Span)> {
+        self.expect(&Tok::LBracket, "")?;
+        let mut args = Vec::new();
+        loop {
+            args.push(self.type_expr()?);
+            if !self.eat(&Tok::Comma) || self.at(&Tok::RBracket) {
+                break;
+            }
+        }
+        let end = self.expect(&Tok::RBracket, "to close the type arguments")?;
+        Ok((args, end))
+    }
+
+    /// Tries to read `[types]` at the cursor. On failure the cursor is restored;
+    /// on success `type_args_start` remembers where it started, so the caller
+    /// can still back off.
+    fn speculative_type_args(&mut self) -> Option<(Vec<TypeExpr>, Span)> {
+        let start = self.pos;
+        self.type_args_start = start;
+        match self.type_args() {
+            Ok(result) if result.0.iter().all(looks_like_type) => Some(result),
+            _ => {
+                self.pos = start;
+                None
+            }
+        }
     }
 
     /// Parses `(arg, mut arg, ...)` and returns the span of the closing `)`.
@@ -796,7 +855,7 @@ impl Parser {
         Ok(Pattern { kind, span: start.to(self.tokens[self.pos.saturating_sub(1)].span) })
     }
 
-    fn struct_lit(&mut self, name: String, name_span: Span) -> PResult<Expr> {
+    fn struct_lit(&mut self, name: String, name_span: Span, type_args: Vec<TypeExpr>) -> PResult<Expr> {
         self.expect(&Tok::LBrace, "")?;
         let mut fields = Vec::new();
         loop {
@@ -814,7 +873,7 @@ impl Parser {
             }
         }
         let end = self.expect(&Tok::RBrace, "to close the struct literal")?;
-        Ok(self.new_expr(ExprKind::StructLit { name, fields }, name_span.to(end)))
+        Ok(self.new_expr(ExprKind::StructLit { name, type_args, fields }, name_span.to(end)))
     }
 
     fn if_expr(&mut self) -> PResult<Expr> {
@@ -858,7 +917,7 @@ impl Parser {
                 StrPart::Text(text) => segments.push(StrSegment::Text(text)),
                 StrPart::Code(code, offset) => {
                     let tokens = lexer::lex_at(&code, offset)?;
-                    let mut sub = Parser { tokens, pos: 0, next_id: self.next_id, no_struct_lit: false };
+                    let mut sub = Parser { tokens, pos: 0, type_args_start: 0, next_id: self.next_id, no_struct_lit: false };
                     let expr = sub.expr()?;
                     sub.skip_semis();
                     if !sub.at(&Tok::Eof) {
@@ -870,6 +929,20 @@ impl Parser {
             }
         }
         Ok(self.new_expr(ExprKind::Str(segments), span))
+    }
+}
+
+/// Whether a parsed type argument looks like a type rather than an index:
+/// built-in type names and capitalised names do (`int`, `T`, `Pair[A, B]`,
+/// `[]str`); other lowercase names do not (`i` in `items[i].x`).
+fn looks_like_type(ty: &TypeExpr) -> bool {
+    let type_name = |n: &str| matches!(n, "int" | "bool" | "str") || n.starts_with(|c: char| c.is_ascii_uppercase());
+    match &ty.kind {
+        TypeKind::Named(n) => type_name(n),
+        TypeKind::App(n, args) => type_name(n) && args.iter().all(looks_like_type),
+        TypeKind::List(t) | TypeKind::Optional(t) => looks_like_type(t),
+        TypeKind::Result(t) => t.as_deref().is_none_or(looks_like_type),
+        TypeKind::Map(k, v) => looks_like_type(k) && looks_like_type(v),
     }
 }
 

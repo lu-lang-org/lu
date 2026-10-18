@@ -24,11 +24,20 @@ pub enum Item {
 pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<TypeParam>,
     /// `Some` for methods: `fn (u: User) greet()`.
     pub receiver: Option<Param>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
+}
+
+/// A type parameter: `T` or `T: Ordered`.
+#[derive(Debug, Clone)]
+pub struct TypeParam {
+    pub name: String,
+    pub bound: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +62,7 @@ pub struct Param {
 pub struct StructDecl {
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<TypeParam>,
     pub is_copy: bool,
     pub fields: Vec<FieldDecl>,
 }
@@ -68,6 +78,7 @@ pub struct FieldDecl {
 pub struct EnumDecl {
     pub name: String,
     pub name_span: Span,
+    pub type_params: Vec<TypeParam>,
     pub variants: Vec<VariantDecl>,
 }
 
@@ -96,6 +107,8 @@ pub struct TypeExpr {
 pub enum TypeKind {
     /// `int`, `str`, `User`...
     Named(String),
+    /// A generic type with arguments: `Stack[int]`.
+    App(String, Vec<TypeExpr>),
     /// `[]T`
     List(Box<TypeExpr>),
     /// `?T`
@@ -277,6 +290,8 @@ pub enum ExprKind {
     Call {
         callee: String,
         callee_span: Span,
+        /// Explicit type arguments: `max[int](a, b)`.
+        type_args: Vec<TypeExpr>,
         args: Vec<Arg>,
     },
     Field(Box<Expr>, String, Span),
@@ -293,8 +308,12 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
+        /// Explicit type arguments: `Stack[int]{}`.
+        type_args: Vec<TypeExpr>,
         fields: Vec<FieldInit>,
     },
+    /// A generic type used as the base of a variant: `Tree[int]` in `Tree[int].Leaf`.
+    TypePath(String, Vec<TypeExpr>),
     If {
         /// `if let name = cond`: `cond` is optional and `name` holds its value in `then`.
         binding: Option<(String, Span)>,

@@ -1,0 +1,84 @@
+enum Maybe[T] {
+    Nothing
+    Just(v: T)
+}
+
+enum Flag[T] {
+    A
+    B
+}
+
+struct Box[T] {
+    v: ?T
+}
+
+struct W[T] {
+    v: T
+}
+
+fn (w: W[T]) nest() -> W[W[T]] {
+    return W{ v: w }
+}
+
+fn (w: W[T]) get() -> T {
+    return w.v
+}
+
+fn value_or[T](x: ?T, d: T) -> T {
+    return x ?? d
+}
+
+fn count[T](items: []T, extra: T) -> int {
+    return items.len() + 1
+}
+
+fn val(m: Maybe[int]) -> int {
+    return match m {
+        Nothing => -1
+        Just(v) => v
+    }
+}
+
+fn first_ok[T](items: []T) -> T! {
+    if items.is_empty() {
+        return error("empty")
+    }
+    return items[0]
+}
+
+fn find_box(n: int) -> ?Box[int] {
+    if n > 0 {
+        return Box{ v: n }
+    }
+    return none
+}
+
+fn main() -> ! {
+    print(value_or(5, 1))
+    print(value_or(none, 7))
+
+    let f: Flag[int] = Flag.A
+    print(f == Flag.A)
+    print(Flag.B == f)
+
+    let xs = [Maybe.Nothing, Maybe.Just(4)]
+    print(val(xs[0]) + val(xs[1]))
+
+    print(count([], 3))
+
+    let found = find_box(3) ?? Box{}
+    print(found.v ?? 0)
+    print((find_box(0) ?? Box{ v: 9 }).v ?? 0)
+
+    let nested: Box[?int] = Box{ v: none }
+    print(nested.v.is_none())
+
+    let w = W{ v: 1 }
+    print(w.get())
+
+    var errors: []Error = []
+    errors.push(error("first"))
+    print(first_ok(errors)?.message())
+    let empty: []str = []
+    print(first_ok(empty) or "fallback")
+}

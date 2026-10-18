@@ -1,0 +1,96 @@
+fn max[T: Ordered](a: T, b: T) -> T {
+    return if a > b { a } else { b }
+}
+
+fn first[T](items: []T) -> ?T {
+    if items.is_empty() {
+        return none
+    }
+    return items[0]
+}
+
+struct Stack[T] {
+    items: []T
+}
+
+fn (s: mut Stack[T]) push(item: own T) {
+    s.items.push(item)
+}
+
+fn (s: mut Stack[T]) pop() -> ?T {
+    return s.items.pop()
+}
+
+fn (s: Stack[T]) size() -> int {
+    return s.items.len()
+}
+
+enum Tree[T] {
+    Leaf
+    Node(left: Tree[T], value: T, right: Tree[T])
+}
+
+fn insert[T: Ordered](t: own Tree[T], v: T) -> Tree[T] {
+    return match t {
+        Leaf => Tree.Node(Tree.Leaf, v, Tree.Leaf)
+        Node(l, x, r) => if v < x { Tree.Node(insert(l, v), x, r) } else { Tree.Node(l, x, insert(r, v)) }
+    }
+}
+
+fn walk[T](t: Tree[T], out: mut []T) {
+    match t {
+        Leaf => {}
+        Node(l, x, r) => {
+            walk(l, mut out)
+            out.push(x)
+            walk(r, mut out)
+        }
+    }
+}
+
+struct Pair[A, B] {
+    first: A
+    second: B
+}
+
+fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
+    return Pair{ first: p.second, second: p.first }
+}
+
+fn main() {
+    print(max(3, 7))
+    print(max[int](10, 2))
+    print(first(["a", "b"]) ?? "none")
+    let empty: []int = []
+    print(first(empty) ?? -1)
+
+    var s: Stack[str] = Stack{}
+    s.push("x")
+    s.push("y")
+    print(s.size())
+    print(s.pop() ?? "?")
+
+    var nums = Stack[int]{}
+    nums.push(42)
+    print(nums.size())
+
+    var t: Tree[int] = Tree.Leaf
+    for v in [5, 2, 8, 1, 9, 3] {
+        t = insert(t, v)
+    }
+    var sorted: []int = []
+    walk(t, mut sorted)
+    var line = ""
+    for v in sorted {
+        line += "{v} "
+    }
+    print(line)
+
+    let p = swap(Pair{ first: 1, second: "one" })
+    print("{p.first} {p.second}")
+    let leaf = Tree[str].Leaf
+    match leaf {
+        Leaf => print("leaf")
+        Node(_, _, _) => print("node")
+    }
+}

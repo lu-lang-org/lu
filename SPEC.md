@@ -115,6 +115,46 @@ Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrappin
 | `Weak[T]` | Non-owning handle to a `Shared[T]` |
 | `Mutex[T]`, `Atomic[T]` | Synchronized interior mutability |
 
+### Lists
+
+```lu
+var names: []str = []
+names.push("Ana")
+let first = names[0]          // panics if out of bounds
+names[0] = "Eva"
+let n = names.len()
+let last = names.pop()        // ?str: `none` when empty
+let copy = names.clone()      // deep copy
+for name in names { print(name) }
+```
+
+| Method | Result | Notes |
+|---|---|---|
+| `len()`, `is_empty()` | `int`, `bool` | |
+| `push(item)` | | Needs a mutable list. |
+| `pop()` | `?T` | Needs a mutable list. |
+| `clone()` | `[]T` | Every type has `clone()`, which makes an independent deep copy. |
+
+A list cannot be modified while a `for` loop iterates over it.
+
+### Strings
+
+`str` is an immutable sequence of UTF-8 bytes. Indexing is explicit about bytes:
+
+| Method | Result | Notes |
+|---|---|---|
+| `len()`, `is_empty()` | `int`, `bool` | Length in bytes. |
+| `byte(i)` | `int` | The byte at offset `i` (0-255). |
+| `slice(start, end)` | `str` | Bytes `start..end`; both must fall on character boundaries. |
+| `contains(s)`, `starts_with(s)`, `ends_with(s)` | `bool` | |
+| `find(s)` | `?int` | Byte offset of the first match. |
+| `split(sep)` | `[]str` | |
+| `trim()` | `str` | Removes ASCII whitespace at both ends. |
+| `repeat(n)` | `str` | |
+| `parse_int()` | `?int` | Decimal, with an optional `-`. |
+
+`chr(code)` returns the one-character string for a Unicode code point.
+
 ### Copy, move and handle types
 
 - **Copy types** are duplicated on assignment: primitives, arrays/tuples of copy types, and structs declared with `copy struct` whose fields are all copy.
@@ -153,11 +193,14 @@ From lowest to highest precedence:
 | 1 | `\|\|` |
 | 2 | `&&` |
 | 3 | `==` `!=` `<` `<=` `>` `>=` |
-| 4 | `+` `-` |
-| 5 | `*` `/` `%` |
+| 4 | `??` |
+| 5 | `+` `-` |
+| 6 | `*` `/` `%` |
 | unary | `-` `!` |
 
 `+` also concatenates strings. `&&` and `||` short-circuit. Compound assignment: `+=` `-=` `*=` `/=` `%=`.
+
+Operands and arguments are evaluated left to right. In an assignment (`place = value`, `place += value`), the value is evaluated first, then the place.
 
 ### Control flow
 
@@ -432,6 +475,11 @@ if let u = find(users, 7) {
 
 let port = env.get("PORT") ?? "8080"
 ```
+
+- A `T` value is accepted wherever a `?T` is expected: `return user` in a function returning `?User`.
+- `none` and the empty list `[]` need a known type from their context, such as `let x: ?int = none`.
+- `a ?? b` gives the value of `a`, or `b` when `a` is `none`; `b` is only evaluated when needed.
+- `opt.is_some()` and `opt.is_none()` test for a value without unwrapping it.
 
 ### Fallible values
 
@@ -966,7 +1014,7 @@ stage0 does **not** run the ownership checker: it trusts that programs are valid
 |---|---|---|
 | S1 | `fn`, `let`/`var`/`const`, `int`/`bool`/`str`, arithmetic with overflow checks, `if`/`else` (statement and expression), `for` (range, condition, infinite), `break`/`continue`, `struct` literals and fields, `mut`/`own` parameters, `print`, `panic`, string interpolation | Done |
 | S2 | `enum` + `match` (variant, literal and `_` patterns), recursive enums (boxed automatically), methods (receiver syntax) | Done |
-| S3 | `[]T` lists, `for x in list`, string operations, `?T` | Planned |
+| S3 | `[]T` lists (literals, indexing, `push`/`pop`), `for x in list`, string methods, `?T` with `none`, `if let` and `??`, `clone()` | Done |
 | S4 | `map[K]V`, `T!` with `?` and `or`, file I/O and command-line arguments | Planned |
 
 Not in Lu0: generics, interfaces, closures, concurrency, `Shared`, `defer`, `unsafe`.

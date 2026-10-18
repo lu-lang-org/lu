@@ -1,0 +1,979 @@
+# Lu Language Specification — v0.1 (draft)
+
+> Go's simplicity and native concurrency. Rust's memory safety, without a garbage collector and without lifetime annotations.
+
+---
+
+## 0. Vision
+
+**Lu is the language for building AI agents.**
+
+Today's options each fall short for agents:
+
+- **Python** owns the ecosystem, but it is heavy, slow, and its concurrency (GIL, `asyncio` colored functions) fights the core workload of an agent: many concurrent model calls, tool calls and streams.
+- **Rust** is fast and safe, but too complex for the people building agents.
+- **Go** gets concurrency and simplicity right, but lacks sum types, a strong type system for structured data, and memory safety guarantees against data races.
+
+Agents are concurrent, I/O-bound programs that juggle structured data, timeouts, cancellation and untrusted output. Lu's core (cheap tasks, channels, `scope`, sum types, no null, errors as values) is designed for exactly that. On top of it, agents and tools are language constructs (§10).
+
+Lu covers the **whole agent stack** in one language, "by and for agents":
+
+- **Backend:** the agent and its server, with streaming (SSE) and WebSockets in the standard library, built on Lu's tasks and channels.
+- **Frontend:** Lu compiles to JavaScript (and later WebAssembly), so the agent's UI is written in Lu too. The types of the messages between server and UI are shared and checked end to end, with no protocol library (such as AG-UI) in between.
+- **Human in the loop** is a language concept, not a UI convention: a tool can require human approval, and the compiler wires the request from the agent loop to the UI and back.
+
+Lu is also designed to be **written by AIs**. LLMs write the best code in languages with a regular, unambiguous grammar, one obvious way to do each thing, and compiler errors precise enough to self-correct from. Lu favors those properties over natural-language-like syntax, which tends to be ambiguous (see COBOL, AppleScript).
+
+---
+
+## 1. Goals and non-goals
+
+### Goals
+
+1. **Memory safe without GC.** No use-after-free, no double free, no null dereference, no dangling pointers — checked at compile time.
+2. **Data-race free by construction.** If it compiles (outside `unsafe`), two tasks can never mutate the same memory concurrently.
+3. **Go-level simplicity.** Small keyword set, one obvious way to do things, no lifetime annotations, fast compilation.
+4. **Native lightweight concurrency.** `spawn`, channels and `select` are part of the language, backed by an M:N scheduler.
+5. **Predictable performance.** Deterministic destruction (values are freed when their owner goes out of scope), no hidden GC pauses.
+6. **Agents as first-class citizens.** `tool` and `agent` are part of the language, with schemas derived from types (§10).
+7. **Easy for AIs to write.** Regular grammar, a single canonical format (`lu fmt`), and machine-readable diagnostics (`lu check --json`) with stable error codes.
+
+### Non-goals (v0.1)
+
+- **Lifetimes.** Lu never asks the programmer to write one. This is a hard constraint that shapes the whole design.
+- **`async` / `await`.** Functions are not colored. Blocking calls park the current task, like Go.
+- **Inheritance, macros, operator overloading, exceptions.**
+- **Null.** Absence is expressed with `?T`.
+
+---
+
+## 2. The core model: three rules
+
+Everything in Lu's memory and concurrency model follows from three rules:
+
+1. **Single ownership.** Every value has exactly one owner. When the owner goes out of scope, the value is destroyed.
+2. **References are second-class.** A borrow can only exist as a function parameter, a loop binding, or inside a `scope` block. A borrow can **never** be stored in a struct, returned from a function, or captured by something that outlives the current call.
+3. **Mutable XOR shared (law of exclusivity).** While a value is borrowed mutably, nothing else may access it.
+
+Rule 2 is what removes lifetimes: since a borrow can never outlive the call it was passed to, the compiler only needs local, per-function analysis. There is nothing for the programmer to annotate.
+
+This model is known as *mutable value semantics* (see Hylo, Swift's `inout`, Mojo). The price is that some patterns that rely on stored references (parent pointers, borrowing iterators, zero-copy parsers) must use indices, arenas or `Shared[T]` instead. See §14.
+
+---
+
+## 3. Lexical structure
+
+- Source files are UTF-8 with the `.lu` extension.
+- Comments: `// line`, `/* block */`, `/// doc comment`.
+- Statements end at a newline. No semicolons (automatic insertion, like Go).
+- Identifiers: `snake_case` for values and functions, `PascalCase` for types.
+
+### Keywords
+
+```
+fn      let     var     const   struct  enum    interface  type
+pub     import  if      else    for     in      match      return
+break   continue defer  spawn   scope   select  chan       own
+mut     copy    unsafe  or      true    false   none       tool
+agent   uses    test    try     catch
+```
+
+---
+
+## 4. Types
+
+### Primitives
+
+| Type | Description |
+|---|---|
+| `bool` | `true` / `false` |
+| `int`, `uint` | 64-bit signed / unsigned |
+| `i8` `i16` `i32` `i64` | Sized signed integers |
+| `u8` `u16` `u32` `u64` | Sized unsigned integers (`byte` = `u8`) |
+| `f32`, `f64` | Floating point |
+| `rune` | Unicode scalar value |
+| `str` | Owned, immutable UTF-8 string |
+| `Duration` | Time span, written with a unit suffix: `200ms`, `5s`, `2m`, `1h` |
+
+Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrapping arithmetic is explicit: `a.wrapping_add(b)`.
+
+### Composite types
+
+| Syntax | Description |
+|---|---|
+| `[N]T` | Fixed-size array, stored inline |
+| `[]T` | Owned, growable list (heap buffer) |
+| `map[K]V` | Owned hash map |
+| `(A, B)` | Tuple |
+| `?T` | Optional: a `T` or `none` |
+| `T!` | Fallible: a `T` or an `Error` (see §8) |
+| `T!E` | Fallible with a concrete error type `E` |
+| `fn(A) -> B` | Function type |
+| `chan[T]` | Channel handle (see §9) |
+| `Task[T]` | Handle to a spawned task |
+| `Shared[T]` | Atomically reference-counted, immutable shared value |
+| `Weak[T]` | Non-owning handle to a `Shared[T]` |
+| `Mutex[T]`, `Atomic[T]` | Synchronized interior mutability |
+
+### Copy, move and handle types
+
+- **Copy types** are duplicated on assignment: primitives, arrays/tuples of copy types, and structs declared with `copy struct` whose fields are all copy.
+- **Handle types** (`chan[T]`, `Task[T]`, `Shared[T]`, `Weak[T]`) are duplicated on assignment by bumping an atomic reference count. Cheap, documented, never surprising.
+- **Everything else moves.** Assignment transfers ownership; the source becomes unusable. Explicit duplication is `.clone()`.
+
+---
+
+## 5. Bindings and functions
+
+```lu
+let x = 10            // immutable binding
+var count = 0         // mutable binding
+const MAX_USERS = 100 // compile-time constant
+let name: str = "Lu"  // explicit type
+
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+fn div_mod(a: int, b: int) -> (int, int) {
+    return (a / b, a % b)
+}
+
+let (q, r) = div_mod(7, 2)
+```
+
+String interpolation uses braces: `"user {user.name} is {user.age}"`. A literal brace is written `\{` or `\}`.
+
+### Operators
+
+From lowest to highest precedence:
+
+| Precedence | Operators |
+|---|---|
+| 1 | `\|\|` |
+| 2 | `&&` |
+| 3 | `==` `!=` `<` `<=` `>` `>=` |
+| 4 | `+` `-` |
+| 5 | `*` `/` `%` |
+| unary | `-` `!` |
+
+`+` also concatenates strings. `&&` and `||` short-circuit. Compound assignment: `+=` `-=` `*=` `/=` `%=`.
+
+### Control flow
+
+There is one loop keyword, `for`:
+
+```lu
+for i in 0..10 { }       // range
+for x in items { }       // iteration
+for count < 10 { }       // while-style
+for { }                  // infinite
+```
+
+`if` and `match` are expressions:
+
+```lu
+let label = if score > 50 { "pass" } else { "fail" }
+```
+
+`defer` runs a statement when the enclosing function returns, in reverse order.
+
+---
+
+## 6. Ownership and borrowing
+
+### Parameter modes
+
+| Mode | Declaration | Call site | Meaning |
+|---|---|---|---|
+| Read borrow (default) | `p: T` | `f(x)` | Read-only access. Caller keeps ownership. |
+| Mutable borrow | `p: mut T` | `f(mut x)` | Exclusive read-write access. Caller keeps ownership and sees the changes. |
+| Owned | `p: own T` | `f(x)` | Ownership moves into the function. `x` is unusable afterwards. |
+
+The `mut` marker at the call site makes mutation visible where it happens. For small copy types, the compiler may pass read borrows by value — it is semantically indistinguishable.
+
+```lu
+fn total(items: []int) -> int {
+    var sum = 0
+    for x in items {
+        sum += x
+    }
+    return sum
+}
+
+fn push_twice(items: mut []int, value: int) {
+    items.push(value)
+    items.push(value)
+}
+
+fn into_sorted(items: own []int) -> []int {
+    var result = items
+    result.sort()
+    return result
+}
+
+fn main() {
+    var nums = [3, 1, 2]
+    let t = total(nums)           // borrowed, nums still usable
+    push_twice(mut nums, 4)       // mutably borrowed
+    let sorted = into_sorted(nums) // moved
+    print(nums)                   // compile error: `nums` was moved
+}
+```
+
+The compiler reports moves with the location of the move:
+
+```
+error[E0301]: use of moved value `nums`
+  --> main.lu:24:11
+   |
+23 |     let sorted = into_sorted(nums)
+   |                              ---- `nums` moved here
+24 |     print(nums)
+   |           ^^^^ used after move
+   = help: use `nums.clone()` or make `into_sorted` borrow its argument
+```
+
+### Exclusivity
+
+```lu
+swap(mut a, mut a)    // error: `a` borrowed mutably twice
+update(mut a, a)      // error: `a` read while borrowed mutably
+```
+
+### Returning values
+
+Functions always return **owned** values. There is no way to return a borrow, which is why no lifetime is ever needed.
+
+### Fields and projections
+
+Field and index access inside an expression is a *projection*: it borrows a part of the value for the duration of that expression.
+
+```lu
+print(user.name)          // borrows user.name for the call
+user.tags[0] = "admin"    // mutable projection, `user` must be `var`
+let n = user.name         // error: cannot move out of a field
+let n = user.name.clone() // ok
+let User{ name, age } = user // ok: destructuring moves the whole struct
+```
+
+Slicing produces a borrowed view, usable only where a borrow is allowed: `total(nums[1..3])`.
+
+### Loops
+
+```lu
+for item in list { }          // read borrow of each element
+for mut item in list { }      // mutable borrow, `list` must be `var`
+for item in own list { }      // consumes the list, `item` is owned
+```
+
+### Closures
+
+Closures use the function literal syntax: `fn(x: int) -> int { return x + base }`.
+
+The compiler infers how captures work:
+
+- If the closure **does not escape** (it is only passed to a borrow parameter), captures are borrowed.
+- If the closure **escapes** (stored, returned, passed as `own`, or spawned), captures are moved.
+
+### Heap allocation and recursive types
+
+Values live inline by default. `str`, `[]T` and `map[K]V` own heap buffers. Recursive fields are boxed automatically by the compiler:
+
+```lu
+enum Tree {
+    Leaf
+    Node(left: Tree, value: int, right: Tree)
+}
+```
+
+### Shared ownership
+
+When data genuinely needs multiple owners, use `Shared[T]`. Its contents are immutable. To mutate shared state, wrap it: `Shared[Mutex[T]]`. Cycles of `Shared` leak; break them with `Weak[T]`. For graphs, the recommended pattern is an arena: `[]Node` addressed by `int` indices.
+
+### Destruction
+
+Values are destroyed at the end of their owner's scope, in reverse declaration order. A type can define cleanup with a `drop` method:
+
+```lu
+fn (f: mut File) drop() {
+    f.close()
+}
+```
+
+---
+
+## 7. Structs, methods, enums, interfaces, generics
+
+### Structs
+
+```lu
+struct User {
+    pub name: str
+    age: int
+}
+
+copy struct Point {
+    x: f64
+    y: f64
+}
+
+let u = User{ name: "Ana" } // omitted fields take their zero value (age = 0)
+```
+
+Zero values: `0`, `0.0`, `false`, `""`, empty list/map, `none`. A field whose type has no zero value (`chan`, `Shared`, `Mutex`...) must be set explicitly.
+
+### Methods
+
+Methods use Go's receiver syntax, with the same modes as parameters:
+
+```lu
+fn (u: User) greet() -> str {          // read receiver
+    return "Hi, {u.name}"
+}
+
+fn (u: mut User) birthday() {          // mutable receiver
+    u.age += 1
+}
+
+fn (u: own User) into_name() -> str {  // consuming receiver
+    return u.name
+}
+```
+
+Receivers are not marked at the call site (`user.birthday()`); the compiler requires `user` to be a `var`.
+
+### Enums and match
+
+Enums are sum types. `match` is exhaustive.
+
+```lu
+enum Shape {
+    Circle(radius: f64)
+    Rect(w: f64, h: f64)
+}
+
+fn area(s: Shape) -> f64 {
+    return match s {
+        Circle(r) => 3.14159 * r * r
+        Rect(w, h) => w * h
+    }
+}
+```
+
+### Interfaces
+
+Interfaces are **structural**, like Go: a type satisfies an interface by having the methods, with no explicit declaration.
+
+```lu
+interface Shape {
+    fn area() -> f64
+    fn mut scale(factor: f64)   // `mut` = mutable receiver
+}
+```
+
+- As a generic bound (`[T: Shape]`) → static dispatch, monomorphized.
+- As a value type (`[]Shape`) → dynamic dispatch through a boxed fat pointer.
+
+### Generics
+
+Square brackets, like Go:
+
+```lu
+fn max[T: Ordered](a: T, b: T) -> T {
+    return if a > b { a } else { b }
+}
+
+struct Stack[T] {
+    items: []T
+}
+
+fn (s: mut Stack[T]) push(item: own T) {
+    s.items.push(item)
+}
+```
+
+Interfaces can be generic too, which is how patterns like repositories, pipelines or strategies are expressed:
+
+```lu
+interface Repository[T] {
+    fn get(id: int) -> ?T
+    fn mut save(item: own T) -> !
+}
+```
+
+Built-in constraints: `Eq`, `Ordered`, `Hash`, `Clone`. Built-in generic types include `Task[T]`, `chan[T]`, `Shared[T]` and `Agent[T]` (§10).
+
+---
+
+## 8. Errors
+
+Lu has no `if err != nil` and no exceptions. Errors are values checked by the type system, like Rust's `Result`, with `?` to propagate them and `try`/`catch` to handle several at once.
+
+Why not exceptions: every point that can fail is marked with `?`, so readers (and AIs) can see the control flow, the compiler checks that every error is handled, and there is no hidden unwinding cost.
+
+### Optional values
+
+```lu
+fn find(users: []User, id: int) -> ?User { ... }
+
+if let u = find(users, 7) {
+    print(u.name)
+}
+
+let port = env.get("PORT") ?? "8080"
+```
+
+### Fallible values
+
+`T!` means "a `T` or an `Error`". `Error` is a built-in interface: `interface Error { fn message() -> str }`.
+
+```lu
+fn read_config(path: str) -> Config! {
+    if path == "" {
+        return error("empty path")    // returns the Error branch
+    }
+    let text = fs.read_file(path)?   // `?` propagates the error to the caller
+    return parse(text)?
+}
+```
+
+Handling with `or`:
+
+```lu
+let cfg = read_config(path) or err {
+    log.warn("using defaults: {err.message()}")
+    return Config{}
+}
+
+let n = parse_int(s) or 0           // fallback value
+```
+
+`fn main() -> !` lets `main` use `?` (`!` alone means "returns nothing, may fail").
+
+### Typed errors
+
+`T!E` uses a concrete error type, usually an enum, so callers can match on every case:
+
+```lu
+enum ConfigError {
+    NotFound(path: str)
+    Invalid(line: int, reason: str)
+}
+
+fn load(path: str) -> Config!ConfigError {
+    if !fs.exists(path) {
+        return ConfigError.NotFound(path)   // an `E` value returns the error branch
+    }
+    ...
+}
+```
+
+In a `T!E` function, `return` with a `T` succeeds and `return` with an `E` fails. `T` and `E` must be different types.
+
+### try / catch
+
+Inside a `try` block, `?` jumps to the `catch` block instead of returning from the function. `try` is an expression: its value is the block's last expression, and `catch` must produce a value of the same type or leave (`return`, `break`, `panic`).
+
+```lu
+fn start(path: str) -> Server! {
+    let server = try {
+        let cfg = load(path)?
+        let db = connect(cfg.db_url)?
+        Server{ cfg: cfg, db: db }
+    } catch err {
+        log.error("startup failed: {err.message()}")
+        return err
+    }
+    return server
+}
+```
+
+If every `?` in the block has the same error type `E`, `err` has type `E` and can be matched exhaustively:
+
+```lu
+let cfg = try {
+    load(path)?
+} catch err {
+    match err {
+        NotFound(_) => Config{}
+        Invalid(line, reason) => panic("config line {line}: {reason}")
+    }
+}
+```
+
+Otherwise `err` has the general `Error` type.
+
+### Panics
+
+`panic(msg)` is for bugs, not for expected failures. A panic terminates the current task. A panic in `main`'s task aborts the program.
+
+---
+
+## 9. Concurrency
+
+### Runtime model
+
+- Tasks are lightweight green threads, scheduled M:N over OS threads with work stealing.
+- Blocking operations (I/O, channel ops, `sleep`) park the task, not the OS thread.
+- There is no `async`/`await`. Any function can be called from any task.
+
+### spawn
+
+```lu
+spawn worker(id, jobs)        // arguments are moved (or copied) into the new task
+
+let t = spawn {               // block form: captures are moved
+    return heavy_computation(data)
+}
+let result = t.wait()         // Task[T].wait() -> T
+```
+
+If a `Task` handle is dropped, the task keeps running detached.
+
+**Rule:** anything that crosses into a spawned task is moved, copied, or handle-copied. Borrowing a local variable from a detached task is a compile error:
+
+```
+error[E0510]: `config` is borrowed by a spawned task
+  = help: move it into the task, wrap it in `Shared`, or use a `scope` block
+```
+
+### Channels
+
+```lu
+let jobs = chan[Job](100)     // buffered
+let done = chan[bool]()       // unbuffered
+
+jobs <- job                   // send: MOVES `job` into the channel
+let j = <-jobs                // receive: ?Job (`none` once closed and empty)
+for j in jobs { }             // receive until closed
+jobs.close()
+```
+
+Sending moves ownership, so the sender can never touch a value after another task received it. This is where Lu's ownership model and Go's concurrency model fit together naturally.
+
+### select
+
+```lu
+select {
+    msg = <-inbox => handle(msg)
+    out <- value  => print("sent")
+    after(5s)     => print("timeout")
+}
+```
+
+A value in a send case is treated as *possibly moved* after the `select`, so it cannot be used afterwards.
+
+### Structured concurrency: scope
+
+`scope` waits for every task spawned inside it before it exits. Because of that guarantee, tasks inside a `scope` **may borrow** variables from the enclosing function — the exclusivity rule is checked across tasks.
+
+```lu
+fn sum_parallel(nums: []int) -> int {
+    let mid = nums.len() / 2
+    var left = 0
+    var right = 0
+    scope {
+        spawn { left = total(nums[..mid]) }   // `left` mutated by this task only
+        spawn { right = total(nums[mid..]) }  // `right` mutated by this task only
+    }                                         // `nums` read by both: allowed
+    return left + right
+}
+```
+
+If a task inside a `scope` panics, the remaining tasks are joined and the first panic is re-raised from the `scope`.
+
+### Shared mutable state
+
+Because references cannot be returned, locks are closure-based: the borrow lives only inside the closure.
+
+```lu
+let counter = Shared(Mutex(0))
+
+scope {
+    for _ in 0..10 {
+        spawn {
+            counter.with(fn(v: mut int) { v += 1 })
+        }
+    }
+}
+
+let hits = Atomic[int](0)
+hits.add(1)
+```
+
+### Data-race freedom guarantee
+
+In safe Lu, a task can only access:
+
+1. values it owns,
+2. immutable data through `Shared[T]`,
+3. mutable shared data through `Mutex[T]` or `Atomic[T]`,
+4. inside a `scope`, borrows the compiler proved exclusive for writes.
+
+Therefore two tasks can never write the same memory unsynchronized. Deadlocks are still possible (they are not a memory-safety issue); the runtime detects "all tasks are asleep" and aborts with a report, like Go.
+
+---
+
+## 10. Agents
+
+Agents and tools are **language constructs**, not library conventions. The compiler knows what a tool is, so it can derive schemas, check types end to end, and enforce what a tool is allowed to touch.
+
+The split is deliberate:
+
+- **The language** provides `tool`, `agent`, typed `ask`, and schema derivation from types.
+- **The standard library** (`std/ai`) provides model providers, HTTP transport, retries and tracing.
+
+### Provider-agnostic by design
+
+Lu never depends on a provider's wire format. Agents talk to models through one neutral interface:
+
+```lu
+interface Model {
+    fn complete(request: Request) -> Response!
+    fn stream(request: Request) -> chan[Delta]!
+}
+```
+
+- `Request` is provider-neutral: messages (system, user, assistant, tool results), tool definitions and the optional output schema. Schemas are standard JSON Schema.
+- **Providers are adapters** that implement `Model`: `std/ai/anthropic`, `std/ai/openai`, `std/ai/ollama` for local models, or your own. Interfaces are structural, so any type with these methods is a model.
+- Each adapter maps features onto its provider. For example, it uses native structured output if the provider has it, and otherwise falls back to a forced tool call or validate-and-retry. Agent code never changes when you switch providers.
+
+### Tools
+
+A `tool` is a function the model can call. It is also a normal function: Lu code can call it directly.
+
+```lu
+/// Searches the web and returns the top results.
+tool search_web(
+    /// What to search for.
+    query: str,
+    /// How many results to return (1-10).
+    limit: int,
+) -> []SearchResult! {
+    ...
+}
+```
+
+From this declaration the compiler generates the tool's JSON schema:
+
+- The **name** comes from the function name.
+- The **description** comes from the doc comment of the tool and of each parameter. A tool without a doc comment is a compile error, because the model needs it to decide when to call the tool.
+- The **input schema** comes from the parameter types.
+
+Tool parameters and results must be **schema types**: `bool`, `int`, `f64`, `str`, `[]T`, `?T`, `map[str]T`, and structs/enums made of schema types. Anything else (`chan`, `Shared`, functions) is a compile error.
+
+If a tool returns an error, the error message is sent back to the model as a failed tool result. The agent loop keeps going; the program does not crash.
+
+### Agents
+
+An `agent` declares its output type, a model, its instructions and its tools:
+
+```lu
+struct Answer {
+    /// Two or three sentences.
+    summary: str
+    /// URLs of the pages used.
+    sources: []str
+}
+
+agent Researcher -> Answer {
+    model: "anthropic/claude-opus-5-5"
+    instructions: "You research topics and always cite sources."
+    tools: [search_web, read_page]
+    max_turns: 20
+    timeout: 2m
+}
+
+agent Greeter {            // no `-> T`: the output is plain text (`str`)
+    model: "ollama/llama4"
+    instructions: "Greet the user warmly."
+}
+```
+
+| Field | Type | Required | Meaning |
+|---|---|---|---|
+| `model` | `Model` | yes | Any `Model` value. A string `"provider/model"` is shorthand for `ai.model("provider/model")`; the adapter reads its credentials from the environment. |
+| `instructions` | `str` | yes | System prompt. |
+| `tools` | list of tools | no | Tools the model may call. |
+| `max_turns` | `int` | no | Maximum model round-trips per `ask` (default 10). |
+| `timeout` | `Duration` | no | Deadline for a whole `ask` (default none). |
+
+The agent name is a value with that default configuration. A literal overrides fields: `Researcher{ model: "openai/gpt-5" }`.
+
+### Typed agents: `Agent[T]`
+
+Every agent has the type `Agent[T]`, where `T` is its output type: `Researcher` is an `Agent[Answer]` and `Greeter` is an `Agent[str]`. This makes agents work with generics and interfaces like any other value:
+
+```lu
+interface Pipeline[T] {
+    fn run(agent: Agent[T], input: str) -> T!
+}
+
+fn ask_all[T](agents: []Agent[T], prompt: str) -> []T! {
+    var answers: []T = []
+    for agent in agents {
+        answers.push(agent.ask(prompt)?)
+    }
+    return answers
+}
+
+let panel: []Agent[Answer] = [Researcher, Researcher{ model: "openai/gpt-5" }]
+let answers = ask_all(panel, "Is fusion viable by 2040?")?
+```
+
+### Asking: structured output from types
+
+`ask` runs the full agent loop: call the model, run the tools it requests, send the results back, and repeat until the model gives a final answer. `Agent[T].ask(prompt: str) -> T!`.
+
+```lu
+fn main() -> ! {
+    let answer = Researcher.ask("What is nuclear fusion?")?   // Answer
+    print(answer.summary)
+
+    let hello = Greeter.ask("I'm Ana")?                        // str
+    print(hello)
+}
+```
+
+The **output type is the contract**:
+
+- For `Agent[str]`, the agent returns the model's text.
+- Otherwise, the compiler derives a JSON schema from `T` (doc comments on fields become descriptions). The schema is sent to the model as its required output format. The response is validated and decoded into `T`.
+- If the model returns something invalid, `ask` retries with the validation error, then fails with `OutputError`.
+
+### Concurrent tool calls
+
+When the model requests several tools in one turn, `ask` runs them **in parallel**, each in its own task inside a `scope`. Tools follow the normal concurrency rules from §9, so parallel tool execution is data-race free by construction.
+
+Agents compose with the rest of the language:
+
+```lu
+fn compare(topic_a: str, topic_b: str) -> (Answer, Answer)! {
+    var a: Answer! = error("not started")
+    var b: Answer! = error("not started")
+    scope {
+        spawn { a = Researcher.ask(topic_a) }
+        spawn { b = Researcher.ask(topic_b) }
+    }
+    return (a?, b?)
+}
+```
+
+### Conversations
+
+`ask` is stateless. For multi-turn work, `chat()` returns an owned `Conversation` that keeps the history:
+
+```lu
+var chat = Researcher.chat()
+let first = chat.ask("Find papers about fusion")?           // Answer
+let best = chat.ask[Paper]("Which one is most cited?")?     // explicit output type for this turn
+```
+
+A `Conversation` is an ordinary owned value: it can be moved into a task or sent through a channel, but it cannot be shared mutably.
+
+### Streaming
+
+`stream` returns a channel of events, so streaming uses the same `for` and `select` as any other concurrency:
+
+```lu
+enum Event {
+    Text(chunk: str)
+    ToolCall(name: str, input: str)
+    ToolResult(name: str, output: str)
+    Done
+}
+
+for event in Researcher.stream("Explain fusion simply") {
+    match event {
+        Text(chunk) => io.write(chunk)
+        ToolCall(name, _) => log.info("calling {name}")
+        _ => {}
+    }
+}
+```
+
+### Capabilities
+
+A tool declares what it is allowed to touch with `uses`. The compiler checks that a tool only calls standard library functions covered by its capabilities, and the runtime enforces the same limits:
+
+```lu
+/// Reads a page and returns its text.
+tool read_page(url: str) -> str! uses net("*.wikipedia.org") {
+    return http.get(url)?.text()
+}
+
+/// Deletes a file in the workspace.
+tool delete_file(path: str) -> ! uses fs.write("./workspace") {
+    ...
+}
+```
+
+A tool with no `uses` clause is pure: it cannot touch the network, the filesystem or processes. An agent's total permissions are the union of its tools' capabilities, visible in one place.
+
+### Testing agents
+
+`std/ai/mock` provides a deterministic model, so agent logic can be tested without network calls:
+
+```lu
+test fn researcher_returns_sources() -> ! {
+    let model = mock.model([
+        mock.answer(Answer{ summary: "...", sources: ["https://example.org"] }),
+    ])
+    let answer = Researcher{ model: model }.ask("fusion")?
+    assert(answer.sources.len() > 0)
+}
+```
+
+---
+
+## 11. Modules and visibility
+
+- One directory = one module. The project root has a `lu.mod` file with the module path and dependencies.
+- `import "std/fs"`, `import "github.com/user/pkg"`. Items are accessed as `fs.read_file`.
+- Everything is private to its module unless marked `pub`.
+- The entry point is `fn main()` (or `fn main() -> !`) in the root module.
+
+---
+
+## 12. Unsafe and FFI
+
+```lu
+extern "C" fn strlen(s: *u8) -> uint
+
+unsafe {
+    let n = strlen(ptr)
+}
+```
+
+Raw pointers (`*T`, `*mut T`) can only be dereferenced inside `unsafe`. The standard library uses `unsafe` internally to implement `[]T`, `map`, channels and the scheduler.
+
+---
+
+## 13. Tooling
+
+A single `lu` binary, Go-style:
+
+| Command | Purpose |
+|---|---|
+| `lu run file.lu` | Compile and run |
+| `lu build` | Build a native binary |
+| `lu test` | Run `test fn` functions |
+| `lu fmt` | Canonical formatter (no configuration) |
+
+---
+
+## 14. Known tradeoffs
+
+Being honest about the cost of "no lifetimes":
+
+| Pattern | Rust | Lu |
+|---|---|---|
+| Struct holding a reference | `struct Parser<'a> { src: &'a str }` | Not allowed. Own the data, or store an index/offset. |
+| Parent pointers in a tree | `Weak<RefCell<Node>>` | Arena + `int` ids, or `Weak[T]`. |
+| Lazy borrowing iterators | `iter().map().filter()` | Open question (§16). v0.1 offers `for` loops and eager `map`/`filter`. |
+| Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. |
+
+---
+
+## 15. Full example: parallel word counter
+
+```lu
+import "std/fs"
+
+struct Count {
+    path: str
+    words: int
+}
+
+fn count_words(path: str) -> int! {
+    let text = fs.read_file(path)?
+    return text.word_count()
+}
+
+fn worker(jobs: chan[str], results: chan[Count]) {
+    for path in jobs {
+        let n = count_words(path) or 0
+        results <- Count{ path: path, words: n }
+    }
+}
+
+fn main() -> ! {
+    let paths = fs.list_dir("./docs")?
+    let n = paths.len()
+    let jobs = chan[str](n)
+    let results = chan[Count](n)
+
+    for _ in 0..4 {
+        spawn worker(jobs, results)
+    }
+
+    for p in own paths {
+        jobs <- p
+    }
+    jobs.close()
+
+    for _ in 0..n {
+        if let c = <-results {
+            print("{c.path}: {c.words}")
+        }
+    }
+}
+```
+
+---
+
+## 16. Open questions
+
+- **Agents:** multi-agent handoff (an agent used as another agent's tool?), token and cost budgets, tracing format.
+- **Human in the loop:** syntax for tools that need approval (`tool delete_file(...) requires approval`?), how a pending approval is persisted while waiting for a human, timeouts for unanswered approvals.
+- **Full stack:** `std/http` server API with SSE and WebSockets; the JavaScript backend (how ownership maps onto a GC'd target, DOM/UI model); how shared server/UI types are declared.
+- **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
+- Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
+- String slicing semantics (byte offsets vs. rune indices).
+- Cancellation of tasks inside `scope` (cooperative tokens?).
+- Generic interface methods and how far monomorphization goes.
+- Allocator control (custom allocators per scope?).
+
+---
+
+## 17. Bootstrapping
+
+The Lu compiler is written in Lu. Because no Lu compiler exists yet, it is bootstrapped in stages:
+
+| Stage | Written in | Role |
+|---|---|---|
+| **stage0** (`luc0`) | Rust | Minimal, throwaway compiler for the **Lu0** subset. Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
+| **stage1** | Lu0 | The real compiler, written in Lu. Compiled by stage0. |
+| **stage2** | Lu | stage1 compiling itself. When stage2's output equals stage1's, Lu is self-hosted and stage0 can be retired. |
+
+### The Lu0 subset
+
+Lu0 is the smallest subset of Lu that is comfortable for writing a compiler. Every valid Lu0 program is a valid Lu program with the same behavior.
+
+stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. Values are copied in the generated C (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits.
+
+| Slice | Adds | Status |
+|---|---|---|
+| S1 | `fn`, `let`/`var`/`const`, `int`/`bool`/`str`, arithmetic with overflow checks, `if`/`else` (statement and expression), `for` (range, condition, infinite), `break`/`continue`, `struct` literals and fields, `mut`/`own` parameters, `print`, `panic`, string interpolation | Done |
+| S2 | `enum` + `match`, methods (receiver syntax) | Planned |
+| S3 | `[]T` lists, `for x in list`, string operations, `?T` | Planned |
+| S4 | `map[K]V`, `T!` with `?` and `or`, file I/O and command-line arguments | Planned |
+
+Not in Lu0: generics, interfaces, closures, concurrency, `Shared`, `defer`, `unsafe`.
+
+## 18. Implementation roadmap
+
+| Milestone | Scope |
+|---|---|
+| M0 | stage0: Lu0 slices S1–S4 |
+| M1 | stage1 in Lu0: lexer, parser, type checker, C backend |
+| M2 | Ownership checker (moves, borrow modes, exclusivity, escape analysis for closures) |
+| M3 | Self-hosting: stage1 compiles itself |
+| M4 | Full language: generics, interfaces, closures, `T!`, `Shared` |
+| M5 | Concurrency: M:N runtime, `spawn`, channels, `select`, `scope` |
+| M6 | Agents: `tool`, `agent`, schema derivation, `std/ai` with the first providers |
+| M7 | Capabilities: `uses` checking and runtime enforcement |
+| M8 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals |
+| M9 | JavaScript backend for agent UIs, with types shared between server and UI |
+| M10 | Native backend via LLVM IR, alongside the C backend; WebAssembly target |

@@ -1,6 +1,7 @@
 //! luc0: the stage0 bootstrap compiler for Lu0, the subset of Lu used to
 //! write the real Lu compiler. It emits C and calls the system C compiler.
 
+mod agents;
 mod ast;
 mod checker;
 mod codegen;
@@ -119,6 +120,9 @@ fn single_file(rest: &[String]) -> Result<&Path, String> {
     }
 }
 
+/// The standard library modules written in Lu.
+const STD_AI: &str = include_str!("../std/ai.lu");
+
 fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
     match rest {
         [file] => Ok((PathBuf::from(file), None)),
@@ -130,8 +134,25 @@ fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
 /// Parses, checks and generates C for a module (a file or a directory).
 /// Diagnostics are returned as the error text.
 fn compile_to_c(path: &Path) -> Result<String, String> {
-    let map = SourceMap::load(path)?;
-    let program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
+    let mut map = SourceMap::load(path)?;
+    let mut program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
+    // `std/ai` is written in Lu: it is part of the programs that use it.
+    if agents::uses_ai(&program) {
+        map.add("<std>/ai.lu".to_string(), STD_AI.to_string());
+        program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
+    }
+    let generated = map.next_base();
+    match agents::expand(&mut program, generated) {
+        // The generated declarations get offsets in a file of their own.
+        Ok(used) if used > 0 => map.add("<generated>".to_string(), " ".repeat(used)),
+        Ok(_) => {}
+        Err(diags) => {
+            let n = diags.len();
+            let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
+            out.push_str(&format!("{n} error{} found", if n == 1 { "" } else { "s" }));
+            return Err(out);
+        }
+    }
     let report = |diags: Vec<diag::Diag>| {
         let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
         let n = diags.len();
@@ -144,6 +165,11 @@ fn compile_to_c(path: &Path) -> Result<String, String> {
     // error there is a compiler bug, since the generic code was already checked.
     let (expanded, hints) = mono::expand(&program, &info)?;
     let info = checker::check_expanded(&expanded, &hints).map_err(|diags| {
+        // A type argument without a JSON form, given to generic code that
+        // converts it, is only found here; anything else is a bug.
+        if diags.iter().all(|d| d.message.contains("must have a JSON form")) {
+            return report(diags);
+        }
         format!("internal error: the expansion of generics produced invalid code (this is a luc0 bug)\n{}", report(diags))
     })?;
     Ok(codegen::generate(&expanded, &info, &map))

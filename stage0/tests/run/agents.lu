@@ -1,0 +1,66 @@
+// Tools, typed agents and the mock model of `std/ai`.
+import "std/ai"
+import "std/ai/mock"
+
+struct SearchResult {
+    title: str
+    url: str
+}
+
+/// Searches the web and returns the top results.
+tool search_web(
+    /// What to search for.
+    query: str,
+    /// How many results to return (1-10).
+    limit: int,
+) -> []SearchResult! {
+    if limit < 1 {
+        return error("limit must be at least 1")
+    }
+    return [SearchResult{ title: "About {query}", url: "https://example.org/{query}" }]
+}
+
+/// The answer of a researcher.
+struct Answer {
+    /// Two or three sentences.
+    summary: str
+    /// URLs of the pages used.
+    sources: []str
+}
+
+agent Researcher -> Answer {
+    model: "anthropic/claude-opus-5-5"
+    instructions: "You research topics and always cite sources."
+    tools: [search_web]
+    max_turns: 5
+}
+
+agent Greeter {
+    model: "nowhere/llama4"
+    instructions: "Greet the user warmly."
+}
+
+fn main() -> ! {
+    // Tools are ordinary functions too.
+    print(search_web("lu", 3)?[0].title)
+
+    let model = mock.model([
+        mock.tool_call("search_web", "\{\"query\": \"fusion\", \"limit\": 2\}"),
+        mock.answer(Answer{ summary: "Fusion joins nuclei.", sources: ["https://example.org/fusion"] }),
+    ])
+    let answer = Researcher{ model: model }.ask("What is nuclear fusion?")?
+    print(answer.summary)
+    print(answer.sources[0])
+
+    let hello = Greeter{ model: mock.model([mock.text("Hola, Ana")]) }.ask("I'm Ana")?
+    print(hello)
+
+    // The agent is a value of type Agent[T].
+    let panel: []Agent[Answer] = [Researcher{ model: mock.model([mock.text("not json"), mock.text("\{\"summary\": \"ok\", \"sources\": []\}")]) }]
+    for a in panel {
+        print(a.ask("again")?.summary)
+    }
+
+    let failing = Greeter.ask("hi") or err { err.message() }
+    print(failing)
+}

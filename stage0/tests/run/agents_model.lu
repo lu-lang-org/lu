@@ -1,0 +1,59 @@
+// A model written in Lu (any type with `complete` is a `Model`): it checks
+// what the agent sends back after running tools in parallel, a failing
+// tool, and a tool that does not exist.
+import "std/ai"
+import "std/time"
+
+/// Doubles a number, slowly (150 ms).
+tool double(
+    /// The number to double.
+    n: int,
+) -> int {
+    time.sleep(150)
+    return n * 2
+}
+
+/// Always fails.
+tool broken() -> int! {
+    return error("the disk is full")
+}
+
+struct Scripted {
+    calls: Atomic[int]
+}
+
+fn call(id: str, name: str, input: str) -> ToolCall! {
+    return ToolCall{ id: id, name: name, input: json(input)? }
+}
+
+fn (m: Scripted) complete(request: Request) -> Response! {
+    if m.calls.add(1) == 1 {
+        let calls = [
+            call("a", "double", "\{\"n\": 2\}")?,
+            call("b", "double", "\{\"n\": 5\}")?,
+            call("c", "broken", "\{\}")?,
+            call("d", "missing", "\{\}")?,
+        ]
+        return Response{ text: "", tool_calls: calls }
+    }
+    var parts: []str = []
+    for message in request.messages {
+        if message.role == "tool" {
+            parts.push("{message.tool_call_id}: {message.content}")
+        }
+    }
+    return Response{ text: parts.join("\n"), tool_calls: [] }
+}
+
+agent Worker {
+    model: "anthropic/unused"
+    instructions: "Use the tools."
+    tools: [double, broken]
+}
+
+fn main() -> ! {
+    let start = time.now_ms()
+    print(Worker{ model: Scripted{ calls: Atomic(0) } }.ask("go")?)
+    // The two calls of `double` ran at the same time (one after the other takes 300 ms).
+    print(time.now_ms() - start < 280)
+}

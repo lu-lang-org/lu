@@ -1,0 +1,44 @@
+// Strict JSON: numbers and strings as JSON writes them, surrogate pairs,
+// limited nesting, and long error messages kept whole.
+enum Color {
+    Red
+    Green
+    Blue
+    Turquoise
+    Aquamarine
+    Chartreuse
+    Vermilion
+    Periwinkle
+}
+
+struct Paint {
+    color: Color
+}
+
+fn check(text: str) {
+    let result = json(text) or err {
+        print("no: {err.message()}")
+        return
+    }
+    print("ok: {result.text()}")
+}
+
+fn main() {
+    check("-1.5e3")
+    check("-")
+    check("01")
+    check("1.2.3")
+    check("1e")
+    check("\"a\nb\"")
+    check("\"\\ud83d\\ude00\"")
+    print(from_json[str]("\"\\ud83d\\ude00\"") or "bad")
+    print(from_json[str]("\"\\ud83d\\u0041\"") or err { err.message() })
+    print(from_json[str]("\"\\udc00\"") or err { err.message() })
+    let deep = "[".repeat(100000)
+    check(deep)
+    let paint = from_json[Paint]("\{\"color\": \"Fuchsia\"\}") or err {
+        print(err.message())
+        Paint{ color: Color.Red }
+    }
+    print(to_json(paint))
+}

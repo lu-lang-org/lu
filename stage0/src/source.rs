@@ -51,7 +51,12 @@ impl SourceMap {
         map
     }
 
-    fn add(&mut self, path: String, src: String) {
+    /// The global offset the next file would start at.
+    pub fn next_base(&self) -> usize {
+        self.files.last().map(|f| f.base + f.src.len() + 1).unwrap_or(0)
+    }
+
+    pub fn add(&mut self, path: String, src: String) {
         // Leave a one-byte gap so that end-of-file spans stay inside their file.
         let base = self.files.last().map(|f| f.base + f.src.len() + 1).unwrap_or(0);
         self.files.push(SourceFile { path, src, base });

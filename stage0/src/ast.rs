@@ -8,6 +8,9 @@ pub type NodeId = u32;
 #[derive(Debug, Clone)]
 pub struct Program {
     pub items: Vec<Item>,
+    /// The offset where the standard library written in Lu starts (`usize::MAX`
+    /// without it): its declarations may use names containing `__`.
+    pub std_from: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -19,12 +22,29 @@ pub enum Item {
     Const(ConstDecl),
     /// `import "std/fs"`
     Import { path: String, span: Span },
+    /// `agent Name -> T { model: ..., instructions: ..., tools: [...] }`,
+    /// turned into ordinary declarations before checking (see `agents`).
+    Agent(AgentDecl),
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentDecl {
+    pub name: String,
+    pub name_span: Span,
+    /// The output type; `None` for plain text.
+    pub output: Option<TypeExpr>,
+    pub fields: Vec<FieldInit>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct FnDecl {
     pub name: String,
     pub name_span: Span,
+    /// The `///` comment before it.
+    pub doc: Option<String>,
+    /// Declared with `tool` instead of `fn`.
+    pub is_tool: bool,
     pub type_params: Vec<TypeParam>,
     /// `Some` for methods: `fn (u: User) greet()`.
     pub receiver: Option<Param>,
@@ -54,6 +74,7 @@ pub enum Mode {
 #[derive(Debug, Clone)]
 pub struct Param {
     pub name: String,
+    pub doc: Option<String>,
     pub mode: Mode,
     pub ty: TypeExpr,
     pub span: Span,
@@ -63,6 +84,7 @@ pub struct Param {
 pub struct StructDecl {
     pub name: String,
     pub name_span: Span,
+    pub doc: Option<String>,
     pub type_params: Vec<TypeParam>,
     pub is_copy: bool,
     pub fields: Vec<FieldDecl>,
@@ -71,6 +93,7 @@ pub struct StructDecl {
 #[derive(Debug, Clone)]
 pub struct FieldDecl {
     pub name: String,
+    pub doc: Option<String>,
     pub ty: TypeExpr,
     pub span: Span,
 }

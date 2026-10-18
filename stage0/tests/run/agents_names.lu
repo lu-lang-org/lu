@@ -1,0 +1,37 @@
+// A local variable may have the name of an agent, and a value of type
+// `Tool` may be listed with the tools.
+import "std/ai"
+import "std/ai/mock"
+
+struct Greeting {
+    /// Who to greet.
+    name: str
+}
+
+/// A tool built by hand, from its parts.
+fn hello_tool() -> Tool {
+    let spec = ToolSpec{ name: "hello", description: "Says hello.", schema: json_schema[Greeting]() }
+    return Tool{ spec: spec, run: run_hello }
+}
+
+fn run_hello(input: Json) -> str! {
+    let g = from_json[Greeting](input.text())?
+    return "hello {g.name}"
+}
+
+agent Bot {
+    model: "anthropic/unused"
+    instructions: "x"
+}
+
+fn main() -> ! {
+    let Bot = 5
+    print(Bot + 1)
+    let t = hello_tool()
+    let model = mock.model([mock.tool_call("hello", "\{\"name\": \"Eva\"\}"), mock.text("done")])
+    print(answer(model, t)?)
+}
+
+fn answer(model: own Model, t: own Tool) -> str! {
+    return Bot{ model: model, tools: [t] }.ask("hi")
+}

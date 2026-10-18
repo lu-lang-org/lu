@@ -1,0 +1,444 @@
+// std/ai: agents, models and tools, written in Lu.
+//
+// The compiler adds this file to programs that import `std/ai` (or
+// `std/ai/mock`) or declare a `tool` or an `agent`. Its names contain `__`,
+// which user code cannot declare: a function `ai__model` is `ai.model` and
+// `mock__text` is `mock.text`, while `Ai__` and `Mock__` names are internal.
+// It uses `ai__to_json` and the other `ai__` JSON built-ins, which a user
+// function named `to_json` cannot replace.
+
+import "std/os"
+import "std/http"
+
+// ------------------------------------------------------- provider-neutral types
+
+/// A tool call the model asked for.
+struct ToolCall {
+    id: str
+    name: str
+    /// The arguments: a JSON object.
+    input: Json
+}
+
+/// A message of the conversation an agent sends to its model.
+struct Message {
+    /// "user", "assistant" or "tool".
+    role: str
+    content: str
+    /// The tools an assistant message calls.
+    tool_calls: []ToolCall
+    /// The call a tool message answers.
+    tool_call_id: str
+}
+
+/// A tool as the model sees it.
+struct ToolSpec {
+    name: str
+    description: str
+    /// The JSON Schema of its input.
+    schema: Json
+}
+
+/// What an agent sends to its model.
+struct Request {
+    system: str
+    messages: []Message
+    tools: []ToolSpec
+    /// The JSON Schema the final answer must follow; `none` for plain text.
+    output_schema: ?Json
+}
+
+/// What a model answers: text, or tools to call.
+struct Response {
+    text: str
+    tool_calls: []ToolCall
+}
+
+/// A language model. A provider is any type with this method.
+interface Model {
+    fn complete(request: Request) -> Response!
+}
+
+/// A tool an agent can call: what the model sees, and how to run it.
+struct Tool {
+    spec: ToolSpec
+    run: fn(Json) -> str!
+}
+
+/// An agent whose answers are `T`s.
+struct Agent[T] {
+    model: Model
+    instructions: str
+    tools: []Tool
+    max_turns: int
+}
+
+// --------------------------------------------------------------- the agent loop
+
+fn Ai__message(role: str, content: str) -> Message {
+    return Message{ role: role, content: content, tool_calls: [], tool_call_id: "" }
+}
+
+/// Runs the agent: calls the model, runs the tools it asks for (in
+/// parallel), and repeats until it answers with a `T`.
+fn (a: Agent[T]) ask(prompt: str) -> T! {
+    let schema = ai__output_schema[T]()
+    var system = a.instructions
+    if let s = schema {
+        system = "{system}\n\nAnswer only with a JSON value that follows this JSON Schema, with no other text:\n{s.text()}"
+    }
+    var specs: []ToolSpec = []
+    for t in a.tools {
+        specs.push(t.spec.clone())
+    }
+    var messages = [Ai__message("user", prompt)]
+    var retries = 0
+    var invalid = ""
+    for turn in 0..a.max_turns {
+        let request = Request{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
+        let response = a.model.complete(request)?
+        if response.tool_calls.is_empty() {
+            let answer = ai__output[T](response.text) or err {
+                // Not a `T`: say why, and ask again.
+                invalid = err.message()
+                if retries >= 2 {
+                    return error("the answer of the model is not valid: {invalid}")
+                }
+                retries += 1
+                let said = if response.text == "" { "(no answer)" } else { response.text }
+                messages.push(Ai__message("assistant", said))
+                messages.push(Ai__message("user", "Your answer is not valid ({invalid}). Answer again, only with JSON that follows the schema."))
+                continue
+            }
+            return answer
+        }
+        messages.push(Message{ role: "assistant", content: response.text, tool_calls: response.tool_calls.clone(), tool_call_id: "" })
+        // Each tool runs in its own task.
+        var tasks: []Task[str] = []
+        for call in response.tool_calls {
+            let run = Ai__find_tool(a.tools, call.name)
+            let name = call.name
+            let input = call.input
+            tasks.push(spawn { return Ai__run_tool(run, name, input) })
+        }
+        var i = 0
+        for t in own tasks {
+            let output = t.wait()
+            messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: response.tool_calls[i].id })
+            i += 1
+        }
+    }
+    if invalid != "" {
+        return error("the answer of the model is not valid: {invalid}")
+    }
+    return error("the agent did not finish in {a.max_turns} turns")
+}
+
+fn Ai__find_tool(tools: []Tool, name: str) -> ?fn(Json) -> str! {
+    for t in tools {
+        if t.spec.name == name {
+            return t.run
+        }
+    }
+    return none
+}
+
+/// A failing tool tells the model why, so the agent can go on.
+fn Ai__run_tool(run: ?fn(Json) -> str!, name: str, input: Json) -> str {
+    if let f = run {
+        return f(input) or err { "error: {err.message()}" }
+    }
+    return "error: there is no tool `{name}`"
+}
+
+// ------------------------------------------------------------------ providers
+
+/// The model for "provider/name": `anthropic/...`, `openai/...` or
+/// `ollama/...` (a local model). Credentials come from the environment.
+fn ai__model(spec: str) -> Model {
+    let slash = spec.find("/") ?? -1
+    let provider = if slash < 0 { spec } else { spec.slice(0, slash) }
+    let name = if slash < 0 { "" } else { spec.slice(slash + 1, spec.len()) }
+    if provider == "anthropic" {
+        return Ai__Anthropic{ name: name }
+    }
+    if provider == "openai" {
+        let base = os.env("OPENAI_BASE_URL") ?? "https://api.openai.com/v1"
+        return Ai__OpenAI{ name: name, base: base, key_var: "OPENAI_API_KEY" }
+    }
+    if provider == "ollama" {
+        let base = os.env("OLLAMA_BASE_URL") ?? "http://localhost:11434/v1"
+        return Ai__OpenAI{ name: name, base: base, key_var: "" }
+    }
+    return Ai__NoModel{ reason: "unknown model `{spec}`: use \"anthropic/...\", \"openai/...\" or \"ollama/...\"" }
+}
+
+/// A model that cannot be used, and says why when asked.
+struct Ai__NoModel {
+    reason: str
+}
+
+fn (m: Ai__NoModel) complete(request: Request) -> Response! {
+    return error(m.reason)
+}
+
+fn Ai__empty_object() -> Json {
+    return ai__json("\{\}") or panic("invalid JSON in std/ai")
+}
+
+// Anthropic: the Messages API.
+
+struct Ai__Anthropic {
+    name: str
+}
+
+struct Ai__ABlock {
+    type_: str
+    text: ?str
+    id: ?str
+    name: ?str
+    input: ?Json
+    tool_use_id: ?str
+    content: ?str
+}
+
+struct Ai__AMessage {
+    role: str
+    content: []Ai__ABlock
+}
+
+struct Ai__ATool {
+    name: str
+    description: str
+    input_schema: Json
+}
+
+struct Ai__ARequest {
+    model: str
+    max_tokens: int
+    system: str
+    messages: []Ai__AMessage
+    tools: ?[]Ai__ATool
+}
+
+struct Ai__AReply {
+    content: []Ai__ABlock
+}
+
+fn Ai__ablock(kind: str) -> Ai__ABlock {
+    return Ai__ABlock{ type_: kind, text: none, id: none, name: none, input: none, tool_use_id: none, content: none }
+}
+
+fn Ai__anthropic_request(model: str, request: Request) -> Ai__ARequest {
+    var messages: []Ai__AMessage = []
+    for m in request.messages {
+        var blocks: []Ai__ABlock = []
+        if m.role == "tool" {
+            var result = Ai__ablock("tool_result")
+            result.tool_use_id = m.tool_call_id
+            result.content = m.content
+            blocks.push(result)
+            // Results of one turn go together, in one user message.
+            let last = messages.len() - 1
+            if last >= 0 && messages[last].role == "user" && messages[last].content.len() > 0 && messages[last].content[0].type_ == "tool_result" {
+                messages[last].content.push(blocks[0].clone())
+                continue
+            }
+            messages.push(Ai__AMessage{ role: "user", content: blocks })
+            continue
+        }
+        // Anthropic needs some content in every message.
+        if m.content.len() > 0 || m.tool_calls.is_empty() {
+            var text = Ai__ablock("text")
+            text.text = if m.content.len() > 0 { m.content } else { "(empty)" }
+            blocks.push(text)
+        }
+        for call in m.tool_calls {
+            var use = Ai__ablock("tool_use")
+            use.id = call.id
+            use.name = call.name
+            use.input = call.input
+            blocks.push(use)
+        }
+        messages.push(Ai__AMessage{ role: m.role, content: blocks })
+    }
+    var tools: []Ai__ATool = []
+    for t in request.tools {
+        tools.push(Ai__ATool{ name: t.name, description: t.description, input_schema: t.schema })
+    }
+    let listed: ?[]Ai__ATool = if tools.is_empty() { none } else { tools }
+    return Ai__ARequest{ model: model, max_tokens: 4096, system: request.system, messages: messages, tools: listed }
+}
+
+fn Ai__anthropic_reply(text: str) -> Response! {
+    let reply = ai__from_json[Ai__AReply](text)?
+    var out = Response{ text: "", tool_calls: [] }
+    for block in reply.content {
+        if block.type_ == "text" {
+            out.text += block.text ?? ""
+        }
+        if block.type_ == "tool_use" {
+            let input = block.input ?? Ai__empty_object()
+            out.tool_calls.push(ToolCall{ id: block.id ?? "", name: block.name ?? "", input: input })
+        }
+    }
+    return out
+}
+
+fn (m: Ai__Anthropic) complete(request: Request) -> Response! {
+    let key = os.env("ANTHROPIC_API_KEY") ?? ""
+    if key == "" {
+        return error("ANTHROPIC_API_KEY is not set")
+    }
+    let base = os.env("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com"
+    let body = ai__to_json(Ai__anthropic_request(m.name, request))
+    let headers = ["x-api-key: {key}", "anthropic-version: 2023-06-01", "content-type: application/json"]
+    let text = http.post("{base}/v1/messages", headers, body)?
+    return Ai__anthropic_reply(text)
+}
+
+// OpenAI: the Chat Completions API, which Ollama also serves.
+
+struct Ai__OpenAI {
+    name: str
+    base: str
+    /// The environment variable with the API key; "" for none.
+    key_var: str
+}
+
+struct Ai__OFunctionCall {
+    name: str
+    arguments: str
+}
+
+struct Ai__OToolCall {
+    id: str
+    type_: str
+    function: Ai__OFunctionCall
+}
+
+struct Ai__OMessage {
+    role: str
+    content: ?str
+    tool_calls: ?[]Ai__OToolCall
+    tool_call_id: ?str
+}
+
+struct Ai__OFunction {
+    name: str
+    description: str
+    parameters: Json
+}
+
+struct Ai__OTool {
+    type_: str
+    function: Ai__OFunction
+}
+
+struct Ai__ORequest {
+    model: str
+    messages: []Ai__OMessage
+    tools: ?[]Ai__OTool
+}
+
+struct Ai__OChoice {
+    message: Ai__OMessage
+}
+
+struct Ai__OReply {
+    choices: []Ai__OChoice
+}
+
+fn Ai__openai_request(model: str, request: Request) -> Ai__ORequest {
+    var messages = [Ai__OMessage{ role: "system", content: request.system, tool_calls: none, tool_call_id: none }]
+    for m in request.messages {
+        var calls: []Ai__OToolCall = []
+        for call in m.tool_calls {
+            let function = Ai__OFunctionCall{ name: call.name, arguments: call.input.text() }
+            calls.push(Ai__OToolCall{ id: call.id, type_: "function", function: function })
+        }
+        let content: ?str = if m.content.len() == 0 && calls.len() > 0 { none } else { m.content }
+        let tool_calls: ?[]Ai__OToolCall = if calls.is_empty() { none } else { calls }
+        let answers: ?str = if m.role == "tool" { m.tool_call_id } else { none }
+        messages.push(Ai__OMessage{ role: m.role, content: content, tool_calls: tool_calls, tool_call_id: answers })
+    }
+    var tools: []Ai__OTool = []
+    for t in request.tools {
+        let function = Ai__OFunction{ name: t.name, description: t.description, parameters: t.schema }
+        tools.push(Ai__OTool{ type_: "function", function: function })
+    }
+    let listed: ?[]Ai__OTool = if tools.is_empty() { none } else { tools }
+    return Ai__ORequest{ model: model, messages: messages, tools: listed }
+}
+
+fn Ai__openai_reply(text: str) -> Response! {
+    let reply = ai__from_json[Ai__OReply](text)?
+    if reply.choices.is_empty() {
+        return error("the model returned no choices")
+    }
+    let message = reply.choices[0].message.clone()
+    var out = Response{ text: message.content ?? "", tool_calls: [] }
+    for call in message.tool_calls ?? [] {
+        // Arguments that are not JSON reach the tool, which reports them to the model.
+        let arguments = call.function.arguments
+        let input = ai__json(arguments) or (ai__json(ai__to_json("not JSON: {arguments}")) or Ai__empty_object())
+        out.tool_calls.push(ToolCall{ id: call.id, name: call.function.name, input: input })
+    }
+    return out
+}
+
+fn (m: Ai__OpenAI) complete(request: Request) -> Response! {
+    var headers = ["content-type: application/json"]
+    if m.key_var != "" {
+        let key = os.env(m.key_var) ?? ""
+        if key == "" {
+            return error("{m.key_var} is not set")
+        }
+        headers.push("authorization: Bearer {key}")
+    }
+    let body = ai__to_json(Ai__openai_request(m.name, request))
+    let text = http.post("{m.base}/chat/completions", headers, body)?
+    return Ai__openai_reply(text)
+}
+
+// ----------------------------------------------------------------- std/ai/mock
+
+/// A model that gives prepared answers, in order, for tests.
+struct Mock__Model {
+    replies: Mutex[[]Response]
+}
+
+fn (m: Mock__Model) complete(request: Request) -> Response! {
+    let next = m.replies.with(fn(rs: mut []Response) -> ?Response { return rs.pop() })
+    if let r = next {
+        return r
+    }
+    return error("the mock model has no more replies")
+}
+
+/// A model answering with `replies`, one per call.
+fn mock__model(replies: own []Response) -> Model {
+    var reversed: []Response = []
+    var i = replies.len() - 1
+    for i >= 0 {
+        reversed.push(replies[i].clone())
+        i -= 1
+    }
+    return Mock__Model{ replies: Mutex(reversed) }
+}
+
+/// A reply with text.
+fn mock__text(text: str) -> Response {
+    return Response{ text: text, tool_calls: [] }
+}
+
+/// A reply with a value, as JSON.
+fn mock__answer[T](value: T) -> Response {
+    return Response{ text: ai__to_json(value), tool_calls: [] }
+}
+
+/// A reply that calls a tool; `input` is a JSON object.
+fn mock__tool_call(name: str, input: str) -> Response {
+    let args = ai__json(input) or panic("mock.tool_call: the input is not valid JSON")
+    return Response{ text: "", tool_calls: [ToolCall{ id: "call_{name}", name: name, input: args }] }
+}

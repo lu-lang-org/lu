@@ -114,6 +114,7 @@ pub fn expand(program: &Program, info: &Info) -> Result<(Program, ExpansionHints
                 value: mono.expr(&c.value, &env),
             }),
             Item::Import { path, span } => Item::Import { path: path.clone(), span: *span },
+            Item::Agent(_) => unreachable!("agents are expanded before checking"),
         };
         mono.items.push(kept);
     }
@@ -134,7 +135,7 @@ pub fn expand(program: &Program, info: &Info) -> Result<(Program, ExpansionHints
     if let Some(message) = mono.runaway {
         return Err(message);
     }
-    Ok((Program { items: mono.items }, mono.hints))
+    Ok((Program { items: mono.items, std_from: program.std_from }, mono.hints))
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
@@ -170,6 +171,7 @@ fn type_code(ty: &Ty) -> String {
         Ty::Str => "s".into(),
         Ty::Unit => "v".into(),
         Ty::ErrorT => "e".into(),
+        Ty::Json => "j".into(),
         Ty::List(t) => format!("L{}", type_code(t)),
         Ty::Optional(t) => format!("O{}", type_code(t)),
         Ty::Result(t, e) => format!("R{}{}", type_code(t), type_code(e)),
@@ -320,6 +322,7 @@ impl<'a> Mono<'a> {
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
                 "Error" => Ty::ErrorT,
+                "Json" => Ty::Json,
                 "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
                 n if env.contains_key(n) => env[n].clone(),
                 n if self.info.enums.contains_key(n) => Ty::Enum(n.to_string(), Vec::new()),
@@ -360,6 +363,7 @@ impl<'a> Mono<'a> {
             Ty::Bool => TypeKind::Named("bool".into()),
             Ty::Str => TypeKind::Named("str".into()),
             Ty::ErrorT => TypeKind::Named("Error".into()),
+            Ty::Json => TypeKind::Named("Json".into()),
             Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) if args.is_empty() => TypeKind::Named(name.clone()),
             Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => TypeKind::Named(self.request(name, args.clone(), false)),
             Ty::List(t) => TypeKind::List(Box::new(self.type_expr_of(t, span))),
@@ -394,6 +398,7 @@ impl<'a> Mono<'a> {
 
     fn fn_decl(&mut self, f: &FnDecl, env: &Env, name: String, recv_ty: Option<TypeExpr>) -> FnDecl {
         let receiver = f.receiver.as_ref().map(|r| Param {
+            doc: None,
             name: r.name.clone(),
             mode: r.mode,
             ty: match &recv_ty {
@@ -405,9 +410,11 @@ impl<'a> Mono<'a> {
         let params = f
             .params
             .iter()
-            .map(|p| Param { name: p.name.clone(), mode: p.mode, ty: self.type_expr(&p.ty, env), span: p.span })
+            .map(|p| Param { name: p.name.clone(), doc: p.doc.clone(), mode: p.mode, ty: self.type_expr(&p.ty, env), span: p.span })
             .collect();
         FnDecl {
+            doc: f.doc.clone(),
+            is_tool: f.is_tool,
             name,
             name_span: f.name_span,
             type_params: Vec::new(),
@@ -421,12 +428,13 @@ impl<'a> Mono<'a> {
     fn fields(&mut self, fields: &[FieldDecl], env: &Env) -> Vec<FieldDecl> {
         fields
             .iter()
-            .map(|f| FieldDecl { name: f.name.clone(), ty: self.type_expr(&f.ty, env), span: f.span })
+            .map(|f| FieldDecl { name: f.name.clone(), doc: f.doc.clone(), ty: self.type_expr(&f.ty, env), span: f.span })
             .collect()
     }
 
     fn struct_decl(&mut self, s: &StructDecl, env: &Env, name: String) -> StructDecl {
         StructDecl {
+            doc: s.doc.clone(),
             name,
             name_span: s.name_span,
             type_params: Vec::new(),
@@ -446,7 +454,7 @@ impl<'a> Mono<'a> {
                 params: m
                     .params
                     .iter()
-                    .map(|p| Param { name: p.name.clone(), mode: p.mode, ty: self.type_expr(&p.ty, env), span: p.span })
+                    .map(|p| Param { name: p.name.clone(), doc: p.doc.clone(), mode: p.mode, ty: self.type_expr(&p.ty, env), span: p.span })
                     .collect(),
                 ret: m.ret.as_ref().map(|t| self.type_expr(t, env)),
             })
@@ -578,6 +586,16 @@ impl<'a> Mono<'a> {
                 ExprKind::Field(Box::new(self.variant_base(e, base, env)), field.clone(), *span)
             }
             ExprKind::Field(base, field, span) => ExprKind::Field(Box::new(self.expr(base, env)), field.clone(), *span),
+            ExprKind::MethodCall { args, .. } if self.info.lu_module_calls.contains_key(&e.id) => {
+                let name = &self.info.lu_module_calls[&e.id];
+                let callee = if self.generic_fns.contains_key(name) {
+                    let type_args = self.args_of(e.id, env);
+                    self.request(name, type_args, true)
+                } else {
+                    name.clone()
+                };
+                ExprKind::Call { callee, callee_span: e.span, type_args: Vec::new(), args: self.args(args, env) }
+            }
             ExprKind::MethodCall { receiver, method, method_span, args } => {
                 if !is_variant && !self.info.module_calls.contains(&e.id) {
                     self.request_method(receiver, method, env);

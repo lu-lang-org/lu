@@ -1,0 +1,32 @@
+// JSON from types: encoding, decoding, schemas and errors.
+enum Level {
+    Low
+    High
+}
+
+/// The answer of a researcher.
+struct Answer {
+    /// Two or three sentences.
+    summary: str
+    /// URLs of the pages used.
+    sources: []str
+    score: ?int
+    level: Level
+    type_: str
+    tags: map[str]int
+    raw: Json
+}
+
+fn main() -> ! {
+    let a = Answer{ summary: "Fusion \"works\"\n", sources: ["a", "b"], score: none, level: Level.High, type_: "x", tags: {"k": 1}, raw: json("[1, \{\"a\": true\}]")? }
+    let text = to_json(a)
+    print(text)
+    let back = from_json[Answer](text)?
+    print("{back.summary.len()} {back.sources.len()} {back.score ?? -1} {back.type_} {back.raw.text()}")
+    print(json_schema[Answer]().text())
+    let bad = from_json[Answer]("\{\"summary\": 3\}") or err { print(err.message()); a }
+    let partial = from_json[Answer]("\{\"summary\": \"s\", \"level\": \"Low\", \"type\": \"t\", \"raw\": null, \"extra\": [1,2]\}")?
+    print("{partial.sources.len()} {partial.score ?? -1}")
+    let n = from_json[[]int]("[1, 2, 3.0]")?
+    print(n.len())
+}

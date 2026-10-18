@@ -37,6 +37,8 @@ pub enum Ty {
     Handle(Handle, Box<Ty>),
     /// The built-in `Error` type.
     ErrorT,
+    /// `Json`: the text of any JSON value, kept as it is.
+    Json,
     /// The type of expressions that never produce a value (`return`, `panic`).
     Never,
     /// Placeholder after an error, compatible with everything to avoid cascades.
@@ -113,6 +115,7 @@ impl fmt::Display for Ty {
             Ty::Handle(Handle::Task, inner) if **inner == Ty::Unit => write!(f, "Task"),
             Ty::Handle(h, inner) => write!(f, "{}[{inner}]", h.name()),
             Ty::ErrorT => write!(f, "Error"),
+            Ty::Json => write!(f, "Json"),
             Ty::Never => write!(f, "never"),
             Ty::Error => write!(f, "<error>"),
         }
@@ -314,6 +317,9 @@ pub struct StructInfo {
     pub params: Vec<String>,
     pub fields: Vec<(String, Ty)>,
     pub is_copy: bool,
+    /// Doc comments of the struct and of each field, for JSON schemas.
+    pub doc: Option<String>,
+    pub field_docs: Vec<Option<String>>,
 }
 
 impl StructInfo {
@@ -389,6 +395,10 @@ pub struct Info {
     pub inst_args: HashMap<NodeId, Vec<Ty>>,
     /// Closure literals.
     pub closures: HashMap<NodeId, ClosureInfo>,
+    /// `module.f(...)` calls of a standard module written in Lu, with the function called.
+    pub lu_module_calls: HashMap<NodeId, String>,
+    /// Calls of the JSON built-ins, with the type they convert.
+    pub json_calls: HashMap<NodeId, (JsonOp, Ty)>,
     /// The type of the error a `try` passes to its `catch`.
     pub catch_types: HashMap<NodeId, Ty>,
     /// The parameter mode each argument (and method receiver) is passed with.
@@ -420,6 +430,41 @@ pub struct ClosureInfo {
     /// For each capture: whether the closure points to the variable (instead
     /// of holding its own copy).
     pub by_ref: Vec<bool>,
+}
+
+/// The built-ins that convert values to and from JSON.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonOp {
+    /// `to_json(value) -> str`
+    Encode,
+    /// `from_json[T](text) -> T!`
+    Decode,
+    /// `json_schema[T]() -> Json`
+    Schema,
+    /// `json(text) -> Json!`
+    Parse,
+    /// `ai__output_schema[T]() -> ?Json`: none for plain text.
+    OutputSchema,
+    /// `ai__output[T](text) -> T!`: the text itself for `str`.
+    Output,
+    /// `ai__check_schema[T]()`: only checks that `T` has a JSON form.
+    CheckSchema,
+}
+
+impl JsonOp {
+    fn from_name(name: &str) -> Option<JsonOp> {
+        Some(match name {
+            // `ai__...`: the same, for std/ai and generated code (never shadowed).
+            "to_json" | "ai__to_json" => JsonOp::Encode,
+            "from_json" | "ai__from_json" => JsonOp::Decode,
+            "json_schema" | "ai__json_schema" => JsonOp::Schema,
+            "json" | "ai__json" => JsonOp::Parse,
+            "ai__output_schema" => JsonOp::OutputSchema,
+            "ai__output" => JsonOp::Output,
+            "ai__check_schema" => JsonOp::CheckSchema,
+            _ => return None,
+        })
+    }
 }
 
 /// A closure being checked.
@@ -522,7 +567,7 @@ impl Info {
     /// optionals and results of those. A type parameter is not one here.
     pub fn is_copy(&self, ty: &Ty) -> bool {
         match ty {
-            Ty::Int | Ty::Bool | Ty::Str | Ty::ErrorT | Ty::Fn(..) | Ty::Unit | Ty::Never | Ty::Error => true,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::ErrorT | Ty::Json | Ty::Fn(..) | Ty::Unit | Ty::Never | Ty::Error => true,
             // Handles share their value; a task is waited for once.
             Ty::Handle(h, _) => *h != Handle::Task,
             Ty::Struct(name, args) => self.structs.get(name).is_some_and(|s| s.is_copy) && args.iter().all(|a| self.is_copy(a)),
@@ -552,11 +597,11 @@ const BUILTINS: [&str; 4] = ["print", "panic", "chr", "error"];
 
 /// Names of built-in types, which cannot be used for type parameters.
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "int" | "bool" | "str" | "Error" | "map" | "chan" | "Task" | "Mutex" | "Shared" | "Atomic")
+    matches!(name, "int" | "bool" | "str" | "Error" | "Json" | "map" | "chan" | "Task" | "Mutex" | "Shared" | "Atomic")
 }
 
 /// The standard library modules Lu0 provides.
-const MODULES: [&str; 4] = ["std/fs", "std/os", "std/io", "std/time"];
+const MODULES: [&str; 7] = ["std/fs", "std/os", "std/io", "std/time", "std/http", "std/ai", "std/ai/mock"];
 
 /// Signatures of standard library functions: `fs.read_file`...
 pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
@@ -574,6 +619,8 @@ pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
         ("fs", "list_dir") => sig(vec![("path", Ty::Str)], fallible(str_list())),
         ("os", "args") => sig(vec![], str_list()),
         ("time", "sleep") => sig(vec![("ms", Ty::Int)], Ty::Unit),
+        ("http", "get") => sig(vec![("url", Ty::Str), ("headers", str_list())], fallible(Ty::Str)),
+        ("http", "post") => sig(vec![("url", Ty::Str), ("headers", str_list()), ("body", Ty::Str)], fallible(Ty::Str)),
         ("time", "now_ms") => sig(vec![], Ty::Int),
         ("os", "env") => sig(vec![("name", Ty::Str)], Ty::Optional(Box::new(Ty::Str))),
         ("os", "exit") => sig(vec![("code", Ty::Int)], Ty::Never),
@@ -641,6 +688,7 @@ pub fn builtin_method(recv: &Ty, name: &str) -> Option<MethodSig> {
         (Ty::Str, "parse_int") => Some(read(vec![], Ty::Optional(Box::new(Ty::Int)))),
         (Ty::Optional(_), "is_some" | "is_none") => Some(read(vec![], Ty::Bool)),
         (Ty::ErrorT, "message") => Some(read(vec![], Ty::Str)),
+        (Ty::Json, "text") => Some(read(vec![], Ty::Str)),
         (Ty::Map(..), "len") => Some(read(vec![], Ty::Int)),
         (Ty::Map(..), "is_empty") => Some(read(vec![], Ty::Bool)),
         (Ty::Map(k, v), "get") => Some(read(vec![("key", (**k).clone())], Ty::Optional(v.clone()))),
@@ -723,6 +771,8 @@ struct Checker {
     try_errors: Vec<Vec<(Ty, Span)>>,
     /// Enclosing `scope` blocks, outermost first.
     task_scopes: Vec<ScopeFrame>,
+    /// Where the standard library written in Lu starts (see `Program::std_from`).
+    std_from: usize,
 }
 
 /// Decisions of the generic program that its expansion keeps, by the id of
@@ -785,6 +835,7 @@ fn check_with(program: &Program, allow_reserved: bool, hints: &ExpansionHints) -
         hints: hints.clone(),
         try_errors: Vec::new(),
         task_scopes: Vec::new(),
+        std_from: program.std_from,
     };
     checker.collect(program);
     // Constants first, so functions can use constants declared after them.
@@ -802,6 +853,8 @@ fn check_with(program: &Program, allow_reserved: bool, hints: &ExpansionHints) -
         Ok(checker.info)
     } else {
         checker.diags.sort_by_key(|d| d.span.start);
+        // Generated declarations repeat what they come from (the type of a tool parameter).
+        checker.diags.dedup_by(|a, b| a.span == b.span && a.message == b.message);
         Err(checker.diags)
     }
 }
@@ -860,14 +913,19 @@ impl Checker {
         let mut declare = |checker: &mut Checker, name: &str, span: Span| {
             if BUILTINS.contains(&name) {
                 checker.error(Diag::new(format!("`{name}` is a built-in function and cannot be redefined"), span));
-            } else if !checker.allow_reserved && name.contains("__") {
+            } else if !checker.allow_reserved && name.contains("__") && span.start < checker.std_from {
                 checker.error(Diag::new(format!("`{name}`: identifiers containing `__` are reserved for the compiler"), span));
-            } else if matches!(name, "Error" | "Task" | "Mutex" | "Shared" | "Atomic") {
+            } else if matches!(name, "Error" | "Json" | "Task" | "Mutex" | "Shared" | "Atomic") {
                 checker.error(Diag::new(format!("`{name}` is a built-in type and cannot be redefined"), span));
             } else if is_builtin_bound(name) {
                 checker.error(Diag::new(format!("`{name}` is a built-in bound and cannot be redefined"), span));
-            } else if names.contains_key(name) {
-                checker.error(Diag::new(format!("`{name}` is declared more than once"), span));
+            } else if let Some(&first) = names.get(name) {
+                if span.start >= checker.std_from && first.start < checker.std_from {
+                    checker.error(Diag::new(format!("`{name}` is a name of `std/ai`, which this program uses"), first)
+                        .with_help("choose another name for it"));
+                } else {
+                    checker.error(Diag::new(format!("`{name}` is declared more than once"), span));
+                }
             } else {
                 names.insert(name.to_string(), span);
             }
@@ -879,7 +937,11 @@ impl Checker {
                 Item::Struct(s) => {
                     declare(self, &s.name, s.name_span);
                     let params = s.type_params.iter().map(|p| p.name.clone()).collect();
-                    self.info.structs.insert(s.name.clone(), StructInfo { params, fields: Vec::new(), is_copy: s.is_copy });
+                    let field_docs = s.fields.iter().map(|f| f.doc.clone()).collect();
+                    self.info.structs.insert(
+                        s.name.clone(),
+                        StructInfo { params, fields: Vec::new(), is_copy: s.is_copy, doc: s.doc.clone(), field_docs },
+                    );
                 }
                 Item::Enum(e) => {
                     declare(self, &e.name, e.name_span);
@@ -906,6 +968,7 @@ impl Checker {
                     self.info.fns.insert(f.name.clone(), sig);
                 }
                 Item::Const(c) => declare(self, &c.name, c.name_span),
+                Item::Agent(_) => unreachable!("agents are expanded before checking"),
                 Item::Import { path, span } => {
                     if MODULES.contains(&path.as_str()) {
                         let short = path.rsplit('/').next().unwrap().to_string();
@@ -913,7 +976,7 @@ impl Checker {
                         self.imports.insert(short);
                     } else {
                         self.error(Diag::new(format!("unknown module `{path}`"), *span)
-                            .with_help("Lu0 provides `std/fs`, `std/os`, `std/io` and `std/time`"));
+                            .with_help("Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai` and `std/ai/mock`"));
                     }
                 }
             }
@@ -1021,6 +1084,7 @@ impl Checker {
                 "int" => Ty::Int,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                "Json" => Ty::Json,
                 // A task that returns nothing.
                 "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
                 "Mutex" | "Shared" | "Atomic" | "chan" => {
@@ -1084,6 +1148,7 @@ impl Checker {
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
                 "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
+                "Json" => Ty::Json,
                 name if self.is_type_param(name) => Ty::Param(name.to_string()),
                 name if self.decl_params(name).is_some_and(|p| p.is_empty()) => self.named_type(name, Vec::new()),
                 _ => Ty::Error,
@@ -1257,7 +1322,7 @@ impl Checker {
             if is_builtin_type(&p.name) || self.decl_params(&p.name).is_some() {
                 self.error(Diag::new(format!("type parameter `{}` has the name of an existing type", p.name), p.span));
             }
-            if !self.allow_reserved && p.name.contains("__") {
+            if !self.allow_reserved && p.name.contains("__") && p.span.start < self.std_from {
                 self.error(Diag::new(format!("`{}`: identifiers containing `__` are reserved for the compiler", p.name), p.span));
             }
             if !p.bounds.is_empty() && !bounds_allowed {
@@ -1796,7 +1861,7 @@ impl Checker {
     fn has_zero_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Int | Ty::Bool | Ty::Str | Ty::Error | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) => true,
-            Ty::Fn(..) | Ty::Handle(..) => false,
+            Ty::Fn(..) | Ty::Handle(..) | Ty::Json => false,
             Ty::Struct(name, args) => {
                 if !visiting.insert(name.clone()) {
                     return true;
@@ -1923,7 +1988,7 @@ impl Checker {
     }
 
     fn reserved(&mut self, name: &str, span: Span) {
-        if !self.allow_reserved && name.contains("__") {
+        if !self.allow_reserved && name.contains("__") && span.start < self.std_from {
             self.error(Diag::new(format!("`{name}`: identifiers containing `__` are reserved for the compiler"), span));
         }
     }
@@ -2342,6 +2407,99 @@ impl Checker {
         Ty::Handle(handle, Box::new(value))
     }
 
+    fn check_json(&mut self, expr: &Expr, op: JsonOp, callee: &str, span: Span, type_args: &[TypeExpr], args: &[Arg], expected: Option<&Ty>) -> Ty {
+        let arity = match op {
+            JsonOp::Encode | JsonOp::Decode | JsonOp::Parse | JsonOp::Output => 1,
+            _ => 0,
+        };
+        if args.len() != arity {
+            self.error(Diag::new(format!("`{callee}` takes {arity} argument{}, but {} were given", if arity == 1 { "" } else { "s" }, args.len()), span));
+            for arg in args {
+                self.check_value(&arg.expr, None);
+            }
+            return Ty::Error;
+        }
+        for arg in args {
+            self.info.arg_modes.insert(arg.expr.id, Mode::Read);
+            if arg.mut_mark {
+                self.error(Diag::new(format!("`{callee}` does not take `mut` arguments"), arg.expr.span));
+            }
+        }
+        let ty = match op {
+            JsonOp::Encode => self.check_value(&args[0].expr, None),
+            JsonOp::Parse => {
+                self.check_against(&args[0].expr, &Ty::Str);
+                Ty::Json
+            }
+            _ => {
+                let ty = match (type_args, expected) {
+                    ([t], _) => self.resolve_type(t),
+                    ([], Some(Ty::Result(value, _))) if matches!(op, JsonOp::Decode | JsonOp::Output) => (**value).clone(),
+                    _ => {
+                        self.error(Diag::new(format!("write the type: `{callee}[T](...)`"), span));
+                        Ty::Error
+                    }
+                };
+                if !args.is_empty() {
+                    self.check_against(&args[0].expr, &Ty::Str);
+                }
+                ty
+            }
+        };
+        if let Some(problem) = self.schema_problem(&ty, &mut HashSet::new()) {
+            // The input of a tool (see `agents`): reported once, about the tool.
+            let tool = match &ty {
+                Ty::Struct(name, _) => name.strip_suffix("__args"),
+                _ => None,
+            };
+            let message = match tool {
+                Some(tool) => format!("the parameters of the tool `{tool}` must have a JSON form: {problem}"),
+                None if op == JsonOp::CheckSchema => format!("the output type of an agent must have a JSON form, but `{ty}` does not: {problem}"),
+                None => format!("this value must have a JSON form, but `{ty}` does not: {problem}"),
+            };
+            if tool.is_none() || op == JsonOp::Decode {
+                self.error(Diag::new(message, span)
+                    .with_help("JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those"));
+            }
+        }
+        self.info.json_calls.insert(expr.id, (op, ty.clone()));
+        match op {
+            JsonOp::Encode => Ty::Str,
+            JsonOp::Decode | JsonOp::Output => Ty::fallible(ty),
+            JsonOp::Schema => Ty::Json,
+            JsonOp::Parse => Ty::fallible(Ty::Json),
+            JsonOp::OutputSchema => Ty::Optional(Box::new(Ty::Json)),
+            JsonOp::CheckSchema => Ty::Unit,
+        }
+    }
+
+    /// Why a type has no JSON form, if it has none.
+    fn schema_problem(&self, ty: &Ty, visiting: &mut HashSet<Ty>) -> Option<String> {
+        match ty {
+            // A type parameter is checked in each expansion.
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Json | Ty::Error | Ty::Param(_) | Ty::Var(_) => None,
+            Ty::List(t) | Ty::Optional(t) => self.schema_problem(t, visiting),
+            Ty::Map(k, v) if **k == Ty::Str => self.schema_problem(v, visiting),
+            Ty::Map(..) => Some("map keys must be `str`".to_string()),
+            Ty::Struct(name, args) => {
+                if !visiting.insert(ty.clone()) {
+                    return None;
+                }
+                let info = &self.info.structs[name];
+                let map = param_map(&info.params, args);
+                let problem = info
+                    .fields
+                    .iter()
+                    .find_map(|(f, t)| self.schema_problem(&t.subst(&map), visiting).map(|p| format!("field `{f}`: {p}")));
+                visiting.remove(ty);
+                problem
+            }
+            Ty::Enum(name, _) if self.info.enums[name].is_plain() => None,
+            Ty::Enum(name, _) => Some(format!("the enum `{name}` has variants with fields")),
+            other => Some(format!("`{other}` has no JSON form")),
+        }
+    }
+
     /// `spawn { ... }`: the body of a task, which returns a `T` (or nothing).
     fn check_spawn(&mut self, expr: &Expr, c: &Closure) -> Ty {
         let result = self.fresh_var();
@@ -2678,7 +2836,7 @@ impl Checker {
             }
             ExprKind::MethodCall { receiver, method, method_span, args } => {
                 if let Some(module) = self.module_ref(receiver) {
-                    self.check_module_call(expr, &module, method, *method_span, args)
+                    self.check_module_call(expr, &module, method, *method_span, args, expected)
                 } else if self.is_variant_ref(receiver) {
                     self.check_variant(expr, receiver, method, *method_span, Some(args), expected)
                 } else {
@@ -2962,7 +3120,13 @@ impl Checker {
         }
     }
 
-    fn check_module_call(&mut self, expr: &Expr, module: &str, name: &str, span: Span, args: &[Arg]) -> Ty {
+    fn check_module_call(&mut self, expr: &Expr, module: &str, name: &str, span: Span, args: &[Arg], expected: Option<&Ty>) -> Ty {
+        // A module written in Lu (`std/ai`): `ai.model(x)` calls `ai__model`.
+        let lu_name = format!("{module}__{name}");
+        if module_fn(module, name).is_none() && self.info.fns.contains_key(&lu_name) {
+            self.info.lu_module_calls.insert(expr.id, lu_name.clone());
+            return self.check_call(expr, &lu_name, span, &[], args, expected);
+        }
         let Some(sig) = module_fn(module, name) else {
             for arg in args {
                 self.check_value(&arg.expr, None);
@@ -3376,6 +3540,11 @@ impl Checker {
         args: &[Arg],
         expected: Option<&Ty>,
     ) -> Ty {
+        if let Some(op) = JsonOp::from_name(callee) {
+            if self.lookup(callee).is_none() && !self.info.fns.contains_key(callee) {
+                return self.check_json(expr, op, callee, callee_span, type_args, args, expected);
+            }
+        }
         if BUILTINS.contains(&callee) {
             if !type_args.is_empty() {
                 self.error(Diag::new(format!("`{callee}` is not generic"), callee_span));

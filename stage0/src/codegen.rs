@@ -32,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{builtin_method, ClosureInfo, Coercion, Handle, Info, Ty, VariantInfo};
+use crate::checker::{builtin_method, ClosureInfo, Coercion, Handle, Info, JsonOp, Ty, VariantInfo};
 use crate::source::SourceMap;
 
 const RUNTIME: &str = include_str!("../runtime/lu_rt.h");
@@ -140,6 +140,7 @@ fn type_key(ty: &Ty) -> String {
             format!("F{}{keys}{}", params.len(), type_key(ret))
         }
         Ty::ErrorT => "e".into(),
+        Ty::Json => "j".into(),
         Ty::Unit | Ty::Never | Ty::Error => "v".into(),
         Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
     }
@@ -167,6 +168,7 @@ fn c_type(ty: &Ty) -> String {
         Ty::Struct(name, _) | Ty::Enum(name, _) | Ty::Iface(name, _) => format!("Lu_{name}"),
         Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(..) | Ty::Fn(..) | Ty::Handle(..) => format!("lu_{}", type_key(ty)),
         Ty::ErrorT => "lu_error".into(),
+        Ty::Json => "lu_str".into(),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
         Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
     }
@@ -187,6 +189,37 @@ fn clone_expr(ty: &Ty, c: &str) -> String {
     } else {
         c.to_string() // ints, bools, strings and errors, which are immutable
     }
+}
+
+/// A JSON string literal.
+fn json_text(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The JSON key of a field: a trailing `_` is left out, so a field `type_`
+/// stands for the key `type` (a Lu keyword).
+fn json_key(field: &str) -> String {
+    field.strip_suffix('_').filter(|k| !k.is_empty()).unwrap_or(field).to_string()
+}
+
+/// A schema object with a `description` first.
+fn with_description(schema: &str, doc: &str) -> String {
+    let rest = &schema[1..];
+    let sep = if rest.starts_with('}') { "" } else { "," };
+    format!("{{\"description\":{}{sep}{rest}", json_text(doc))
 }
 
 /// Encodes bytes as a C string literal body, escaping anything unusual.
@@ -429,6 +462,7 @@ impl<'a> Gen<'a> {
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
                 "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
+                "Json" => Ty::Json,
                 name if self.info.is_enum(name) => Ty::Enum(name.to_string(), Vec::new()),
                 name => Ty::Struct(name.to_string(), Vec::new()),
             },
@@ -545,6 +579,7 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        self.json_codecs();
 
         for item in &program.items {
             if let Item::Const(c) = item {
@@ -1616,6 +1651,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 let fn_ty = self.info.fn_calls[&expr.id].clone();
                 self.value_call(&fn_ty, value, args)
             }
+            ExprKind::Call { args, .. } if self.info.json_calls.contains_key(&expr.id) => self.json_call(expr, args),
             ExprKind::Call { callee, args, .. }
                 if matches!(callee.as_str(), "Mutex" | "Shared" | "Atomic") && !self.info.fns.contains_key(callee) =>
             {
@@ -1872,6 +1908,230 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         }
     }
 
+    /// The JSON built-ins (see `JsonOp`).
+    fn json_call(&mut self, expr: &Expr, args: &[Arg]) -> String {
+        let (op, ty) = self.info.json_calls[&expr.id].clone();
+        let arg = args.first().map(|a| self.expr(&a.expr));
+        let key = type_key(&ty);
+        let schema = |g: &Self| str_literal(&g.json_schema(&ty, &mut Vec::new()));
+        let decode = |g: &mut Self, text: String| {
+            let r = c_type(&Ty::fallible(ty.clone()));
+            let (p, v) = (g.fresh("t_jp"), g.fresh("t_val"));
+            // Checked as JSON first (with its nesting limited), then decoded.
+            let (t, check) = (g.fresh("t_text"), g.fresh("t_jp"));
+            format!(
+                "({{ lu_str {t} = {text}; lu_jp {check} = lu_jp_new({t}); lu_jp {p} = lu_jp_new({t}); {} {v}; bool t_ok = lu_jp_skip(&{check}) && lu_jp_end(&{check}); if (!t_ok) {p} = {check}; else t_ok = lu_jdec_{key}(&{p}, &{v}) && lu_jp_end(&{p}); t_ok ? (({r}){{.ok = true, .value = {v}}}) : (({r}){{.ok = false, .err = lu_jp_error(&{p})}}); }})",
+                c_type(&ty)
+            )
+        };
+        match op {
+            JsonOp::Encode => {
+                let b = self.fresh("t_buf");
+                format!("({{ lu_buf {b} = {{0}}; lu_jenc_{key}(&{b}, {}); lu_buf_str(&{b}); }})", arg.unwrap())
+            }
+            JsonOp::Decode => decode(self, arg.unwrap()),
+            JsonOp::Schema => schema(self),
+            JsonOp::Parse => {
+                let r = c_type(&Ty::fallible(Ty::Json));
+                let (s, p) = (self.fresh("t_text"), self.fresh("t_jp"));
+                format!(
+                    "({{ lu_str {s} = {}; lu_jp {p} = lu_jp_new({s}); bool t_ok = lu_jp_skip(&{p}) && lu_jp_end(&{p}); t_ok ? (({r}){{.ok = true, .value = {s}}}) : (({r}){{.ok = false, .err = lu_jp_error(&{p})}}); }})",
+                    arg.unwrap()
+                )
+            }
+            JsonOp::OutputSchema => {
+                let opt = c_type(&Ty::Optional(Box::new(Ty::Json)));
+                if ty == Ty::Str { format!("(({opt}){{0}})") } else { format!("(({opt}){{true, {}}})", schema(self)) }
+            }
+            JsonOp::Output if ty == Ty::Str => format!("(({}){{.ok = true, .value = {}}})", c_type(&Ty::fallible(Ty::Str)), arg.unwrap()),
+            JsonOp::Output => decode(self, format!("lu_json_unfence({})", arg.unwrap())),
+            JsonOp::CheckSchema => "((void)0)".to_string(),
+        }
+    }
+
+    /// The JSON Schema of a type, with the doc comments of structs and fields
+    /// as descriptions. A struct inside itself is any value (`{}`).
+    fn json_schema(&self, ty: &Ty, visiting: &mut Vec<String>) -> String {
+        match ty {
+            Ty::Int => r#"{"type":"integer"}"#.to_string(),
+            Ty::Bool => r#"{"type":"boolean"}"#.to_string(),
+            Ty::Str => r#"{"type":"string"}"#.to_string(),
+            Ty::List(item) => format!(r#"{{"type":"array","items":{}}}"#, self.json_schema(item, visiting)),
+            Ty::Optional(inner) => format!(r#"{{"anyOf":[{},{{"type":"null"}}]}}"#, self.json_schema(inner, visiting)),
+            Ty::Map(_, value) => format!(r#"{{"type":"object","additionalProperties":{}}}"#, self.json_schema(value, visiting)),
+            Ty::Enum(name, _) => {
+                let names: Vec<String> = self.info.enums[name].variants.iter().map(|v| json_text(&v.name)).collect();
+                format!(r#"{{"type":"string","enum":[{}]}}"#, names.join(","))
+            }
+            Ty::Struct(name, _) if !visiting.contains(name) => {
+                visiting.push(name.clone());
+                let s = &self.info.structs[name];
+                let mut props = Vec::new();
+                let mut required = Vec::new();
+                for ((field, fty), doc) in s.fields.iter().zip(&s.field_docs) {
+                    // An optional field may be left out: its schema is the inner one.
+                    let (inner, optional) = match fty {
+                        Ty::Optional(inner) => (inner.as_ref(), true),
+                        other => (other, false),
+                    };
+                    let mut schema = self.json_schema(inner, visiting);
+                    if let Some(doc) = doc {
+                        schema = with_description(&schema, doc);
+                    }
+                    let key = json_key(field);
+                    props.push(format!("{}:{schema}", json_text(&key)));
+                    if !optional {
+                        required.push(json_text(&key));
+                    }
+                }
+                visiting.pop();
+                let schema = format!(
+                    r#"{{"type":"object","properties":{{{}}},"required":[{}],"additionalProperties":false}}"#,
+                    props.join(","),
+                    required.join(",")
+                );
+                match &s.doc {
+                    Some(doc) => with_description(&schema, doc),
+                    None => schema,
+                }
+            }
+            _ => "{}".to_string(), // `Json`, or a struct inside itself
+        }
+    }
+
+    /// Encoders and decoders for every type a JSON built-in converts.
+    fn json_codecs(&mut self) {
+        fn collect(info: &Info, ty: &Ty, out: &mut Vec<Ty>) {
+            if out.contains(ty) {
+                return;
+            }
+            out.push(ty.clone());
+            match ty {
+                Ty::List(t) | Ty::Optional(t) => collect(info, t, out),
+                Ty::Map(_, v) => collect(info, v, out),
+                Ty::Struct(name, _) => {
+                    for (_, t) in &info.structs[name].fields {
+                        collect(info, t, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let info = self.info;
+        let mut types = Vec::new();
+        let mut calls: Vec<&(JsonOp, Ty)> = info.json_calls.values().collect();
+        calls.sort_by_key(|(_, t)| type_key(t));
+        for (op, ty) in calls {
+            if matches!(op, JsonOp::Encode | JsonOp::Decode | JsonOp::Output) {
+                collect(info, ty, &mut types);
+            }
+        }
+        if types.is_empty() {
+            return;
+        }
+        types.sort_by_key(type_key);
+        let builtin = |t: &Ty| matches!(t, Ty::Int | Ty::Bool | Ty::Str);
+        for ty in types.iter().filter(|t| !builtin(t)) {
+            let (k, c) = (type_key(ty), c_type(ty));
+            self.line(&format!("static void lu_jenc_{k}(lu_buf *b, {c} v);"));
+            self.line(&format!("static bool lu_jdec_{k}(lu_jp *p, {c} *out);"));
+        }
+        for ty in types.iter().filter(|t| !builtin(t)) {
+            let (k, c) = (type_key(ty), c_type(ty));
+            let (enc, dec) = match ty {
+                Ty::Json => ("lu_buf_raw(b, v);".to_string(), "return lu_jdec_raw(p, out);".to_string()),
+                Ty::List(item) => {
+                    let ik = type_key(item);
+                    (
+                        format!("lu_buf_cstr(b, \"[\"); for (int64_t i = 0; i < v.len; i++) {{ if (i > 0) lu_buf_cstr(b, \",\"); lu_jenc_{ik}(b, v.ptr[i]); }} lu_buf_cstr(b, \"]\");"),
+                        format!(
+                            "{c} r = {{0}}; if (!lu_jp_expect(p, '[', \"expected a list\")) return false; if (!lu_jp_eat(p, ']')) for (;;) {{ {} x; if (!lu_jdec_{ik}(p, &x)) return lu_jp_wrap(p, \"a list item\", (lu_str){{0}}); {c}_push(&r, x); if (lu_jp_eat(p, ']')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `]`\")) return false; }} *out = r; return true;",
+                            c_type(item)
+                        ),
+                    )
+                }
+                Ty::Optional(inner) => {
+                    let ik = type_key(inner);
+                    (
+                        format!("if (v.some) lu_jenc_{ik}(b, v.value); else lu_buf_cstr(b, \"null\");"),
+                        format!("if (lu_jp_null(p)) {{ *out = ({c}){{0}}; return true; }} {} x; if (!lu_jdec_{ik}(p, &x)) return false; *out = ({c}){{true, x}}; return true;", c_type(inner)),
+                    )
+                }
+                Ty::Map(_, value) => {
+                    let vk = type_key(value);
+                    (
+                        format!("bool first = true; lu_buf_cstr(b, \"{{\"); for (int64_t i = 0; i < v.n; i++) {{ if (!v.alive[i]) continue; if (!first) lu_buf_cstr(b, \",\"); first = false; lu_jenc_s(b, v.keys[i]); lu_buf_cstr(b, \":\"); lu_jenc_{vk}(b, v.vals[i]); }} lu_buf_cstr(b, \"}}\");"),
+                        format!(
+                            "{c} r = {{0}}; if (!lu_jp_expect(p, '{{', \"expected an object\")) return false; if (!lu_jp_eat(p, '}}')) for (;;) {{ lu_str k; {} x; if (!lu_jdec_s(p, &k) || !lu_jp_expect(p, ':', \"expected `:`\")) return false; if (!lu_jdec_{vk}(p, &x)) return lu_jp_wrap(p, \"key\", k); {c}_set(&r, k, x); if (lu_jp_eat(p, '}}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `}}`\")) return false; }} *out = r; return true;",
+                            c_type(value)
+                        ),
+                    )
+                }
+                Ty::Enum(name, _) => {
+                    let variants = &info.enums[name].variants;
+                    let mut enc = String::from("switch (v.tag) {");
+                    let mut dec = String::from("lu_str s; if (!lu_jdec_s(p, &s)) return false;");
+                    let mut names = Vec::new();
+                    for v in variants {
+                        let lit = c_string(&v.name);
+                        enc.push_str(&format!(" case {}: lu_buf_cstr(b, \"\\\"{lit}\\\"\"); break;", tag(name, &v.name)));
+                        dec.push_str(&format!(
+                            " if (s.len == {} && memcmp(s.ptr, \"{lit}\", {}) == 0) {{ *out = {}(); return true; }}",
+                            v.name.len(),
+                            v.name.len(),
+                            ctor_name(name, &v.name)
+                        ));
+                        names.push(format!("`{}`", v.name));
+                    }
+                    enc.push_str(" }");
+                    dec.push_str(&format!(" return lu_jp_fail(p, \"expected one of {}\");", c_string(&names.join(", "))));
+                    (enc, dec)
+                }
+                Ty::Struct(name, _) => {
+                    let s = &info.structs[name];
+                    let mut enc = String::from("bool first = true; lu_buf_cstr(b, \"{\");");
+                    let mut dec = format!("{c} r = {{0}}; bool seen[{}] = {{0}}; if (!lu_jp_expect(p, '{{', \"expected an object\")) return false; if (!lu_jp_eat(p, '}}')) for (;;) {{ lu_str k; if (!lu_jdec_s(p, &k) || !lu_jp_expect(p, ':', \"expected `:`\")) return false;", s.fields.len().max(1));
+                    let mut missing = String::new();
+                    for (i, (field, fty)) in s.fields.iter().enumerate() {
+                        let key = json_key(field);
+                        let fk = type_key(fty);
+                        let quoted = c_string(&json_text(&key));
+                        let put = format!("if (!first) lu_buf_cstr(b, \",\"); first = false; lu_buf_cstr(b, \"{quoted}:\"); lu_jenc_{fk}(b, v.f_{field});");
+                        // A `none` field is left out.
+                        if matches!(fty, Ty::Optional(_)) {
+                            enc.push_str(&format!(" if (v.f_{field}.some) {{ {put} }}"));
+                        } else {
+                            enc.push_str(&format!(" {put}"));
+                        }
+                        dec.push_str(&format!(
+                            " {}if (k.len == {} && memcmp(k.ptr, \"{}\", {}) == 0) {{ if (!lu_jdec_{fk}(p, &r.f_{field})) return lu_jp_wrap(p, \"field\", LU_STR(\"{}\", {})); seen[{i}] = true; }}",
+                            if i == 0 { "" } else { "else " },
+                            key.len(),
+                            c_string(&key),
+                            key.len(),
+                            c_string(&key),
+                            key.len()
+                        ));
+                        // Optional fields, lists and maps may be missing.
+                        if !matches!(fty, Ty::Optional(_) | Ty::List(_) | Ty::Map(..)) {
+                            missing.push_str(&format!(" if (!seen[{i}]) return lu_jp_fail(p, \"missing field `{}`\");", c_string(&key)));
+                        }
+                    }
+                    enc.push_str(" lu_buf_cstr(b, \"}\");");
+                    dec.push_str(&format!(
+                        " {}{{ if (!lu_jp_skip(p)) return false; }} if (lu_jp_eat(p, '}}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `}}`\")) return false; }}{missing} *out = r; return true;",
+                        if s.fields.is_empty() { "" } else { "else " }
+                    ));
+                    (enc, dec)
+                }
+                _ => unreachable!("checked JSON type {ty}"),
+            };
+            self.line(&format!("static void lu_jenc_{k}(lu_buf *b, {c} v) {{ {enc} }}"));
+            self.line(&format!("static bool lu_jdec_{k}(lu_jp *p, {c} *out) {{ {dec} }}"));
+        }
+        self.line("");
+    }
+
     /// `spawn { ... }`: starts a thread running the closure; in a `scope`,
     /// the scope will wait for it.
     fn spawn(&mut self, expr: &Expr, c: &Closure) -> String {
@@ -2090,6 +2350,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             (Ty::Optional(_), "is_some") => format!("({r}).some"),
             (Ty::Optional(_), "is_none") => format!("(!({r}).some)"),
             (Ty::ErrorT, "message") => format!("({r}).message"),
+            (Ty::Json, "text") => r.to_string(),
             (Ty::Map(..), "len") => format!("({r}).len"),
             (Ty::Map(..), "is_empty") => format!("(({r}).len == 0)"),
             (Ty::Map(..), "get" | "has" | "keys" | "values") => {
@@ -2435,6 +2696,17 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let str_list = Ty::List(Box::new(Ty::Str));
         let (out, err, ok) = (self.fresh("t_out"), self.fresh("t_err"), self.fresh("t_ok"));
         match (module, name) {
+            ("http", "get" | "post") => {
+                let r = c_type(&Ty::fallible(Ty::Str));
+                let (method, body, has_body) = if name == "post" { ("POST", cs[2].clone(), "true") } else { ("GET", "(lu_str){0}".to_string(), "false") };
+                let h = self.fresh("t_headers");
+                format!(
+                    "({{ {} {h} = {}; lu_str {out} = {{0}}; lu_error {err} = {{0}}; bool {ok} = lu_http(\"{method}\", {}, {h}.ptr, {h}.len, {body}, {has_body}, &{out}, &{err}); ({r}){{{ok}, {out}, {err}}}; }})",
+                    c_type(&str_list),
+                    cs[1],
+                    cs[0]
+                )
+            }
             ("time", "sleep") => format!("lu_sleep_ms({})", cs[0]),
             ("time", "now_ms") => "lu_now_ms()".to_string(),
             ("fs", "read_file") => {

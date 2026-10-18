@@ -16,11 +16,13 @@ pub fn parse_module(map: &crate::source::SourceMap) -> Result<Program, Diag> {
     let mut next_id = 0;
     for file in &map.files {
         let tokens = lexer::lex_at(&file.src, file.base)?;
-        let mut parser = Parser { tokens, pos: 0, type_args_start: 0, next_id, no_struct_lit: false };
+        let docs = doc_comments(&file.src, file.base, &tokens);
+        let mut parser = Parser { tokens, pos: 0, type_args_start: 0, next_id, no_struct_lit: false, docs };
         items.extend(parser.program()?.items);
         next_id = parser.next_id;
     }
-    Ok(Program { items })
+    let std_from = map.files.iter().find(|f| f.path.starts_with("<std>")).map_or(usize::MAX, |f| f.base);
+    Ok(Program { items, std_from })
 }
 
 struct Parser {
@@ -31,6 +33,40 @@ struct Parser {
     next_id: NodeId,
     /// Set while parsing `if`/`for` headers, where `Name {` opens the body.
     no_struct_lit: bool,
+    /// `///` comments, by the offset of the token they document.
+    docs: std::collections::HashMap<usize, String>,
+}
+
+/// The `///` comment lines right before each token (no other line between),
+/// by the token's offset, without the slashes.
+fn doc_comments(src: &str, base: usize, tokens: &[Token]) -> std::collections::HashMap<usize, String> {
+    let mut docs = std::collections::HashMap::new();
+    let mut prev_end = 0;
+    for token in tokens {
+        let start = token.span.start - base;
+        if start < prev_end {
+            continue;
+        }
+        let gap = &src[prev_end..start];
+        let mut lines: Vec<&str> = gap.split('\n').collect();
+        lines.pop(); // the text before the token on its own line
+        let mut doc: Vec<&str> = Vec::new();
+        for line in lines.iter().rev() {
+            let line = line.trim();
+            // `////` is an ordinary comment, and so are `//` lines in between.
+            match line.strip_prefix("///") {
+                Some(text) if !text.starts_with('/') => doc.push(text.strip_prefix(' ').unwrap_or(text).trim_end()),
+                _ if line.starts_with("//") => {}
+                _ => break,
+            }
+        }
+        if !doc.is_empty() {
+            doc.reverse();
+            docs.insert(token.span.start, doc.join("\n").trim().to_string());
+        }
+        prev_end = token.span.end - base;
+    }
+    docs
 }
 
 type PResult<T> = Result<T, Diag>;
@@ -120,15 +156,31 @@ impl Parser {
             }
             items.push(self.item()?);
         }
-        Ok(Program { items })
+        Ok(Program { items, std_from: usize::MAX })
+    }
+
+    /// The doc comment of the current token.
+    fn doc(&self) -> Option<String> {
+        self.docs.get(&self.span().start).cloned()
     }
 
     fn item(&mut self) -> PResult<Item> {
+        let doc = self.doc();
         // Lu0 compiles a single module, so `pub` is accepted and ignored.
         self.eat(&Tok::Pub);
+        let doc = doc.or_else(|| self.doc());
         match self.peek() {
-            Tok::Fn => Ok(Item::Fn(self.fn_decl()?)),
-            Tok::Struct | Tok::Copy => Ok(Item::Struct(self.struct_decl()?)),
+            Tok::Fn | Tok::Tool => {
+                let mut f = self.fn_decl()?;
+                f.doc = doc;
+                Ok(Item::Fn(f))
+            }
+            Tok::Struct | Tok::Copy => {
+                let mut s = self.struct_decl()?;
+                s.doc = doc;
+                Ok(Item::Struct(s))
+            }
+            Tok::Agent => Ok(Item::Agent(self.agent_decl()?)),
             Tok::Const => Ok(Item::Const(self.const_decl()?)),
             Tok::Enum => Ok(Item::Enum(self.enum_decl()?)),
             Tok::Interface => Ok(Item::Interface(self.interface_decl()?)),
@@ -147,15 +199,41 @@ impl Parser {
                 }
             }
             Tok::Type => Err(unsupported("`type` aliases", self.span())),
-            Tok::Tool => Err(unsupported("`tool`", self.span())),
-            Tok::Agent => Err(unsupported("`agent`", self.span())),
             Tok::Test => Err(unsupported("`test fn`", self.span())),
             _ => Err(self.error_expected("`fn`, `struct`, `enum`, `interface` or `const`")),
         }
     }
 
+    /// `agent Name -> T { field: value, ... }`
+    fn agent_decl(&mut self) -> PResult<AgentDecl> {
+        let start = self.expect(&Tok::Agent, "")?;
+        let (name, name_span) = self.ident("agent name")?;
+        let output = if self.eat(&Tok::Arrow) { Some(self.type_expr()?) } else { None };
+        self.expect(&Tok::LBrace, "to open the agent's fields")?;
+        let mut fields = Vec::new();
+        loop {
+            while self.eat(&Tok::Semi) || self.eat(&Tok::Comma) {}
+            if self.at(&Tok::RBrace) {
+                break;
+            }
+            let (field, field_span) = self.ident("field name")?;
+            self.expect(&Tok::Colon, "after the field name")?;
+            let value = self.expr()?;
+            let span = field_span.to(value.span);
+            fields.push(FieldInit { name: field, value, span });
+            if !matches!(self.peek(), Tok::Semi | Tok::Comma | Tok::RBrace) {
+                return Err(self.error_expected("a new line or `,` after the field"));
+            }
+        }
+        let end = self.expect(&Tok::RBrace, "to close the agent")?;
+        Ok(AgentDecl { name, name_span, output, fields, span: start.to(end) })
+    }
+
     fn fn_decl(&mut self) -> PResult<FnDecl> {
-        self.expect(&Tok::Fn, "to start a function")?;
+        let is_tool = self.eat(&Tok::Tool);
+        if !is_tool {
+            self.expect(&Tok::Fn, "to start a function")?;
+        }
         let receiver = if self.eat(&Tok::LParen) {
             let receiver = self.param()?;
             self.expect(&Tok::RParen, "to close the receiver")?;
@@ -177,7 +255,7 @@ impl Parser {
         self.expect(&Tok::RParen, "to close the parameter list")?;
         let ret = self.ret_type()?;
         let body = self.block()?;
-        Ok(FnDecl { name, name_span, type_params, receiver, params, ret, body })
+        Ok(FnDecl { name, name_span, doc: None, is_tool, type_params, receiver, params, ret, body })
     }
 
     /// An optional `-> T`, where `-> !` means "nothing, may fail" and
@@ -242,12 +320,13 @@ impl Parser {
     }
 
     fn param(&mut self) -> PResult<Param> {
+        let doc = self.doc();
         let (name, start) = self.ident("parameter name")?;
         self.expect(&Tok::Colon, "after the parameter name")?;
         let mode = self.mode();
         let ty = self.type_expr()?;
         let span = start.to(ty.span);
-        Ok(Param { name, mode, ty, span })
+        Ok(Param { name, doc, mode, ty, span })
     }
 
     fn struct_decl(&mut self) -> PResult<StructDecl> {
@@ -262,18 +341,20 @@ impl Parser {
             if self.at(&Tok::RBrace) {
                 break;
             }
+            let doc = self.doc();
             self.eat(&Tok::Pub);
+            let doc = doc.or_else(|| self.doc());
             let (field, start) = self.ident("field name")?;
             self.expect(&Tok::Colon, "after the field name")?;
             let ty = self.type_expr()?;
             let span = start.to(ty.span);
-            fields.push(FieldDecl { name: field, ty, span });
+            fields.push(FieldDecl { name: field, doc, ty, span });
             if !matches!(self.peek(), Tok::Semi | Tok::Comma | Tok::RBrace) {
                 return Err(self.error_expected("`,` or a new line after the field"));
             }
         }
         self.expect(&Tok::RBrace, "to close the struct body")?;
-        Ok(StructDecl { name, name_span, type_params, is_copy, fields })
+        Ok(StructDecl { name, name_span, doc: None, type_params, is_copy, fields })
     }
 
     fn enum_decl(&mut self) -> PResult<EnumDecl> {
@@ -299,7 +380,7 @@ impl Parser {
                     }
                     self.bump();
                     let ty = self.type_expr()?;
-                    fields.push(FieldDecl { name: field, span: field_start.to(ty.span), ty });
+                    fields.push(FieldDecl { name: field, doc: None, span: field_start.to(ty.span), ty });
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
@@ -1130,7 +1211,7 @@ impl Parser {
                 StrPart::Text(text) => segments.push(StrSegment::Text(text)),
                 StrPart::Code(code, offset) => {
                     let tokens = lexer::lex_at(&code, offset)?;
-                    let mut sub = Parser { tokens, pos: 0, type_args_start: 0, next_id: self.next_id, no_struct_lit: false };
+                    let mut sub = Parser { tokens, pos: 0, type_args_start: 0, next_id: self.next_id, no_struct_lit: false, docs: Default::default() };
                     let expr = sub.expr()?;
                     sub.skip_semis();
                     if !sub.at(&Tok::Eof) {

@@ -1,0 +1,8 @@
+// error: use of moved value `p.items`
+struct Bag { items: []int, name: str }
+fn show(b: Bag) { print(b.name) }
+fn main() {
+    let p = Bag{ items: [1], name: "a" }
+    let items = p.items
+    show(p)
+}

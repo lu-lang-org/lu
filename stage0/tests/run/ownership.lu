@@ -1,0 +1,112 @@
+// Moves that are valid: copy types reused, a variable used again after a
+// new value, fields moved out of owned values, destructuring an owned value,
+// owning loops, and moves on paths that leave or reassign.
+struct Bag {
+    items: []int
+    name: str
+}
+
+copy struct Point {
+    x: int
+    y: int
+}
+
+enum Color {
+    Red
+    Green
+}
+
+enum Tree {
+    Leaf
+    Node(left: Tree, value: int, right: Tree)
+}
+
+fn take(xs: own []int) -> int {
+    return xs.len()
+}
+
+fn sum(t: own Tree) -> int {
+    return match t {
+        Leaf => 0,
+        Node(l, v, r) => sum(l) + v + sum(r),
+    }
+}
+
+fn split(b: own Bag) -> []int {
+    let label = b.name
+    print(label)
+    return b.items
+}
+
+fn main() {
+    // Copy types are duplicated.
+    let name = "Ana"
+    let greeting = name
+    let p = Point{ x: 1, y: 2 }
+    let q = p
+    let c = Color.Red
+    let d = c
+    let double = fn(x: int) -> int { return x * 2 }
+    let f = double
+    print("{name} {greeting} {p.x + q.y} {c == d} {f(2)}")
+
+    // A moved variable can be used again after a new value.
+    var xs = [1, 2, 3]
+    print(take(xs))
+    xs = [4]
+    print(xs.len())
+
+    // In a loop, a value declared inside each iteration can be moved.
+    for i in 0..3 {
+        let ys = [i, i]
+        print(take(ys))
+    }
+
+    // Moved in one iteration, then the loop ends.
+    let zs = [9]
+    for {
+        print(take(zs))
+        break
+    }
+
+    // A branch that moves and leaves, or moves and reassigns.
+    var ws = [1]
+    if ws.len() > 5 {
+        print(take(ws))
+        return
+    }
+    if ws.len() > 0 {
+        print(take(ws))
+        ws = [1, 2]
+    }
+    print(ws.len())
+
+    // Fields of an owned value move on their own.
+    let bag = Bag{ items: [5, 6], name: "bag" }
+    let items = bag.items
+    print("{bag.name} {items.len()}")
+    print(split(Bag{ items: [1], name: "second" }).len())
+
+    // A moved field can get a new value, and other fields can be set.
+    var box = Bag{ items: [1, 2], name: "box" }
+    let old = box.items
+    box.name = "renamed"
+    box.items = [7]
+    print("{box.name} {box.items.len()} {old.len()}")
+
+    // Destructuring an owned value moves its parts.
+    let t = Tree.Node(Tree.Node(Tree.Leaf, 1, Tree.Leaf), 2, Tree.Leaf)
+    print(sum(t))
+
+    // Owning loops give owned items.
+    var all: [][]int = []
+    for row in own [[1], [2, 3]] {
+        all.push(row)
+    }
+    print(all.len())
+
+    // `clone()` keeps both.
+    let a = [1, 2]
+    let b = a.clone()
+    print(take(a) + b.len())
+}

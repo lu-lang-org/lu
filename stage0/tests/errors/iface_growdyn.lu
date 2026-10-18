@@ -4,7 +4,7 @@ interface I[T] {
     fn nest() -> I[[]T]
 }
 struct S[T] { v: T }
-fn (s: S[T]) get() -> T { return s.v }
+fn (s: S[T]) get() -> T { return s.v.clone() }
 fn (s: S[T]) nest() -> I[[]T] { return S[[]T]{ v: [s.v.clone()] } }
 fn main() {
     let a: I[int] = S[int]{ v: 4 }

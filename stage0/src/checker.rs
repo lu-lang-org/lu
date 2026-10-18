@@ -352,6 +352,12 @@ pub struct Info {
     pub closures: HashMap<NodeId, ClosureInfo>,
     /// The type of the error a `try` passes to its `catch`.
     pub catch_types: HashMap<NodeId, Ty>,
+    /// The parameter mode each argument (and method receiver) is passed with.
+    pub arg_modes: HashMap<NodeId, Mode>,
+    /// The type of each local variable, by the offset of its declaration.
+    pub local_types: HashMap<usize, Ty>,
+    /// The type of each method receiver, by the offset of its declaration.
+    pub receiver_types: HashMap<usize, Ty>,
     /// Names of top-level functions used as values.
     pub fn_refs: HashSet<NodeId>,
     /// Calls `f(...)` of a local variable holding a function value, with its type.
@@ -433,6 +439,20 @@ impl Coercion {
 }
 
 impl Info {
+    /// Copy types are duplicated instead of moved: `int`, `bool`, `str` and
+    /// `Error` (immutable), function values, plain enums, copy structs, and
+    /// optionals and results of those. A type parameter is not one here.
+    pub fn is_copy(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Bool | Ty::Str | Ty::ErrorT | Ty::Fn(..) | Ty::Unit | Ty::Never | Ty::Error => true,
+            Ty::Struct(name, args) => self.structs.get(name).is_some_and(|s| s.is_copy) && args.iter().all(|a| self.is_copy(a)),
+            Ty::Enum(name, _) => self.enums.get(name).is_some_and(|e| e.is_plain()),
+            Ty::Optional(inner) => self.is_copy(inner),
+            Ty::Result(value, err) => self.is_copy(value) && self.is_copy(err),
+            _ => false,
+        }
+    }
+
     /// The type of an expression before any coercion.
     pub fn ty(&self, expr: &Expr) -> &Ty {
         self.expr_types.get(&expr.id).unwrap_or(&Ty::Error)
@@ -1343,12 +1363,7 @@ impl Checker {
     }
 
     fn is_copy(&self, ty: &Ty) -> bool {
-        match ty {
-            Ty::Int | Ty::Bool | Ty::Error => true,
-            Ty::Struct(name, args) => self.info.structs.get(name).is_some_and(|s| s.is_copy) && args.iter().all(|a| self.is_copy(a)),
-            Ty::Optional(inner) => self.is_copy(inner),
-            _ => false,
-        }
+        self.info.is_copy(ty)
     }
 
     fn check_copy_structs(&mut self, program: &Program) {
@@ -1362,7 +1377,7 @@ impl Checker {
                 if !self.is_copy(ty) {
                     self.error(
                         Diag::new(format!("`copy struct {}` has a field of non-copy type `{ty}`", s.name), decl.span)
-                            .with_help("copy structs can only contain `int`, `bool`, other copy structs and their optionals"),
+                            .with_help("copy structs can only contain copy types: `int`, `bool`, `str`, plain enums, functions, other copy structs and their optionals"),
                     );
                 }
             }
@@ -1747,7 +1762,8 @@ impl Checker {
             self.scopes
                 .last_mut()
                 .unwrap()
-                .insert(receiver.name.clone(), Local { ty: recv_ty, kind: LocalKind::Param(receiver.mode) });
+                .insert(receiver.name.clone(), Local { ty: recv_ty.clone(), kind: LocalKind::Param(receiver.mode) });
+            self.info.receiver_types.insert(receiver.span.start, recv_ty);
         }
         for (name, mode, ty) in &sig.params {
             self.scopes
@@ -1786,6 +1802,7 @@ impl Checker {
     }
 
     fn declare_local(&mut self, name: &str, span: Span, local: Local) {
+        self.info.local_types.insert(span.start, local.ty.clone());
         self.reserved(name, span);
         let scope = self.scopes.last_mut().unwrap();
         if scope.contains_key(name) {
@@ -3136,6 +3153,7 @@ impl Checker {
             self.error(diag);
             return Ty::Error;
         };
+        self.info.arg_modes.insert(receiver.id, m.recv_mode);
         if m.recv_mode == Mode::Mut {
             if let Err(diag) = self.check_place(receiver) {
                 let diag = if diag.help.is_none() {
@@ -3214,6 +3232,7 @@ impl Checker {
                 self.check_value(&arg.expr, None);
                 continue;
             };
+            self.info.arg_modes.insert(arg.expr.id, *mode);
             let pty = self.resolve_vars(pty);
             let is_closure = matches!(arg.expr.kind, ExprKind::Closure(_));
             // A function passed directly to a function-typed parameter is only

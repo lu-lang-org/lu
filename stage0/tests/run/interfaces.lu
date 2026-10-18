@@ -76,10 +76,10 @@ fn describe(shapes: []Shape) {
 }
 
 fn biggest(shapes: []Shape) -> Shape {
-    var best = shapes[0]
+    var best = shapes[0].clone()
     for s in shapes {
         if s.area() > best.area() {
-            best = s
+            best = s.clone()
         }
     }
     return best
@@ -102,7 +102,7 @@ fn (m: Memory[T]) get(id: int) -> ?T {
     if id < 0 || id >= m.items.len() {
         return none
     }
-    return m.items[id]
+    return m.items[id].clone()
 }
 
 fn (m: mut Memory[T]) save(item: own T) -> int {

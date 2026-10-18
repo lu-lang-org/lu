@@ -1,0 +1,19 @@
+// error: use of `t` after a part of it was moved
+enum Tree {
+    Leaf
+    Node(left: Tree, value: int)
+}
+fn size(t: own Tree) -> int {
+    return match t {
+        Leaf => 0,
+        Node(l, v) => size(l) + v,
+    }
+}
+fn main() {
+    let t = Tree.Node(Tree.Leaf, 1)
+    match t {
+        Leaf => print(0),
+        Node(l, _) => print(size(l)),
+    }
+    print(size(t))
+}

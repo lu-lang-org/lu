@@ -11,7 +11,7 @@ fn (q: mut Queue[T]) take() -> ?T {
     if q.head >= q.items.len() {
         return none
     }
-    let item = q.items[q.head]
+    let item = q.items[q.head].clone()
     q.head += 1
     return item
 }

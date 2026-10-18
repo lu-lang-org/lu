@@ -1,0 +1,9 @@
+// error: cannot move out of `u`, which is borrowed
+struct User { name: str }
+fn first(users: []User) -> ?User {
+    for u in users {
+        return u
+    }
+    return none
+}
+fn main() { }

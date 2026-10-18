@@ -39,8 +39,8 @@ enum Maybe[T] {
 
 fn (m: Maybe[T]) or_else(fallback: T) -> T {
     return match m {
-        Nothing => fallback
-        Just(v) => v
+        Nothing => fallback.clone()
+        Just(v) => v.clone()
     }
 }
 
@@ -52,7 +52,7 @@ fn (m: Maybe[T]) is_just() -> bool {
 }
 
 fn wrap[T](x: T) -> Maybe[T] {
-    return Maybe.Just(x)
+    return Maybe.Just(x.clone())
 }
 
 struct Pair[A, B] {

@@ -21,15 +21,22 @@ pub struct Diag {
     pub message: String,
     pub span: Span,
     pub help: Option<String>,
+    /// A related place, shown after the error: "`x` moved here".
+    pub note: Option<(Span, String)>,
 }
 
 impl Diag {
     pub fn new(message: impl Into<String>, span: Span) -> Diag {
-        Diag { message: message.into(), span, help: None }
+        Diag { message: message.into(), span, help: None, note: None }
     }
 
     pub fn with_help(mut self, help: impl Into<String>) -> Diag {
         self.help = Some(help.into());
+        self
+    }
+
+    pub fn with_note(mut self, span: Span, message: impl Into<String>) -> Diag {
+        self.note = Some((span, message.into()));
         self
     }
 }
@@ -54,25 +61,39 @@ pub fn line_col(src: &str, offset: usize) -> (usize, usize) {
 ///    |           ^
 /// ```
 pub fn render(diag: &Diag, path: &str, src: &str) -> String {
-    let (line, col) = line_col(src, diag.span.start);
+    let mut out = format!("error: {}\n", diag.message);
+    out.push_str(&snippet(diag.span, path, src));
+    if let Some(help) = &diag.help {
+        let pad = " ".repeat(line_col(src, diag.span.start).0.to_string().len());
+        out.push_str(&format!("{pad} = help: {help}\n"));
+    }
+    if let Some((span, note)) = &diag.note {
+        out.push_str(&format!("note: {note}\n"));
+        out.push_str(&snippet(*span, path, src));
+    }
+    out
+}
+
+/// The location of a span and its line, with carets under it.
+fn snippet(span: Span, path: &str, src: &str) -> String {
+    let (line, col) = line_col(src, span.start);
     let line_text = src.lines().nth(line - 1).unwrap_or("");
     let gutter = line.to_string().len();
     let pad = " ".repeat(gutter);
 
-    let line_start = src[..diag.span.start.min(src.len())]
+    let line_start = src[..span.start.min(src.len())]
         .rfind('\n')
         .map(|i| i + 1)
         .unwrap_or(0);
     let line_end = line_start + line_text.len();
-    let caret_end = diag.span.end.clamp(diag.span.start + 1, line_end.max(diag.span.start + 1));
+    let caret_end = span.end.clamp(span.start + 1, line_end.max(span.start + 1));
     let width = src
-        .get(diag.span.start..caret_end.min(src.len()))
+        .get(span.start..caret_end.min(src.len()))
         .map(|s| s.chars().count())
         .unwrap_or(1)
         .max(1);
 
     let mut out = String::new();
-    out.push_str(&format!("error: {}\n", diag.message));
     out.push_str(&format!("{pad}--> {path}:{line}:{col}\n"));
     out.push_str(&format!("{pad} |\n"));
     out.push_str(&format!("{line} | {line_text}\n"));
@@ -81,21 +102,21 @@ pub fn render(diag: &Diag, path: &str, src: &str) -> String {
         " ".repeat(col - 1),
         "^".repeat(width)
     ));
-    if let Some(help) = &diag.help {
-        out.push_str(&format!("{pad} = help: {help}\n"));
-    }
     out
 }
 
 /// Renders a diagnostic whose span is a global offset in `map`.
 pub fn render_in(diag: &Diag, map: &crate::source::SourceMap) -> String {
     let file = map.file(diag.span.start);
-    let local = Diag {
-        message: diag.message.clone(),
-        span: Span::new(diag.span.start - file.base, diag.span.end.saturating_sub(file.base)),
-        help: diag.help.clone(),
-    };
-    render(&local, &file.path, &file.src)
+    let local = |span: Span, base: usize| Span::new(span.start - base, span.end.saturating_sub(base));
+    let main = Diag { span: local(diag.span, file.base), note: None, ..diag.clone() };
+    let mut out = render(&main, &file.path, &file.src);
+    if let Some((span, note)) = &diag.note {
+        let other = map.file(span.start);
+        out.push_str(&format!("note: {note}\n"));
+        out.push_str(&snippet(local(*span, other.base), &other.path, &other.src));
+    }
+    out
 }
 
 #[cfg(test)]

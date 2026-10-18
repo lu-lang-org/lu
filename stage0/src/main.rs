@@ -7,6 +7,7 @@ mod codegen;
 mod diag;
 mod lexer;
 mod mono;
+mod ownership;
 mod parser;
 mod source;
 
@@ -138,6 +139,7 @@ fn compile_to_c(path: &Path) -> Result<String, String> {
         out
     };
     let info = checker::check(&program).map_err(report)?;
+    ownership::check(&program, &info).map_err(report)?;
     // Generics are expanded into concrete code, which is checked again; an
     // error there is a compiler bug, since the generic code was already checked.
     let (expanded, hints) = mono::expand(&program, &info)?;

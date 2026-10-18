@@ -6,7 +6,7 @@ fn first[T](items: []T) -> ?T {
     if items.is_empty() {
         return none
     }
-    return items[0]
+    return items[0].clone()
 }
 
 struct Stack[T] {
@@ -42,7 +42,7 @@ fn walk[T](t: Tree[T], out: mut []T) {
         Leaf => {}
         Node(l, x, r) => {
             walk(l, mut out)
-            out.push(x)
+            out.push(x.clone())
             walk(r, mut out)
         }
     }
@@ -54,7 +54,7 @@ struct Pair[A, B] {
 }
 
 fn swap[A, B](p: Pair[A, B]) -> Pair[B, A] {
-    return Pair{ first: p.second, second: p.first }
+    return Pair{ first: p.second.clone(), second: p.first.clone() }
 }
 
 fn main() {

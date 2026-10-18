@@ -47,7 +47,7 @@ enum Res[T] {
 // A generic error type, converted to `Error` by `?` with its `message()`.
 fn boxed[T](x: T, bad: bool) -> int!Box[T] {
     if bad {
-        return Box[T]{ v: x }
+        return Box[T]{ v: x.clone() }
     }
     return 1
 }
@@ -61,8 +61,8 @@ fn through(bad: bool) -> int! {
 // when `E` turns out to be `PE`.
 fn sum[E: Msg](x: int!E, y: int!PE) -> int! {
     let v = try {
-        let a = x?
-        let b = y?
+        let a = x.clone()?
+        let b = y.clone()?
         a + b
     } catch err {
         return err

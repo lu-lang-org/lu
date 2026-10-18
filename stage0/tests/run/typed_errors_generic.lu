@@ -2,9 +2,9 @@
 // generic code chose, even when the value and error types coincide.
 fn pick[A, B](a: A, b: B, ok: bool) -> A!B {
     if ok {
-        return a
+        return a.clone()
     }
-    return b
+    return b.clone()
 }
 
 fn first_ok[T, E](attempts: []fn() -> T!E, fallback: E) -> T!E {
@@ -12,7 +12,7 @@ fn first_ok[T, E](attempts: []fn() -> T!E, fallback: E) -> T!E {
         let r = attempt() or err { continue }
         return r
     }
-    return fallback
+    return fallback.clone()
 }
 
 fn twice[T, E](f: fn() -> T!E) -> []T!E {

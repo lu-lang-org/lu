@@ -1,0 +1,16 @@
+// error: use of `l` after the value it is part of was replaced
+enum Tree {
+    Leaf
+    Node(left: Tree, value: int)
+}
+fn size(t: own Tree) -> int { return 1 }
+fn main() {
+    var t = Tree.Node(Tree.Leaf, 1)
+    match t {
+        Leaf => print(0),
+        Node(l, _) => {
+            t = Tree.Leaf
+            print(size(l))
+        }
+    }
+}

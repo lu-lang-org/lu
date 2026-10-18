@@ -17,15 +17,15 @@ struct W[T] {
 }
 
 fn (w: W[T]) nest() -> W[W[T]] {
-    return W{ v: w }
+    return W{ v: w.clone() }
 }
 
 fn (w: W[T]) get() -> T {
-    return w.v
+    return w.v.clone()
 }
 
 fn value_or[T](x: ?T, d: T) -> T {
-    return x ?? d
+    return x.clone() ?? d.clone()
 }
 
 fn count[T](items: []T, extra: T) -> int {
@@ -43,7 +43,7 @@ fn first_ok[T](items: []T) -> T! {
     if items.is_empty() {
         return error("empty")
     }
-    return items[0]
+    return items[0].clone()
 }
 
 fn find_box(n: int) -> ?Box[int] {

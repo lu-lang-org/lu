@@ -14,7 +14,7 @@ Today's options each fall short for agents:
 - **Rust** is fast and safe, but too complex for the people building agents.
 - **Go** gets concurrency and simplicity right, but lacks sum types, a strong type system for structured data, and memory safety guarantees against data races.
 
-Agents are concurrent, I/O-bound programs that juggle structured data, timeouts, cancellation and untrusted output. Lu's core (cheap tasks, channels, `scope`, sum types, no null, errors as values) is designed for exactly that. On top of it, agents and tools are language constructs (§10).
+Agents are concurrent, I/O-bound programs that juggle structured data, timeouts, cancellation and untrusted output. Lu's core (cheap tasks, channels, `scope`, sum types, no null, errors as values) is designed for exactly that. On top of it, agents and tools are ordinary values whose schemas and permissions the compiler derives and checks (§10).
 
 Lu covers the **whole agent stack** in one language, "by and for agents":
 
@@ -35,7 +35,7 @@ Lu is also designed to be **written by AIs**. LLMs write the best code in langua
 3. **Go-level simplicity.** Small keyword set, one obvious way to do things, no lifetime annotations, fast compilation.
 4. **Native lightweight concurrency.** `spawn`, channels and `select` are part of the language, backed by an M:N scheduler.
 5. **Predictable performance.** Deterministic destruction (values are freed when their owner goes out of scope), no hidden GC pauses.
-6. **Agents as first-class citizens.** `tool` and `agent` are part of the language, with schemas derived from types (§10).
+6. **Agents as first-class citizens.** Tools are ordinary functions and agents ordinary values; the compiler derives their schemas from types and doc comments, and limits what a tool may touch (§10).
 7. **Easy for AIs to write.** Regular grammar, a single canonical format (`lu fmt`), and machine-readable diagnostics (`lu check --json`) with stable error codes.
 
 ### Non-goals (v0.1)
@@ -74,8 +74,8 @@ This model is known as *mutable value semantics* (see Hylo, Swift's `inout`, Moj
 fn      let     var     const   struct  enum    interface  type
 pub     import  if      else    for     in      match      return
 break   continue defer  spawn   scope   select  chan       own
-mut     copy    unsafe  or      true    false   none       tool
-agent   uses    test    try     catch
+mut     copy    unsafe  or      true    false   none       uses
+test    try     catch
 ```
 
 ---
@@ -613,7 +613,7 @@ interface Repository[T] {
 }
 ```
 
-Built-in constraints: `Eq`, `Ordered`, `Hash`, `Clone`. Built-in generic types include `Task[T]`, `chan[T]`, `Shared[T]` and `Agent[T]` (§10).
+Built-in constraints: `Eq`, `Ordered`, `Hash`, `Clone`. Built-in generic types include `Task[T]`, `chan[T]`, `Mutex[T]` and `Shared[T]`; `std/ai` adds `Agent[T]` (§10).
 
 ---
 
@@ -878,12 +878,12 @@ Therefore two tasks can never write the same memory unsynchronized. Deadlocks ar
 
 ## 10. Agents
 
-Agents and tools are **language constructs**, not library conventions. The compiler knows what a tool is, so it can derive schemas, check types end to end, and enforce what a tool is allowed to touch.
+Agents and tools are **ordinary values**: a tool is a function, an agent is a struct. The compiler only adds what a library cannot do on its own: it derives a tool's JSON Schema from the function's signature and doc comments, checks types end to end, and enforces what a function is allowed to touch (`uses`, below).
 
-The split is deliberate:
+The split:
 
-- **The language** provides `tool`, `agent`, typed `ask`, and schema derivation from types.
-- **The standard library** (`std/ai`) provides model providers, HTTP transport, retries and tracing.
+- **The language** provides schema derivation from types (`ai.tool(f)`, `json_schema[T]()`), typed `ask`, and capabilities.
+- **The standard library** (`std/ai`) provides `Agent[T]`, `Tool`, the `Model` interface, model providers, HTTP transport and retries.
 
 ### Provider-agnostic by design
 
@@ -902,35 +902,39 @@ interface Model {
 
 ### Tools
 
-A `tool` is a function the model can call. It is also a normal function: Lu code can call it directly.
+A tool is a normal function that the model may call. `ai.tool(f)` makes the `Tool` value an agent lists:
 
 ```lu
 /// Searches the web and returns the top results.
-tool search_web(
+fn search_web(
     /// What to search for.
     query: str,
     /// How many results to return (1-10).
     limit: int,
-) -> []SearchResult! {
+) -> []SearchResult! uses net("*") {
     ...
 }
+
+let tool = ai.tool(search_web)      // a `Tool`
+let results = search_web("lu", 3)?  // still an ordinary function
 ```
 
-From this declaration the compiler generates the tool's JSON schema:
+From the function's declaration, `ai.tool` derives what the model sees:
 
 - The **name** comes from the function name.
-- The **description** comes from the doc comment of the tool and of each parameter. A tool without a doc comment is a compile error, because the model needs it to decide when to call the tool.
+- The **description** comes from the doc comment of the function and of each parameter. A function without a doc comment cannot be a tool: the model needs it to decide when to call it.
 - The **input schema** comes from the parameter types.
 
-Tool parameters and results must be **schema types**: `bool`, `int`, `f64`, `str`, `[]T`, `?T`, `map[str]T`, and structs/enums made of schema types. Anything else (`chan`, `Shared`, functions) is a compile error.
+The function must be declared with `fn` (not a method, not generic, no `mut` parameters), and its parameters and result must be **JSON types** (§11): `bool`, `int`, `str`, `Json`, `[]T`, `?T`, `map[str]T`, enums without payloads, and structs of those.
 
-If a tool returns an error, the error message is sent back to the model as a failed tool result. The agent loop keeps going; the program does not crash.
+If a tool returns an error, the error message is sent back to the model as a failed tool result. The agent loop keeps going; the program does not crash. A function given to `ai.tool` without a `uses` clause is **pure** when the model calls it (see Capabilities).
 
 ### Agents
 
-An `agent` declares its output type, a model, its instructions and its tools:
+An agent is a value of the struct `Agent[T]`, where `T` is the type of its answers:
 
 ```lu
+/// The answer of a researcher.
 struct Answer {
     /// Two or three sentences.
     summary: str
@@ -938,33 +942,29 @@ struct Answer {
     sources: []str
 }
 
-agent Researcher -> Answer {
-    model: "anthropic/claude-opus-5-5"
-    instructions: "You research topics and always cite sources."
-    tools: [search_web, read_page]
-    max_turns: 20
-    timeout: 2m
+fn researcher() -> Agent[Answer] {
+    return Agent{
+        model: ai.model("anthropic/claude-opus-5-5"),
+        instructions: "You research topics and always cite sources.",
+        tools: [ai.tool(search_web), ai.tool(read_page)],
+        max_turns: 20,
+    }
 }
 
-agent Greeter {            // no `-> T`: the output is plain text (`str`)
-    model: "ollama/llama4"
-    instructions: "Greet the user warmly."
+let greeter: Agent[str] = Agent{        // `str`: the answer is plain text
+    model: ai.model("ollama/llama4"),
+    instructions: "Greet the user warmly.",
 }
 ```
 
-| Field | Type | Required | Meaning |
-|---|---|---|---|
-| `model` | `Model` | yes | Any `Model` value. A string `"provider/model"` is shorthand for `ai.model("provider/model")`; the adapter reads its credentials from the environment. |
-| `instructions` | `str` | yes | System prompt. |
-| `tools` | list of tools | no | Tools the model may call. |
-| `max_turns` | `int` | no | Maximum model round-trips per `ask` (default 10). |
-| `timeout` | `Duration` | no | Deadline for a whole `ask` (default none). |
+| Field | Type | Meaning |
+|---|---|---|
+| `model` | `Model` | Any `Model` value, such as `ai.model("provider/name")`; the adapter reads its credentials from the environment. Required. |
+| `instructions` | `str` | System prompt. |
+| `tools` | `[]Tool` | Tools the model may call (empty when left out). |
+| `max_turns` | `int` | Maximum model round-trips per `ask`; `0` (left out) means 10. |
 
-The agent name is a value with that default configuration. A literal overrides fields: `Researcher{ model: "openai/gpt-5" }`. In stage0, the fields of such a literal are evaluated in the order of the table above, whatever their order in the literal.
-
-### Typed agents: `Agent[T]`
-
-Every agent has the type `Agent[T]`, where `T` is its output type: `Researcher` is an `Agent[Answer]` and `Greeter` is an `Agent[str]`. This makes agents work with generics and interfaces like any other value:
+`T` must be a JSON type. An agent is an ordinary value: change a field to get a variant (`var fast = researcher()` then `fast.model = ai.model("openai/gpt-5")`), put agents in lists, or pass them to generic code:
 
 ```lu
 interface Pipeline[T] {
@@ -978,9 +978,6 @@ fn ask_all[T](agents: []Agent[T], prompt: str) -> []T! {
     }
     return answers
 }
-
-let panel: []Agent[Answer] = [Researcher, Researcher{ model: "openai/gpt-5" }]
-let answers = ask_all(panel, "Is fusion viable by 2040?")?
 ```
 
 ### Asking: structured output from types
@@ -989,10 +986,10 @@ let answers = ask_all(panel, "Is fusion viable by 2040?")?
 
 ```lu
 fn main() -> ! {
-    let answer = Researcher.ask("What is nuclear fusion?")?   // Answer
+    let answer = researcher().ask("What is nuclear fusion?")?   // Answer
     print(answer.summary)
 
-    let hello = Greeter.ask("I'm Ana")?                        // str
+    let hello = greeter.ask("I'm Ana")?                          // str
     print(hello)
 }
 ```
@@ -1000,24 +997,20 @@ fn main() -> ! {
 The **output type is the contract**:
 
 - For `Agent[str]`, the agent returns the model's text.
-- Otherwise, the compiler derives a JSON schema from `T` (doc comments on fields become descriptions). The schema is sent to the model as its required output format. The response is validated and decoded into `T`.
-- If the model returns something invalid, `ask` retries with the validation error, then fails with `OutputError`.
+- Otherwise, the JSON Schema of `T` (doc comments on fields become descriptions) is sent to the model as its required output format. The response is validated and decoded into `T`.
+- If the model returns something invalid, `ask` retries with the validation error, then fails.
 
 ### Concurrent tool calls
 
-When the model requests several tools in one turn, `ask` runs them **in parallel**, each in its own task inside a `scope`. Tools follow the normal concurrency rules from §9, so parallel tool execution is data-race free by construction.
+When the model requests several tools in one turn, `ask` runs them **in parallel**, each in its own task. Tools follow the normal concurrency rules from §9, so parallel tool execution is data-race free by construction.
 
 Agents compose with the rest of the language:
 
 ```lu
-fn compare(topic_a: str, topic_b: str) -> (Answer, Answer)! {
-    var a: Answer! = error("not started")
-    var b: Answer! = error("not started")
-    scope {
-        spawn { a = Researcher.ask(topic_a) }
-        spawn { b = Researcher.ask(topic_b) }
-    }
-    return (a?, b?)
+fn compare(topic_a: str, topic_b: str) -> []Answer! {
+    let a = spawn { return researcher().ask(topic_a) }
+    let b = spawn { return researcher().ask(topic_b) }
+    return [a.wait()?, b.wait()?]
 }
 ```
 
@@ -1026,7 +1019,7 @@ fn compare(topic_a: str, topic_b: str) -> (Answer, Answer)! {
 `ask` is stateless. For multi-turn work, `chat()` returns an owned `Conversation` that keeps the history:
 
 ```lu
-var chat = Researcher.chat()
+var chat = researcher().chat()
 let first = chat.ask("Find papers about fusion")?           // Answer
 let best = chat.ask[Paper]("Which one is most cited?")?     // explicit output type for this turn
 ```
@@ -1045,7 +1038,7 @@ enum Event {
     Done
 }
 
-for event in Researcher.stream("Explain fusion simply") {
+for event in researcher().stream("Explain fusion simply") {
     match event {
         Text(chunk) => io.write(chunk)
         ToolCall(name, _) => log.info("calling {name}")
@@ -1056,26 +1049,39 @@ for event in Researcher.stream("Explain fusion simply") {
 
 ### Capabilities
 
-A tool declares what it is allowed to touch with `uses`. The compiler checks that a tool only calls standard library functions covered by its capabilities, and the runtime enforces the same limits:
+Any function can declare what it is allowed to touch with `uses`. The compiler checks that the function only reaches standard library operations covered by its capabilities, and the runtime enforces the same limits:
 
 ```lu
 /// Reads a page and returns its text.
-tool read_page(url: str) -> str! uses net("*.wikipedia.org") {
-    return http.get(url)?.text()
+fn read_page(url: str) -> str! uses net("*.wikipedia.org") {
+    return http.get(url, [])
 }
 
 /// Deletes a file in the workspace.
-tool delete_file(path: str) -> ! uses fs.write("./workspace") {
+fn delete_file(path: str) -> ! uses fs.write("./workspace") {
     ...
 }
 ```
 
-A tool with no `uses` clause is pure: it cannot touch the network, the filesystem or processes. An agent's total permissions are the union of its tools' capabilities, visible in one place.
+| Capability | Allows |
+|---|---|
+| `net("host")` | HTTP requests to `host`; `"*.example.org"` also allows `example.org` and every subdomain, `"*"` any host |
+| `fs.read("dir")` | reading files in `dir` and below (`fs.read_file`, `fs.exists`, `fs.list_dir`) |
+| `fs.write("dir")` | writing files in `dir` and below, and reading them |
+| `env("NAME")` | reading the environment variable `NAME`; `"PREFIX_*"` allows every name with the prefix |
+| `exit` | ending the program with `os.exit` |
+
+Printing, the clock, `sleep` and spawning tasks need no capability.
+
+- A function **without** `uses` is not limited, except when the model calls it as a tool: a function given to `ai.tool` runs with its capabilities, so without a `uses` clause it is pure (it cannot touch the network, the filesystem, the environment or processes). What a model can trigger is limited by default.
+- **At compile time**, the compiler follows the calls of every function with a `uses` clause and of every function given to `ai.tool` (to functions and methods, at any depth) and reports any standard library operation their capabilities do not cover, with where it happens. Calls through interfaces and function values cannot be followed: the runtime covers those.
+- **At run time**, a function with a `uses` clause always runs with its capabilities, however it is called. An operation outside them fails with an error that names the function and the capability to add (`os.env` gives `none` and `fs.exists` gives `false`). The limits also apply to the tasks it spawns and to everything it calls, including agents and models; a limited function called from another one has the capabilities both allow. A closure keeps the capabilities of the place where it was created, wherever it is later called (and also gets those of where it is called), and a `main` with a `uses` clause runs within it. Paths are resolved like the operating system does, one name at a time: a symbolic link (even to a file that does not exist yet) is followed before a later `..` applies.
+- `luc0 caps <module>` lists the capabilities of every function that declares them and of every function given to `ai.tool`.
 
 ### In stage0
 
-- **Available:** `tool`, `agent` (with `model`, `instructions`, `tools` and `max_turns`), `Agent[T]`, `ask`, tools running in parallel, the `Model` interface with only `complete`, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, `stream` (with M9's server-sent events), `timeout`, capabilities (M8) and `test fn`.
+- **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
+- **Not yet:** `chat()` and `Conversation`, `stream` (with M9's server-sent events), a timeout, and `test fn`.
 - `std/ai` is written in Lu (`stage0/std/ai.lu`). The provider-neutral types are:
 
 ```lu
@@ -1089,6 +1095,7 @@ struct Tool { spec: ToolSpec, run: fn(Json) -> str! }
 struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int }
 ```
 
+- A `Tool` can also be built by hand, from a `ToolSpec` and a `fn(Json) -> str!`: `ai.tool` writes both for a function.
 - **Providers** read their settings from the environment: `ANTHROPIC_API_KEY` (and `ANTHROPIC_BASE_URL`) for `anthropic/...` (the Messages API), `OPENAI_API_KEY` (and `OPENAI_BASE_URL`) for `openai/...` (Chat Completions), and `OLLAMA_BASE_URL` (default `http://localhost:11434/v1`) for `ollama/...`. An unknown provider gives a model whose `complete` fails, saying why. HTTP goes through `curl`.
 - **Structured output** works with every provider: the schema of `T` is added to the instructions, the answer is decoded (also inside a ```json fence), and an invalid answer is sent back with the error, at most twice.
 - A tool's input is decoded from the JSON the model sends; if that fails, or the tool returns an error, the model gets `error: <message>` as the tool's result.
@@ -1099,11 +1106,12 @@ struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int
 
 ```lu
 test fn researcher_returns_sources() -> ! {
-    let model = mock.model([
+    var agent = researcher()
+    agent.model = mock.model([
         mock.tool_call("search_web", "\{\"query\": \"fusion\", \"limit\": 2\}"),
         mock.answer(Answer{ summary: "...", sources: ["https://example.org"] }),
     ])
-    let answer = Researcher{ model: model }.ask("fusion")?
+    let answer = agent.ask("fusion")?
     assert(answer.sources.len() > 0)
 }
 ```
@@ -1248,7 +1256,7 @@ fn main() -> ! {
 ## 16. Open questions
 
 - **Agents:** multi-agent handoff (an agent used as another agent's tool?), token and cost budgets, tracing format.
-- **Human in the loop:** syntax for tools that need approval (`tool delete_file(...) requires approval`?), how a pending approval is persisted while waiting for a human, timeouts for unanswered approvals.
+- **Human in the loop:** how a tool declares that it needs approval (a capability such as `uses approval`?), how a pending approval is persisted while waiting for a human, timeouts for unanswered approvals.
 - **Full stack:** `std/http` server API with SSE and WebSockets; the JavaScript backend (how ownership maps onto a GC'd target, DOM/UI model); how shared server/UI types are declared.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
@@ -1310,8 +1318,8 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M4 | Typed errors (`T!E`) and full `try`/`catch` | Done |
 | M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Done |
 | M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Done |
-| M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Done |
-| M8 | Capabilities: `uses` checking and runtime enforcement | Planned |
+| M7 | Agents: `ai.tool`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Done |
+| M8 | Capabilities: `uses` checking and runtime enforcement | Done |
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Planned |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Planned |
 | M11 | Native backend via LLVM IR; WebAssembly target | Planned |

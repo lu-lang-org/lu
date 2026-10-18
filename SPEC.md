@@ -753,6 +753,7 @@ Otherwise `err` has the general `Error` type, and every typed error is converted
 - Tasks are lightweight green threads, scheduled M:N over OS threads with work stealing.
 - Blocking operations (I/O, channel ops, `sleep`) park the task, not the OS thread.
 - There is no `async`/`await`. Any function can be called from any task.
+- **stage0** runs each task on its own OS thread, with the same semantics (only the cost differs), and a panic in any task aborts the program.
 
 ### spawn
 
@@ -765,7 +766,11 @@ let t = spawn {               // block form: captures are moved
 let result = t.wait()         // Task[T].wait() -> T
 ```
 
-If a `Task` handle is dropped, the task keeps running detached.
+- The block of `spawn { ... }` is the body of the task: `return` ends it with its result, and the task has type `Task[T]` for the type `T` it returns (plain `Task` when it returns nothing).
+- `spawn f(a, b)` is short for `spawn { return f(a, b) }`: the variables in the arguments are moved into the task, which evaluates them.
+- The variables a task uses are **moved** into it (copy types are copied), so the task owns them and may modify them; the spawning code cannot use them afterwards.
+- `t.wait()` blocks until the task finishes and returns its result. It consumes the handle: a task is waited for at most once, and a `Task` cannot be cloned.
+- If a `Task` handle is dropped, the task keeps running detached. When `main` returns, the program ends, with any tasks still running.
 
 **Rule:** anything that crosses into a spawned task is moved, copied, or handle-copied. Borrowing a local variable from a detached task is a compile error:
 
@@ -786,6 +791,10 @@ for j in jobs { }             // receive until closed
 jobs.close()
 ```
 
+- A channel is a handle: copying it gives another handle to the same channel.
+- A send on an unbuffered channel waits until a receiver takes the value; on a buffered one, until there is room. Sending on a closed channel panics.
+- Received values (and the items of `for j in jobs`) are owned by the receiver.
+
 Sending moves ownership, so the sender can never touch a value after another task received it. This is where Lu's ownership model and Go's concurrency model fit together naturally.
 
 ### select
@@ -794,9 +803,11 @@ Sending moves ownership, so the sender can never touch a value after another tas
 select {
     msg = <-inbox => handle(msg)
     out <- value  => print("sent")
-    after(5s)     => print("timeout")
+    after(5000)   => print("timeout")
 }
 ```
+
+`select` waits until one case can proceed and runs it; if several can, it picks one. A receive case binds `?T` (`none` when the channel is closed). `after(ms)` fires when nothing else happened for that many milliseconds (a `Duration` such as `5s` once Lu has one). `select` is a statement.
 
 A value in a send case is treated as *possibly moved* after the `select`, so it cannot be used afterwards.
 
@@ -817,6 +828,11 @@ fn sum_parallel(nums: []int) -> int {
 }
 ```
 
+- A task spawned directly inside a `scope` borrows the variables it uses that are declared **outside** the scope; the ones declared inside it (such as loop variables) are moved into the task, as for any task.
+- A borrowed variable that a task modifies cannot be used by any other task of the scope or by the scope's own code, and a task that modifies one cannot be spawned in a loop (every iteration's task would write it). A borrowed variable that a task reads cannot be modified by the scope's code.
+- A `scope` cannot be left early: `return`, `break`, `continue` and a `?` that would leave it are errors inside it (inside a `try` within the scope, `?` is fine).
+- A variable that a task of the scope borrows cannot be moved until the scope ends. Calling a borrowed function (a function-typed parameter) counts as modifying it, since the closure behind it may modify what it borrows.
+
 If a task inside a `scope` panics, the remaining tasks are joined and the first panic is re-raised from the `scope`.
 
 ### Shared mutable state
@@ -824,7 +840,7 @@ If a task inside a `scope` panics, the remaining tasks are joined and the first 
 Because references cannot be returned, locks are closure-based: the borrow lives only inside the closure.
 
 ```lu
-let counter = Shared(Mutex(0))
+let counter = Mutex(0)
 
 scope {
     for _ in 0..10 {
@@ -833,10 +849,19 @@ scope {
         }
     }
 }
+print(counter.get())
 
-let hits = Atomic[int](0)
+let hits = Atomic(0)
 hits.add(1)
 ```
+
+`Mutex[T]`, `Shared[T]` and `Atomic[int]` are handles: copying one (into tasks, too) gives access to the same value.
+
+| Type | Created with | Methods |
+|---|---|---|
+| `Mutex[T]` | `Mutex(value)` | `with(f: fn(mut T) -> R) -> R` runs `f` holding the lock; `get()` (a clone), `set(value)` |
+| `Shared[T]` | `Shared(value)` | Immutable: `get()` (a clone), `with(f: fn(T) -> R) -> R` |
+| `Atomic[int]` | `Atomic(n)` | `get()`, `set(n)`, `add(n)` (returns the new value) |
 
 ### Data-race freedom guarantee
 
@@ -1238,7 +1263,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M3 | Closures, with captures inferred as borrows or moves | Done |
 | M4 | Typed errors (`T!E`) and full `try`/`catch` | Done |
 | M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Done |
-| M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Planned |
+| M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Done |
 | M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Planned |
 | M8 | Capabilities: `uses` checking and runtime enforcement | Planned |
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Planned |

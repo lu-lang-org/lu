@@ -346,6 +346,36 @@ pub enum ExprKind {
     },
     /// `fn(x: int, y) -> int { ... }`
     Closure(Box<Closure>),
+    /// `spawn { ... }`, and `spawn f(x)` as `spawn { return f(x) }`: the body
+    /// of the task, with no parameters.
+    Spawn(Box<Closure>),
+    /// `chan[T]()` or `chan[T](capacity)`
+    ChanNew { item: TypeExpr, cap: Option<Box<Expr>> },
+    /// `ch <- value`, a statement.
+    Send { chan: Box<Expr>, value: Box<Expr> },
+    /// `<-ch`: `?T`, `none` once the channel is closed and empty.
+    Recv(Box<Expr>),
+    /// `select { ... }`, a statement.
+    Select(Vec<SelectArm>),
+    /// `scope { ... }`: waits for the tasks spawned in it.
+    Scope(Block),
+}
+
+#[derive(Debug, Clone)]
+pub struct SelectArm {
+    pub kind: SelectKind,
+    pub body: ArmBody,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum SelectKind {
+    /// `msg = <-ch` or `<-ch`
+    Recv { binding: Option<(String, Span)>, chan: Expr },
+    /// `ch <- value`
+    Send { chan: Expr, value: Expr },
+    /// `after(ms)`
+    After(Expr),
 }
 
 #[derive(Debug, Clone)]

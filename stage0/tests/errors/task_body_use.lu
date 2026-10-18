@@ -1,0 +1,8 @@
+// error: `n` is modified by a task while the scope's own code also uses it
+fn main() {
+    var n = 0
+    scope {
+        spawn { n = 1 }
+        print(n)
+    }
+}

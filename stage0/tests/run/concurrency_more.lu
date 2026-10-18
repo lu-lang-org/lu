@@ -1,0 +1,75 @@
+// Tasks in generic code, `Shared`, `Mutex.with` returning a value, `select`
+// sending, and tasks that own what moved into them.
+struct Config {
+    name: str
+    limit: int
+}
+
+// Applies `f` to every item, each in its own task, keeping the order.
+fn par_map[T, U](items: own []T, f: own fn(T) -> U) -> []U {
+    var tasks: []Task[U] = []
+    for item in own items {
+        tasks.push(spawn { return f(item) })
+    }
+    var out: []U = []
+    for t in own tasks {
+        out.push(t.wait())
+    }
+    return out
+}
+
+fn produce[T](c: chan[T], items: own []T) {
+    for item in own items {
+        c <- item
+    }
+    c.close()
+}
+
+fn square(x: int) -> int {
+    return x * x
+}
+
+fn main() {
+    print(par_map([1, 2, 3, 4], square).len())
+    let lens = par_map(["a", "bb", "ccc"], fn(s: str) -> int { return s.len() })
+    print("{lens[0]} {lens[1]} {lens[2]}")
+
+    let c = chan[str](2)
+    spawn produce(c, ["x", "y", "z"])
+    var got: []str = []
+    for s in c {
+        got.push(s)
+    }
+    print(got.join(""))
+
+    // Shared: immutable data read by every task.
+    let config = Shared(Config{ name: "lu", limit: 3 })
+    let names = Mutex[[]str]([])
+    scope {
+        for i in 0..3 {
+            spawn {
+                let line = config.with(fn(c: Config) -> str { return "{c.name}{i}" })
+                names.with(fn(v: mut []str) { v.push(line) })
+            }
+        }
+    }
+    print(names.with(fn(v: mut []str) -> int { return v.len() }))
+    print(config.get().limit)
+
+    // The task owns `items` and may change it.
+    let items = [1, 2]
+    let t = spawn {
+        var mine = items
+        mine.push(3)
+        return mine.len()
+    }
+    print(t.wait())
+
+    // `select` with a send case.
+    let out = chan[int](1)
+    select {
+        out <- 7 => print("sent")
+        after(1000) => print("timeout")
+    }
+    print((<-out) ?? 0)
+}

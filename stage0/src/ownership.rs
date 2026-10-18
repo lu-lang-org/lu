@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::*;
-use crate::checker::{FnSig, Info, Ty};
+use crate::checker::{FnSig, Handle, Info, Ty};
 use crate::diag::{Diag, Span};
 
 pub fn check(program: &Program, info: &Info) -> Result<(), Vec<Diag>> {
@@ -32,6 +32,8 @@ pub fn check(program: &Program, info: &Info) -> Result<(), Vec<Diag>> {
         barrier: 0,
         copy_params: HashSet::new(),
         iterating: Vec::new(),
+        synthetic: usize::MAX / 2,
+        scope_borrows: Vec::new(),
     };
     for item in &program.items {
         if let Item::Fn(f) = item {
@@ -149,6 +151,10 @@ struct Owner<'a> {
     copy_params: HashSet<String>,
     /// The places that enclosing `for x in place` loops iterate over.
     iterating: Vec<(usize, Vec<String>)>,
+    /// Keys for the variables a task owns, beyond any source offset.
+    synthetic: usize,
+    /// For each enclosing `scope`: the variables its tasks borrow.
+    scope_borrows: Vec<HashSet<usize>>,
 }
 
 impl<'a> Owner<'a> {
@@ -252,6 +258,11 @@ impl<'a> Owner<'a> {
                 format!("use of `{what}` after the value it is part of was replaced"),
                 format!("replaced here{earlier}"),
                 format!("use `{what}` before the assignment, or clone it"),
+            ),
+            _ if matches!(self.bindings[&key].ty, Ty::Handle(Handle::Task, _)) => (
+                format!("use of moved value `{what}`"),
+                format!("`{what}` moved here{earlier}"),
+                "a task is waited for once: keep the result of `wait()` instead".to_string(),
             ),
             _ => (
                 format!("use of moved value `{what}`"),
@@ -384,7 +395,9 @@ impl<'a> Owner<'a> {
             }
             ForKind::Each { var, var_span, owned, iter } => {
                 self.expr(iter, *owned);
-                if !owned {
+                // Values received from a channel belong to the loop.
+                let received = matches!(self.info.ty(iter), Ty::Handle(Handle::Chan, _));
+                if !owned && !received {
                     if let Some(key) = self.field_path(iter).and_then(|(root, path)| Some((self.lookup(&root)?, path))) {
                         self.iterating.push(key);
                         iterated = true;
@@ -392,7 +405,7 @@ impl<'a> Owner<'a> {
                 }
                 if var != "_" {
                     let ty = self.local_ty(*var_span);
-                    let access = if *owned { Access::Owned } else { Access::Borrowed(Borrow::LoopVar) };
+                    let access = if *owned || received { Access::Owned } else { Access::Borrowed(Borrow::LoopVar) };
                     self.declare(var, var_span.start, ty, access);
                 }
             }
@@ -598,7 +611,55 @@ impl<'a> Owner<'a> {
                 }
                 self.state = if arms.is_empty() { start } else { end };
             }
-            ExprKind::Closure(c) => self.closure(e, c),
+            ExprKind::Closure(c) | ExprKind::Spawn(c) => self.closure(e, c),
+            ExprKind::ChanNew { cap, .. } => {
+                if let Some(cap) = cap {
+                    self.expr(cap, false);
+                }
+            }
+            ExprKind::Send { chan, value } => {
+                self.expr(chan, false);
+                self.expr(value, true);
+            }
+            ExprKind::Recv(chan) => self.expr(chan, false),
+            ExprKind::Scope(body) => {
+                self.scope_borrows.push(HashSet::new());
+                self.block(body);
+                self.scope_borrows.pop();
+            }
+            ExprKind::Select(arms) => {
+                // Every channel and value is evaluated first; a value to send
+                // may have been sent, whichever case runs.
+                for arm in arms {
+                    match &arm.kind {
+                        SelectKind::Recv { chan, .. } => self.expr(chan, false),
+                        SelectKind::Send { chan, value } => {
+                            self.expr(chan, false);
+                            self.expr(value, true);
+                        }
+                        SelectKind::After(ms) => self.expr(ms, false),
+                    }
+                }
+                let start = self.state.clone();
+                let mut end: State = None;
+                for arm in arms {
+                    self.state = start.clone();
+                    self.scopes.push(HashMap::new());
+                    if let SelectKind::Recv { binding: Some((name, span)), .. } = &arm.kind {
+                        if name != "_" {
+                            let ty = self.local_ty(*span);
+                            self.declare(name, span.start, ty, Access::Owned);
+                        }
+                    }
+                    match &arm.body {
+                        ArmBody::Expr(x) => self.expr(x, false),
+                        ArmBody::Block(b) => self.block(b),
+                    }
+                    self.scopes.pop();
+                    end = join(end, self.state.take());
+                }
+                self.state = if arms.is_empty() { start } else { end };
+            }
         }
     }
 
@@ -711,6 +772,9 @@ impl<'a> Owner<'a> {
             Access::Owned if self.iterating.iter().any(|(k, p)| *k == key && overlaps(p, &path)) => {
                 format!("the loop borrows `{text}` while it runs; clone it, or move it after the loop")
             }
+            Access::Owned if self.scope_borrows.iter().any(|b| b.contains(&key)) => {
+                format!("a task of the `scope` borrows `{root}` until the scope ends; move it after the scope, or clone it")
+            }
             Access::Owned => {
                 let parent = binding.parent.clone();
                 if let Some(state) = &mut self.state {
@@ -733,7 +797,9 @@ impl<'a> Owner<'a> {
                 format!("`{root}` borrows part of the matched value; clone it: `{text}.clone()`")
             }
         };
-        let message = if !captured && binding.access == Access::Owned {
+        let message = if !captured && binding.access == Access::Owned && self.scope_borrows.iter().any(|b| b.contains(&key)) {
+            format!("cannot move `{text}` while a task borrows it")
+        } else if !captured && binding.access == Access::Owned {
             format!("cannot move `{text}` while iterating over it")
         } else if path.is_empty() {
             format!("cannot move out of `{root}`, which is borrowed")
@@ -747,9 +813,19 @@ impl<'a> Owner<'a> {
     /// them); its body is checked like a function whose captures are borrowed.
     fn closure(&mut self, e: &Expr, c: &Closure) {
         let info = &self.info.closures[&e.id];
-        for (name, _) in &info.captures {
+        for ((name, ty), by_ref) in info.captures.iter().zip(&info.by_ref) {
             if let Some(key) = self.lookup(name) {
                 self.check_not_moved(key, name, &[], e.span);
+                // A task owns what it does not borrow: the variable moves into it.
+                if info.task && !by_ref && !self.is_copy(ty) {
+                    self.move_into_task(key, name, e.span);
+                }
+                // What a task of a `scope` borrows cannot move until the scope ends.
+                if info.task && *by_ref {
+                    if let Some(borrows) = self.scope_borrows.last_mut() {
+                        borrows.insert(key);
+                    }
+                }
             }
         }
         let saved_state = self.state.replace(HashMap::new());
@@ -761,6 +837,15 @@ impl<'a> Owner<'a> {
         for (p, (_, mode, ty)) in c.params.iter().zip(&info.params) {
             self.declare(&p.name, p.span.start, ty.clone(), param_access(*mode));
         }
+        // Inside a task, what moved in is owned by the task.
+        if info.task {
+            for ((name, ty), by_ref) in info.captures.iter().zip(&info.by_ref) {
+                if !by_ref {
+                    self.synthetic += 1;
+                    self.declare(name, self.synthetic, ty.clone(), Access::Owned);
+                }
+            }
+        }
         self.block(&c.body);
         self.scopes.pop();
         self.state = saved_state;
@@ -768,6 +853,25 @@ impl<'a> Owner<'a> {
         self.loops = saved_loops;
         self.tries = saved_tries;
         self.iterating = saved_iterating;
+    }
+}
+
+impl<'a> Owner<'a> {
+    /// Moves a variable into a spawned task.
+    fn move_into_task(&mut self, key: usize, name: &str, span: Span) {
+        let binding = &self.bindings[&key];
+        if binding.access == Access::Owned && binding.scope >= self.barrier {
+            if let Some(state) = &mut self.state {
+                state.entry((key, Vec::new())).or_insert(span);
+            }
+            return;
+        }
+        let help = if binding.access == Access::Borrowed(Borrow::LoopVar) {
+            format!("a task owns what it uses: loop with `for {name} in own ...` to own the items, or clone it first (`let copy = {name}.clone()`)")
+        } else {
+            format!("a task owns what it uses; clone it first (`let copy = {name}.clone()`) and use the copy, or use a `scope` to borrow it")
+        };
+        self.error((span.start, key), Diag::new(format!("cannot move `{name}` into a task, because it is borrowed"), span).with_help(help));
     }
 }
 

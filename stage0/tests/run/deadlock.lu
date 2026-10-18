@@ -1,0 +1,11 @@
+// exit: 101 fatal: all tasks are asleep: deadlock
+fn main() {
+    let c = chan[int]()
+    spawn {
+        c <- 1
+        c <- 2
+    }
+    print((<-c) ?? 0)
+    let done = chan[bool]()
+    print((<-done) ?? false)
+}

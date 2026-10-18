@@ -1,0 +1,9 @@
+// error: has no method `clone`
+fn main() {
+    let t = spawn { return [1, 2, 3] }
+    let u = t.clone()
+    var a = t.wait()
+    var b = u.wait()
+    a[0] = 100
+    print(b[0])
+}

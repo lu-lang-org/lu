@@ -18,6 +18,10 @@
 //! `{ptr, len, cap}`; copying the header shares the buffer, which is safe
 //! because Lu moves values instead of copying them (`clone()` deep-copies).
 //!
+//! Concurrency: a task runs a closure on its own thread (see the runtime).
+//! Handles (`chan[T]`, `Task[T]`, `Mutex[T]`, `Shared[T]`, `Atomic[int]`)
+//! are pointers, so copies of a handle share the same value.
+//!
 //! A function value is `{env, call}`: `call(env, args...)` runs it. Each
 //! closure literal becomes a C function taking its environment, the struct
 //! of its captures. A closure that does not escape points to the captured
@@ -28,7 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{builtin_method, ClosureInfo, Coercion, Info, Ty, VariantInfo};
+use crate::checker::{builtin_method, ClosureInfo, Coercion, Handle, Info, Ty, VariantInfo};
 use crate::source::SourceMap;
 
 const RUNTIME: &str = include_str!("../runtime/lu_rt.h");
@@ -50,6 +54,7 @@ pub fn generate(program: &Program, info: &Info, map: &SourceMap) -> String {
         try_stack: Vec::new(),
         lifted: String::new(),
         fn_ref_thunks: HashSet::new(),
+        task_scopes: Vec::new(),
     };
     gen.program(program);
     gen.out
@@ -80,6 +85,8 @@ struct Gen<'a> {
     lifted: String,
     /// Functions used as values that already have an adapter.
     fn_ref_thunks: HashSet<String>,
+    /// The `lu_scope` variables of the enclosing `scope` blocks (outside closures).
+    task_scopes: Vec<String>,
 }
 
 // ---------------------------------------------------------------- naming
@@ -126,6 +133,7 @@ fn type_key(ty: &Ty) -> String {
         Ty::Optional(inner) => format!("O{}", type_key(inner)),
         Ty::Map(k, v) => format!("M{}{}", type_key(k), type_key(v)),
         Ty::Result(value, err) => format!("R{}{}", type_key(value), type_key(err)),
+        Ty::Handle(h, inner) => format!("H{}{}", crate::mono::handle_code(*h), type_key(inner)),
         // `F`, the parameter count, a mode letter and key per parameter, the result.
         Ty::Fn(params, ret) => {
             let keys: String = params.iter().map(|(m, t)| format!("{}{}", mode_key(*m), type_key(t))).collect();
@@ -157,7 +165,7 @@ fn c_type(ty: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Str => "lu_str".into(),
         Ty::Struct(name, _) | Ty::Enum(name, _) | Ty::Iface(name, _) => format!("Lu_{name}"),
-        Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(..) | Ty::Fn(..) => format!("lu_{}", type_key(ty)),
+        Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(..) | Ty::Fn(..) | Ty::Handle(..) => format!("lu_{}", type_key(ty)),
         Ty::ErrorT => "lu_error".into(),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
         Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
@@ -216,6 +224,12 @@ fn has_effects(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::TypePath(..) => false,
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) | ExprKind::Closure(_) => false,
+        ExprKind::Spawn(_)
+        | ExprKind::ChanNew { .. }
+        | ExprKind::Send { .. }
+        | ExprKind::Recv(_)
+        | ExprKind::Select(_)
+        | ExprKind::Scope(_) => true,
         ExprKind::Call { .. }
         | ExprKind::Propagate(_)
         | ExprKind::Or { .. }
@@ -285,6 +299,16 @@ fn composite_types(info: &Info) -> Vec<Ty> {
                         add(t, set);
                     }
                     add(ret, set);
+                }
+            }
+            Ty::Handle(h, inner) => {
+                if set.insert(ty.clone()) {
+                    add(inner, set);
+                    match h {
+                        Handle::Chan => add(&Ty::Optional(inner.clone()), set), // received values
+                        Handle::Task => add(&Ty::Fn(Vec::new(), inner.clone()), set), // the task's body
+                        _ => {}
+                    }
                 }
             }
             _ => {}
@@ -395,12 +419,16 @@ impl<'a> Gen<'a> {
                 params.iter().map(|(m, t)| (*m, self.resolve(t))).collect(),
                 Box::new(ret.as_ref().map_or(Ty::Unit, |r| self.resolve(r))),
             ),
+            TypeKind::App(name, args) if Handle::from_name(name).is_some() => {
+                Ty::Handle(Handle::from_name(name).unwrap(), Box::new(self.resolve(&args[0])))
+            }
             TypeKind::App(..) => unreachable!("generic types are expanded before code generation"),
             TypeKind::Named(name) => match name.as_str() {
                 "Error" => Ty::ErrorT,
                 "int" => Ty::Int,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
                 name if self.info.is_enum(name) => Ty::Enum(name.to_string(), Vec::new()),
                 name => Ty::Struct(name.to_string(), Vec::new()),
             },
@@ -446,7 +474,12 @@ impl<'a> Gen<'a> {
         }
         for ty in &composites {
             let c = c_type(ty);
-            self.line(&format!("typedef struct {c} {c};"));
+            match ty {
+                Ty::Handle(Handle::Chan, _) => self.line(&format!("typedef lu_chan *{c};")),
+                Ty::Handle(Handle::Atomic, _) => self.line(&format!("typedef lu_atomic *{c};")),
+                Ty::Handle(..) => self.line(&format!("typedef struct {c}_s *{c};")),
+                _ => self.line(&format!("typedef struct {c} {c};")),
+            }
         }
         for name in &info.type_order {
             if let Some(e) = info.enums.get(name) {
@@ -483,6 +516,7 @@ impl<'a> Gen<'a> {
             }
         }
         self.value_type_definitions(&composites);
+        self.handle_definitions(&composites);
         self.line("");
 
         let clone_types = self.clone_types(&composites);
@@ -566,6 +600,31 @@ impl<'a> Gen<'a> {
         }
         self.line("    return 0;");
         self.line("}");
+    }
+
+    /// The values behind task, mutex and shared handles, and the thread entry
+    /// of each task type.
+    fn handle_definitions(&mut self, composites: &[Ty]) {
+        for ty in composites {
+            let Ty::Handle(h, inner) = ty else { continue };
+            let c = c_type(ty);
+            let value = c_type(inner);
+            match h {
+                Handle::Task => {
+                    let body = c_type(&Ty::Fn(Vec::new(), inner.clone()));
+                    let result = if has_value(inner) { format!(" {value} result;") } else { String::new() };
+                    self.line(&format!("struct {c}_s {{ bool done; {body} body;{result} }};"));
+                    let run = if has_value(inner) { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" };
+                    self.line(&format!(
+                        "static void *lu_run_{}(void *p) {{ {c} t = p; {run} lu_task_finish(&t->done); return NULL; }}",
+                        type_key(ty)
+                    ));
+                }
+                Handle::Mutex => self.line(&format!("struct {c}_s {{ lu_lock_t mu; {value} value; }};")),
+                Handle::Shared => self.line(&format!("struct {c}_s {{ {value} value; }};")),
+                Handle::Chan | Handle::Atomic => {}
+            }
+        }
     }
 
     /// Defines structs, enums, optionals and results so that every type comes after
@@ -1319,6 +1378,25 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 self.indent -= 1;
                 self.line("}");
             }
+            ForKind::Each { var, iter, .. } if matches!(self.info.ty(iter), Ty::Handle(..)) => {
+                // Receives until the channel is closed.
+                let Ty::Handle(_, item) = self.info.ty(iter).clone() else { unreachable!() };
+                let chan = self.expr(iter);
+                let t_chan = self.fresh("t_chan");
+                self.line("{");
+                self.indent += 1;
+                self.line(&format!("lu_chan *{t_chan} = {chan};"));
+                self.line("for (;;) {");
+                self.scopes.push(HashMap::new());
+                let x = self.declare(var, false);
+                self.line(&format!("    {} {x};", c_type(&item)));
+                self.line(&format!("    if (!lu_chan_recv({t_chan}, &{x})) break;"));
+                self.block(&f.body);
+                self.scopes.pop();
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+            }
             ForKind::Each { var, iter, .. } => {
                 let list_ty = self.info.ty(iter).clone();
                 let Ty::List(item) = &list_ty else { unreachable!() };
@@ -1496,7 +1574,36 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 Some(local) => local.c_name.clone(),
                 None => format!("lu_c_{name}"),
             },
-            ExprKind::Closure(c) => self.closure(expr, c),
+            ExprKind::Closure(c) => self.closure(expr, c, self.info.ty(expr).clone()),
+            ExprKind::Spawn(c) => self.spawn(expr, c),
+            ExprKind::ChanNew { item, cap } => {
+                let cap = cap.as_ref().map_or("0".to_string(), |c| self.expr(c));
+                format!("lu_chan_new({cap}, sizeof({}), {line})", c_type(&self.resolve(item)))
+            }
+            ExprKind::Send { chan, value } => {
+                let item = self.info.final_ty(value).clone();
+                let (c, v) = (self.expr(chan), self.expr(value));
+                let (tc, tv) = (self.fresh("t_chan"), self.fresh("t_val"));
+                format!("({{ lu_chan *{tc} = {c}; {} {tv} = {v}; lu_chan_send({tc}, &{tv}, {line}); }})", c_type(&item))
+            }
+            ExprKind::Recv(chan) => {
+                let Ty::Handle(_, item) = self.info.ty(chan).clone() else { unreachable!() };
+                let opt = c_type(&Ty::Optional(item.clone()));
+                let c = self.expr(chan);
+                let (t, r) = (self.fresh("t_val"), self.fresh("t_recv"));
+                format!("({{ {} {t}; {opt} {r} = {{0}}; if (lu_chan_recv({c}, &{t})) {{ {r}.some = true; {r}.value = {t}; }} {r}; }})", c_type(&item))
+            }
+            ExprKind::Scope(body) => {
+                let sc = self.fresh("t_scope");
+                self.flatten(|g| {
+                    g.line(&format!("lu_scope {sc} = {{0}};"));
+                    g.task_scopes.push(sc.clone());
+                    g.block(body);
+                    g.task_scopes.pop();
+                    g.line(&format!("lu_scope_wait(&{sc});"));
+                })
+            }
+            ExprKind::Select(arms) => self.select(arms, line),
             ExprKind::Unary(UnOp::Neg, e) => format!("lu_neg({}, {line})", self.expr(e)),
             ExprKind::Unary(UnOp::Not, e) => format!("(!{})", self.expr(e)),
             ExprKind::Binary(op, l, r) => self.binary(expr, *op, l, r, line),
@@ -1508,6 +1615,11 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 };
                 let fn_ty = self.info.fn_calls[&expr.id].clone();
                 self.value_call(&fn_ty, value, args)
+            }
+            ExprKind::Call { callee, args, .. }
+                if matches!(callee.as_str(), "Mutex" | "Shared" | "Atomic") && !self.info.fns.contains_key(callee) =>
+            {
+                self.handle_new(expr, args)
             }
             ExprKind::Call { callee, args, .. } => self.call(callee, args, line),
             ExprKind::Field(base, field, _) => match self.info.variant_refs.get(&expr.id) {
@@ -1546,6 +1658,14 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             let fn_ty = self.info.structs[s].field(method).unwrap().clone();
             let value = format!("({}).f_{method}", self.expr(receiver));
             return self.value_call(&fn_ty, value, args);
+        }
+        if let (Ty::Handle(Handle::Mutex | Handle::Shared, _), "with") = (self.info.ty(receiver), method) {
+            let recv_ty = self.info.ty(receiver).clone();
+            let result = self.info.ty(expr).clone();
+            let operands: Vec<(bool, &Expr)> = vec![(false, receiver), (false, &args[0].expr)];
+            let (prelude, cs) = self.call_operands(&operands);
+            let body = self.handle_with(&recv_ty, &result, &cs, line);
+            return Self::wrap(prelude, body);
         }
         if let (Ty::List(item), "map") = (self.info.ty(receiver).clone(), method) {
             let result = self.info.ty(expr).clone();
@@ -1657,19 +1777,23 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
 
     /// A closure literal: its function (and environment struct) are lifted
     /// before the enclosing function; the value points to its captures.
-    fn closure(&mut self, expr: &Expr, c: &Closure) -> String {
+    /// `fn_ty` is the closure's function type.
+    fn closure(&mut self, expr: &Expr, c: &Closure, fn_ty: Ty) -> String {
         let all: &'a Info = self.info;
         let info: &ClosureInfo = &all.closures[&expr.id];
         let n = self.fresh("closure");
         let env = format!("lu_env_{n}");
         let fn_name = format!("lu_{n}");
-        let fn_ty = self.info.ty(expr).clone();
 
         // The environment: pointers to the captured variables, or copies of them.
-        let star = if info.escaping { " " } else { " *" };
         if !info.captures.is_empty() {
-            let fields: Vec<String> =
-                info.captures.iter().enumerate().map(|(i, (_, t))| format!("{}{star}c{i};", c_type(t))).collect();
+            let fields: Vec<String> = info
+                .captures
+                .iter()
+                .zip(&info.by_ref)
+                .enumerate()
+                .map(|(i, ((_, t), by_ref))| format!("{}{}c{i};", c_type(t), if *by_ref { " *" } else { " " }))
+                .collect();
             let _ = writeln!(self.lifted, "struct {env} {{ {} }};", fields.join(" "));
         }
 
@@ -1679,9 +1803,10 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let saved_scopes = std::mem::take(&mut self.scopes);
         let saved_ret = std::mem::replace(&mut self.current_ret, info.ret.clone());
         let saved_try = std::mem::take(&mut self.try_stack);
+        let saved_task_scopes = std::mem::take(&mut self.task_scopes);
         let mut scope = HashMap::new();
-        for (i, (name, _)) in info.captures.iter().enumerate() {
-            scope.insert(name.clone(), CLocal { c_name: format!("env->c{i}"), is_ptr: !info.escaping });
+        for (i, ((name, _), by_ref)) in info.captures.iter().zip(&info.by_ref).enumerate() {
+            scope.insert(name.clone(), CLocal { c_name: format!("env->c{i}"), is_ptr: *by_ref });
         }
         self.scopes.push(scope);
         self.scopes.push(HashMap::new());
@@ -1710,6 +1835,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         self.scopes = saved_scopes;
         self.current_ret = saved_ret;
         self.try_stack = saved_try;
+        self.task_scopes = saved_task_scopes;
 
         // The value.
         let fn_c = c_type(&fn_ty);
@@ -1725,17 +1851,190 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             })
             .collect();
         if info.escaping {
+            // On the heap: copies (an escaping closure), values moved into a
+            // task, or what a task of a `scope` borrows.
             let e = self.fresh("t_env");
             let mut init = format!("struct {env} *{e} = lu_alloc(sizeof *{e}); ");
-            for (i, ((c_name, is_ptr), (_, ty))) in captured.iter().zip(&info.captures).enumerate() {
-                let value = if *is_ptr { format!("(*{c_name})") } else { c_name.clone() };
-                let _ = write!(init, "{e}->c{i} = {}; ", clone_expr(ty, &value));
+            for (i, (((c_name, is_ptr), (_, ty)), by_ref)) in captured.iter().zip(&info.captures).zip(&info.by_ref).enumerate() {
+                let init_value = if *by_ref {
+                    if *is_ptr { c_name.clone() } else { format!("&{c_name}") }
+                } else {
+                    let value = if *is_ptr { format!("(*{c_name})") } else { c_name.clone() };
+                    if info.task { value } else { clone_expr(ty, &value) }
+                };
+                let _ = write!(init, "{e}->c{i} = {init_value}; ");
             }
             format!("({{ {init}({fn_c}){{{e}, {fn_name}}}; }})")
         } else {
             let addrs: Vec<String> =
                 captured.iter().map(|(c_name, is_ptr)| if *is_ptr { c_name.clone() } else { format!("&{c_name}") }).collect();
             format!("(({fn_c}){{&(struct {env}){{{}}}, {fn_name}}})", addrs.join(", "))
+        }
+    }
+
+    /// `spawn { ... }`: starts a thread running the closure; in a `scope`,
+    /// the scope will wait for it.
+    fn spawn(&mut self, expr: &Expr, c: &Closure) -> String {
+        let task_ty = self.info.ty(expr).clone();
+        let Ty::Handle(_, result) = &task_ty else { unreachable!() };
+        let body_ty = Ty::Fn(Vec::new(), result.clone());
+        let body = self.closure(expr, c, body_ty.clone());
+        let t = self.fresh("t_task");
+        let task = c_type(&task_ty);
+        let join = match self.task_scopes.last() {
+            Some(sc) => format!("lu_scope_add(&{sc}, &{t}->done); "),
+            None => String::new(),
+        };
+        format!(
+            "({{ {} t_body = {body}; {task} {t} = lu_alloc(sizeof *{t}); {t}->done = false; {t}->body = t_body; {join}lu_task_start(lu_run_{}, {t}); {t}; }})",
+            c_type(&body_ty),
+            type_key(&task_ty)
+        )
+    }
+
+    /// `select`: the channels and values first, in order, then `lu_select`
+    /// picks a case, whose body runs.
+    fn select(&mut self, arms: &[SelectArm], line: u64) -> String {
+        self.flatten(|g| {
+            let mut cases = Vec::new();
+            let mut timeout = "-1".to_string();
+            let mut after_body = None;
+            let mut chosen = Vec::new(); // (case index, arm, received value and flag)
+            for arm in arms {
+                match &arm.kind {
+                    SelectKind::Recv { chan, .. } => {
+                        let Ty::Handle(_, item) = g.info.ty(chan).clone() else { unreachable!() };
+                        let c = g.expr(chan);
+                        let (tc, td, tok) = (g.fresh("t_chan"), g.fresh("t_val"), g.fresh("t_ok"));
+                        g.line(&format!("lu_chan *{tc} = {c}; {} {td}; bool {tok} = false;", c_type(&item)));
+                        cases.push(format!("{{false, {tc}, &{td}, &{tok}}}"));
+                        chosen.push((arm, Some((item, td, tok))));
+                    }
+                    SelectKind::Send { chan, value } => {
+                        let item = g.info.final_ty(value).clone();
+                        let c = g.expr(chan);
+                        let v = g.expr(value);
+                        let (tc, tv) = (g.fresh("t_chan"), g.fresh("t_val"));
+                        g.line(&format!("lu_chan *{tc} = {c}; {} {tv} = {v};", c_type(&item)));
+                        cases.push(format!("{{true, {tc}, &{tv}, NULL}}"));
+                        chosen.push((arm, None));
+                    }
+                    SelectKind::After(ms) => {
+                        let t = g.fresh("t_ms");
+                        let c = g.expr(ms);
+                        g.line(&format!("int64_t {t} = {c};"));
+                        timeout = format!("({t} < 0 ? 0 : {t})");
+                        after_body = Some(arm);
+                    }
+                }
+            }
+            let (tcases, k) = (g.fresh("t_cases"), g.fresh("t_case"));
+            let n = cases.len();
+            if n > 0 {
+                g.line(&format!("lu_case {tcases}[] = {{{}}};", cases.join(", ")));
+            } else {
+                g.line(&format!("lu_case *{tcases} = NULL;"));
+            }
+            g.line(&format!("int64_t {k} = lu_select({tcases}, {n}, {timeout}, {line});"));
+            // An `if` chain, not a `switch`: `break` in a body leaves the enclosing loop.
+            for (i, (arm, received)) in chosen.into_iter().enumerate() {
+                g.line(&format!("{}if ({k} == {i}) {{", if i == 0 { "" } else { "else " }));
+                g.indent += 1;
+                g.scopes.push(HashMap::new());
+                if let (SelectKind::Recv { binding: Some((name, _)), .. }, Some((item, td, tok))) = (&arm.kind, received) {
+                    if name != "_" {
+                        let opt = c_type(&Ty::Optional(item));
+                        let x = g.declare(name, false);
+                        g.line(&format!("{opt} {x} = {tok} ? ({opt}){{true, {td}}} : ({opt}){{0}};"));
+                    }
+                }
+                g.arm_body(&arm.body);
+                g.scopes.pop();
+                g.indent -= 1;
+                g.line("}");
+            }
+            if let Some(arm) = after_body {
+                g.line(&format!("{}if ({k} == {n}) {{", if n == 0 { "" } else { "else " }));
+                g.indent += 1;
+                g.arm_body(&arm.body);
+                g.indent -= 1;
+                g.line("}");
+            }
+        })
+    }
+
+    fn arm_body(&mut self, body: &ArmBody) {
+        match body {
+            ArmBody::Expr(e) => self.discard(e),
+            ArmBody::Block(b) => {
+                self.indent -= 1;
+                self.block(b);
+                self.indent += 1;
+            }
+        }
+    }
+
+    /// `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
+    fn handle_new(&mut self, expr: &Expr, args: &[Arg]) -> String {
+        let ty = self.info.ty(expr).clone();
+        let value = self.expr(&args[0].expr);
+        let t = self.fresh("t_handle");
+        let c = c_type(&ty);
+        match &ty {
+            Ty::Handle(Handle::Atomic, _) => format!("lu_atomic_new({value})"),
+            Ty::Handle(Handle::Mutex, _) => {
+                format!("({{ {c} {t} = lu_alloc(sizeof *{t}); lu_mutex_init(&{t}->mu); {t}->value = {value}; {t}; }})")
+            }
+            _ => format!("({{ {c} {t} = lu_alloc(sizeof *{t}); {t}->value = {value}; {t}; }})"),
+        }
+    }
+
+    /// Methods of handles; `cs[0]` is the handle.
+    fn handle_method(&mut self, recv_ty: &Ty, method: &str, cs: &[String], line: u64) -> String {
+        let Ty::Handle(h, inner) = recv_ty else { unreachable!() };
+        let r = &cs[0];
+        let c = c_type(recv_ty);
+        let t = self.fresh("t_handle");
+        let value = c_type(inner);
+        match (h, method) {
+            (Handle::Chan, "close") => format!("lu_chan_close({r}, {line})"),
+            (Handle::Task, "wait") if has_value(inner) => format!("({{ {c} {t} = {r}; lu_task_join(&{t}->done); {t}->result; }})"),
+            (Handle::Task, "wait") => format!("({{ {c} {t} = {r}; lu_task_join(&{t}->done); }})"),
+            (Handle::Mutex, "get") => {
+                let copy = clone_expr(inner, &format!("{t}->value"));
+                format!("({{ {c} {t} = {r}; lu_mutex_lock(&{t}->mu, {line}); {value} t_v = {copy}; lu_mutex_unlock(&{t}->mu); t_v; }})")
+            }
+            (Handle::Mutex, "set") => {
+                format!("({{ {c} {t} = {r}; {value} t_v = {}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); }})", cs[1])
+            }
+            (Handle::Shared, "get") => clone_expr(inner, &format!("({r})->value")),
+            (Handle::Atomic, "get") => format!("__atomic_load_n(&({r})->value, __ATOMIC_SEQ_CST)"),
+            (Handle::Atomic, "set") => format!("__atomic_store_n(&({r})->value, {}, __ATOMIC_SEQ_CST)", cs[1]),
+            (Handle::Atomic, "add") => format!("lu_atomic_add({r}, {}, {line})", cs[1]),
+            _ => unreachable!("checked handle method {method}"),
+        }
+    }
+
+    /// `m.with(f)` and `s.with(f)`: `f` runs on the value, holding the lock
+    /// of a `Mutex`. `cs` holds the handle and the function.
+    fn handle_with(&mut self, recv_ty: &Ty, result: &Ty, cs: &[String], line: u64) -> String {
+        let Ty::Handle(h, inner) = recv_ty else { unreachable!() };
+        let c = c_type(recv_ty);
+        let mode = if *h == Handle::Mutex { Mode::Mut } else { Mode::Read };
+        let f_ty = Ty::Fn(vec![(mode, (**inner).clone())], Box::new(result.clone()));
+        let (t, f) = (self.fresh("t_handle"), self.fresh("t_f"));
+        let head = format!("{c} {t} = {}; {} {f} = {}; ", cs[0], c_type(&f_ty), cs[1]);
+        let arg = if *h == Handle::Mutex { format!("&{t}->value") } else { format!("{t}->value") };
+        let call = format!("{f}.call({f}.env, {arg})");
+        let (lock, unlock) = if *h == Handle::Mutex {
+            (format!("lu_mutex_lock(&{t}->mu, {line}); "), format!("lu_mutex_unlock(&{t}->mu); "))
+        } else {
+            (String::new(), String::new())
+        };
+        if has_value(result) {
+            format!("({{ {head}{lock}{} t_r = {call}; {unlock}t_r; }})", c_type(result))
+        } else {
+            format!("({{ {head}{lock}{call}; {unlock}}})")
         }
     }
 
@@ -1761,6 +2060,9 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
     fn builtin_method_call(&mut self, recv_ty: &Ty, method: &str, cs: &[String], line: u64) -> String {
         let r = &cs[0];
         let opt_int = c_type(&Ty::Optional(Box::new(Ty::Int)));
+        if matches!(recv_ty, Ty::Handle(..)) && method != "clone" {
+            return self.handle_method(recv_ty, method, cs, line);
+        }
         match (recv_ty, method) {
             (_, "clone") => clone_expr(recv_ty, r),
             (Ty::List(_) | Ty::Str, "len") => format!("({r}).len"),
@@ -2133,6 +2435,8 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let str_list = Ty::List(Box::new(Ty::Str));
         let (out, err, ok) = (self.fresh("t_out"), self.fresh("t_err"), self.fresh("t_ok"));
         match (module, name) {
+            ("time", "sleep") => format!("lu_sleep_ms({})", cs[0]),
+            ("time", "now_ms") => "lu_now_ms()".to_string(),
             ("fs", "read_file") => {
                 let r = c_type(&Ty::fallible(Ty::Str));
                 format!(

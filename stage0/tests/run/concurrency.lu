@@ -1,0 +1,86 @@
+import "std/time"
+
+struct Count {
+    id: int
+    words: int
+}
+
+fn total(nums: []int) -> int {
+    var sum = 0
+    for n in nums {
+        sum += n
+    }
+    return sum
+}
+
+fn worker(id: int, jobs: chan[int], results: chan[Count]) {
+    for n in jobs {
+        results <- Count{ id: id, words: n * 10 }
+    }
+}
+
+fn main() {
+    // Task with a result.
+    let data = [1, 2, 3, 4]
+    let t = spawn {
+        return total(data)
+    }
+    print(t.wait())
+
+    // Workers and channels.
+    let jobs = chan[int](10)
+    let results = chan[Count](10)
+    for id in 0..3 {
+        spawn worker(id, jobs, results)
+    }
+    for n in 1..6 {
+        jobs <- n
+    }
+    jobs.close()
+    var sum = 0
+    for _ in 1..6 {
+        if let c = <-results {
+            sum += c.words
+        }
+    }
+    print(sum)
+
+    // scope: tasks borrow, each writes its own variable.
+    let nums = [1, 2, 3, 4, 5, 6]
+    var left = 0
+    var right = 0
+    scope {
+        spawn { left = total(nums) }
+        spawn { right = nums.len() }
+    }
+    print("{left} {right}")
+
+    // Mutex and Atomic shared by many tasks.
+    let counter = Mutex(0)
+    let hits = Atomic(0)
+    scope {
+        for i in 0..10 {
+            spawn {
+                counter.with(fn(v: mut int) { v += i })
+                hits.add(1)
+            }
+        }
+    }
+    print("{counter.get()} {hits.get()}")
+
+    // Unbuffered channel and select with a timeout.
+    let ping = chan[str]()
+    spawn {
+        time.sleep(10)
+        ping <- "pong"
+    }
+    select {
+        msg = <-ping => print(msg ?? "closed")
+        after(2000) => print("timeout")
+    }
+    let never = chan[int]()
+    select {
+        x = <-never => print("got")
+        after(20) => print("timeout")
+    }
+}

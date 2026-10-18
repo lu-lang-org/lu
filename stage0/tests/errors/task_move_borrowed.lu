@@ -1,0 +1,14 @@
+// error: cannot move `xs` while a task borrows it
+import "std/time"
+fn eat(xs: own []int) {
+    var m = xs
+    m[0] = 99
+}
+fn main() {
+    var xs = [1, 2, 3]
+    scope {
+        spawn { time.sleep(50)
+            print(xs[0]) }
+        eat(xs)
+    }
+}

@@ -1,0 +1,11 @@
+// exit: 101 fatal: all tasks are asleep: deadlock
+import "std/time"
+fn main() {
+    let m = Mutex(0)
+    let c = chan[int]()
+    spawn {
+        m.with(fn(v: mut int) { let _ = <-c })
+    }
+    time.sleep(50)
+    print(m.get())
+}

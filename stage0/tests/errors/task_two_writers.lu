@@ -1,0 +1,8 @@
+// error: `n` is used by two tasks of this scope, and one of them modifies it
+fn main() {
+    var n = 0
+    scope {
+        spawn { n = 1 }
+        spawn { n = 2 }
+    }
+}

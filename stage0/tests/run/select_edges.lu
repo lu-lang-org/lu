@@ -1,0 +1,40 @@
+// `select` edge cases: a huge timeout, a send that no receiver takes, and
+// a receive and a send on the same channel in one `select`.
+import "std/time"
+
+fn main() {
+    let c = chan[int]()
+    spawn {
+        time.sleep(20)
+        c <- 1
+    }
+    select {
+        x = <-c => print("got {x ?? 0}")
+        after(9223372036854775807) => print("timeout")
+    }
+
+    // The only receiver picks its other case, so the send is taken back.
+    let u = chan[int]()
+    let v = chan[int](1)
+    let r = spawn {
+        select {
+            x = <-u => print("u")
+            y = <-v => print("v")
+        }
+    }
+    time.sleep(10)
+    v <- 1
+    r.wait()
+    select {
+        u <- 1 => print("sent")
+        after(50) => print("timeout")
+    }
+
+    // Its own receive case is not a receiver for its own send case.
+    let w = chan[int]()
+    select {
+        x = <-w => print("received")
+        w <- 1 => print("sent")
+        after(30) => print("timeout")
+    }
+}

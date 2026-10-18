@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
-use crate::checker::{Coercion, ExpansionHints, Info, Ty};
+use crate::checker::{Coercion, ExpansionHints, Handle, Info, Ty};
 use crate::diag::Span;
 
 /// More instantiations than this, or type arguments nested deeper than this,
@@ -140,7 +140,7 @@ pub fn expand(program: &Program, info: &Info) -> Result<(Program, ExpansionHints
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
 fn size(ty: &Ty) -> usize {
     1 + match ty {
-        Ty::List(t) | Ty::Optional(t) => size(t),
+        Ty::List(t) | Ty::Optional(t) | Ty::Handle(_, t) => size(t),
         Ty::Result(t, e) => size(t) + size(e),
         Ty::Map(k, v) => size(k) + size(v),
         Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(size).sum(),
@@ -152,7 +152,7 @@ fn size(ty: &Ty) -> usize {
 /// How deeply a type nests: `int` is 1, `[][]int` is 3.
 fn depth(ty: &Ty) -> usize {
     1 + match ty {
-        Ty::List(t) | Ty::Optional(t) => depth(t),
+        Ty::List(t) | Ty::Optional(t) | Ty::Handle(_, t) => depth(t),
         Ty::Result(t, e) => depth(t).max(depth(e)),
         Ty::Map(k, v) => depth(k).max(depth(v)),
         Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(depth).max().unwrap_or(0),
@@ -173,6 +173,7 @@ fn type_code(ty: &Ty) -> String {
         Ty::List(t) => format!("L{}", type_code(t)),
         Ty::Optional(t) => format!("O{}", type_code(t)),
         Ty::Result(t, e) => format!("R{}{}", type_code(t), type_code(e)),
+        Ty::Handle(h, t) => format!("H{}{}", handle_code(*h), type_code(t)),
         Ty::Map(k, v) => format!("M{}{}", type_code(k), type_code(v)),
         Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => {
             let full = if args.is_empty() { name.clone() } else { mangle(name, args) };
@@ -184,6 +185,16 @@ fn type_code(ty: &Ty) -> String {
             format!("F{}{codes}{}", params.len(), type_code(ret))
         }
         Ty::Param(_) | Ty::Var(_) | Ty::Never | Ty::Error => unreachable!("not a concrete type: {ty:?}"),
+    }
+}
+
+pub fn handle_code(h: Handle) -> char {
+    match h {
+        Handle::Chan => 'c',
+        Handle::Task => 't',
+        Handle::Mutex => 'm',
+        Handle::Shared => 's',
+        Handle::Atomic => 'a',
     }
 }
 
@@ -309,11 +320,15 @@ impl<'a> Mono<'a> {
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
                 "Error" => Ty::ErrorT,
+                "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
                 n if env.contains_key(n) => env[n].clone(),
                 n if self.info.enums.contains_key(n) => Ty::Enum(n.to_string(), Vec::new()),
                 n if self.info.interfaces.contains_key(n) => Ty::Iface(n.to_string(), Vec::new()),
                 n => Ty::Struct(n.to_string(), Vec::new()),
             },
+            TypeKind::App(name, args) if Handle::from_name(name).is_some() => {
+                Ty::Handle(Handle::from_name(name).unwrap(), Box::new(self.ty_of(&args[0], env)))
+            }
             TypeKind::App(name, args) => {
                 let args: Vec<Ty> = args.iter().map(|a| self.ty_of(a, env)).collect();
                 if self.info.enums.contains_key(name) {
@@ -354,6 +369,8 @@ impl<'a> Mono<'a> {
                 if **e == Ty::ErrorT { None } else { Some(Box::new(self.type_expr_of(e, span))) },
             ),
             Ty::Map(k, v) => TypeKind::Map(Box::new(self.type_expr_of(k, span)), Box::new(self.type_expr_of(v, span))),
+            Ty::Handle(Handle::Task, t) if **t == Ty::Unit => TypeKind::Named("Task".into()),
+            Ty::Handle(h, t) => TypeKind::App(h.name().to_string(), vec![self.type_expr_of(t, span)]),
             Ty::Fn(params, ret) => TypeKind::Fn(
                 params.iter().map(|(m, t)| (*m, self.type_expr_of(t, span))).collect(),
                 if **ret == Ty::Unit { None } else { Some(Box::new(self.type_expr_of(ret, span))) },
@@ -545,14 +562,17 @@ impl<'a> Mono<'a> {
             ExprKind::Binary(op, l, r) => {
                 ExprKind::Binary(*op, Box::new(self.expr(l, env)), Box::new(self.expr(r, env)))
             }
-            ExprKind::Call { callee, callee_span, args, .. } => {
-                let callee = if self.generic_fns.contains_key(callee) && !self.info.fn_calls.contains_key(&e.id) {
+            ExprKind::Call { callee, callee_span, args, type_args } => {
+                let generic = self.generic_fns.contains_key(callee) && !self.info.fn_calls.contains_key(&e.id);
+                let callee_name = if generic {
                     let type_args = self.args_of(e.id, env);
                     self.request(callee, type_args, true)
                 } else {
                     callee.clone()
                 };
-                ExprKind::Call { callee, callee_span: *callee_span, type_args: Vec::new(), args: self.args(args, env) }
+                // `Mutex[[]int]([])`: the type argument types the value.
+                let type_args = if generic { Vec::new() } else { type_args.iter().map(|t| self.type_expr(t, env)).collect() };
+                ExprKind::Call { callee: callee_name, callee_span: *callee_span, type_args, args: self.args(args, env) }
             }
             ExprKind::Field(base, field, span) if is_variant => {
                 ExprKind::Field(Box::new(self.variant_base(e, base, env)), field.clone(), *span)
@@ -629,6 +649,37 @@ impl<'a> Mono<'a> {
             },
             // The expansion keeps whether the closure escapes, as decided for the
             // generic code (a `T` parameter may become a function type).
+            ExprKind::Spawn(c) => ExprKind::Spawn(Box::new(Closure {
+                params: Vec::new(),
+                escapes: Some(true),
+                ret: None,
+                body: self.block(&c.body, env),
+            })),
+            ExprKind::ChanNew { item, cap } => ExprKind::ChanNew {
+                item: self.type_expr(item, env),
+                cap: cap.as_ref().map(|c| Box::new(self.expr(c, env))),
+            },
+            ExprKind::Send { chan, value } => {
+                ExprKind::Send { chan: Box::new(self.expr(chan, env)), value: Box::new(self.expr(value, env)) }
+            }
+            ExprKind::Recv(chan) => ExprKind::Recv(Box::new(self.expr(chan, env))),
+            ExprKind::Scope(body) => ExprKind::Scope(self.block(body, env)),
+            ExprKind::Select(arms) => ExprKind::Select(
+                arms.iter()
+                    .map(|arm| SelectArm {
+                        kind: match &arm.kind {
+                            SelectKind::Recv { binding, chan } => SelectKind::Recv { binding: binding.clone(), chan: self.expr(chan, env) },
+                            SelectKind::Send { chan, value } => SelectKind::Send { chan: self.expr(chan, env), value: self.expr(value, env) },
+                            SelectKind::After(ms) => SelectKind::After(self.expr(ms, env)),
+                        },
+                        body: match &arm.body {
+                            ArmBody::Expr(x) => ArmBody::Expr(self.expr(x, env)),
+                            ArmBody::Block(b) => ArmBody::Block(self.block(b, env)),
+                        },
+                        span: arm.span,
+                    })
+                    .collect(),
+            ),
             ExprKind::Closure(c) => ExprKind::Closure(Box::new(Closure {
                 params: c
                     .params

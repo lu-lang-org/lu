@@ -1,0 +1,8 @@
+// error: `xs` is read by a task while the scope's own code modifies it
+fn main() {
+    var xs = [1]
+    scope {
+        spawn { print(xs.len()) }
+        xs.push(2)
+    }
+}

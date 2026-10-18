@@ -32,12 +32,47 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     /// `fn(A, mut B) -> R`: parameter modes and types, and the result (`Unit` for none).
     Fn(Vec<(Mode, Ty)>, Box<Ty>),
+    /// A handle to a value shared between tasks: `chan[T]`, `Task[T]`,
+    /// `Mutex[T]`, `Shared[T]`, `Atomic[int]`.
+    Handle(Handle, Box<Ty>),
     /// The built-in `Error` type.
     ErrorT,
     /// The type of expressions that never produce a value (`return`, `panic`).
     Never,
     /// Placeholder after an error, compatible with everything to avoid cascades.
     Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Handle {
+    Chan,
+    Task,
+    Mutex,
+    Shared,
+    Atomic,
+}
+
+impl Handle {
+    pub fn from_name(name: &str) -> Option<Handle> {
+        Some(match name {
+            "chan" => Handle::Chan,
+            "Task" => Handle::Task,
+            "Mutex" => Handle::Mutex,
+            "Shared" => Handle::Shared,
+            "Atomic" => Handle::Atomic,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Handle::Chan => "chan",
+            Handle::Task => "Task",
+            Handle::Mutex => "Mutex",
+            Handle::Shared => "Shared",
+            Handle::Atomic => "Atomic",
+        }
+    }
 }
 
 impl fmt::Display for Ty {
@@ -75,6 +110,8 @@ impl fmt::Display for Ty {
                 }
                 Ok(())
             }
+            Ty::Handle(Handle::Task, inner) if **inner == Ty::Unit => write!(f, "Task"),
+            Ty::Handle(h, inner) => write!(f, "{}[{inner}]", h.name()),
             Ty::ErrorT => write!(f, "Error"),
             Ty::Never => write!(f, "never"),
             Ty::Error => write!(f, "<error>"),
@@ -105,6 +142,7 @@ impl Ty {
             (Ty::Error, _) | (_, Ty::Error) => true,
             (Ty::List(a), Ty::List(b)) | (Ty::Optional(a), Ty::Optional(b)) => a.fits(b),
             (Ty::Result(a, e1), Ty::Result(b, e2)) => a.fits(b) && e1.fits(e2),
+            (Ty::Handle(h1, a), Ty::Handle(h2, b)) => h1 == h2 && a.fits(b) && b.fits(a),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.fits(k2) && v1.fits(v2),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len() && p1.iter().zip(p2).all(|((m1, t1), (m2, t2))| m1 == m2 && t1.fits(t2) && t2.fits(t1)) && r1.fits(r2) && r2.fits(r1)
@@ -138,6 +176,7 @@ impl Ty {
             Ty::List(inner) => Ty::List(Box::new(inner.subst(args))),
             Ty::Optional(inner) => Ty::Optional(Box::new(inner.subst(args))),
             Ty::Result(value, err) => Ty::Result(Box::new(value.subst(args)), Box::new(err.subst(args))),
+            Ty::Handle(h, inner) => Ty::Handle(*h, Box::new(inner.subst(args))),
             Ty::Map(k, v) => Ty::Map(Box::new(k.subst(args)), Box::new(v.subst(args))),
             Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(|(m, t)| (*m, t.subst(args))).collect(), Box::new(r.subst(args))),
             other => other.clone(),
@@ -148,7 +187,7 @@ impl Ty {
         match self {
             Ty::Var(_) => true,
             Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_vars),
-            Ty::List(t) | Ty::Optional(t) => t.has_vars(),
+            Ty::List(t) | Ty::Optional(t) | Ty::Handle(_, t) => t.has_vars(),
             Ty::Result(t, e) => t.has_vars() || e.has_vars(),
             Ty::Map(k, v) => k.has_vars() || v.has_vars(),
             Ty::Fn(ps, r) => ps.iter().any(|(_, t)| t.has_vars()) || r.has_vars(),
@@ -161,7 +200,7 @@ impl Ty {
         match self {
             Ty::Error => true,
             Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_error),
-            Ty::List(t) | Ty::Optional(t) => t.has_error(),
+            Ty::List(t) | Ty::Optional(t) | Ty::Handle(_, t) => t.has_error(),
             Ty::Result(t, e) => t.has_error() || e.has_error(),
             Ty::Map(k, v) => k.has_error() || v.has_error(),
             Ty::Fn(ps, r) => ps.iter().any(|(_, t)| t.has_error()) || r.has_error(),
@@ -376,6 +415,11 @@ pub struct ClosureInfo {
     pub mutated: HashSet<String>,
     /// An escaping closure copies its captures; one that does not escape borrows them.
     pub escaping: bool,
+    /// The body of a task (`spawn`): its captures are moved into it.
+    pub task: bool,
+    /// For each capture: whether the closure points to the variable (instead
+    /// of holding its own copy).
+    pub by_ref: Vec<bool>,
 }
 
 /// A closure being checked.
@@ -385,6 +429,40 @@ struct ClosureCtx {
     escaping: bool,
     captures: Vec<(String, Ty)>,
     mutated: HashSet<String>,
+    /// For a task: the `scope` it was spawned in directly (by index in
+    /// `Checker::task_scopes`), if any.
+    task: Option<Option<usize>>,
+}
+
+/// A `scope` being checked, with what its tasks and its own code do with
+/// the variables declared outside it.
+struct ScopeFrame {
+    /// Scopes from this index on are inside the `scope`.
+    scope_index: usize,
+    closure_depth: usize,
+    loop_depth: usize,
+    try_count: usize,
+    reads: HashSet<String>,
+    writes: HashSet<String>,
+    tasks: Vec<TaskSite>,
+}
+
+struct TaskSite {
+    reads: HashSet<String>,
+    writes: HashSet<String>,
+    in_loop: bool,
+    span: Span,
+}
+
+impl ClosureCtx {
+    /// Whether the closure borrows a variable declared in scope `index`.
+    fn borrows(&self, index: usize, frames: &[ScopeFrame]) -> bool {
+        match self.task {
+            Some(Some(frame)) => index < frames[frame].scope_index,
+            Some(None) => false,
+            None => !self.escaping,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +523,8 @@ impl Info {
     pub fn is_copy(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Int | Ty::Bool | Ty::Str | Ty::ErrorT | Ty::Fn(..) | Ty::Unit | Ty::Never | Ty::Error => true,
+            // Handles share their value; a task is waited for once.
+            Ty::Handle(h, _) => *h != Handle::Task,
             Ty::Struct(name, args) => self.structs.get(name).is_some_and(|s| s.is_copy) && args.iter().all(|a| self.is_copy(a)),
             Ty::Enum(name, _) => self.enums.get(name).is_some_and(|e| e.is_plain()),
             Ty::Optional(inner) => self.is_copy(inner),
@@ -472,11 +552,11 @@ const BUILTINS: [&str; 4] = ["print", "panic", "chr", "error"];
 
 /// Names of built-in types, which cannot be used for type parameters.
 fn is_builtin_type(name: &str) -> bool {
-    matches!(name, "int" | "bool" | "str" | "Error" | "map")
+    matches!(name, "int" | "bool" | "str" | "Error" | "map" | "chan" | "Task" | "Mutex" | "Shared" | "Atomic")
 }
 
 /// The standard library modules Lu0 provides.
-const MODULES: [&str; 3] = ["std/fs", "std/os", "std/io"];
+const MODULES: [&str; 4] = ["std/fs", "std/os", "std/io", "std/time"];
 
 /// Signatures of standard library functions: `fs.read_file`...
 pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
@@ -493,6 +573,8 @@ pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
         ("fs", "exists") => sig(vec![("path", Ty::Str)], Ty::Bool),
         ("fs", "list_dir") => sig(vec![("path", Ty::Str)], fallible(str_list())),
         ("os", "args") => sig(vec![], str_list()),
+        ("time", "sleep") => sig(vec![("ms", Ty::Int)], Ty::Unit),
+        ("time", "now_ms") => sig(vec![], Ty::Int),
         ("os", "env") => sig(vec![("name", Ty::Str)], Ty::Optional(Box::new(Ty::Str))),
         ("os", "exit") => sig(vec![("code", Ty::Int)], Ty::Never),
         ("io", "read_line") => sig(vec![], Ty::Optional(Box::new(Ty::Str))),
@@ -511,7 +593,8 @@ pub fn builtin_method(recv: &Ty, name: &str) -> Option<MethodSig> {
             ret,
         },
     };
-    if name == "clone" && recv.has_value() && !recv.is_error() {
+    // A task is waited for once, so its handle is not duplicated.
+    if name == "clone" && recv.has_value() && !recv.is_error() && !matches!(recv, Ty::Handle(Handle::Task, _)) {
         return Some(read(vec![], recv.clone()));
     }
     match (recv, name) {
@@ -526,6 +609,19 @@ pub fn builtin_method(recv: &Ty, name: &str) -> Option<MethodSig> {
             sig: FnSig { type_params: Vec::new(), params: vec![], ret: Ty::Optional(item.clone()) },
         }),
         (Ty::List(item), "join") if **item == Ty::Str => Some(read(vec![("separator", Ty::Str)], Ty::Str)),
+        (Ty::Handle(Handle::Chan, _), "close") => Some(read(vec![], Ty::Unit)),
+        (Ty::Handle(Handle::Task, result), "wait") => Some(MethodSig {
+            recv_mode: Mode::Own,
+            sig: FnSig { type_params: Vec::new(), params: vec![], ret: (**result).clone() },
+        }),
+        (Ty::Handle(Handle::Mutex | Handle::Shared, value), "get") => Some(read(vec![], (**value).clone())),
+        (Ty::Handle(Handle::Mutex, value), "set") => Some(MethodSig {
+            recv_mode: Mode::Read,
+            sig: FnSig { type_params: Vec::new(), params: vec![("value".to_string(), Mode::Own, (**value).clone())], ret: Ty::Unit },
+        }),
+        (Ty::Handle(Handle::Atomic, _), "get") => Some(read(vec![], Ty::Int)),
+        (Ty::Handle(Handle::Atomic, _), "set") => Some(read(vec![("value", Ty::Int)], Ty::Unit)),
+        (Ty::Handle(Handle::Atomic, _), "add") => Some(read(vec![("n", Ty::Int)], Ty::Int)),
         (Ty::List(item), "filter" | "find" | "any" | "all") => {
             let pred = Ty::Fn(vec![(Mode::Read, (**item).clone())], Box::new(Ty::Bool));
             let ret = match name {
@@ -625,6 +721,8 @@ struct Checker {
     hints: ExpansionHints,
     /// For each enclosing `try`: the error types of its `?`s.
     try_errors: Vec<Vec<(Ty, Span)>>,
+    /// Enclosing `scope` blocks, outermost first.
+    task_scopes: Vec<ScopeFrame>,
 }
 
 /// Decisions of the generic program that its expansion keeps, by the id of
@@ -686,6 +784,7 @@ fn check_with(program: &Program, allow_reserved: bool, hints: &ExpansionHints) -
         fn_borrow_ok: HashSet::new(),
         hints: hints.clone(),
         try_errors: Vec::new(),
+        task_scopes: Vec::new(),
     };
     checker.collect(program);
     // Constants first, so functions can use constants declared after them.
@@ -763,8 +862,8 @@ impl Checker {
                 checker.error(Diag::new(format!("`{name}` is a built-in function and cannot be redefined"), span));
             } else if !checker.allow_reserved && name.contains("__") {
                 checker.error(Diag::new(format!("`{name}`: identifiers containing `__` are reserved for the compiler"), span));
-            } else if name == "Error" {
-                checker.error(Diag::new("`Error` is a built-in type and cannot be redefined", span));
+            } else if matches!(name, "Error" | "Task" | "Mutex" | "Shared" | "Atomic") {
+                checker.error(Diag::new(format!("`{name}` is a built-in type and cannot be redefined"), span));
             } else if is_builtin_bound(name) {
                 checker.error(Diag::new(format!("`{name}` is a built-in bound and cannot be redefined"), span));
             } else if names.contains_key(name) {
@@ -814,7 +913,7 @@ impl Checker {
                         self.imports.insert(short);
                     } else {
                         self.error(Diag::new(format!("unknown module `{path}`"), *span)
-                            .with_help("Lu0 provides `std/fs`, `std/os` and `std/io`"));
+                            .with_help("Lu0 provides `std/fs`, `std/os`, `std/io` and `std/time`"));
                     }
                 }
             }
@@ -873,6 +972,22 @@ impl Checker {
                 let ret = ret.as_ref().map_or(Ty::Unit, |r| self.resolve_type(r));
                 Ty::Fn(params, Box::new(ret))
             }
+            TypeKind::App(name, args) if Handle::from_name(name).is_some() => {
+                let handle = Handle::from_name(name).unwrap();
+                let args: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
+                match args.as_slice() {
+                    [Ty::Int] | [Ty::Error] if handle == Handle::Atomic => Ty::Handle(handle, Box::new(args[0].clone())),
+                    [_] if handle == Handle::Atomic => {
+                        self.error(Diag::new("`Atomic` only holds an `int`: `Atomic[int]`", ty.span));
+                        Ty::Error
+                    }
+                    [arg] => Ty::Handle(handle, Box::new(arg.clone())),
+                    _ => {
+                        self.error(Diag::new(format!("`{name}` takes one type argument"), ty.span));
+                        Ty::Error
+                    }
+                }
+            }
             TypeKind::App(name, args) => {
                 let args: Vec<Ty> = args.iter().map(|a| self.resolve_type(a)).collect();
                 let params = self.decl_params(name);
@@ -906,6 +1021,12 @@ impl Checker {
                 "int" => Ty::Int,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                // A task that returns nothing.
+                "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
+                "Mutex" | "Shared" | "Atomic" | "chan" => {
+                    self.error(Diag::new(format!("`{name}` needs a type argument: `{name}[T]`"), ty.span));
+                    Ty::Error
+                }
                 "uint" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte" | "f32" | "f64"
                 | "rune" | "Duration" => {
                     self.error(
@@ -946,6 +1067,9 @@ impl Checker {
                 params.iter().map(|(m, t)| (*m, self.peek_type(t))).collect(),
                 Box::new(ret.as_ref().map_or(Ty::Unit, |r| self.peek_type(r))),
             ),
+            TypeKind::App(name, args) if Handle::from_name(name).is_some() && args.len() == 1 => {
+                Ty::Handle(Handle::from_name(name).unwrap(), Box::new(self.peek_type(&args[0])))
+            }
             TypeKind::App(name, args) => {
                 let args: Vec<Ty> = args.iter().map(|a| self.peek_type(a)).collect();
                 if self.decl_params(name).is_some_and(|p| p.len() == args.len()) {
@@ -959,6 +1083,7 @@ impl Checker {
                 "int" => Ty::Int,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                "Task" => Ty::Handle(Handle::Task, Box::new(Ty::Unit)),
                 name if self.is_type_param(name) => Ty::Param(name.to_string()),
                 name if self.decl_params(name).is_some_and(|p| p.is_empty()) => self.named_type(name, Vec::new()),
                 _ => Ty::Error,
@@ -1202,6 +1327,7 @@ impl Checker {
             Ty::List(t) => Ty::List(Box::new(self.resolve_vars(t))),
             Ty::Optional(t) => Ty::Optional(Box::new(self.resolve_vars(t))),
             Ty::Result(t, e) => Ty::Result(Box::new(self.resolve_vars(t)), Box::new(self.resolve_vars(e))),
+            Ty::Handle(h, t) => Ty::Handle(*h, Box::new(self.resolve_vars(t))),
             Ty::Map(k, v) => Ty::Map(Box::new(self.resolve_vars(k)), Box::new(self.resolve_vars(v))),
             Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(|(m, t)| (*m, self.resolve_vars(t))).collect(), Box::new(self.resolve_vars(r))),
             other => other.clone(),
@@ -1220,6 +1346,7 @@ impl Checker {
             (Ty::Error, _) | (_, Ty::Error) => true,
             (Ty::List(p), Ty::List(q)) | (Ty::Optional(p), Ty::Optional(q)) => self.unify_types(p, q),
             (Ty::Result(p, e1), Ty::Result(q, e2)) => self.unify_types(p, q) && self.unify_types(e1, e2),
+            (Ty::Handle(h1, p), Ty::Handle(h2, q)) => h1 == h2 && self.unify_types(p, q),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify_types(k1, k2) && self.unify_types(v1, v2),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len()
@@ -1669,7 +1796,7 @@ impl Checker {
     fn has_zero_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Int | Ty::Bool | Ty::Str | Ty::Error | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) => true,
-            Ty::Fn(..) => false,
+            Ty::Fn(..) | Ty::Handle(..) => false,
             Ty::Struct(name, args) => {
                 if !visiting.insert(name.clone()) {
                     return true;
@@ -1874,6 +2001,10 @@ impl Checker {
             Stmt::Assign { target, op, value } => self.check_assign(target, *op, value),
             Stmt::Expr(e) => self.check_stmt_expr(e, true),
             Stmt::Return(value, span) => {
+                if self.own_scope().is_some() {
+                    self.error(Diag::new("cannot `return` from inside a `scope`", *span)
+                        .with_help("the scope waits for its tasks: set a variable, and return after the scope"));
+                }
                 let expected = self.resolve_vars(&self.ret.clone());
                 if expected.has_vars() {
                     // A closure whose result comes from what it returns (`xs.map(fn(x) { ... })`).
@@ -1915,6 +2046,9 @@ impl Checker {
                 let word = if matches!(stmt, Stmt::Break(_)) { "break" } else { "continue" };
                 if self.in_loop_header {
                     self.error(Diag::new(format!("`{word}` cannot be used in a loop header"), *span));
+                } else if self.own_scope().is_some_and(|f| f.loop_depth == self.loop_depth) && self.loop_depth > 0 {
+                    self.error(Diag::new(format!("`{word}` cannot leave a `scope`"), *span)
+                        .with_help("the scope waits for its tasks: leave the loop after the scope"));
                 } else if self.loop_depth == 0 {
                     self.error(Diag::new(format!("`{word}` outside of a loop"), *span));
                 }
@@ -1927,6 +2061,10 @@ impl Checker {
     /// than calls, `if` and `match` are reported as unused.
     fn check_stmt_expr(&mut self, e: &Expr, strict: bool) {
         match &e.kind {
+            // `<-done` waits for a value and drops it.
+            ExprKind::Spawn(_) | ExprKind::Send { .. } | ExprKind::Recv(_) | ExprKind::Select(_) | ExprKind::Scope(_) => {
+                self.check_value(e, None);
+            }
             ExprKind::If { .. } => {
                 self.check_if(e, false, None);
             }
@@ -1992,6 +2130,12 @@ impl Checker {
                 let iter_ty = self.check_value(iter, None);
                 let item_ty = match &iter_ty {
                     Ty::List(item) => (**item).clone(),
+                    // Receives until the channel is closed.
+                    Ty::Handle(Handle::Chan, item) if !owned => (**item).clone(),
+                    Ty::Handle(Handle::Chan, _) => {
+                        self.error(Diag::new("received values are already owned: write `for x in channel`", iter.span));
+                        Ty::Error
+                    }
                     Ty::Error => Ty::Error,
                     Ty::Str => {
                         self.error(Diag::new("cannot iterate over a `str`", iter.span)
@@ -2009,7 +2153,7 @@ impl Checker {
                         Ty::Error
                     }
                 };
-                if !owned {
+                if !owned && !matches!(iter_ty, Ty::Handle(..)) {
                     borrowed = place_path(iter).map(|p| {
                         let scope = self.binding_scope(p[0]);
                         (p.into_iter().map(str::to_string).collect(), scope)
@@ -2071,8 +2215,188 @@ impl Checker {
         }
         self.check_place_root(expr)?;
         match place_path(expr) {
-            Some(path) => self.note_capture_mutation(path[0], expr.span),
+            Some(path) => {
+                if let Some(index) = self.binding_scope(path[0]) {
+                    self.note_scope_access(path[0], index, true);
+                }
+                self.note_capture_mutation(path[0], expr.span)
+            }
             None => Ok(()),
+        }
+    }
+
+    /// Records a use (or a write) of `name`, declared in scope `index`, by
+    /// the own code of each enclosing `scope` it is declared outside of
+    /// (inside one of the scope's tasks, the task records it as a capture).
+    fn note_scope_access(&mut self, name: &str, index: usize, write: bool) {
+        for (i, frame) in self.task_scopes.iter_mut().enumerate() {
+            if index >= frame.scope_index {
+                continue;
+            }
+            let in_own_task = self.closures.get(frame.closure_depth).is_some_and(|c| c.task == Some(Some(i)));
+            if !in_own_task {
+                if write {
+                    frame.writes.insert(name.to_string());
+                } else {
+                    frame.reads.insert(name.to_string());
+                }
+            }
+        }
+    }
+
+    /// The innermost `scope` whose own code (outside any closure) is being checked.
+    fn own_scope(&self) -> Option<&ScopeFrame> {
+        self.task_scopes.last().filter(|f| f.closure_depth == self.closures.len())
+    }
+
+    /// `scope { ... }`: checks the body, then that its tasks and its own code
+    /// never write a borrowed variable another of them uses.
+    fn check_scope(&mut self, body: &Block) {
+        self.task_scopes.push(ScopeFrame {
+            scope_index: self.scopes.len(),
+            closure_depth: self.closures.len(),
+            loop_depth: self.loop_depth,
+            try_count: self.try_errors.len(),
+            reads: HashSet::new(),
+            writes: HashSet::new(),
+            tasks: Vec::new(),
+        });
+        self.check_block(body);
+        let frame = self.task_scopes.pop().unwrap();
+        let first = |set: &HashSet<String>, other: &HashSet<String>| {
+            let mut common: Vec<&String> = set.intersection(other).collect();
+            common.sort();
+            common.first().map(|n| n.to_string())
+        };
+        for (i, task) in frame.tasks.iter().enumerate() {
+            let mut names: Vec<&String> = task.writes.iter().collect();
+            names.sort();
+            if let (true, Some(name)) = (task.in_loop, names.first()) {
+                self.error(
+                    Diag::new(format!("`{name}` is modified by a task spawned in a loop: the tasks would write it at the same time"), task.span)
+                        .with_help("give each task its own result (`t.wait()`, a channel), or use a `Mutex`"),
+                );
+                continue;
+            }
+            let conflict = frame.tasks[i + 1..].iter().find_map(|other| {
+                first(&task.writes, &other.reads).or_else(|| first(&task.writes, &other.writes)).or_else(|| first(&other.writes, &task.reads))
+            });
+            if let Some(name) = conflict {
+                self.error(
+                    Diag::new(format!("`{name}` is used by two tasks of this scope, and one of them modifies it"), task.span)
+                        .with_help("give each task its own variable, or use a `Mutex`"),
+                );
+                continue;
+            }
+            if let Some(name) = first(&task.writes, &frame.reads).or_else(|| first(&task.writes, &frame.writes)) {
+                self.error(
+                    Diag::new(format!("`{name}` is modified by a task while the scope's own code also uses it"), task.span)
+                        .with_help("use it after the `scope`, when every task has finished"),
+                );
+            } else if let Some(name) = first(&task.reads, &frame.writes) {
+                self.error(
+                    Diag::new(format!("`{name}` is read by a task while the scope's own code modifies it"), task.span)
+                        .with_help("modify it before or after the `scope`"),
+                );
+            }
+        }
+    }
+
+    fn check_handle_new(&mut self, handle: Handle, span: Span, type_args: &[TypeExpr], args: &[Arg], expected: Option<&Ty>) -> Ty {
+        let name = handle.name();
+        if args.len() != 1 {
+            self.error(Diag::new(format!("`{name}` takes 1 argument, but {} were given", args.len()), span));
+            for arg in args {
+                self.check_value(&arg.expr, None);
+            }
+            return Ty::Error;
+        }
+        let arg = &args[0];
+        if arg.mut_mark {
+            self.error(Diag::new(format!("`{name}` does not take `mut` arguments"), arg.expr.span));
+        }
+        // The value moves into the handle.
+        self.info.arg_modes.insert(arg.expr.id, Mode::Own);
+        let wanted = match (type_args, expected) {
+            ([t], _) => Some(self.resolve_type(t)),
+            ([], Some(Ty::Handle(h, inner))) if *h == handle => Some((**inner).clone()),
+            ([], _) => None,
+            _ => {
+                self.error(Diag::new(format!("`{name}` takes one type argument"), span));
+                None
+            }
+        };
+        if handle == Handle::Atomic {
+            self.check_against(&arg.expr, &Ty::Int);
+            return Ty::Handle(handle, Box::new(Ty::Int));
+        }
+        let value = match &wanted {
+            Some(t) => self.check_against(&arg.expr, t),
+            None => self.check_value(&arg.expr, None),
+        };
+        let value = wanted.unwrap_or(value);
+        if !value.has_value() {
+            self.error(Diag::new("this expression has no value", arg.expr.span));
+            return Ty::Error;
+        }
+        Ty::Handle(handle, Box::new(value))
+    }
+
+    /// `spawn { ... }`: the body of a task, which returns a `T` (or nothing).
+    fn check_spawn(&mut self, expr: &Expr, c: &Closure) -> Ty {
+        let result = self.fresh_var();
+        let expected = Ty::Fn(Vec::new(), Box::new(result));
+        match self.check_closure(expr, c, Some(&expected), true) {
+            Ty::Fn(_, ret) => Ty::Handle(Handle::Task, ret),
+            _ => Ty::Error,
+        }
+    }
+
+    /// The item type of a channel.
+    fn chan_item(&mut self, chan: &Expr) -> Ty {
+        match self.check_value(chan, None) {
+            Ty::Handle(Handle::Chan, item) => *item,
+            Ty::Error => Ty::Error,
+            other => {
+                self.error(Diag::new(format!("expected a channel, found `{other}`"), chan.span));
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_select(&mut self, expr: &Expr, arms: &[SelectArm]) {
+        if arms.is_empty() {
+            self.error(Diag::new("`select` needs at least one case", expr.span));
+        }
+        let mut timeouts = 0;
+        for arm in arms {
+            self.scopes.push(HashMap::new());
+            match &arm.kind {
+                SelectKind::Recv { binding, chan } => {
+                    let item = self.chan_item(chan);
+                    if let Some((name, span)) = binding {
+                        if name != "_" {
+                            self.declare_local(name, *span, Local { ty: Ty::Optional(Box::new(item)), kind: LocalKind::Let });
+                        }
+                    }
+                }
+                SelectKind::Send { chan, value } => {
+                    let item = self.chan_item(chan);
+                    self.check_against(value, &item);
+                }
+                SelectKind::After(ms) => {
+                    timeouts += 1;
+                    if timeouts > 1 {
+                        self.error(Diag::new("a `select` has at most one `after` case", arm.span));
+                    }
+                    self.check_against(ms, &Ty::Int);
+                }
+            }
+            match &arm.body {
+                ArmBody::Expr(e) => self.check_stmt_expr(e, false),
+                ArmBody::Block(b) => self.check_block(b),
+            }
+            self.scopes.pop();
         }
     }
 
@@ -2084,7 +2408,9 @@ impl Checker {
             if ctx.scope_base <= index {
                 break;
             }
-            if ctx.escaping {
+            // A task owns what it moved in, and borrows the rest exclusively
+            // (checked at the end of its `scope`).
+            if ctx.escaping && ctx.task.is_none() {
                 return Err(Diag::new(format!("cannot modify `{name}` inside a closure that escapes"), span).with_help(format!(
                     "a closure stored, returned or passed as `own` keeps its own copy of `{name}`; only one passed directly to a function-typed parameter (`f: fn(...)`) can modify it"
                 )));
@@ -2104,11 +2430,13 @@ impl Checker {
             if ctx.scope_base <= index {
                 break;
             }
-            borrowed_capture |= ctx.escaping && local.is_borrowed_fn();
+            borrowed_capture |= !ctx.borrows(index, &self.task_scopes) && local.is_borrowed_fn();
             if !ctx.captures.iter().any(|(n, _)| n == name) {
                 ctx.captures.push((name.to_string(), local.ty.clone()));
             }
         }
+        // Calling a borrowed function may modify what its closure borrows.
+        self.note_scope_access(name, index, local.is_borrowed_fn());
         if borrowed_capture && !self.allow_reserved {
             self.error(
                 Diag::new(format!("the borrowed function `{name}` cannot be used by a closure that escapes"), span)
@@ -2287,7 +2615,29 @@ impl Checker {
             ExprKind::Or { .. } => self.check_or(expr, true, expected),
             ExprKind::TryCatch { .. } => self.check_try(expr, true, expected),
             ExprKind::Ident(name) => self.check_ident(expr, name),
-            ExprKind::Closure(c) => self.check_closure(expr, c, expected),
+            ExprKind::Closure(c) => self.check_closure(expr, c, expected, false),
+            ExprKind::Spawn(c) => self.check_spawn(expr, c),
+            ExprKind::ChanNew { item, cap } => {
+                let item = self.resolve_type(item);
+                if let Some(cap) = cap {
+                    self.check_against(cap, &Ty::Int);
+                }
+                Ty::Handle(Handle::Chan, Box::new(item))
+            }
+            ExprKind::Send { chan, value } => {
+                let item = self.chan_item(chan);
+                self.check_against(value, &item);
+                Ty::Unit
+            }
+            ExprKind::Recv(chan) => Ty::Optional(Box::new(self.chan_item(chan))),
+            ExprKind::Select(arms) => {
+                self.check_select(expr, arms);
+                Ty::Unit
+            }
+            ExprKind::Scope(body) => {
+                self.check_scope(body);
+                Ty::Unit
+            }
             ExprKind::Unary(op, operand) => {
                 let expected = if *op == UnOp::Neg { Ty::Int } else { Ty::Bool };
                 self.check_against(operand, &expected);
@@ -2446,6 +2796,10 @@ impl Checker {
                 return Ty::Error;
             }
         };
+        if self.own_scope().is_some_and(|f| f.try_count == self.try_errors.len()) {
+            self.error(Diag::new("`?` cannot leave a `scope`", span)
+                .with_help("handle the error with `or`, or with a `try` inside the scope"));
+        }
         if let Some(frame) = self.try_errors.last_mut() {
             // The `catch` decides how errors arrive (see `check_try`).
             frame.push((err, span));
@@ -2670,7 +3024,7 @@ impl Checker {
 
     /// `fn(x: int, y) -> int { ... }`. Parameter types and the result missing
     /// from the literal come from the expected function type.
-    fn check_closure(&mut self, expr: &Expr, c: &Closure, expected: Option<&Ty>) -> Ty {
+    fn check_closure(&mut self, expr: &Expr, c: &Closure, expected: Option<&Ty>, task: bool) -> Ty {
         let mut mismatch = false;
         let mut expected_fn = match peel(expected).map(|t| self.resolve_vars(t)) {
             Some(Ty::Fn(params, ret)) => Some((params, *ret)),
@@ -2710,7 +3064,8 @@ impl Checker {
             (None, Some((_, ret))) => ret.clone(),
             (None, None) => Ty::Unit,
         };
-        let escaping = c.escapes.unwrap_or_else(|| !self.nonescaping.contains(&expr.id));
+        let escaping = task || c.escapes.unwrap_or_else(|| !self.nonescaping.contains(&expr.id));
+        let task = task.then(|| self.own_scope().map(|_| self.task_scopes.len() - 1));
 
         // The body is a function of its own: `return`, `?`, `break` and
         // `try` refer to it, not to the enclosing function.
@@ -2719,7 +3074,7 @@ impl Checker {
         let saved_header = std::mem::replace(&mut self.in_loop_header, false);
         let saved_try = std::mem::replace(&mut self.try_depth, 0);
         let saved_try_errors = std::mem::take(&mut self.try_errors);
-        self.closures.push(ClosureCtx { scope_base: self.scopes.len(), escaping, captures: Vec::new(), mutated: HashSet::new() });
+        self.closures.push(ClosureCtx { scope_base: self.scopes.len(), escaping, captures: Vec::new(), mutated: HashSet::new(), task });
         self.scopes.push(HashMap::new());
         for ((name, mode, ty), p) in params.iter().zip(&c.params) {
             self.declare_local(name, p.span, Local { ty: ty.clone(), kind: LocalKind::Param(*mode) });
@@ -2744,9 +3099,26 @@ impl Checker {
                 .with_help("add a `return` at the end"));
         }
         let ty = Ty::Fn(params.iter().map(|(_, m, t)| (*m, t.clone())).collect(), Box::new(ret.clone()));
+        let by_ref: Vec<bool> = ctx
+            .captures
+            .iter()
+            .map(|(name, _)| self.binding_scope(name).is_some_and(|index| ctx.borrows(index, &self.task_scopes)))
+            .collect();
+        // A task of a `scope`: what it borrows, for the scope's checks.
+        if let Some(Some(frame)) = ctx.task {
+            let borrowed: HashSet<String> =
+                ctx.captures.iter().zip(&by_ref).filter(|(_, r)| **r).map(|((n, _), _)| n.clone()).collect();
+            // Calling a borrowed function may modify what its closure borrows.
+            let calls_borrowed_fn = |n: &String| {
+                self.binding_scope(n).is_some_and(|i| self.scopes[i].get(n).is_some_and(Local::is_borrowed_fn))
+            };
+            let writes = ctx.mutated.intersection(&borrowed).cloned().chain(borrowed.iter().filter(|n| calls_borrowed_fn(n)).cloned()).collect();
+            let in_loop = self.loop_depth > self.task_scopes[frame].loop_depth;
+            self.task_scopes[frame].tasks.push(TaskSite { reads: borrowed, writes, in_loop, span: expr.span });
+        }
         self.info.closures.insert(
             expr.id,
-            ClosureInfo { params, ret, captures: ctx.captures, mutated: ctx.mutated, escaping },
+            ClosureInfo { params, ret, captures: ctx.captures, mutated: ctx.mutated, escaping, task: ctx.task.is_some(), by_ref },
         );
         if mismatch { Ty::Error } else { ty }
     }
@@ -3010,6 +3382,12 @@ impl Checker {
             }
             return self.check_builtin(callee, callee_span, args);
         }
+        // `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
+        if let Some(handle @ (Handle::Mutex | Handle::Shared | Handle::Atomic)) = Handle::from_name(callee) {
+            if self.lookup(callee).is_none() && !self.info.fns.contains_key(callee) {
+                return self.check_handle_new(handle, callee_span, type_args, args, expected);
+            }
+        }
         // A variable holding a function value.
         if let Some(Local { ty: ty @ (Ty::Fn(..) | Ty::Error), .. }) = self.lookup(callee).cloned() {
             self.use_local(callee, callee_span);
@@ -3098,18 +3476,21 @@ impl Checker {
             }
             return Ty::Error;
         }
-        // `xs.map(f)`: the item type of the result comes from `f`.
+        // `xs.map(f)` and `m.with(f)`: the result type comes from `f`.
         let mapped = match (&recv_ty, method) {
-            (Ty::List(item), "map") => Some((**item).clone()),
+            (Ty::List(item), "map") => Some(((**item).clone(), Mode::Read)),
+            (Ty::Handle(Handle::Mutex, value), "with") => Some(((**value).clone(), Mode::Mut)),
+            (Ty::Handle(Handle::Shared, value), "with") => Some(((**value).clone(), Mode::Read)),
             _ => None,
         };
         let found = match &mapped {
-            Some(item) => {
+            Some((item, mode)) => {
                 let result = self.fresh_var();
-                let f = Ty::Fn(vec![(Mode::Read, item.clone())], Box::new(result.clone()));
+                let f = Ty::Fn(vec![(*mode, item.clone())], Box::new(result.clone()));
+                let ret = if method == "map" { Ty::List(Box::new(result)) } else { result };
                 Some(MethodSig {
                     recv_mode: Mode::Read,
-                    sig: FnSig { type_params: Vec::new(), params: vec![("f".to_string(), Mode::Read, f)], ret: Ty::List(Box::new(result)) },
+                    sig: FnSig { type_params: Vec::new(), params: vec![("f".to_string(), Mode::Read, f)], ret },
                 })
             }
             None => self.method_sig(&recv_ty, method),
@@ -3171,6 +3552,15 @@ impl Checker {
         // Two-phase borrow: the arguments are evaluated before the method takes
         // its receiver mutably, so they may read it (`m.set(k, m.get(k) ?? 0)`).
         self.check_exclusivity_with(&operands, true);
+        if mapped.is_some() && method == "with" {
+            let ret = self.resolve_vars(&m.sig.ret);
+            if ret.has_vars() {
+                self.error(Diag::new("cannot infer what the function passed to `with` returns", span)
+                    .with_help("write its result type: `fn(v) -> int { ... }`"));
+                return Ty::Error;
+            }
+            return ret;
+        }
         if mapped.is_some() {
             let ret = self.resolve_vars(&m.sig.ret);
             if ret == Ty::List(Box::new(Ty::Unit)) {
@@ -3369,6 +3759,12 @@ impl Checker {
             }
             // A closure that does not escape runs during the call, with its captures borrowed.
             ExprKind::Closure(_) => self.info.closures.get(&expr.id).is_some_and(|c| !c.escaping && c.mutated.contains(path[0])),
+            ExprKind::Spawn(_)
+            | ExprKind::ChanNew { .. }
+            | ExprKind::Send { .. }
+            | ExprKind::Recv(_)
+            | ExprKind::Select(_)
+            | ExprKind::Scope(_) => mentions(expr, path[0]),
         }
     }
 
@@ -3858,9 +4254,17 @@ fn reads_overlap(expr: &Expr, path: &[&str]) -> bool {
         ExprKind::Map(entries) => entries.iter().any(|(k, v)| reads_overlap(k, path) || reads_overlap(v, path)),
         ExprKind::Propagate(inner) => reads_overlap(inner, path),
         // Conservative: any mention of the root variable counts.
-        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Or { .. } | ExprKind::TryCatch { .. } | ExprKind::Closure(_) => {
-            mentions(expr, path[0])
-        }
+        ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::Or { .. }
+        | ExprKind::TryCatch { .. }
+        | ExprKind::Closure(_)
+        | ExprKind::Spawn(_)
+        | ExprKind::ChanNew { .. }
+        | ExprKind::Send { .. }
+        | ExprKind::Recv(_)
+        | ExprKind::Select(_)
+        | ExprKind::Scope(_) => mentions(expr, path[0]),
     }
 }
 
@@ -3882,6 +4286,23 @@ fn mentions(expr: &Expr, name: &str) -> bool {
         }
         ExprKind::Ident(n) => n == name,
         ExprKind::Closure(c) => !c.params.iter().any(|p| p.name == name) && block_mentions(&c.body, name),
+        ExprKind::Spawn(c) => block_mentions(&c.body, name),
+        ExprKind::Scope(b) => block_mentions(b, name),
+        ExprKind::ChanNew { cap, .. } => cap.as_ref().is_some_and(|c| mentions(c, name)),
+        ExprKind::Send { chan, value } => mentions(chan, name) || mentions(value, name),
+        ExprKind::Recv(chan) => mentions(chan, name),
+        ExprKind::Select(arms) => arms.iter().any(|arm| {
+            let (head, shadowed) = match &arm.kind {
+                SelectKind::Recv { binding, chan } => (mentions(chan, name), binding.as_ref().is_some_and(|(b, _)| b == name)),
+                SelectKind::Send { chan, value } => (mentions(chan, name) || mentions(value, name), false),
+                SelectKind::After(ms) => (mentions(ms, name), false),
+            };
+            head || (!shadowed
+                && match &arm.body {
+                    ArmBody::Expr(e) => mentions(e, name),
+                    ArmBody::Block(b) => block_mentions(b, name),
+                })
+        }),
         ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::TypePath(..) => false,
         ExprKind::Str(segments) => segments.iter().any(|s| match s {
             StrSegment::Expr(e) => mentions(e, name),
@@ -4050,10 +4471,22 @@ fn expr_breaks(expr: &Expr) -> bool {
             StrSegment::Expr(e) => expr_breaks(e),
             StrSegment::Text(_) => false,
         }),
-        // A `break` inside a closure belongs to the closure.
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) | ExprKind::TypePath(..) | ExprKind::Closure(_) => {
-            false
-        }
+        // A `break` inside a closure or a task belongs to it.
+        ExprKind::Int(_)
+        | ExprKind::Bool(_)
+        | ExprKind::None
+        | ExprKind::Ident(_)
+        | ExprKind::TypePath(..)
+        | ExprKind::Closure(_)
+        | ExprKind::Spawn(_)
+        | ExprKind::ChanNew { .. } => false,
+        ExprKind::Send { chan, value } => expr_breaks(chan) || expr_breaks(value),
+        ExprKind::Recv(chan) => expr_breaks(chan),
+        ExprKind::Scope(b) => block_breaks(b),
+        ExprKind::Select(arms) => arms.iter().any(|arm| match &arm.body {
+            ArmBody::Expr(e) => expr_breaks(e),
+            ArmBody::Block(b) => block_breaks(b),
+        }),
     }
 }
 

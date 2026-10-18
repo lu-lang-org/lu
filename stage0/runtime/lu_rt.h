@@ -8,12 +8,14 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define LU_PANIC_EXIT 101
 
@@ -255,8 +257,10 @@ static lu_str lu_chr(int64_t code, int64_t line) {
 /* ------------------------------------------------------------------ io */
 
 static void lu_print(lu_str s) {
+    flockfile(stdout); /* one line at a time, also from several tasks */
     if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
     fputc('\n', stdout);
+    funlockfile(stdout);
 }
 
 /* -------------------------------------------------------------- errors */
@@ -480,4 +484,380 @@ static bool lu_eq_i(int64_t a, int64_t b) {
 
 static bool lu_eq_s(lu_str a, lu_str b) {
     return lu_str_eq(a, b);
+}
+
+/* ---------------------------------------------------------- concurrency */
+/*
+ * stage0 runs each task on its own OS thread. Channels, tasks and scopes
+ * share one lock and one condition variable: every change of their state
+ * wakes every waiter, which checks again. Simple, and enough for stage0.
+ *
+ * Deadlocks: `lu_awake` counts the threads that are not waiting on the
+ * condition variable without a timeout. When the last one would wait, no
+ * one is left to wake the others. A notification counts every sleeper as
+ * awake again (they will re-check), so a thread that is about to wake is
+ * never mistaken for a sleeping one.
+ */
+
+static pthread_mutex_t lu_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lu_cv = PTHREAD_COND_INITIALIZER;
+static int64_t lu_awake = 1; /* the main thread */
+static int64_t lu_asleep = 0;
+static int64_t lu_epoch = 0;
+
+static void lu_lock(void) { pthread_mutex_lock(&lu_mu); }
+static void lu_unlock(void) { pthread_mutex_unlock(&lu_mu); }
+
+/* With the lock held: something changed, every waiter checks again. */
+static void lu_notify(void) {
+    lu_epoch++;
+    lu_awake += lu_asleep;
+    lu_asleep = 0;
+    pthread_cond_broadcast(&lu_cv);
+}
+
+/* With the lock held: waits for the next notification. */
+static void lu_wait(void) {
+    int64_t epoch = lu_epoch;
+    lu_awake--;
+    lu_asleep++;
+    if (lu_awake == 0) {
+        fflush(stdout);
+        fputs("fatal: all tasks are asleep: deadlock\n", stderr);
+        exit(LU_PANIC_EXIT);
+    }
+    while (lu_epoch == epoch) pthread_cond_wait(&lu_cv, &lu_mu);
+}
+
+static int64_t lu_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* With the lock held: waits for a notification or the deadline (ms since
+ * the epoch); false on timeout. A thread with a deadline is never asleep. */
+static bool lu_wait_until(int64_t deadline) {
+    int64_t epoch = lu_epoch;
+    struct timespec ts = {(time_t)(deadline / 1000), (long)(deadline % 1000) * 1000000};
+    while (lu_epoch == epoch) {
+        if (pthread_cond_timedwait(&lu_cv, &lu_mu, &ts) != 0) return lu_epoch != epoch;
+    }
+    return true;
+}
+
+/* The deadline `ms` milliseconds from now, capped at about a year. */
+static int64_t lu_deadline(int64_t ms) {
+    const int64_t year = (int64_t)365 * 24 * 3600 * 1000;
+    return lu_now_ms() + (ms < 0 ? 0 : ms > year ? year : ms);
+}
+
+static void lu_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+    struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+}
+
+/* ---------------------------------------------------------------- tasks */
+
+static void lu_task_start(void *(*run)(void *), void *arg) {
+    lu_lock();
+    lu_awake++;
+    lu_unlock();
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, (size_t)64 << 20); /* like the main thread's, for deep recursion */
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, run, arg) != 0) {
+        fputs("fatal: cannot start a task\n", stderr);
+        exit(LU_PANIC_EXIT);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+/* Called by a task's thread when it is done. */
+static void lu_task_finish(bool *done) {
+    lu_lock();
+    *done = true;
+    lu_notify();
+    lu_awake--;
+    lu_unlock();
+}
+
+static void lu_task_join(bool *done) {
+    lu_lock();
+    while (!*done) lu_wait();
+    lu_unlock();
+}
+
+/* The tasks spawned directly inside a `scope`, joined at its end. */
+typedef struct {
+    bool **done;
+    int64_t len, cap;
+} lu_scope;
+
+static void lu_scope_add(lu_scope *s, bool *done) {
+    if (s->len == s->cap) {
+        int64_t cap = s->cap ? s->cap * 2 : 8;
+        bool **p = lu_alloc(cap * (int64_t)sizeof(bool *));
+        if (s->len > 0) memcpy(p, s->done, (size_t)s->len * sizeof(bool *));
+        s->done = p;
+        s->cap = cap;
+    }
+    s->done[s->len++] = done;
+}
+
+static void lu_scope_wait(lu_scope *s) {
+    lu_lock();
+    for (int64_t i = 0; i < s->len; i++) {
+        while (!*s->done[i]) lu_wait();
+    }
+    lu_unlock();
+}
+
+/* ------------------------------------------------------------- channels */
+
+typedef struct {
+    int64_t cap;   /* 0: unbuffered */
+    size_t size;   /* bytes per value */
+    uint8_t *buf;  /* a ring of max(cap, 1) values */
+    int64_t head, len;
+    bool closed;
+    int64_t receivers; /* receivers waiting: an unbuffered send needs one */
+    int64_t sent, taken;
+} lu_chan;
+
+static lu_chan *lu_chan_new(int64_t cap, size_t size, int64_t line) {
+    if (cap < 0) lu_panic("channel capacity is negative", line);
+    lu_chan *c = lu_alloc(sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->cap = cap;
+    c->size = size;
+    c->buf = lu_alloc((cap > 0 ? cap : 1) * (int64_t)size);
+    return c;
+}
+
+static int64_t lu_chan_slots(lu_chan *c) { return c->cap > 0 ? c->cap : 1; }
+
+/* With the lock held. */
+static bool lu_chan_can_send(lu_chan *c) {
+    return c->cap > 0 ? c->len < c->cap : (c->len == 0 && c->receivers > 0);
+}
+
+static void lu_chan_push(lu_chan *c, const void *value) {
+    memcpy(c->buf + ((c->head + c->len) % lu_chan_slots(c)) * (int64_t)c->size, value, c->size);
+    c->len++;
+    c->sent++;
+    lu_notify();
+}
+
+static void lu_chan_pop(lu_chan *c, void *out) {
+    memcpy(out, c->buf + c->head * (int64_t)c->size, c->size);
+    c->head = (c->head + 1) % lu_chan_slots(c);
+    c->len--;
+    c->taken++;
+    lu_notify();
+}
+
+/* With the lock held: after a push to an unbuffered channel, waits until
+ * a receiver took the value. */
+static void lu_chan_handoff(lu_chan *c) {
+    if (c->cap > 0) return;
+    int64_t mine = c->sent;
+    while (c->taken < mine) lu_wait();
+}
+
+static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
+    lu_lock();
+    for (;;) {
+        if (c->closed) {
+            lu_unlock();
+            lu_panic("send on a closed channel", line);
+        }
+        if (lu_chan_can_send(c)) break;
+        lu_wait();
+    }
+    lu_chan_push(c, value);
+    lu_chan_handoff(c);
+    lu_unlock();
+}
+
+/* False once the channel is closed and empty. */
+static bool lu_chan_recv(lu_chan *c, void *out) {
+    lu_lock();
+    c->receivers++;
+    lu_notify();
+    while (c->len == 0 && !c->closed) lu_wait();
+    c->receivers--;
+    bool ok = c->len > 0;
+    if (ok) lu_chan_pop(c, out);
+    lu_unlock();
+    return ok;
+}
+
+static void lu_chan_close(lu_chan *c, int64_t line) {
+    lu_lock();
+    if (c->closed) {
+        lu_unlock();
+        lu_panic("close of a closed channel", line);
+    }
+    c->closed = true;
+    lu_notify();
+    lu_unlock();
+}
+
+/* --------------------------------------------------------------- select */
+
+typedef struct {
+    bool send;
+    lu_chan *chan;
+    void *data; /* the value to send, or where to store the received one */
+    bool *ok;   /* receive: whether a value arrived (false: closed) */
+} lu_case;
+
+/* Waits until one case can proceed (or `timeout` ms, if not negative,
+ * passed: then returns n) and performs it. Returns its index.
+ *
+ * A send to an unbuffered channel needs a waiting receiver; when that one is
+ * another `select` that picks a different case, the value is taken back and
+ * this `select` waits again. */
+static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t line) {
+    static int64_t rotate = 0;
+    lu_lock();
+    int64_t deadline = timeout >= 0 ? lu_deadline(timeout) : 0;
+    for (;;) {
+        for (int64_t i = 0; i < n; i++) {
+            if (!cases[i].send) cases[i].chan->receivers++;
+        }
+        lu_notify();
+        int64_t chosen = -1;
+        bool timed_out = false;
+        for (;;) {
+            int64_t start = n > 0 ? rotate++ % n : 0; /* no case is always first */
+            for (int64_t k = 0; k < n && chosen < 0; k++) {
+                int64_t i = (start + k) % n;
+                lu_chan *c = cases[i].chan;
+                if (cases[i].send) {
+                    if (c->closed) {
+                        lu_unlock();
+                        lu_panic("send on a closed channel", line);
+                    }
+                    /* This select's own receive cases are not receivers for it. */
+                    int64_t own = 0;
+                    for (int64_t j = 0; j < n; j++) own += !cases[j].send && cases[j].chan == c;
+                    bool ready = c->cap > 0 ? c->len < c->cap : (c->len == 0 && c->receivers - own > 0);
+                    if (ready) chosen = i;
+                } else if (c->len > 0 || c->closed) {
+                    chosen = i;
+                }
+            }
+            if (chosen >= 0 || timed_out) break;
+            if (timeout >= 0) {
+                timed_out = !lu_wait_until(deadline);
+            } else {
+                lu_wait();
+            }
+        }
+        for (int64_t i = 0; i < n; i++) {
+            if (!cases[i].send) cases[i].chan->receivers--;
+        }
+        if (chosen < 0) {
+            lu_unlock();
+            return n;
+        }
+        lu_case *c = &cases[chosen];
+        if (!c->send) {
+            *c->ok = c->chan->len > 0;
+            if (*c->ok) lu_chan_pop(c->chan, c->data);
+            lu_unlock();
+            return chosen;
+        }
+        lu_chan *ch = c->chan;
+        lu_chan_push(ch, c->data);
+        int64_t mine = ch->sent;
+        bool undo = false;
+        while (ch->cap == 0 && ch->taken < mine) {
+            if (ch->receivers == 0) {
+                undo = true; /* the receiver went elsewhere */
+                break;
+            }
+            if (timeout >= 0) {
+                if (!lu_wait_until(deadline) && ch->taken < mine) {
+                    undo = true;
+                    break;
+                }
+            } else {
+                lu_wait();
+            }
+        }
+        if (!undo) {
+            lu_unlock();
+            return chosen;
+        }
+        ch->len--; /* the value nobody took */
+        ch->sent--;
+        lu_notify();
+        if (timeout >= 0 && lu_now_ms() >= deadline) {
+            lu_unlock();
+            return n;
+        }
+    }
+}
+
+/* --------------------------------------------------- mutexes and atomics */
+
+/* A Mutex waits like a channel (on `lu_cv`), so a deadlock through it is
+ * reported too. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_t owner;
+    bool held;
+} lu_lock_t;
+
+static void lu_mutex_init(lu_lock_t *l) {
+    pthread_mutex_init(&l->mu, NULL);
+    l->held = false;
+}
+
+static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
+    for (;;) {
+        if (pthread_mutex_trylock(&l->mu) == 0) break;
+        /* Only this thread writes these while it holds the lock. */
+        if (l->held && pthread_equal(l->owner, pthread_self())) lu_panic("the Mutex is already locked by this task", line);
+        lu_lock();
+        bool got = pthread_mutex_trylock(&l->mu) == 0;
+        if (!got) lu_wait();
+        lu_unlock();
+        if (got) break;
+    }
+    l->owner = pthread_self();
+    l->held = true;
+}
+
+static void lu_mutex_unlock(lu_lock_t *l) {
+    l->held = false;
+    pthread_mutex_unlock(&l->mu);
+    lu_lock();
+    lu_notify();
+    lu_unlock();
+}
+
+typedef struct {
+    int64_t value;
+} lu_atomic;
+
+static lu_atomic *lu_atomic_new(int64_t v) {
+    lu_atomic *a = lu_alloc(sizeof *a);
+    __atomic_store_n(&a->value, v, __ATOMIC_SEQ_CST);
+    return a;
+}
+
+static int64_t lu_atomic_add(lu_atomic *a, int64_t n, int64_t line) {
+    int64_t old = __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+    for (;;) {
+        int64_t sum;
+        if (__builtin_add_overflow(old, n, &sum)) lu_panic("integer overflow", line);
+        if (__atomic_compare_exchange_n(&a->value, &old, sum, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return sum;
+    }
 }

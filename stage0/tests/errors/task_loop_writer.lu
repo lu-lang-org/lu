@@ -1,0 +1,9 @@
+// error: `n` is modified by a task spawned in a loop
+fn main() {
+    var n = 0
+    scope {
+        for i in 0..3 {
+            spawn { n += i }
+        }
+    }
+}

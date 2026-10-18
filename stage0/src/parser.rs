@@ -437,7 +437,11 @@ impl Parser {
                 }
                 Ok(TypeExpr { kind: TypeKind::Fn(params, ret.map(Box::new)), span: start.to(end) })
             }
-            Tok::Chan => Err(unsupported("channels", self.span())),
+            Tok::Chan => {
+                let start = self.bump().span;
+                let (args, end) = self.type_args()?;
+                Ok(TypeExpr { kind: TypeKind::App("chan".to_string(), args), span: start.to(end) })
+            }
             _ => Err(self.error_expected("a type")),
         }
     }
@@ -489,9 +493,14 @@ impl Parser {
                 return Ok(Stmt::Expr(expr));
             }
             Tok::Defer => return Err(unsupported("`defer`", self.span())),
-            Tok::Spawn => return Err(unsupported("`spawn`", self.span())),
-            Tok::Scope => return Err(unsupported("`scope`", self.span())),
-            Tok::Select => return Err(unsupported("`select`", self.span())),
+            // Like `if`, these statements end at their closing brace.
+            Tok::Scope => {
+                let start = self.bump().span;
+                let body = self.block()?;
+                let span = start.to(body.span);
+                return Ok(Stmt::Expr(self.new_expr(ExprKind::Scope(body), span)));
+            }
+            Tok::Select => return Ok(Stmt::Expr(self.select()?)),
             Tok::Unsafe => return Err(unsupported("`unsafe`", self.span())),
             _ => self.expr_or_assign()?,
         };
@@ -535,7 +544,13 @@ impl Parser {
             Tok::StarAssign => AssignOp::Mul,
             Tok::SlashAssign => AssignOp::Div,
             Tok::PercentAssign => AssignOp::Rem,
-            Tok::ChanArrow => return Err(unsupported("channels", self.span())),
+            Tok::ChanArrow => {
+                self.bump();
+                let value = self.expr()?;
+                let span = target.span.to(value.span);
+                let kind = ExprKind::Send { chan: Box::new(target), value: Box::new(value) };
+                return Ok(Stmt::Expr(self.new_expr(kind, span)));
+            }
             _ => return Ok(Stmt::Expr(target)),
         };
         self.bump();
@@ -618,7 +633,12 @@ impl Parser {
         let op = match self.peek() {
             Tok::Minus => UnOp::Neg,
             Tok::Bang => UnOp::Not,
-            Tok::ChanArrow => return Err(unsupported("channels", self.span())),
+            Tok::ChanArrow => {
+                let start = self.bump().span;
+                let operand = self.unary()?;
+                let span = start.to(operand.span);
+                return Ok(self.new_expr(ExprKind::Recv(Box::new(operand)), span));
+            }
             _ => return self.postfix(),
         };
         let start = self.bump().span;
@@ -741,7 +761,18 @@ impl Parser {
             Tok::LBrace => self.map_lit(),
             Tok::Fn => self.closure(),
             Tok::LBracket => self.list_lit(),
-            Tok::Spawn => Err(unsupported("`spawn`", span)),
+            Tok::Spawn => self.spawn(),
+            Tok::Chan => {
+                self.bump();
+                let (mut items, _) = self.type_args()?;
+                if items.len() != 1 {
+                    return Err(Diag::new("`chan` takes one type: `chan[T]()`", span));
+                }
+                self.expect(&Tok::LParen, "after the channel type: `chan[T]()` or `chan[T](capacity)`")?;
+                let cap = if self.at(&Tok::RParen) { None } else { Some(Box::new(self.expr()?)) };
+                let end = self.expect(&Tok::RParen, "to close the channel capacity")?;
+                Ok(self.new_expr(ExprKind::ChanNew { item: items.pop().unwrap(), cap }, span.to(end)))
+            }
             _ => Err(self.error_expected("an expression")),
         }
     }
@@ -870,6 +901,79 @@ impl Parser {
         let end = self.expect(&Tok::RBracket, "to close the list")?;
         self.no_struct_lit = saved;
         Ok(self.new_expr(ExprKind::List(items), start.to(end)))
+    }
+
+    /// `spawn { ... }` or `spawn f(x)`, which is `spawn { return f(x) }`.
+    fn spawn(&mut self) -> PResult<Expr> {
+        let start = self.expect(&Tok::Spawn, "")?;
+        let body = if self.at(&Tok::LBrace) {
+            self.block()?
+        } else {
+            let call = self.postfix()?;
+            if !matches!(call.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }) {
+                return Err(Diag::new("`spawn` takes a block or a call", call.span)
+                    .with_help("write `spawn { ... }` or `spawn f(x)`"));
+            }
+            let span = call.span;
+            Block { stmts: vec![Stmt::Return(Some(call), span)], span }
+        };
+        let span = start.to(body.span);
+        let closure = Closure { params: Vec::new(), escapes: None, ret: None, body };
+        Ok(self.new_expr(ExprKind::Spawn(Box::new(closure)), span))
+    }
+
+    /// `select { msg = <-a => ..., b <- v => ..., after(ms) => ... }`
+    fn select(&mut self) -> PResult<Expr> {
+        let start = self.expect(&Tok::Select, "")?;
+        self.expect(&Tok::LBrace, "to open the select cases")?;
+        let mut arms = Vec::new();
+        loop {
+            while self.eat(&Tok::Semi) || self.eat(&Tok::Comma) {}
+            if self.at(&Tok::RBrace) {
+                break;
+            }
+            let case_start = self.span();
+            let kind = match (self.peek().clone(), self.peek_at(1).clone()) {
+                (Tok::Ident(_), Tok::Assign) => {
+                    let binding = self.ident("variable name")?;
+                    self.bump();
+                    self.expect(&Tok::ChanArrow, "to receive: `name = <-channel`")?;
+                    SelectKind::Recv { binding: Some(binding), chan: self.expr()? }
+                }
+                (Tok::ChanArrow, _) => {
+                    self.bump();
+                    SelectKind::Recv { binding: None, chan: self.expr()? }
+                }
+                (Tok::Ident(name), Tok::LParen) if name == "after" => {
+                    self.bump();
+                    self.bump();
+                    let ms = self.expr()?;
+                    self.expect(&Tok::RParen, "to close `after(milliseconds)`")?;
+                    SelectKind::After(ms)
+                }
+                _ => {
+                    let chan = self.expr()?;
+                    self.expect(&Tok::ChanArrow, "in a select case: `msg = <-ch`, `ch <- value` or `after(ms)`")?;
+                    SelectKind::Send { chan, value: self.expr()? }
+                }
+            };
+            self.expect(&Tok::FatArrow, "after the select case")?;
+            let body = if self.at(&Tok::LBrace) {
+                ArmBody::Block(self.block()?)
+            } else if matches!(self.peek(), Tok::Return | Tok::Break | Tok::Continue) {
+                let span = self.span();
+                ArmBody::Block(Block { stmts: vec![self.jump_stmt()?], span })
+            } else {
+                ArmBody::Expr(self.expr()?)
+            };
+            let span = case_start.to(self.tokens[self.pos.saturating_sub(1)].span);
+            arms.push(SelectArm { kind, body, span });
+            if !matches!(self.peek(), Tok::Semi | Tok::Comma | Tok::RBrace) {
+                return Err(self.error_expected("a new line or `,` after the select case"));
+            }
+        }
+        let end = self.expect(&Tok::RBrace, "to close the select")?;
+        Ok(self.new_expr(ExprKind::Select(arms), start.to(end)))
     }
 
     fn match_expr(&mut self) -> PResult<Expr> {
@@ -1140,7 +1244,7 @@ mod tests {
 
     #[test]
     fn reports_unsupported_features() {
-        let err = parse("fn main() { spawn work() }").unwrap_err();
+        let err = parse("fn main() { defer work() }").unwrap_err();
         assert!(err.message.contains("not supported in Lu0"));
     }
 }

@@ -1,0 +1,12 @@
+// error: `f` is used by two tasks of this scope
+fn twice(f: fn()) {
+    scope {
+        spawn { for _ in 0..200000 { f() } }
+        spawn { for _ in 0..200000 { f() } }
+    }
+}
+fn main() {
+    var x = 0
+    twice(fn() { x += 1 })
+    print(x)
+}

@@ -154,7 +154,7 @@ fn build_binary(c: &str, work: &WorkDir, out: &Path) -> Result<(), String> {
     std::fs::write(&c_path, c).map_err(|e| format!("error: cannot write C file: {e}"))?;
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let mut command = Command::new(&cc);
-    command.args(["-std=gnu11", "-O2", "-w"]);
+    command.args(["-std=gnu11", "-O2", "-w", "-pthread"]);
     // Deeply nested Lu expressions become deeply nested C; clang stops at 256 levels by default.
     if is_clang(&cc) {
         command.arg("-fbracket-depth=4096");

@@ -1,0 +1,45 @@
+struct Acc {
+    n: int
+}
+
+fn (a: mut Acc) add(x: int, y: int) {
+    a.n += x + y
+}
+
+fn idx(i: int) -> int {
+    print("idx")
+    return i
+}
+
+fn val(v: int) -> int {
+    print("val {v}")
+    return v
+}
+
+fn pick(c: bool) -> []int {
+    return if c { [1, 2] } else { [] }
+}
+
+fn main() {
+    var xs: []?int = [1, none]
+    let last = xs.pop() ?? 5
+    print(last ?? 42)
+    let first = xs.pop() ?? 5
+    print(first ?? 42)
+
+    var accs = [Acc{}, Acc{}]
+    accs[idx(1)].add(val(1), val(2))
+    print(accs[1].n)
+
+    var items = [1, 2]
+    for x in items {
+        var items = [0]
+        items.push(x)
+        print(items.len())
+    }
+
+    print(pick(true).len() + pick(false).len())
+    let found: ?int = 7
+    print(found ?? panic("missing"))
+    print("".repeat(4000000000).len())
+}

@@ -7,7 +7,7 @@ use std::fmt;
 use crate::ast::*;
 use crate::diag::{Diag, Span};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     Int,
     Bool,
@@ -15,6 +15,8 @@ pub enum Ty {
     Unit,
     Struct(String),
     Enum(String),
+    List(Box<Ty>),
+    Optional(Box<Ty>),
     /// The type of expressions that never produce a value (`return`, `panic`).
     Never,
     /// Placeholder after an error, compatible with everything to avoid cascades.
@@ -29,6 +31,8 @@ impl fmt::Display for Ty {
             Ty::Str => write!(f, "str"),
             Ty::Unit => write!(f, "no value"),
             Ty::Struct(name) | Ty::Enum(name) => write!(f, "{name}"),
+            Ty::List(inner) => write!(f, "[]{inner}"),
+            Ty::Optional(inner) => write!(f, "?{inner}"),
             Ty::Never => write!(f, "never"),
             Ty::Error => write!(f, "<error>"),
         }
@@ -44,7 +48,11 @@ impl Ty {
     /// `Never` does not fit: an expression that never produces a value cannot
     /// be used as one (only `if`/`match` branches may diverge).
     fn fits(&self, expected: &Ty) -> bool {
-        self == expected || self.is_error() || expected.is_error()
+        match (self, expected) {
+            (Ty::Error, _) | (_, Ty::Error) => true,
+            (Ty::List(a), Ty::List(b)) | (Ty::Optional(a), Ty::Optional(b)) => a.fits(b),
+            (a, b) => a == b,
+        }
     }
 
     /// The name of a user-defined type, if this is one.
@@ -53,6 +61,19 @@ impl Ty {
             Ty::Struct(name) | Ty::Enum(name) => Some(name),
             _ => None,
         }
+    }
+
+    /// User types stored inline in a value of this type (lists hold a pointer).
+    fn value_deps(&self) -> Vec<String> {
+        match self {
+            Ty::Struct(name) | Ty::Enum(name) => vec![name.clone()],
+            Ty::Optional(inner) => inner.value_deps(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn has_value(&self) -> bool {
+        !matches!(self, Ty::Unit | Ty::Never)
     }
 }
 
@@ -114,16 +135,24 @@ pub struct Info {
     /// contains by value.
     pub type_order: Vec<String>,
     pub fns: HashMap<String, FnSig>,
-    /// Keyed by (type name, method name).
+    /// User methods, keyed by (type name, method name).
     pub methods: HashMap<(String, String), MethodSig>,
     pub consts: HashMap<String, Ty>,
     /// `Enum.Variant` and `Enum.Variant(...)` expressions: (enum, variant index).
     pub variant_refs: HashMap<NodeId, (String, usize)>,
+    /// Expressions of type `T` used where `?T` is expected, with that `?T`.
+    pub coercions: HashMap<NodeId, Ty>,
 }
 
 impl Info {
+    /// The type of an expression before any coercion.
     pub fn ty(&self, expr: &Expr) -> &Ty {
         self.expr_types.get(&expr.id).unwrap_or(&Ty::Error)
+    }
+
+    /// The type of the C value generated for an expression (after coercion).
+    pub fn final_ty(&self, expr: &Expr) -> &Ty {
+        self.coercions.get(&expr.id).unwrap_or_else(|| self.ty(expr))
     }
 
     pub fn is_enum(&self, name: &str) -> bool {
@@ -131,7 +160,40 @@ impl Info {
     }
 }
 
-const BUILTINS: [&str; 2] = ["print", "panic"];
+const BUILTINS: [&str; 3] = ["print", "panic", "chr"];
+
+/// Methods every list, string and optional has, plus `clone` on every type.
+pub fn builtin_method(recv: &Ty, name: &str) -> Option<MethodSig> {
+    let read = |params: Vec<(&str, Ty)>, ret: Ty| MethodSig {
+        recv_mode: Mode::Read,
+        sig: FnSig { params: params.into_iter().map(|(n, t)| (n.to_string(), Mode::Read, t)).collect(), ret },
+    };
+    if name == "clone" && recv.has_value() && !recv.is_error() {
+        return Some(read(vec![], recv.clone()));
+    }
+    match (recv, name) {
+        (Ty::List(_) | Ty::Str, "len") => Some(read(vec![], Ty::Int)),
+        (Ty::List(_) | Ty::Str, "is_empty") => Some(read(vec![], Ty::Bool)),
+        (Ty::List(item), "push") => Some(MethodSig {
+            recv_mode: Mode::Mut,
+            sig: FnSig { params: vec![("item".to_string(), Mode::Own, (**item).clone())], ret: Ty::Unit },
+        }),
+        (Ty::List(item), "pop") => Some(MethodSig {
+            recv_mode: Mode::Mut,
+            sig: FnSig { params: vec![], ret: Ty::Optional(item.clone()) },
+        }),
+        (Ty::Str, "byte") => Some(read(vec![("index", Ty::Int)], Ty::Int)),
+        (Ty::Str, "slice") => Some(read(vec![("start", Ty::Int), ("end", Ty::Int)], Ty::Str)),
+        (Ty::Str, "contains" | "starts_with" | "ends_with") => Some(read(vec![("text", Ty::Str)], Ty::Bool)),
+        (Ty::Str, "find") => Some(read(vec![("text", Ty::Str)], Ty::Optional(Box::new(Ty::Int)))),
+        (Ty::Str, "split") => Some(read(vec![("separator", Ty::Str)], Ty::List(Box::new(Ty::Str)))),
+        (Ty::Str, "trim") => Some(read(vec![], Ty::Str)),
+        (Ty::Str, "repeat") => Some(read(vec![("count", Ty::Int)], Ty::Str)),
+        (Ty::Str, "parse_int") => Some(read(vec![], Ty::Optional(Box::new(Ty::Int)))),
+        (Ty::Optional(_), "is_some" | "is_none") => Some(read(vec![], Ty::Bool)),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalKind {
@@ -161,6 +223,9 @@ struct Checker {
     ret: Ty,
     loop_depth: usize,
     in_loop_header: bool,
+    /// Places borrowed by enclosing `for x in place` loops, with the index of the
+    /// scope that declares the root variable (so shadowing names do not count).
+    iter_borrows: Vec<(Vec<String>, Option<usize>)>,
 }
 
 pub fn check(program: &Program) -> Result<Info, Vec<Diag>> {
@@ -171,6 +236,7 @@ pub fn check(program: &Program) -> Result<Info, Vec<Diag>> {
         ret: Ty::Unit,
         loop_depth: 0,
         in_loop_header: false,
+        iter_borrows: Vec::new(),
     };
     checker.collect(program);
     // Constants first, so functions can use constants declared after them.
@@ -248,6 +314,7 @@ impl Checker {
                 Item::Const(c) => declare(self, &c.name, c.name_span),
             }
         }
+        self.check_copy_structs(program);
         self.order_types(program);
 
         match program.items.iter().find_map(|i| match i {
@@ -265,24 +332,44 @@ impl Checker {
     }
 
     fn resolve_type(&mut self, ty: &TypeExpr) -> Ty {
-        match ty.name.as_str() {
-            "int" => Ty::Int,
-            "bool" => Ty::Bool,
-            "str" => Ty::Str,
-            "uint" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte" | "f32" | "f64"
-            | "rune" | "Duration" => {
-                self.error(
-                    Diag::new(format!("type `{}` is not supported in Lu0 yet", ty.name), ty.span)
-                        .with_help("Lu0 supports `int`, `bool`, `str`, structs and enums"),
-                );
-                Ty::Error
-            }
-            name if self.info.structs.contains_key(name) => Ty::Struct(name.to_string()),
-            name if self.info.enums.contains_key(name) => Ty::Enum(name.to_string()),
-            name => {
-                self.error(Diag::new(format!("unknown type `{name}`"), ty.span));
-                Ty::Error
-            }
+        match &ty.kind {
+            TypeKind::List(inner) => Ty::List(Box::new(self.resolve_type(inner))),
+            TypeKind::Optional(inner) => Ty::Optional(Box::new(self.resolve_type(inner))),
+            TypeKind::Named(name) => match name.as_str() {
+                "int" => Ty::Int,
+                "bool" => Ty::Bool,
+                "str" => Ty::Str,
+                "uint" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "byte" | "f32" | "f64"
+                | "rune" | "Duration" => {
+                    self.error(
+                        Diag::new(format!("type `{name}` is not supported in Lu0 yet"), ty.span)
+                            .with_help("Lu0 supports `int`, `bool`, `str`, lists, optionals, structs and enums"),
+                    );
+                    Ty::Error
+                }
+                name if self.info.structs.contains_key(name) => Ty::Struct(name.to_string()),
+                name if self.info.enums.contains_key(name) => Ty::Enum(name.to_string()),
+                name => {
+                    self.error(Diag::new(format!("unknown type `{name}`"), ty.span));
+                    Ty::Error
+                }
+            },
+        }
+    }
+
+    /// Resolves a type that was already validated during collection.
+    fn peek_type(&self, ty: &TypeExpr) -> Ty {
+        match &ty.kind {
+            TypeKind::List(inner) => Ty::List(Box::new(self.peek_type(inner))),
+            TypeKind::Optional(inner) => Ty::Optional(Box::new(self.peek_type(inner))),
+            TypeKind::Named(name) => match name.as_str() {
+                "int" => Ty::Int,
+                "bool" => Ty::Bool,
+                "str" => Ty::Str,
+                name if self.info.structs.contains_key(name) => Ty::Struct(name.to_string()),
+                name if self.info.enums.contains_key(name) => Ty::Enum(name.to_string()),
+                _ => Ty::Error,
+            },
         }
     }
 
@@ -301,22 +388,34 @@ impl Checker {
 
     fn collect_struct(&mut self, s: &StructDecl) {
         let fields = self.resolve_fields(&s.fields, "field");
-        if s.is_copy {
-            for (field, decl) in fields.iter().zip(&s.fields) {
-                let is_copy = match &field.1 {
-                    Ty::Int | Ty::Bool | Ty::Error => true,
-                    Ty::Struct(name) => self.info.structs.get(name).is_some_and(|s| s.is_copy),
-                    _ => false,
-                };
-                if !is_copy {
+        self.info.structs.get_mut(&s.name).unwrap().fields = fields;
+    }
+
+    fn is_copy(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Bool | Ty::Error => true,
+            Ty::Struct(name) => self.info.structs.get(name).is_some_and(|s| s.is_copy),
+            Ty::Optional(inner) => self.is_copy(inner),
+            _ => false,
+        }
+    }
+
+    fn check_copy_structs(&mut self, program: &Program) {
+        for item in &program.items {
+            let Item::Struct(s) = item else { continue };
+            if !s.is_copy {
+                continue;
+            }
+            let fields = self.info.structs[&s.name].fields.clone();
+            for ((_, ty), decl) in fields.iter().zip(&s.fields) {
+                if !self.is_copy(ty) {
                     self.error(
-                        Diag::new(format!("`copy struct {}` has a field of non-copy type `{}`", s.name, field.1), decl.span)
-                            .with_help("copy structs can only contain `int`, `bool` and other copy structs"),
+                        Diag::new(format!("`copy struct {}` has a field of non-copy type `{ty}`", s.name), decl.span)
+                            .with_help("copy structs can only contain `int`, `bool`, other copy structs and their optionals"),
                     );
                 }
             }
         }
-        self.info.structs.get_mut(&s.name).unwrap().fields = fields;
     }
 
     fn collect_enum(&mut self, e: &EnumDecl) {
@@ -345,6 +444,10 @@ impl Checker {
             }
             return;
         };
+        if f.name == "clone" {
+            self.error(Diag::new("`clone` is built in for every type and cannot be redefined", f.name_span));
+            return;
+        }
         let sig = self.fn_sig(f);
         if sig.params.iter().any(|(n, ..)| n == &receiver.name) {
             self.error(Diag::new(format!("parameter `{}` has the same name as the receiver", receiver.name), receiver.span));
@@ -376,9 +479,7 @@ impl Checker {
             let mut variants = self.info.enums[enum_name].variants.clone();
             for v in &mut variants {
                 for (i, (_, ty)) in v.fields.iter().enumerate() {
-                    if let Some(target) = ty.type_name() {
-                        v.boxed[i] = target == enum_name || self.reaches(target, enum_name);
-                    }
+                    v.boxed[i] = ty.value_deps().iter().any(|t| t == enum_name || self.reaches(t, enum_name));
                 }
             }
             self.info.enums.get_mut(enum_name).unwrap().variants = variants;
@@ -421,7 +522,7 @@ impl Checker {
                 let span = names.iter().find(|(n, _)| *n == cyclic).map(|(_, s)| *s).unwrap_or_default();
                 self.error(
                     Diag::new(format!("struct `{cyclic}` contains itself"), span)
-                        .with_help("a struct cannot contain itself; use an enum, whose recursive fields are boxed"),
+                        .with_help("a struct cannot contain itself; use a list (`[]T`) or an enum, whose recursive fields are boxed"),
                 );
             }
         }
@@ -431,14 +532,14 @@ impl Checker {
     /// Types contained by value in `name`, ignoring boxed enum fields.
     fn unboxed_edges(&self, name: &str) -> Vec<String> {
         if let Some(s) = self.info.structs.get(name) {
-            return s.fields.iter().filter_map(|(_, t)| t.type_name().map(str::to_string)).collect();
+            return s.fields.iter().flat_map(|(_, t)| t.value_deps()).collect();
         }
         let mut out = Vec::new();
         if let Some(e) = self.info.enums.get(name) {
             for v in &e.variants {
                 for ((_, ty), boxed) in v.fields.iter().zip(&v.boxed) {
-                    if let (Some(target), false) = (ty.type_name(), *boxed) {
-                        out.push(target.to_string());
+                    if !boxed {
+                        out.extend(ty.value_deps());
                     }
                 }
             }
@@ -456,11 +557,11 @@ impl Checker {
             }
             let mut targets: Vec<String> = Vec::new();
             if let Some(s) = self.info.structs.get(&name) {
-                targets.extend(s.fields.iter().filter_map(|(_, t)| t.type_name().map(str::to_string)));
+                targets.extend(s.fields.iter().flat_map(|(_, t)| t.value_deps()));
             }
             if let Some(e) = self.info.enums.get(&name) {
                 for v in &e.variants {
-                    targets.extend(v.fields.iter().filter_map(|(_, t)| t.type_name().map(str::to_string)));
+                    targets.extend(v.fields.iter().flat_map(|(_, t)| t.value_deps()));
                 }
             }
             for t in targets {
@@ -481,7 +582,7 @@ impl Checker {
     /// `visiting` guards against structs that contain themselves (reported elsewhere).
     fn has_zero_inner(&self, ty: &Ty, visiting: &mut HashSet<String>) -> bool {
         match ty {
-            Ty::Int | Ty::Bool | Ty::Str | Ty::Error => true,
+            Ty::Int | Ty::Bool | Ty::Str | Ty::Error | Ty::List(_) | Ty::Optional(_) => true,
             Ty::Struct(name) => {
                 if !visiting.insert(name.clone()) {
                     return true;
@@ -518,16 +619,22 @@ impl Checker {
             ExprKind::Str(segments) => segments.iter().all(|s| matches!(s, StrSegment::Text(_))),
             _ => false,
         };
-        let ty = self.check_expr(&c.value);
         if !is_literal {
+            self.check_value(&c.value, None);
             self.error(
                 Diag::new("a constant must be a literal in Lu0", c.value.span)
                     .with_help("use an integer, `true`/`false`, or a string without interpolation"),
             );
+            self.info.consts.insert(c.name.clone(), Ty::Error);
+            return;
         }
+        let ty = self.check_value(&c.value, None);
         let ty = match &c.ty {
             Some(declared) => {
                 let declared = self.resolve_type(declared);
+                if !matches!(declared, Ty::Int | Ty::Bool | Ty::Str | Ty::Error) {
+                    self.error(Diag::new("a constant must be an `int`, `bool` or `str`", declared_span(c)));
+                }
                 self.expect_type(&ty, &declared, c.value.span);
                 declared
             }
@@ -576,16 +683,9 @@ impl Checker {
         }
     }
 
-    /// Resolves a type that was already validated during collection.
-    fn peek_type(&self, ty: &TypeExpr) -> Ty {
-        match ty.name.as_str() {
-            "int" => Ty::Int,
-            "bool" => Ty::Bool,
-            "str" => Ty::Str,
-            name if self.info.structs.contains_key(name) => Ty::Struct(name.to_string()),
-            name if self.info.enums.contains_key(name) => Ty::Enum(name.to_string()),
-            _ => Ty::Error,
-        }
+    /// The index of the scope that declares `name`.
+    fn binding_scope(&self, name: &str) -> Option<usize> {
+        self.scopes.iter().rposition(|s| s.contains_key(name))
     }
 
     fn lookup(&self, name: &str) -> Option<&Local> {
@@ -613,7 +713,7 @@ impl Checker {
     }
 
     /// Checks a block whose last statement is its value.
-    fn check_value_block(&mut self, block: &Block) -> Ty {
+    fn check_value_block(&mut self, block: &Block, expected: Option<&Ty>) -> Ty {
         self.scopes.push(HashMap::new());
         let Some((last, rest)) = block.stmts.split_last() else {
             self.scopes.pop();
@@ -624,7 +724,7 @@ impl Checker {
             self.check_stmt(stmt);
         }
         let ty = match last {
-            Stmt::Expr(e) => self.check_value_expr(e),
+            Stmt::Expr(e) => self.check_value(e, expected),
             Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue(_) => {
                 self.check_stmt(last);
                 Ty::Never
@@ -642,7 +742,11 @@ impl Checker {
     fn check_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Let { name, name_span, mutable, ty, value } => {
-                let value_ty = self.check_value_expr(value);
+                let declared = ty.as_ref().map(|t| self.resolve_type(t));
+                let value_ty = match &declared {
+                    Some(d) => self.check_against(value, d),
+                    None => self.check_value(value, None),
+                };
                 let value_ty = match value_ty {
                     Ty::Unit | Ty::Never => {
                         self.error(Diag::new("this expression has no value", value.span));
@@ -650,16 +754,9 @@ impl Checker {
                     }
                     other => other,
                 };
-                let ty = match ty {
-                    Some(declared) => {
-                        let declared = self.resolve_type(declared);
-                        self.expect_type(&value_ty, &declared, value.span);
-                        declared
-                    }
-                    None => value_ty,
-                };
                 let kind = if *mutable { LocalKind::Var } else { LocalKind::Let };
                 if name != "_" {
+                    let ty = declared.unwrap_or(value_ty);
                     self.declare_local(name, *name_span, Local { ty, kind });
                 }
             }
@@ -669,11 +766,11 @@ impl Checker {
                 let expected = self.ret.clone();
                 match value {
                     Some(v) => {
-                        let ty = self.check_value_expr(v);
                         if expected == Ty::Unit {
+                            self.check_value(v, None);
                             self.error(Diag::new("this function does not return a value", v.span));
                         } else {
-                            self.expect_type(&ty, &expected, v.span);
+                            self.check_against(v, &expected);
                         }
                     }
                     None if expected != Ty::Unit && !expected.is_error() => {
@@ -699,13 +796,13 @@ impl Checker {
     fn check_stmt_expr(&mut self, e: &Expr, strict: bool) {
         match &e.kind {
             ExprKind::If { .. } => {
-                self.check_if(e, false);
+                self.check_if(e, false, None);
             }
             ExprKind::Match { .. } => {
-                self.check_match(e, false);
+                self.check_match(e, false, None);
             }
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
-                self.check_expr(e);
+                self.check_value(e, None);
                 // `Enum.Variant(...)` builds a value; it is not a call with effects.
                 if strict && self.info.variant_refs.contains_key(&e.id) {
                     self.error(
@@ -715,7 +812,7 @@ impl Checker {
                 }
             }
             _ => {
-                self.check_expr(e);
+                self.check_value(e, None);
                 if strict {
                     self.error(
                         Diag::new("the result of this expression is unused", e.span)
@@ -731,48 +828,99 @@ impl Checker {
         // A `break` in the header would be ambiguous: is it for this loop or
         // the enclosing one? Lu0 rejects it.
         let saved_header = std::mem::replace(&mut self.in_loop_header, true);
+        let mut borrowed: Option<(Vec<String>, Option<usize>)> = None;
         match &f.kind {
             ForKind::Infinite => {}
             ForKind::Cond(cond) => {
-                let ty = self.check_value_expr(cond);
-                self.expect_type(&ty, &Ty::Bool, cond.span);
+                self.check_against(cond, &Ty::Bool);
             }
             ForKind::Range { var, var_span, start, end } => {
-                let start_ty = self.check_value_expr(start);
-                self.expect_type(&start_ty, &Ty::Int, start.span);
-                let end_ty = self.check_value_expr(end);
-                self.expect_type(&end_ty, &Ty::Int, end.span);
+                self.check_against(start, &Ty::Int);
+                self.check_against(end, &Ty::Int);
                 if var != "_" {
                     self.declare_local(var, *var_span, Local { ty: Ty::Int, kind: LocalKind::LoopVar });
                 }
             }
+            ForKind::Each { var, var_span, owned, iter } => {
+                let iter_ty = self.check_value(iter, None);
+                let item_ty = match &iter_ty {
+                    Ty::List(item) => (**item).clone(),
+                    Ty::Error => Ty::Error,
+                    Ty::Str => {
+                        self.error(Diag::new("cannot iterate over a `str`", iter.span)
+                            .with_help("iterate over its bytes with `for i in 0..s.len() { s.byte(i) }`"));
+                        Ty::Error
+                    }
+                    other => {
+                        self.error(Diag::new(format!("cannot iterate over a value of type `{other}`"), iter.span)
+                            .with_help("`for x in ...` works on lists; use `for i in a..b` for numbers"));
+                        Ty::Error
+                    }
+                };
+                if !owned {
+                    borrowed = place_path(iter).map(|p| {
+                        let scope = self.binding_scope(p[0]);
+                        (p.into_iter().map(str::to_string).collect(), scope)
+                    });
+                }
+                if var != "_" {
+                    self.declare_local(var, *var_span, Local { ty: item_ty, kind: LocalKind::LoopVar });
+                }
+            }
         }
         self.in_loop_header = false;
+        let has_borrow = borrowed.is_some();
+        if let Some(path) = borrowed {
+            self.iter_borrows.push(path);
+        }
         self.loop_depth += 1;
         self.check_block(&f.body);
         self.loop_depth -= 1;
+        if has_borrow {
+            self.iter_borrows.pop();
+        }
         self.in_loop_header = saved_header;
         self.scopes.pop();
     }
 
     fn check_assign(&mut self, target: &Expr, op: AssignOp, value: &Expr) {
-        let target_ty = self.check_expr(target);
-        let value_ty = self.check_value_expr(value);
+        let target_ty = self.check_value(target, None);
         if let Err(diag) = self.check_place(target) {
             self.error(diag);
         }
         match op {
-            AssignOp::Set => self.expect_type(&value_ty, &target_ty, value.span),
-            AssignOp::Add if target_ty == Ty::Str => self.expect_type(&value_ty, &Ty::Str, value.span),
+            AssignOp::Set => {
+                self.check_against(value, &target_ty);
+            }
+            AssignOp::Add if target_ty == Ty::Str => {
+                self.check_against(value, &Ty::Str);
+            }
             _ => {
                 self.expect_type(&target_ty, &Ty::Int, target.span);
-                self.expect_type(&value_ty, &Ty::Int, value.span);
+                self.check_against(value, &Ty::Int);
             }
         }
     }
 
-    /// Checks that `expr` is a place rooted in a mutable binding.
+    /// Checks that `expr` is a place rooted in a mutable binding, and not
+    /// borrowed by an enclosing `for` loop.
     fn check_place(&self, expr: &Expr) -> Result<(), Diag> {
+        if let Some(path) = place_path(expr) {
+            for (borrow, scope) in &self.iter_borrows {
+                let borrow: Vec<&str> = borrow.iter().map(String::as_str).collect();
+                if overlaps(&path, &borrow) && self.binding_scope(path[0]) == *scope {
+                    return Err(Diag::new(
+                        format!("cannot modify `{}` while iterating over it", borrow.join(".")),
+                        expr.span,
+                    )
+                    .with_help("collect the changes in another list and apply them after the loop"));
+                }
+            }
+        }
+        self.check_place_root(expr)
+    }
+
+    fn check_place_root(&self, expr: &Expr) -> Result<(), Diag> {
         match &expr.kind {
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(local) if local.mutable() => Ok(()),
@@ -783,7 +931,7 @@ impl Checker {
                         }
                         LocalKind::Param(_) => format!("copy it into a `var` first: `var {name}2 = {name}`"),
                         LocalKind::LoopVar => "loop variables cannot be modified".to_string(),
-                        LocalKind::MatchBinding => "match bindings are read-only".to_string(),
+                        LocalKind::MatchBinding => "match and `if let` bindings are read-only".to_string(),
                         _ => format!("declare it with `var {name}` instead of `let {name}`"),
                     };
                     Err(Diag::new(format!("cannot modify `{name}`"), expr.span).with_help(help))
@@ -794,7 +942,8 @@ impl Checker {
                 None if self.is_global_name(name) => Err(Diag::new("this expression cannot be modified", expr.span)),
                 None => Ok(()), // already reported as undeclared
             },
-            ExprKind::Field(base, ..) if !self.is_variant_ref(base) => self.check_place(base),
+            ExprKind::Field(base, ..) if !self.is_variant_ref(base) => self.check_place_root(base),
+            ExprKind::Index(base, _) => self.check_place_root(base),
             _ => Err(Diag::new("this expression cannot be modified", expr.span)),
         }
     }
@@ -827,23 +976,35 @@ impl Checker {
         ty
     }
 
-    /// Checks an expression used as a value (an `if` must then have `else`).
-    fn check_value_expr(&mut self, expr: &Expr) -> Ty {
-        match expr.kind {
-            ExprKind::If { .. } => self.check_if(expr, true),
-            ExprKind::Match { .. } => self.check_match(expr, true),
-            _ => self.check_expr(expr),
-        }
+    /// Checks `expr` where a value of type `expected` is required.
+    fn check_against(&mut self, expr: &Expr, expected: &Ty) -> Ty {
+        let ty = self.check_value(expr, Some(expected));
+        self.expect_type(&ty, expected, expr.span);
+        ty
     }
 
-    fn check_expr(&mut self, expr: &Expr) -> Ty {
+    /// Checks an expression used as a value. `expected` is the type the
+    /// context wants, if known: it types `none` and `[]`, and lets a `T` be
+    /// used as a `?T`. Returns the type after that coercion.
+    fn check_value(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let ty = self.check_expr(expr, expected);
+        if let Some(Ty::Optional(inner)) = expected {
+            if !matches!(ty, Ty::Optional(_) | Ty::Error | Ty::Never) && ty.fits(inner) {
+                self.info.coercions.insert(expr.id, expected.unwrap().clone());
+                return expected.unwrap().clone();
+            }
+        }
+        ty
+    }
+
+    fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = match &expr.kind {
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Str(segments) => {
                 for segment in segments {
                     if let StrSegment::Expr(e) = segment {
-                        let ty = self.check_value_expr(e);
+                        let ty = self.check_value(e, None);
                         if !matches!(ty, Ty::Int | Ty::Bool | Ty::Str | Ty::Error) {
                             self.error(Diag::new(format!("cannot interpolate a value of type `{ty}`"), e.span));
                         }
@@ -851,11 +1012,25 @@ impl Checker {
                 }
                 Ty::Str
             }
+            ExprKind::None => match expected {
+                Some(t @ Ty::Optional(_)) => t.clone(),
+                Some(Ty::Error) => Ty::Error,
+                Some(other) => {
+                    self.error(Diag::new(format!("`none` is not a value of type `{other}`"), expr.span)
+                        .with_help(format!("only optional types can be `none`; use `?{other}`")));
+                    Ty::Error
+                }
+                None => {
+                    self.error(Diag::new("cannot infer the type of `none`", expr.span)
+                        .with_help("give it a type: `let x: ?int = none`"));
+                    Ty::Error
+                }
+            },
+            ExprKind::List(items) => self.check_list(items, expected, expr.span),
             ExprKind::Ident(name) => self.check_ident(name, expr.span),
             ExprKind::Unary(op, operand) => {
-                let ty = self.check_value_expr(operand);
                 let expected = if *op == UnOp::Neg { Ty::Int } else { Ty::Bool };
-                self.expect_type(&ty, &expected, operand.span);
+                self.check_against(operand, &expected);
                 expected
             }
             ExprKind::Binary(op, left, right) => self.check_binary(*op, left, right),
@@ -867,6 +1042,23 @@ impl Checker {
                     self.check_field(base, field, *field_span)
                 }
             }
+            ExprKind::Index(base, index) => {
+                let base_ty = self.check_value(base, None);
+                self.check_against(index, &Ty::Int);
+                match base_ty {
+                    Ty::List(item) => *item,
+                    Ty::Error => Ty::Error,
+                    Ty::Str => {
+                        self.error(Diag::new("strings cannot be indexed", base.span)
+                            .with_help("read a byte with `s.byte(i)`, or a part with `s.slice(start, end)`"));
+                        Ty::Error
+                    }
+                    other => {
+                        self.error(Diag::new(format!("cannot index a value of type `{other}`"), base.span));
+                        Ty::Error
+                    }
+                }
+            }
             ExprKind::MethodCall { receiver, method, method_span, args } => {
                 if self.is_variant_ref(receiver) {
                     self.check_variant(expr, receiver, method, *method_span, Some(args))
@@ -875,10 +1067,41 @@ impl Checker {
                 }
             }
             ExprKind::StructLit { name, fields } => self.check_struct_lit(name, fields, expr.span),
-            ExprKind::If { .. } => self.check_if(expr, true),
-            ExprKind::Match { .. } => self.check_match(expr, true),
+            ExprKind::If { .. } => self.check_if(expr, true, expected),
+            ExprKind::Match { .. } => self.check_match(expr, true, expected),
         };
         self.record(expr, ty)
+    }
+
+    fn check_list(&mut self, items: &[Expr], expected: Option<&Ty>, span: Span) -> Ty {
+        let item_ty = match expected {
+            Some(Ty::List(item)) => Some((**item).clone()),
+            Some(Ty::Optional(inner)) => match inner.as_ref() {
+                Ty::List(item) => Some((**item).clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(item_ty) = item_ty {
+            for item in items {
+                self.check_against(item, &item_ty);
+            }
+            return Ty::List(Box::new(item_ty));
+        }
+        let Some((first, rest)) = items.split_first() else {
+            self.error(Diag::new("cannot infer the type of `[]`", span)
+                .with_help("give it a type: `let xs: []int = []`"));
+            return Ty::Error;
+        };
+        let first_ty = self.check_value(first, None);
+        if !first_ty.has_value() {
+            self.error(Diag::new("this expression has no value", first.span));
+            return Ty::Error;
+        }
+        for item in rest {
+            self.check_against(item, &first_ty);
+        }
+        Ty::List(Box::new(first_ty))
     }
 
     fn check_ident(&mut self, name: &str, span: Span) -> Ty {
@@ -904,7 +1127,7 @@ impl Checker {
     }
 
     fn check_field(&mut self, base: &Expr, field: &str, field_span: Span) -> Ty {
-        let base_ty = self.check_value_expr(base);
+        let base_ty = self.check_value(base, None);
         match &base_ty {
             Ty::Struct(name) => match self.info.structs[name].field(field) {
                 Some(ty) => ty.clone(),
@@ -926,7 +1149,11 @@ impl Checker {
                 Ty::Error
             }
             other => {
-                self.error(Diag::new(format!("type `{other}` has no fields"), field_span));
+                let mut diag = Diag::new(format!("type `{other}` has no fields"), field_span);
+                if builtin_method(other, field).is_some() {
+                    diag = diag.with_help(format!("`{field}` is a method; call it with `.{field}()`"));
+                }
+                self.error(diag);
                 Ty::Error
             }
         }
@@ -939,7 +1166,7 @@ impl Checker {
         let Some((index, v)) = info.variant(variant) else {
             if let Some(args) = args {
                 for arg in args {
-                    self.check_value_expr(&arg.expr);
+                    self.check_value(&arg.expr, None);
                 }
             }
             self.error(Diag::new(format!("enum `{enum_name}` has no variant `{variant}`"), span));
@@ -960,15 +1187,13 @@ impl Checker {
                         Diag::new(format!("variant `{variant}` has no fields"), span)
                             .with_help(format!("write `{enum_name}.{variant}` without parentheses")),
                     );
-                }
-                let params: Vec<(String, Mode, Ty)> =
-                    v.fields.iter().map(|(n, t)| (n.clone(), Mode::Own, t.clone())).collect();
-                if !v.fields.is_empty() {
-                    self.check_args(&format!("{enum_name}.{variant}"), span, &params, args);
-                } else {
                     for arg in args {
-                        self.check_value_expr(&arg.expr);
+                        self.check_value(&arg.expr, None);
                     }
+                } else {
+                    let params: Vec<(String, Mode, Ty)> =
+                        v.fields.iter().map(|(n, t)| (n.clone(), Mode::Own, t.clone())).collect();
+                    self.check_args(&format!("{enum_name}.{variant}"), span, &params, args);
                 }
             }
         }
@@ -977,8 +1202,13 @@ impl Checker {
     }
 
     fn check_binary(&mut self, op: BinOp, left: &Expr, right: &Expr) -> Ty {
-        let l = self.check_value_expr(left);
-        let r = self.check_value_expr(right);
+        if op == BinOp::Coalesce {
+            return self.check_coalesce(left, right);
+        }
+        let l = self.check_value(left, None);
+        // Typing the right side from an optional left side gives `o == none` a clear error.
+        let right_expected = matches!(l, Ty::Optional(_)).then(|| l.clone());
+        let r = self.check_value(right, right_expected.as_ref());
         if l.is_error() || r.is_error() {
             return match op {
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
@@ -1017,6 +1247,10 @@ impl Checker {
                         Diag::new(format!("values of enum `{name}` cannot be compared with `{}`", op.symbol()), left.span.to(right.span))
                             .with_help("only enums without fields support `==`; use `match` instead"),
                     ),
+                    Ty::Optional(_) => self.error(
+                        Diag::new(format!("optional values cannot be compared with `{}`", op.symbol()), left.span.to(right.span))
+                            .with_help("use `is_some()`, `is_none()` or `if let`"),
+                    ),
                     _ => mismatch(self),
                 }
                 Ty::Bool
@@ -1033,6 +1267,34 @@ impl Checker {
                 }
                 Ty::Bool
             }
+            BinOp::Coalesce => unreachable!(),
+        }
+    }
+
+    /// `a ?? b`: `a` is a `?T`; `b` is a `T` (result `T`) or a `?T` (result `?T`).
+    fn check_coalesce(&mut self, left: &Expr, right: &Expr) -> Ty {
+        let l = self.check_value(left, None);
+        let inner = match l {
+            Ty::Optional(inner) => *inner,
+            Ty::Error => {
+                self.check_value(right, None);
+                return Ty::Error;
+            }
+            other => {
+                self.check_value(right, None);
+                self.error(Diag::new(format!("the left side of `??` must be optional, found `{other}`"), left.span));
+                return Ty::Error;
+            }
+        };
+        let r = self.check_value(right, Some(&inner));
+        match &r {
+            _ if r.fits(&inner) => inner,
+            Ty::Never => inner, // `opt ?? panic("...")`
+            Ty::Optional(r_inner) if r_inner.fits(&inner) => Ty::Optional(Box::new(inner)),
+            _ => {
+                self.error(Diag::new(format!("expected `{inner}` or `?{inner}` after `??`, found `{r}`"), right.span));
+                Ty::Error
+            }
         }
     }
 
@@ -1042,7 +1304,7 @@ impl Checker {
         }
         let Some(sig) = self.info.fns.get(callee).cloned() else {
             for arg in args {
-                self.check_value_expr(&arg.expr);
+                self.check_value(&arg.expr, None);
             }
             let diag = if self.lookup(callee).is_some() || self.info.consts.contains_key(callee) {
                 Diag::new(format!("`{callee}` is not a function"), callee_span)
@@ -1065,22 +1327,26 @@ impl Checker {
     }
 
     fn check_method_call(&mut self, receiver: &Expr, method: &str, span: Span, args: &[Arg]) -> Ty {
-        let recv_ty = self.check_value_expr(receiver);
-        let Some(type_name) = recv_ty.type_name().map(str::to_string) else {
+        let recv_ty = self.check_value(receiver, None);
+        if recv_ty.is_error() {
             for arg in args {
-                self.check_value_expr(&arg.expr);
-            }
-            if !recv_ty.is_error() {
-                self.error(Diag::new(format!("type `{recv_ty}` has no methods"), span));
+                self.check_value(&arg.expr, None);
             }
             return Ty::Error;
-        };
-        let Some(m) = self.info.methods.get(&(type_name.clone(), method.to_string())).cloned() else {
+        }
+        let user = recv_ty
+            .type_name()
+            .and_then(|name| self.info.methods.get(&(name.to_string(), method.to_string())))
+            .cloned();
+        let Some(m) = user.or_else(|| builtin_method(&recv_ty, method)) else {
             for arg in args {
-                self.check_value_expr(&arg.expr);
+                self.check_value(&arg.expr, None);
             }
-            let is_field = self.info.structs.get(&type_name).is_some_and(|s| s.field(method).is_some());
-            let mut diag = Diag::new(format!("type `{type_name}` has no method `{method}`"), span);
+            let is_field = recv_ty
+                .type_name()
+                .and_then(|n| self.info.structs.get(n))
+                .is_some_and(|s| s.field(method).is_some());
+            let mut diag = Diag::new(format!("type `{recv_ty}` has no method `{method}`"), span);
             if is_field {
                 diag = diag.with_help(format!("`{method}` is a field; read it with `.{method}` without parentheses"));
             }
@@ -1097,7 +1363,7 @@ impl Checker {
                 self.error(diag);
             }
         }
-        self.check_args(&format!("`{type_name}.{method}`"), span, &m.sig.params, args);
+        self.check_args(&format!("`{recv_ty}.{method}`"), span, &m.sig.params, args);
         let mut operands: Vec<(bool, &Expr)> = vec![(m.recv_mode == Mode::Mut, receiver)];
         operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
         self.check_exclusivity(&operands);
@@ -1119,9 +1385,17 @@ impl Checker {
             ));
         }
         for (i, arg) in args.iter().enumerate() {
-            let ty = self.check_value_expr(&arg.expr);
-            let Some((pname, mode, pty)) = params.get(i) else { continue };
-            self.expect_type(&ty, pty, arg.expr.span);
+            let Some((pname, mode, pty)) = params.get(i) else {
+                self.check_value(&arg.expr, None);
+                continue;
+            };
+            if *mode == Mode::Mut {
+                // No coercion: a `mut` argument must already have the parameter's exact type.
+                let ty = self.check_value(&arg.expr, None);
+                self.expect_type(&ty, pty, arg.expr.span);
+            } else {
+                self.check_against(&arg.expr, pty);
+            }
             match (mode, arg.mut_mark) {
                 (Mode::Mut, false) => self.error(
                     Diag::new(format!("parameter `{pname}` of {callee} is `mut`"), arg.expr.span)
@@ -1169,6 +1443,11 @@ impl Checker {
     }
 
     fn check_builtin(&mut self, callee: &str, span: Span, args: &[Arg]) -> Ty {
+        let ret = match callee {
+            "print" => Ty::Unit,
+            "panic" => Ty::Never,
+            _ => Ty::Str,
+        };
         for arg in args {
             if arg.mut_mark {
                 self.error(Diag::new(format!("`{callee}` does not take `mut` arguments"), arg.expr.span));
@@ -1177,30 +1456,33 @@ impl Checker {
         if args.len() != 1 {
             self.error(Diag::new(format!("`{callee}` takes 1 argument, but {} were given", args.len()), span));
             for arg in args {
-                self.check_value_expr(&arg.expr);
+                self.check_value(&arg.expr, None);
             }
-            return if callee == "panic" { Ty::Never } else { Ty::Unit };
+            return ret;
         }
-        let ty = self.check_value_expr(&args[0].expr);
+        let arg = &args[0].expr;
         match callee {
             "print" => {
+                let ty = self.check_value(arg, None);
                 if !matches!(ty, Ty::Int | Ty::Bool | Ty::Str | Ty::Error) {
-                    self.error(Diag::new(format!("cannot print a value of type `{ty}`"), args[0].expr.span)
-                        .with_help("print its fields, e.g. `print(\"{p.x}\")`"));
+                    self.error(Diag::new(format!("cannot print a value of type `{ty}`"), arg.span)
+                        .with_help("print its parts, e.g. `print(\"{p.x}\")`"));
                 }
-                Ty::Unit
+            }
+            "panic" => {
+                self.check_against(arg, &Ty::Str);
             }
             _ => {
-                self.expect_type(&ty, &Ty::Str, args[0].expr.span);
-                Ty::Never
+                self.check_against(arg, &Ty::Int);
             }
         }
+        ret
     }
 
     fn check_struct_lit(&mut self, name: &str, fields: &[FieldInit], span: Span) -> Ty {
         let Some(info) = self.info.structs.get(name).cloned() else {
             for f in fields {
-                self.check_value_expr(&f.value);
+                self.check_value(&f.value, None);
             }
             let diag = if self.info.enums.contains_key(name) {
                 Diag::new(format!("`{name}` is an enum, not a struct"), span)
@@ -1213,14 +1495,21 @@ impl Checker {
         };
         let mut seen = HashSet::new();
         for f in fields {
-            let ty = self.check_value_expr(&f.value);
+            let expected = info.field(&f.name).cloned();
+            match &expected {
+                Some(expected) => {
+                    self.check_against(&f.value, expected);
+                }
+                None => {
+                    self.check_value(&f.value, None);
+                }
+            }
             if !seen.insert(f.name.clone()) {
                 self.error(Diag::new(format!("field `{}` is set more than once", f.name), f.span));
                 continue;
             }
-            match info.field(&f.name) {
-                Some(expected) => self.expect_type(&ty, expected, f.value.span),
-                None => self.error(Diag::new(format!("struct `{name}` has no field `{}`", f.name), f.span)),
+            if expected.is_none() {
+                self.error(Diag::new(format!("struct `{name}` has no field `{}`", f.name), f.span));
             }
         }
         for (field, ty) in &info.fields {
@@ -1234,28 +1523,66 @@ impl Checker {
         Ty::Struct(name.to_string())
     }
 
+    /// Checks the `then` block of an `if`, with the `if let` binding in scope.
+    fn check_then(&mut self, binding: &Option<(String, Span)>, bound: &Ty, then: &Block, value: Option<Option<&Ty>>) -> Ty {
+        self.scopes.push(HashMap::new());
+        if let Some((name, span)) = binding {
+            if name != "_" {
+                self.declare_local(name, *span, Local { ty: bound.clone(), kind: LocalKind::MatchBinding });
+            }
+        }
+        let ty = match value {
+            Some(expected) => self.check_value_block(then, expected),
+            None => {
+                self.check_block(then);
+                Ty::Unit
+            }
+        };
+        self.scopes.pop();
+        ty
+    }
+
+    /// Checks the condition of an `if`; returns the type bound by `if let`.
+    fn check_condition(&mut self, binding: &Option<(String, Span)>, cond: &Expr) -> Ty {
+        if binding.is_none() {
+            self.check_against(cond, &Ty::Bool);
+            return Ty::Error;
+        }
+        match self.check_value(cond, None) {
+            Ty::Optional(inner) => *inner,
+            Ty::Error => Ty::Error,
+            other => {
+                self.error(Diag::new(format!("`if let` needs an optional value, found `{other}`"), cond.span)
+                    .with_help("use a plain `if` for booleans"));
+                Ty::Error
+            }
+        }
+    }
+
     /// Checks an `if`. As a value, it needs an `else` and matching branch types.
-    fn check_if(&mut self, expr: &Expr, want_value: bool) -> Ty {
-        let ExprKind::If { cond, then, otherwise } = &expr.kind else { unreachable!() };
-        let cond_ty = self.check_value_expr(cond);
-        self.expect_type(&cond_ty, &Ty::Bool, cond.span);
+    fn check_if(&mut self, expr: &Expr, want_value: bool, expected: Option<&Ty>) -> Ty {
+        let ExprKind::If { binding, cond, then, otherwise } = &expr.kind else { unreachable!() };
+        let bound = self.check_condition(binding, cond);
 
         if !want_value {
-            self.check_block(then);
+            self.check_then(binding, &bound, then, None);
             match otherwise.as_deref() {
                 Some(Else::Block(b)) => self.check_block(b),
                 Some(Else::If(e)) => {
-                    self.check_if(e, false);
+                    self.check_if(e, false, None);
                 }
                 None => {}
             }
             return self.record(expr, Ty::Unit);
         }
 
-        let then_ty = self.check_value_block(then);
+        let then_ty = self.check_then(binding, &bound, then, Some(expected));
+        // Without a type from the context, the `then` branch types the `else` (`[]`, `none`).
+        let then_known = (then_ty.has_value() && !then_ty.is_error()).then(|| then_ty.clone());
+        let expected = expected.or(then_known.as_ref());
         let else_ty = match otherwise.as_deref() {
-            Some(Else::Block(b)) => self.check_value_block(b),
-            Some(Else::If(e)) => self.check_if(e, true),
+            Some(Else::Block(b)) => self.check_value_block(b, expected),
+            Some(Else::If(e)) => self.check_value(e, expected),
             None => {
                 self.error(
                     Diag::new("an `if` used as a value needs an `else` branch", expr.span)
@@ -1273,17 +1600,21 @@ impl Checker {
 
     /// Checks a `match`: patterns against the scrutinee type, exhaustiveness,
     /// unreachable arms and (as a value) matching arm types.
-    fn check_match(&mut self, expr: &Expr, want_value: bool) -> Ty {
+    fn check_match(&mut self, expr: &Expr, want_value: bool, expected: Option<&Ty>) -> Ty {
         let ExprKind::Match { scrutinee, arms } = &expr.kind else { unreachable!() };
-        let scrut_ty = self.check_value_expr(scrutinee);
+        let scrut_ty = self.check_value(scrutinee, None);
         let enum_info = match &scrut_ty {
             Ty::Enum(name) => Some(self.info.enums[name].clone()),
             _ => None,
         };
         let matchable = matches!(scrut_ty, Ty::Int | Ty::Bool | Ty::Str | Ty::Enum(_) | Ty::Error);
         if !matchable {
-            self.error(Diag::new(format!("cannot match on a value of type `{scrut_ty}`"), scrutinee.span)
-                .with_help("`match` works on enums, `int`, `bool` and `str`"));
+            let mut diag = Diag::new(format!("cannot match on a value of type `{scrut_ty}`"), scrutinee.span)
+                .with_help("`match` works on enums, `int`, `bool` and `str`");
+            if matches!(scrut_ty, Ty::Optional(_)) {
+                diag = diag.with_help("use `if let value = optional { ... } else { ... }`");
+            }
+            self.error(diag);
         }
 
         let mut covered_variants: HashSet<usize> = HashSet::new();
@@ -1304,9 +1635,13 @@ impl Checker {
             self.check_pattern(&arm.pattern, &scrut_ty, enum_info.as_ref(), matchable,
                 &mut covered_variants, &mut covered_literals, &mut has_wildcard);
 
+            // Without a type from the context, earlier arms type later ones (`[]`, `none`).
+            let arm_expected: Option<Ty> = expected
+                .cloned()
+                .or_else(|| result.clone().filter(|t| t.has_value() && !t.is_error()));
             let arm_ty = match (&arm.body, want_value) {
-                (ArmBody::Expr(e), true) => self.check_value_expr(e),
-                (ArmBody::Block(b), true) => self.check_value_block(b),
+                (ArmBody::Expr(e), true) => self.check_value(e, arm_expected.as_ref()),
+                (ArmBody::Block(b), true) => self.check_value_block(b, arm_expected.as_ref()),
                 (ArmBody::Expr(e), false) => {
                     self.check_stmt_expr(e, false);
                     Ty::Unit
@@ -1400,9 +1735,7 @@ impl Checker {
                         Diag::new(format!("`{name}` is not a pattern"), pattern.span)
                             .with_help("use `_` to match any value; names can only bind fields inside a variant pattern"),
                     );
-                    if name != "_" {
-                        self.declare_local(name, pattern.span, Local { ty: scrut_ty.clone(), kind: LocalKind::MatchBinding });
-                    }
+                    self.declare_local(name, pattern.span, Local { ty: scrut_ty.clone(), kind: LocalKind::MatchBinding });
                     *has_wildcard = true; // avoid a second "missing `_`" error
                     return;
                 }
@@ -1460,15 +1793,24 @@ impl Checker {
     }
 }
 
+fn declared_span(c: &ConstDecl) -> Span {
+    c.ty.as_ref().map(|t| t.span).unwrap_or(c.name_span)
+}
+
 // ------------------------------------------------------------- free helpers
 
-/// The path of a place: `p.pos.x` is `["p", "pos", "x"]`.
+/// The path of a place: `p.pos.x` is `["p", "pos", "x"]`; an index is `[]`.
 fn place_path(expr: &Expr) -> Option<Vec<&str>> {
     match &expr.kind {
         ExprKind::Ident(name) => Some(vec![name.as_str()]),
         ExprKind::Field(base, field, _) => {
             let mut path = place_path(base)?;
             path.push(field);
+            Some(path)
+        }
+        ExprKind::Index(base, _) => {
+            let mut path = place_path(base)?;
+            path.push("[]");
             Some(path)
         }
         _ => None,
@@ -1483,12 +1825,16 @@ fn overlaps(a: &[&str], b: &[&str]) -> bool {
 /// Whether `expr` reads any place that overlaps `path`.
 fn reads_overlap(expr: &Expr, path: &[&str]) -> bool {
     if let Some(place) = place_path(expr) {
-        return overlaps(&place, path);
+        if overlaps(&place, path) {
+            return true;
+        }
     }
     match &expr.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) => false,
         ExprKind::Field(base, ..) | ExprKind::Unary(_, base) => reads_overlap(base, path),
+        ExprKind::Index(base, index) => reads_overlap(base, path) || reads_overlap(index, path),
         ExprKind::Binary(_, l, r) => reads_overlap(l, path) || reads_overlap(r, path),
+        ExprKind::List(items) => items.iter().any(|e| reads_overlap(e, path)),
         ExprKind::Call { args, .. } => args.iter().any(|a| reads_overlap(&a.expr, path)),
         ExprKind::MethodCall { receiver, args, .. } => {
             reads_overlap(receiver, path) || args.iter().any(|a| reads_overlap(&a.expr, path))
@@ -1507,21 +1853,24 @@ fn reads_overlap(expr: &Expr, path: &[&str]) -> bool {
 fn mentions(expr: &Expr, name: &str) -> bool {
     match &expr.kind {
         ExprKind::Ident(n) => n == name,
-        ExprKind::Int(_) | ExprKind::Bool(_) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None => false,
         ExprKind::Str(segments) => segments.iter().any(|s| match s {
             StrSegment::Expr(e) => mentions(e, name),
             StrSegment::Text(_) => false,
         }),
+        ExprKind::List(items) => items.iter().any(|e| mentions(e, name)),
         ExprKind::Unary(_, e) | ExprKind::Field(e, ..) => mentions(e, name),
+        ExprKind::Index(base, index) => mentions(base, name) || mentions(index, name),
         ExprKind::Binary(_, l, r) => mentions(l, name) || mentions(r, name),
         ExprKind::Call { args, .. } => args.iter().any(|a| mentions(&a.expr, name)),
         ExprKind::MethodCall { receiver, args, .. } => {
             mentions(receiver, name) || args.iter().any(|a| mentions(&a.expr, name))
         }
         ExprKind::StructLit { fields, .. } => fields.iter().any(|f| mentions(&f.value, name)),
-        ExprKind::If { cond, then, otherwise } => {
+        ExprKind::If { binding, cond, then, otherwise } => {
+            let shadowed = binding.as_ref().is_some_and(|(b, _)| b == name);
             mentions(cond, name)
-                || block_mentions(then, name)
+                || (!shadowed && block_mentions(then, name))
                 || match otherwise.as_deref() {
                     Some(Else::Block(b)) => block_mentions(b, name),
                     Some(Else::If(e)) => mentions(e, name),
@@ -1564,12 +1913,13 @@ fn stmt_mentions(stmt: &Stmt, name: &str) -> bool {
         Stmt::Expr(e) | Stmt::Return(Some(e), _) => mentions(e, name),
         Stmt::Return(None, _) | Stmt::Break(_) | Stmt::Continue(_) => false,
         Stmt::For(f) => {
-            let in_header = match &f.kind {
-                ForKind::Infinite => false,
-                ForKind::Cond(c) => mentions(c, name),
-                ForKind::Range { start, end, .. } => mentions(start, name) || mentions(end, name),
+            let (in_header, var) = match &f.kind {
+                ForKind::Infinite => (false, None),
+                ForKind::Cond(c) => (mentions(c, name), None),
+                ForKind::Range { var, start, end, .. } => (mentions(start, name) || mentions(end, name), Some(var)),
+                ForKind::Each { var, iter, .. } => (mentions(iter, name), Some(var)),
             };
-            let shadowed = matches!(&f.kind, ForKind::Range { var, .. } if var == name);
+            let shadowed = var.is_some_and(|v| v == name);
             in_header || (!shadowed && block_mentions(&f.body, name))
         }
     }
@@ -1626,7 +1976,7 @@ fn block_breaks(block: &Block) -> bool {
 
 fn expr_breaks(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::If { cond, then, otherwise } => {
+        ExprKind::If { cond, then, otherwise, .. } => {
             expr_breaks(cond)
                 || block_breaks(then)
                 || match otherwise.as_deref() {
@@ -1643,7 +1993,9 @@ fn expr_breaks(expr: &Expr) -> bool {
                 })
         }
         ExprKind::Unary(_, e) | ExprKind::Field(e, ..) => expr_breaks(e),
+        ExprKind::Index(base, index) => expr_breaks(base) || expr_breaks(index),
         ExprKind::Binary(_, l, r) => expr_breaks(l) || expr_breaks(r),
+        ExprKind::List(items) => items.iter().any(expr_breaks),
         ExprKind::Call { args, .. } => args.iter().any(|a| expr_breaks(&a.expr)),
         ExprKind::MethodCall { receiver, args, .. } => {
             expr_breaks(receiver) || args.iter().any(|a| expr_breaks(&a.expr))
@@ -1653,7 +2005,7 @@ fn expr_breaks(expr: &Expr) -> bool {
             StrSegment::Expr(e) => expr_breaks(e),
             StrSegment::Text(_) => false,
         }),
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) => false,
     }
 }
 
@@ -1725,6 +2077,12 @@ mod tests {
     }
 
     #[test]
+    fn struct_may_contain_a_list_of_itself() {
+        let errs = errors("struct Node {\n kids: []Node\n}\nfn main() { }");
+        assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    #[test]
     fn orders_types_by_containment() {
         let program = parse("struct A {\n b: B\n}\nstruct B {\n x: int\n}\nfn main() { }").unwrap();
         let info = check(&program).unwrap();
@@ -1733,9 +2091,9 @@ mod tests {
 
     #[test]
     fn boxes_recursive_enum_fields() {
-        let src = "struct Wrap {\n t: Tree\n}\nenum Tree {\n Leaf\n Node(left: Tree, value: int, inner: Wrap)\n}\nfn main() { }";
+        let src = "struct Wrap {\n t: Tree\n}\nenum Tree {\n Leaf\n Node(left: Tree, value: int, inner: Wrap, next: ?Tree, kids: []Tree)\n}\nfn main() { }";
         let info = check(&parse(src).unwrap()).unwrap();
-        assert_eq!(info.enums["Tree"].variants[1].boxed, vec![true, false, true]);
+        assert_eq!(info.enums["Tree"].variants[1].boxed, vec![true, false, true, true, false]);
         assert_eq!(info.type_order, vec!["Tree", "Wrap"]);
     }
 
@@ -1755,5 +2113,17 @@ mod tests {
     fn match_as_value_diverges_for_missing_return() {
         let src = "enum S {\n A\n B\n}\nfn f(s: S) -> int {\n match s {\n A => return 1\n B => panic(\"no\")\n }\n}\nfn main() { }";
         assert!(errors(src).is_empty());
+    }
+
+    #[test]
+    fn coerces_values_to_optionals() {
+        let src = "fn f(x: int) -> ?int {\n if x > 0 { return x }\n return none\n}\nfn main() {\n let a: ?int = 3\n let b = if true { 1 } else { none }\n}";
+        assert_eq!(errors(src), vec!["`none` is not a value of type `int`"]);
+    }
+
+    #[test]
+    fn rejects_mutation_while_iterating() {
+        let src = "fn main() {\n var xs = [1, 2]\n for x in xs {\n xs.push(x)\n }\n}";
+        assert_eq!(errors(src), vec!["cannot modify `xs` while iterating over it"]);
     }
 }

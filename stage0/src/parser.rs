@@ -262,10 +262,27 @@ impl Parser {
                 if self.at(&Tok::LBracket) {
                     return Err(unsupported("generic types", self.span()));
                 }
-                Ok(TypeExpr { name, span })
+                Ok(TypeExpr { kind: TypeKind::Named(name), span })
             }
-            Tok::LBracket => Err(unsupported("list and array types", self.span())),
-            Tok::Question => Err(unsupported("optional types (`?T`)", self.span())),
+            Tok::LBracket => {
+                let start = self.bump().span;
+                if !self.at(&Tok::RBracket) {
+                    return Err(unsupported("fixed-size arrays", self.span())
+                        .with_help("use a list: `[]T`"));
+                }
+                self.bump();
+                let inner = self.type_expr()?;
+                let span = start.to(inner.span);
+                Ok(TypeExpr { kind: TypeKind::List(Box::new(inner)), span })
+            }
+            Tok::Question => {
+                let start = self.bump().span;
+                let inner = self.type_expr()?;
+                let span = start.to(inner.span);
+                Ok(TypeExpr { kind: TypeKind::Optional(Box::new(inner)), span })
+            }
+            Tok::QuestionQuestion => Err(Diag::new("nested optional types are not supported", self.span())
+                .with_help("use a single `?T`")),
             Tok::LParen => Err(unsupported("tuple types", self.span())),
             Tok::Fn => Err(unsupported("function types", self.span())),
             Tok::Chan => Err(unsupported("channels", self.span())),
@@ -377,17 +394,17 @@ impl Parser {
         } else if matches!(self.peek(), Tok::Ident(_)) && self.peek_at(1) == &Tok::In {
             let (var, var_span) = self.ident("loop variable")?;
             self.bump(); // in
+            let owned = self.eat(&Tok::Own);
             let saved = std::mem::replace(&mut self.no_struct_lit, true);
-            let start_expr = self.expr()?;
-            if !self.at(&Tok::DotDot) {
-                self.no_struct_lit = saved;
-                return Err(unsupported("iterating over collections", start_expr.span)
-                    .with_help("Lu0 S1 supports ranges: `for i in 0..n`"));
-            }
-            self.bump();
-            let end_expr = self.expr()?;
+            let first = self.expr()?;
+            let kind = if !owned && self.eat(&Tok::DotDot) {
+                let end = self.expr()?;
+                ForKind::Range { var, var_span, start: first, end }
+            } else {
+                ForKind::Each { var, var_span, owned, iter: first }
+            };
             self.no_struct_lit = saved;
-            ForKind::Range { var, var_span, start: start_expr, end: end_expr }
+            kind
         } else if self.at(&Tok::Mut) {
             return Err(unsupported("`for mut` loops", self.span()));
         } else {
@@ -460,9 +477,20 @@ impl Parser {
                     expr = self.new_expr(ExprKind::Field(Box::new(expr), field, field_span), span);
                 }
                 Tok::LParen => return Err(unsupported("calling an expression", self.span())),
-                Tok::LBracket => return Err(unsupported("indexing", self.span())),
+                Tok::LBracket => {
+                    self.bump();
+                    let saved = std::mem::replace(&mut self.no_struct_lit, false);
+                    let index = self.expr()?;
+                    self.no_struct_lit = saved;
+                    if self.at(&Tok::DotDot) {
+                        return Err(unsupported("slicing with `[a..b]`", self.span())
+                            .with_help("for strings, use `s.slice(a, b)`"));
+                    }
+                    let end = self.expect(&Tok::RBracket, "to close the index")?;
+                    let span = expr.span.to(end);
+                    expr = self.new_expr(ExprKind::Index(Box::new(expr), Box::new(index)), span);
+                }
                 Tok::Question => return Err(unsupported("the `?` operator", self.span())),
-                Tok::QuestionQuestion => return Err(unsupported("the `??` operator", self.span())),
                 _ => break,
             }
         }
@@ -509,10 +537,13 @@ impl Parser {
                 Ok(inner)
             }
             Tok::If => self.if_expr(),
-            Tok::None => Err(unsupported("`none`", span)),
+            Tok::None => {
+                self.bump();
+                Ok(self.new_expr(ExprKind::None, span))
+            }
             Tok::Match => self.match_expr(),
             Tok::Fn => Err(unsupported("closures", span)),
-            Tok::LBracket => Err(unsupported("list literals", span)),
+            Tok::LBracket => self.list_lit(),
             Tok::Spawn => Err(unsupported("`spawn`", span)),
             _ => Err(self.error_expected("an expression")),
         }
@@ -539,6 +570,21 @@ impl Parser {
         let end = self.expect(&Tok::RParen, "to close the argument list")?;
         self.no_struct_lit = saved;
         Ok((args, end))
+    }
+
+    fn list_lit(&mut self) -> PResult<Expr> {
+        let start = self.expect(&Tok::LBracket, "")?;
+        let saved = std::mem::replace(&mut self.no_struct_lit, false);
+        let mut items = Vec::new();
+        while !self.at(&Tok::RBracket) {
+            items.push(self.expr()?);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&Tok::RBracket, "to close the list")?;
+        self.no_struct_lit = saved;
+        Ok(self.new_expr(ExprKind::List(items), start.to(end)))
     }
 
     fn match_expr(&mut self) -> PResult<Expr> {
@@ -656,9 +702,13 @@ impl Parser {
 
     fn if_expr(&mut self) -> PResult<Expr> {
         let start = self.expect(&Tok::If, "")?;
-        if self.at(&Tok::Let) {
-            return Err(unsupported("`if let`", self.span()));
-        }
+        let binding = if self.eat(&Tok::Let) {
+            let binding = self.ident("a name after `if let`")?;
+            self.expect(&Tok::Assign, "after the `if let` name")?;
+            Some(binding)
+        } else {
+            None
+        };
         let saved = std::mem::replace(&mut self.no_struct_lit, true);
         let cond = self.expr()?;
         self.no_struct_lit = saved;
@@ -678,7 +728,7 @@ impl Parser {
             None
         };
         Ok(self.new_expr(
-            ExprKind::If { cond: Box::new(cond), then, otherwise },
+            ExprKind::If { binding, cond: Box::new(cond), then, otherwise },
             start.to(end),
         ))
     }
@@ -716,11 +766,12 @@ fn binop(tok: &Tok) -> Option<(BinOp, u8)> {
         Tok::LtEq => (BinOp::Le, 3),
         Tok::Gt => (BinOp::Gt, 3),
         Tok::GtEq => (BinOp::Ge, 3),
-        Tok::Plus => (BinOp::Add, 4),
-        Tok::Minus => (BinOp::Sub, 4),
-        Tok::Star => (BinOp::Mul, 5),
-        Tok::Slash => (BinOp::Div, 5),
-        Tok::Percent => (BinOp::Rem, 5),
+        Tok::QuestionQuestion => (BinOp::Coalesce, 4),
+        Tok::Plus => (BinOp::Add, 5),
+        Tok::Minus => (BinOp::Sub, 5),
+        Tok::Star => (BinOp::Mul, 6),
+        Tok::Slash => (BinOp::Div, 6),
+        Tok::Percent => (BinOp::Rem, 6),
         _ => return None,
     })
 }

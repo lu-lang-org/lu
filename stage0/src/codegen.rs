@@ -7,17 +7,22 @@
 //! Lu evaluates operands left to right, but C leaves the order of function
 //! arguments and initializers unspecified. When an operand list contains an
 //! operand with effects, every operand is first stored in a temporary, in
-//! source order.
+//! source order. In an assignment, the value is evaluated before the place.
 //!
 //! Enums are tagged unions. Recursive enum fields hold a pointer to a heap
 //! copy; the checker guarantees they are never mutated in place, so copies
 //! of an enum value can safely share them.
+//!
+//! Lists and optionals are monomorphised: every `[]T` and `?T` in the
+//! program gets its own C struct and helper functions. A list is a header
+//! `{ptr, len, cap}`; copying the header shares the buffer, which is safe
+//! because Lu moves values instead of copying them (`clone()` deep-copies).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
-use crate::checker::{Info, Ty, VariantInfo};
+use crate::checker::{builtin_method, Info, Ty, VariantInfo};
 
 const RUNTIME: &str = include_str!("../runtime/lu_rt.h");
 
@@ -51,15 +56,7 @@ struct Gen<'a> {
     line_starts: Vec<usize>,
 }
 
-fn c_type(ty: &Ty) -> String {
-    match ty {
-        Ty::Int => "int64_t".into(),
-        Ty::Bool => "bool".into(),
-        Ty::Str => "lu_str".into(),
-        Ty::Struct(name) | Ty::Enum(name) => format!("Lu_{name}"),
-        Ty::Unit | Ty::Never | Ty::Error => "void".into(),
-    }
-}
+// ---------------------------------------------------------------- naming
 
 // Mangled names join a type name and a member name. The type name is
 // length-prefixed so that underscores cannot make two names collide
@@ -81,8 +78,45 @@ fn method_name(type_name: &str, method: &str) -> String {
     format!("lu_m_{}", mangle(type_name, method))
 }
 
+/// A unique identifier for a type: `i`, `s`, `T4Node`, `Li` (`[]int`), `Os` (`?str`).
+fn type_key(ty: &Ty) -> String {
+    match ty {
+        Ty::Int => "i".into(),
+        Ty::Bool => "b".into(),
+        Ty::Str => "s".into(),
+        Ty::Struct(name) | Ty::Enum(name) => format!("T{}{name}", name.len()),
+        Ty::List(inner) => format!("L{}", type_key(inner)),
+        Ty::Optional(inner) => format!("O{}", type_key(inner)),
+        Ty::Unit | Ty::Never | Ty::Error => "v".into(),
+    }
+}
+
+fn c_type(ty: &Ty) -> String {
+    match ty {
+        Ty::Int => "int64_t".into(),
+        Ty::Bool => "bool".into(),
+        Ty::Str => "lu_str".into(),
+        Ty::Struct(name) | Ty::Enum(name) => format!("Lu_{name}"),
+        Ty::List(_) | Ty::Optional(_) => format!("lu_{}", type_key(ty)),
+        Ty::Unit | Ty::Never | Ty::Error => "void".into(),
+    }
+}
+
 fn has_value(ty: &Ty) -> bool {
     !matches!(ty, Ty::Unit | Ty::Never | Ty::Error)
+}
+
+/// Whether `clone()` on this type needs a generated function.
+fn needs_clone_fn(ty: &Ty) -> bool {
+    matches!(ty, Ty::Struct(_) | Ty::Enum(_) | Ty::List(_) | Ty::Optional(_))
+}
+
+fn clone_expr(ty: &Ty, c: &str) -> String {
+    if needs_clone_fn(ty) {
+        format!("lu_clone_{}({c})", type_key(ty))
+    } else {
+        c.to_string() // ints, bools, and strings, which are immutable
+    }
 }
 
 /// Encodes bytes as a C string literal body, escaping anything unusual.
@@ -115,23 +149,96 @@ fn str_literal(text: &str) -> String {
 }
 
 /// Whether evaluating `expr` can have side effects: calls, control flow, or
-/// arithmetic that may panic (the first panic must be the leftmost one).
+/// operations that may panic (the first panic must be the leftmost one).
 fn has_effects(expr: &Expr) -> bool {
     match &expr.kind {
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Ident(_) => false,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::None | ExprKind::Ident(_) => false,
         ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }
         | ExprKind::If { .. }
         | ExprKind::Match { .. }
+        | ExprKind::Index(..)
         | ExprKind::Unary(UnOp::Neg, _) => true,
         ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem, ..) => true,
         ExprKind::Str(segments) => segments.iter().any(|s| match s {
             StrSegment::Expr(e) => has_effects(e),
             StrSegment::Text(_) => false,
         }),
+        ExprKind::List(items) => items.iter().any(has_effects),
         ExprKind::Unary(UnOp::Not, e) | ExprKind::Field(e, ..) => has_effects(e),
         ExprKind::Binary(_, l, r) => has_effects(l) || has_effects(r),
         ExprKind::StructLit { fields, .. } => fields.iter().any(|f| has_effects(&f.value)),
+    }
+}
+
+fn contains_index(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Index(..) => true,
+        ExprKind::Field(base, ..) => contains_index(base),
+        _ => false,
+    }
+}
+
+// ------------------------------------------------------------- type graph
+
+/// Every list and optional type the program uses, plus the ones built-in
+/// methods need, sorted for deterministic output.
+fn composite_types(info: &Info) -> Vec<Ty> {
+    fn add(ty: &Ty, set: &mut HashSet<Ty>) {
+        match ty {
+            Ty::List(inner) => {
+                if set.insert(ty.clone()) {
+                    add(inner, set);
+                    add(&Ty::Optional(inner.clone()), set); // for `pop`
+                }
+            }
+            Ty::Optional(inner) => {
+                if set.insert(ty.clone()) {
+                    add(inner, set);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut set = HashSet::new();
+    let mut all: Vec<&Ty> = Vec::new();
+    for s in info.structs.values() {
+        all.extend(s.fields.iter().map(|(_, t)| t));
+    }
+    for e in info.enums.values() {
+        for v in &e.variants {
+            all.extend(v.fields.iter().map(|(_, t)| t));
+        }
+    }
+    for sig in info.fns.values().chain(info.methods.values().map(|m| &m.sig)) {
+        all.extend(sig.params.iter().map(|(_, _, t)| t));
+        all.push(&sig.ret);
+    }
+    all.extend(info.expr_types.values());
+    all.extend(info.coercions.values());
+    for ty in all {
+        add(ty, &mut set);
+    }
+    // Needed by `split`, `find` and `parse_int`.
+    add(&Ty::List(Box::new(Ty::Str)), &mut set);
+    add(&Ty::Optional(Box::new(Ty::Int)), &mut set);
+    let mut types: Vec<Ty> = set.into_iter().collect();
+    types.sort_by_key(type_key);
+    types
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Node {
+    User(String),
+    Optional(Ty),
+}
+
+/// The struct definitions a value of type `ty` needs to be complete.
+fn value_nodes(ty: &Ty) -> Vec<Node> {
+    match ty {
+        Ty::Struct(name) | Ty::Enum(name) => vec![Node::User(name.clone())],
+        Ty::Optional(_) => vec![Node::Optional(ty.clone())],
+        _ => Vec::new(), // lists are defined first and hold only a pointer
     }
 }
 
@@ -172,12 +279,16 @@ impl<'a> Gen<'a> {
     }
 
     fn resolve(&self, ty: &TypeExpr) -> Ty {
-        match ty.name.as_str() {
-            "int" => Ty::Int,
-            "bool" => Ty::Bool,
-            "str" => Ty::Str,
-            name if self.info.is_enum(name) => Ty::Enum(name.to_string()),
-            name => Ty::Struct(name.to_string()),
+        match &ty.kind {
+            TypeKind::List(inner) => Ty::List(Box::new(self.resolve(inner))),
+            TypeKind::Optional(inner) => Ty::Optional(Box::new(self.resolve(inner))),
+            TypeKind::Named(name) => match name.as_str() {
+                "int" => Ty::Int,
+                "bool" => Ty::Bool,
+                "str" => Ty::Str,
+                name if self.info.is_enum(name) => Ty::Enum(name.to_string()),
+                name => Ty::Struct(name.to_string()),
+            },
         }
     }
 
@@ -202,8 +313,13 @@ impl<'a> Gen<'a> {
         self.line("");
 
         let info = self.info;
+        let composites = composite_types(info);
         for name in &info.type_order {
             self.line(&format!("typedef struct Lu_{name} Lu_{name};"));
+        }
+        for ty in &composites {
+            let c = c_type(ty);
+            self.line(&format!("typedef struct {c} {c};"));
         }
         for name in &info.type_order {
             if let Some(e) = info.enums.get(name) {
@@ -212,10 +328,24 @@ impl<'a> Gen<'a> {
                 self.line(&format!("enum {{ {} }};", tags.join(", ")));
             }
         }
-        for name in &info.type_order {
-            self.type_definition(name);
-        }
         self.line("");
+
+        // Lists only point to their items, so they can be defined first.
+        for ty in &composites {
+            if let Ty::List(item) = ty {
+                self.line(&format!("struct {} {{ {} *ptr; int64_t len; int64_t cap; }};", c_type(ty), c_type(item)));
+            }
+        }
+        self.value_type_definitions(&composites);
+        self.line("");
+
+        for ty in &composites {
+            if let Ty::List(item) = ty {
+                self.list_helpers(ty, item);
+            }
+        }
+        self.clone_functions(&composites);
+        self.string_split();
 
         for name in &info.type_order {
             if let Some(e) = info.enums.get(name) {
@@ -268,6 +398,58 @@ impl<'a> Gen<'a> {
         self.line("}");
     }
 
+    /// Defines structs, enums and optionals so that every type comes after
+    /// the types it contains by value.
+    fn value_type_definitions(&mut self, composites: &[Ty]) {
+        let info = self.info;
+        let mut nodes: Vec<Node> = info.type_order.iter().map(|n| Node::User(n.clone())).collect();
+        nodes.extend(composites.iter().filter(|t| matches!(t, Ty::Optional(_))).map(|t| Node::Optional(t.clone())));
+
+        let deps = |node: &Node| -> Vec<Node> {
+            match node {
+                Node::Optional(Ty::Optional(inner)) => value_nodes(inner),
+                Node::Optional(_) => Vec::new(),
+                Node::User(name) => {
+                    if let Some(s) = info.structs.get(name) {
+                        s.fields.iter().flat_map(|(_, t)| value_nodes(t)).collect()
+                    } else {
+                        let e = &info.enums[name];
+                        e.variants
+                            .iter()
+                            .flat_map(|v| v.fields.iter().zip(&v.boxed))
+                            .filter(|(_, boxed)| !**boxed)
+                            .flat_map(|((_, t), _)| value_nodes(t))
+                            .collect()
+                    }
+                }
+            }
+        };
+
+        fn visit(node: &Node, deps: &dyn Fn(&Node) -> Vec<Node>, done: &mut HashSet<Node>, order: &mut Vec<Node>) {
+            if !done.insert(node.clone()) {
+                return;
+            }
+            for dep in deps(node) {
+                visit(&dep, deps, done, order);
+            }
+            order.push(node.clone());
+        }
+        let mut done = HashSet::new();
+        let mut order = Vec::new();
+        for node in &nodes {
+            visit(node, &deps, &mut done, &mut order);
+        }
+        for node in order {
+            match node {
+                Node::User(name) => self.type_definition(&name),
+                Node::Optional(ty) => {
+                    let Ty::Optional(inner) = &ty else { unreachable!() };
+                    self.line(&format!("struct {} {{ bool some; {} value; }};", c_type(&ty), c_type(inner)));
+                }
+            }
+        }
+    }
+
     fn type_definition(&mut self, name: &str) {
         let info = self.info;
         self.line(&format!("struct Lu_{name} {{"));
@@ -299,6 +481,140 @@ impl<'a> Gen<'a> {
             }
         }
         self.line("};");
+    }
+
+    fn list_helpers(&mut self, list: &Ty, item: &Ty) {
+        let l = c_type(list);
+        let e = c_type(item);
+        let opt = c_type(&Ty::Optional(Box::new(item.clone())));
+        let text = format!(
+            "static {l} {l}_from(int64_t n, const {e} *items) {{
+    {l} l = {{0}};
+    if (n > 0) {{ l.ptr = lu_alloc(n * (int64_t)sizeof({e})); memcpy(l.ptr, items, (size_t)n * sizeof({e})); }}
+    l.len = n; l.cap = n;
+    return l;
+}}
+static void {l}_push({l} *l, {e} v) {{
+    if (l->len == l->cap) {{
+        int64_t cap = l->cap ? l->cap * 2 : 4;
+        {e} *p = lu_alloc(cap * (int64_t)sizeof({e}));
+        if (l->len > 0) memcpy(p, l->ptr, (size_t)l->len * sizeof({e}));
+        l->ptr = p; l->cap = cap;
+    }}
+    l->ptr[l->len++] = v;
+}}
+static {opt} {l}_pop({l} *l) {{
+    {opt} r = {{0}};
+    if (l->len > 0) {{ r.some = true; r.value = l->ptr[--l->len]; }}
+    return r;
+}}
+static {e} {l}_get({l} l, int64_t i, int64_t line) {{
+    if (i < 0 || i >= l.len) lu_index_panic(i, l.len, line);
+    return l.ptr[i];
+}}
+static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
+    if (i < 0 || i >= l->len) lu_index_panic(i, l->len, line);
+    return &l->ptr[i];
+}}
+"
+        );
+        self.out.push_str(&text);
+    }
+
+    /// `lu_clone_<key>` for every struct, enum, list and optional: deep copies.
+    fn clone_functions(&mut self, composites: &[Ty]) {
+        let info = self.info;
+        let mut types: Vec<Ty> = info
+            .type_order
+            .iter()
+            .map(|n| if info.is_enum(n) { Ty::Enum(n.clone()) } else { Ty::Struct(n.clone()) })
+            .collect();
+        types.extend(composites.iter().cloned());
+        for ty in &types {
+            let c = c_type(ty);
+            self.line(&format!("static {c} lu_clone_{}({c} v);", type_key(ty)));
+        }
+        for ty in &types {
+            let c = c_type(ty);
+            self.line(&format!("static {c} lu_clone_{}({c} v) {{", type_key(ty)));
+            self.line(&format!("    {c} r = v;"));
+            match ty {
+                Ty::Struct(name) => {
+                    for (field, fty) in &info.structs[name].fields {
+                        if needs_clone_fn(fty) {
+                            let value = clone_expr(fty, &format!("v.f_{field}"));
+                            self.line(&format!("    r.f_{field} = {value};"));
+                        }
+                    }
+                }
+                Ty::Enum(name) => {
+                    for variant in &info.enums[name].variants {
+                        let fields: Vec<_> = variant
+                            .fields
+                            .iter()
+                            .zip(&variant.boxed)
+                            .filter(|((_, fty), boxed)| **boxed || needs_clone_fn(fty))
+                            .collect();
+                        if fields.is_empty() {
+                            continue;
+                        }
+                        self.line(&format!("    if (v.tag == {}) {{", tag(name, &variant.name)));
+                        for ((field, fty), boxed) in fields {
+                            let member = format!("u.v_{}.f_{field}", variant.name);
+                            if *boxed {
+                                let ft = c_type(fty);
+                                let value = clone_expr(fty, &format!("*v.{member}"));
+                                self.line(&format!("        {{ {ft} *p = lu_alloc(sizeof *p); *p = {value}; r.{member} = p; }}"));
+                            } else {
+                                let value = clone_expr(fty, &format!("v.{member}"));
+                                self.line(&format!("        r.{member} = {value};"));
+                            }
+                        }
+                        self.line("    }");
+                    }
+                }
+                Ty::List(item) => {
+                    self.line(&format!("    r = {c}_from(v.len, v.ptr);"));
+                    if needs_clone_fn(item) {
+                        let value = clone_expr(item, "v.ptr[i]");
+                        self.line(&format!("    for (int64_t i = 0; i < v.len; i++) r.ptr[i] = {value};"));
+                    }
+                }
+                Ty::Optional(inner) => {
+                    if needs_clone_fn(inner) {
+                        let value = clone_expr(inner, "v.value");
+                        self.line(&format!("    if (v.some) r.value = {value};"));
+                    }
+                }
+                _ => {}
+            }
+            self.line("    return r;");
+            self.line("}");
+        }
+    }
+
+    fn string_split(&mut self) {
+        let list = c_type(&Ty::List(Box::new(Ty::Str)));
+        let text = format!(
+            "static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
+    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);
+    {list} out = {{0}};
+    int64_t start = 0;
+    for (int64_t i = 0; i + sep.len <= s.len;) {{
+        if (memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) {{
+            {list}_push(&out, (lu_str){{s.ptr + start, i - start}});
+            i += sep.len;
+            start = i;
+        }} else {{
+            i++;
+        }}
+    }}
+    {list}_push(&out, (lu_str){{s.len > 0 ? s.ptr + start : s.ptr, s.len - start}});
+    return out;
+}}
+"
+        );
+        self.out.push_str(&text);
     }
 
     fn constructor(&mut self, enum_name: &str, v: &VariantInfo) {
@@ -381,7 +697,7 @@ impl<'a> Gen<'a> {
                 let value_c = self.expr(value);
                 let ty = match ty {
                     Some(t) => self.resolve(t),
-                    None => self.info.ty(value).clone(),
+                    None => self.info.final_ty(value).clone(),
                 };
                 if name == "_" || !has_value(&ty) {
                     self.line(&format!("(void)({value_c});"));
@@ -390,27 +706,11 @@ impl<'a> Gen<'a> {
                     self.line(&format!("{} {c_name} = {value_c};", c_type(&ty)));
                 }
             }
-            Stmt::Assign { target, op, value } => {
-                let place = self.expr(target);
-                let value_c = self.expr(value);
-                let line = self.src_line(value.span.start);
-                let rhs = match op {
-                    AssignOp::Set => value_c,
-                    AssignOp::Add if *self.info.ty(target) == Ty::Str => {
-                        format!("lu_str_concat({place}, {value_c})")
-                    }
-                    AssignOp::Add => format!("lu_add({place}, {value_c}, {line})"),
-                    AssignOp::Sub => format!("lu_sub({place}, {value_c}, {line})"),
-                    AssignOp::Mul => format!("lu_mul({place}, {value_c}, {line})"),
-                    AssignOp::Div => format!("lu_div({place}, {value_c}, {line})"),
-                    AssignOp::Rem => format!("lu_rem({place}, {value_c}, {line})"),
-                };
-                self.line(&format!("{place} = {rhs};"));
-            }
+            Stmt::Assign { target, op, value } => self.assign(target, *op, value),
             Stmt::Expr(e) => self.discard(e),
             Stmt::Return(Some(v), _) => {
                 let c = self.expr(v);
-                if has_value(self.info.ty(v)) {
+                if has_value(self.info.final_ty(v)) {
                     self.line(&format!("return {c};"));
                 } else {
                     self.line(&format!("{c};"));
@@ -420,6 +720,35 @@ impl<'a> Gen<'a> {
             Stmt::Break(_) => self.line("break;"),
             Stmt::Continue(_) => self.line("continue;"),
             Stmt::For(f) => self.for_stmt(f),
+        }
+    }
+
+    fn assign(&mut self, target: &Expr, op: AssignOp, value: &Expr) {
+        let line = self.src_line(value.span.start);
+        let value_c = self.expr(value);
+        let target_ty = self.info.ty(target).clone();
+        let combine = |current: &str, v: &str| match op {
+            AssignOp::Set => v.to_string(),
+            AssignOp::Add if target_ty == Ty::Str => format!("lu_str_concat({current}, {v})"),
+            AssignOp::Add => format!("lu_add({current}, {v}, {line})"),
+            AssignOp::Sub => format!("lu_sub({current}, {v}, {line})"),
+            AssignOp::Mul => format!("lu_mul({current}, {v}, {line})"),
+            AssignOp::Div => format!("lu_div({current}, {v}, {line})"),
+            AssignOp::Rem => format!("lu_rem({current}, {v}, {line})"),
+        };
+        if contains_index(target) {
+            // Evaluate the value, then the place, exactly once each.
+            let tv = self.fresh("t_value");
+            let tp = self.fresh("t_place");
+            let place = self.place(target);
+            let rhs = combine(&format!("*{tp}"), &tv);
+            let vt = c_type(self.info.final_ty(value));
+            let pt = c_type(&target_ty);
+            self.line(&format!("{{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; *{tp} = {rhs}; }}"));
+        } else {
+            let place = self.place(target);
+            let rhs = combine(&place, &value_c);
+            self.line(&format!("{place} = {rhs};"));
         }
     }
 
@@ -441,17 +770,54 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn if_stmt(&mut self, expr: &Expr, is_else_if: bool) {
-        let ExprKind::If { cond, then, otherwise } = &expr.kind else { unreachable!() };
+    /// Opens an `if`. For `if let`, it first opens a C block holding the
+    /// optional in a temporary, and declares the binding (in a new scope the
+    /// caller pops) at the start of the `then` block. Returns whether it did.
+    fn open_if(&mut self, expr: &Expr) -> bool {
+        let ExprKind::If { binding, cond, .. } = &expr.kind else { unreachable!() };
         let cond_c = self.expr(cond);
+        match binding {
+            None => {
+                self.line(&format!("if ({cond_c}) {{"));
+                false
+            }
+            Some((name, _)) => {
+                let opt_ty = self.info.ty(cond).clone();
+                let Ty::Optional(inner) = &opt_ty else { unreachable!() };
+                let t = self.fresh("t_opt");
+                self.line("{");
+                self.indent += 1;
+                self.line(&format!("{} {t} = {cond_c};", c_type(&opt_ty)));
+                self.line(&format!("if ({t}.some) {{"));
+                self.scopes.push(HashMap::new());
+                if name != "_" {
+                    let c_name = self.declare(name, false);
+                    self.line(&format!("    {} {c_name} = {t}.value;", c_type(inner)));
+                }
+                true
+            }
+        }
+    }
+
+    fn if_stmt(&mut self, expr: &Expr, is_else_if: bool) {
+        let ExprKind::If { then, otherwise, .. } = &expr.kind else { unreachable!() };
         if is_else_if {
             // Continues the line opened by the previous `} else`.
             self.out.truncate(self.out.trim_end_matches('\n').len());
-            self.out.push_str(&format!(" if ({cond_c}) {{\n"));
-        } else {
+            self.out.push(' ');
+            let saved = std::mem::replace(&mut self.indent, 0);
+            let cond_c = {
+                let ExprKind::If { cond, .. } = &expr.kind else { unreachable!() };
+                self.expr(cond)
+            };
             self.line(&format!("if ({cond_c}) {{"));
+            self.indent = saved;
         }
+        let is_let = if is_else_if { false } else { self.open_if(expr) };
         self.block(then);
+        if is_let {
+            self.scopes.pop();
+        }
         match otherwise.as_deref() {
             None => self.line("}"),
             Some(Else::Block(b)) => {
@@ -460,9 +826,22 @@ impl<'a> Gen<'a> {
                 self.line("}");
             }
             Some(Else::If(e)) => {
-                self.line("} else");
-                self.if_stmt(e, true);
+                if matches!(&e.kind, ExprKind::If { binding: Some(_), .. }) {
+                    // An `if let` needs its own block for the temporary.
+                    self.line("} else {");
+                    self.indent += 1;
+                    self.if_stmt(e, false);
+                    self.indent -= 1;
+                    self.line("}");
+                } else {
+                    self.line("} else");
+                    self.if_stmt(e, true);
+                }
             }
+        }
+        if is_let {
+            self.indent -= 1;
+            self.line("}");
         }
     }
 
@@ -497,6 +876,25 @@ impl<'a> Gen<'a> {
                 self.indent -= 1;
                 self.line("}");
             }
+            ForKind::Each { var, iter, .. } => {
+                let list_ty = self.info.ty(iter).clone();
+                let Ty::List(item) = &list_ty else { unreachable!() };
+                let iter_c = self.expr(iter);
+                let t_list = self.fresh("t_list");
+                let t_i = self.fresh("t_i");
+                self.line("{");
+                self.indent += 1;
+                self.line(&format!("{} {t_list} = {iter_c};", c_type(&list_ty)));
+                self.line(&format!("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) {{"));
+                self.scopes.push(HashMap::new());
+                let x = self.declare(var, false);
+                self.line(&format!("    {} {x} = {t_list}.ptr[{t_i}];", c_type(item)));
+                self.block(&f.body);
+                self.scopes.pop();
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+            }
         }
     }
 
@@ -512,7 +910,7 @@ impl<'a> Gen<'a> {
         let mut prelude = String::new();
         let mut names = Vec::new();
         for (e, c) in operands.iter().zip(generated) {
-            let ty = self.info.ty(e).clone();
+            let ty = self.info.final_ty(e).clone();
             let tmp = self.fresh("t");
             let _ = write!(prelude, "{} {tmp} = {c}; ", c_type(&ty));
             names.push(tmp);
@@ -520,16 +918,36 @@ impl<'a> Gen<'a> {
         (prelude, names)
     }
 
-    /// Generates call operands: `mut` ones as addresses (places have no
-    /// effects), the rest in source order.
+    /// Generates call operands: `mut` ones as addresses of places, the rest
+    /// in source order.
     fn call_operands(&mut self, operands: &[(bool, &Expr)]) -> (String, Vec<String>) {
+        // A `mut` place with an index can panic, so it must be evaluated in order too.
+        let ordered = operands.len() > 1
+            && operands.iter().any(|(m, e)| if *m { contains_index(e) } else { has_effects(e) });
+        if ordered {
+            let mut prelude = String::new();
+            let mut cs = Vec::new();
+            for (is_mut, expr) in operands {
+                let tmp = self.fresh("t");
+                let ty = c_type(self.info.final_ty(expr));
+                if *is_mut {
+                    let place = self.place(expr);
+                    let _ = write!(prelude, "{ty} *{tmp} = &{place}; ");
+                } else {
+                    let value = self.expr(expr);
+                    let _ = write!(prelude, "{ty} {tmp} = {value}; ");
+                }
+                cs.push(tmp);
+            }
+            return (prelude, cs);
+        }
         let by_value: Vec<&Expr> = operands.iter().filter(|(m, _)| !m).map(|(_, e)| *e).collect();
         let (prelude, mut values) = self.sequenced(&by_value);
         values.reverse();
         let mut cs = Vec::new();
         for (is_mut, expr) in operands {
             if *is_mut {
-                cs.push(format!("&{}", self.expr(expr)));
+                cs.push(format!("&{}", self.place(expr)));
             } else {
                 cs.push(values.pop().unwrap());
             }
@@ -545,12 +963,53 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// An lvalue for a checked place (`x`, `p.field`, `list[i]`, ...).
+    fn place(&mut self, expr: &Expr) -> String {
+        match &expr.kind {
+            ExprKind::Field(base, field, _) => format!("({}).f_{field}", self.place(base)),
+            ExprKind::Index(base, index) => {
+                let list = c_type(self.info.ty(base));
+                let line = self.src_line(expr.span.start);
+                let base_c = self.place(base);
+                let index_c = self.expr(index);
+                format!("(*{list}_at(&{base_c}, {index_c}, {line}))")
+            }
+            _ => self.expr(expr),
+        }
+    }
+
     fn expr(&mut self, expr: &Expr) -> String {
+        let c = self.raw_expr(expr);
+        match self.info.coercions.get(&expr.id) {
+            Some(opt) => format!("(({}){{true, {c}}})", c_type(opt)),
+            None => c,
+        }
+    }
+
+    fn raw_expr(&mut self, expr: &Expr) -> String {
         let line = self.src_line(expr.span.start);
         match &expr.kind {
             ExprKind::Int(v) => int_literal(*v),
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Str(segments) => self.string(segments),
+            ExprKind::None => format!("(({}){{0}})", c_type(self.info.ty(expr))),
+            ExprKind::List(items) => {
+                let list_ty = self.info.ty(expr).clone();
+                let Ty::List(item) = &list_ty else { unreachable!() };
+                if items.is_empty() {
+                    return format!("(({}){{0}})", c_type(&list_ty));
+                }
+                let refs: Vec<&Expr> = items.iter().collect();
+                let (prelude, cs) = self.sequenced(&refs);
+                let t = self.fresh("t_items");
+                let l = c_type(&list_ty);
+                format!(
+                    "({{ {prelude}{} {t}[] = {{{}}}; {l}_from({}, {t}); }})",
+                    c_type(item),
+                    cs.join(", "),
+                    items.len()
+                )
+            }
             ExprKind::Ident(name) => match self.lookup(name) {
                 Some(local) if local.is_ptr => format!("(*{})", local.c_name),
                 Some(local) => local.c_name.clone(),
@@ -558,7 +1017,7 @@ impl<'a> Gen<'a> {
             },
             ExprKind::Unary(UnOp::Neg, e) => format!("lu_neg({}, {line})", self.expr(e)),
             ExprKind::Unary(UnOp::Not, e) => format!("(!{})", self.expr(e)),
-            ExprKind::Binary(op, l, r) => self.binary(*op, l, r, line),
+            ExprKind::Binary(op, l, r) => self.binary(expr, *op, l, r, line),
             ExprKind::Call { callee, args, .. } => self.call(callee, args, line),
             ExprKind::Field(base, field, _) => match self.info.variant_refs.get(&expr.id) {
                 Some((enum_name, index)) => {
@@ -567,21 +1026,12 @@ impl<'a> Gen<'a> {
                 }
                 None => format!("({}).f_{field}", self.expr(base)),
             },
-            ExprKind::MethodCall { receiver, method, args, .. } => {
-                if let Some((enum_name, index)) = self.info.variant_refs.get(&expr.id) {
-                    let variant = self.info.enums[enum_name].variants[*index].name.clone();
-                    let enum_name = enum_name.clone();
-                    let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (false, &a.expr)).collect();
-                    let (prelude, cs) = self.call_operands(&operands);
-                    return Self::wrap(prelude, format!("{}({})", ctor_name(&enum_name, &variant), cs.join(", ")));
-                }
-                let type_name = self.info.ty(receiver).type_name().unwrap().to_string();
-                let m = &self.info.methods[&(type_name.clone(), method.clone())];
-                let mut operands: Vec<(bool, &Expr)> = vec![(m.recv_mode == Mode::Mut, receiver)];
-                operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
-                let (prelude, cs) = self.call_operands(&operands);
-                Self::wrap(prelude, format!("{}({})", method_name(&type_name, method), cs.join(", ")))
+            ExprKind::Index(base, index) => {
+                let list = c_type(self.info.ty(base));
+                let (prelude, cs) = self.sequenced(&[base, index]);
+                Self::wrap(prelude, format!("{list}_get({}, {}, {line})", cs[0], cs[1]))
             }
+            ExprKind::MethodCall { receiver, method, args, .. } => self.method_call(expr, receiver, method, args, line),
             ExprKind::StructLit { name, fields } => {
                 let values: Vec<&Expr> = fields.iter().map(|f| &f.value).collect();
                 let (prelude, cs) = self.sequenced(&values);
@@ -599,11 +1049,84 @@ impl<'a> Gen<'a> {
         }
     }
 
-    fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, line: usize) -> String {
+    fn method_call(&mut self, expr: &Expr, receiver: &Expr, method: &str, args: &[Arg], line: usize) -> String {
+        if let Some((enum_name, index)) = self.info.variant_refs.get(&expr.id) {
+            let variant = self.info.enums[enum_name].variants[*index].name.clone();
+            let enum_name = enum_name.clone();
+            let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (false, &a.expr)).collect();
+            let (prelude, cs) = self.call_operands(&operands);
+            return Self::wrap(prelude, format!("{}({})", ctor_name(&enum_name, &variant), cs.join(", ")));
+        }
+        let recv_ty = self.info.ty(receiver).clone();
+        let user = recv_ty
+            .type_name()
+            .and_then(|n| self.info.methods.get(&(n.to_string(), method.to_string())))
+            .cloned();
+        let sig = user.clone().or_else(|| builtin_method(&recv_ty, method)).expect("checked method");
+        let mut operands: Vec<(bool, &Expr)> = vec![(sig.recv_mode == Mode::Mut, receiver)];
+        operands.extend(args.iter().map(|a| (a.mut_mark, &a.expr)));
+        let (prelude, cs) = self.call_operands(&operands);
+        let body = if user.is_some() {
+            let type_name = recv_ty.type_name().unwrap();
+            format!("{}({})", method_name(type_name, method), cs.join(", "))
+        } else {
+            self.builtin_method_call(&recv_ty, method, &cs, line)
+        };
+        Self::wrap(prelude, body)
+    }
+
+    /// `cs[0]` is the receiver (an address for `mut` methods), then the arguments.
+    fn builtin_method_call(&mut self, recv_ty: &Ty, method: &str, cs: &[String], line: usize) -> String {
+        let r = &cs[0];
+        let opt_int = c_type(&Ty::Optional(Box::new(Ty::Int)));
+        match (recv_ty, method) {
+            (_, "clone") => clone_expr(recv_ty, r),
+            (Ty::List(_) | Ty::Str, "len") => format!("({r}).len"),
+            (Ty::List(_) | Ty::Str, "is_empty") => format!("(({r}).len == 0)"),
+            (Ty::List(_), "push") => format!("{}_push({r}, {})", c_type(recv_ty), cs[1]),
+            (Ty::List(_), "pop") => format!("{}_pop({r})", c_type(recv_ty)),
+            (Ty::Str, "byte") => format!("lu_str_byte({r}, {}, {line})", cs[1]),
+            (Ty::Str, "slice") => format!("lu_str_slice({r}, {}, {}, {line})", cs[1], cs[2]),
+            (Ty::Str, "contains") => format!("lu_str_contains({r}, {})", cs[1]),
+            (Ty::Str, "starts_with") => format!("lu_str_starts_with({r}, {})", cs[1]),
+            (Ty::Str, "ends_with") => format!("lu_str_ends_with({r}, {})", cs[1]),
+            (Ty::Str, "find") => {
+                let t = self.fresh("t_found");
+                format!("({{ int64_t {t} = lu_str_find({r}, {}); ({opt_int}){{{t} >= 0, {t}}}; }})", cs[1])
+            }
+            (Ty::Str, "split") => format!("lu_str_split({r}, {}, {line})", cs[1]),
+            (Ty::Str, "trim") => format!("lu_str_trim({r})"),
+            (Ty::Str, "repeat") => format!("lu_str_repeat({r}, {}, {line})", cs[1]),
+            (Ty::Str, "parse_int") => {
+                let t = self.fresh("t_parsed");
+                format!("({{ int64_t {t} = 0; bool {t}_ok = lu_str_parse_int({r}, &{t}); ({opt_int}){{{t}_ok, {t}}}; }})")
+            }
+            (Ty::Optional(_), "is_some") => format!("({r}).some"),
+            (Ty::Optional(_), "is_none") => format!("(!({r}).some)"),
+            _ => unreachable!("unknown built-in method {method}"),
+        }
+    }
+
+    fn binary(&mut self, expr: &Expr, op: BinOp, l: &Expr, r: &Expr, line: usize) -> String {
         if matches!(op, BinOp::And | BinOp::Or) {
             // Short-circuit: the right operand must stay unevaluated.
             let (lc, rc) = (self.expr(l), self.expr(r));
             return format!("({lc} {} {rc})", op.symbol());
+        }
+        if op == BinOp::Coalesce {
+            // The right side is only evaluated when the left one is `none`.
+            let opt_ty = self.info.ty(l).clone();
+            let lc = self.expr(l);
+            let rc = self.expr(r);
+            let t = self.fresh("t_opt");
+            // When the right side has the same optional type as the left, the result is that optional.
+            let present = if *self.info.final_ty(r) == opt_ty { t.clone() } else { format!("{t}.value") };
+            let _ = expr;
+            if !has_value(self.info.final_ty(r)) {
+                // `opt ?? panic(...)`: a C conditional cannot have a `void` branch.
+                return format!("({{ {} {t} = {lc}; if (!{t}.some) {{ {rc}; }} {t}.value; }})", c_type(&opt_ty));
+            }
+            return format!("({{ {} {t} = {lc}; {t}.some ? {present} : ({rc}); }})", c_type(&opt_ty));
         }
         let operand_ty = self.info.ty(l).clone();
         let (prelude, cs) = self.sequenced(&[l, r]);
@@ -674,6 +1197,10 @@ impl<'a> Gen<'a> {
                 let c = self.expr(&args[0].expr);
                 format!("lu_panic_str({c}, {line})")
             }
+            "chr" => {
+                let c = self.expr(&args[0].expr);
+                format!("lu_chr({c}, {line})")
+            }
             _ => {
                 let operands: Vec<(bool, &Expr)> = args.iter().map(|a| (a.mut_mark, &a.expr)).collect();
                 let (prelude, cs) = self.call_operands(&operands);
@@ -698,10 +1225,12 @@ impl<'a> Gen<'a> {
     }
 
     fn if_value_chain(&mut self, expr: &Expr, tmp: Option<&str>) {
-        let ExprKind::If { cond, then, otherwise } = &expr.kind else { unreachable!() };
-        let cond_c = self.expr(cond);
-        self.line(&format!("if ({cond_c}) {{"));
+        let ExprKind::If { then, otherwise, .. } = &expr.kind else { unreachable!() };
+        let is_let = self.open_if(expr);
         self.value_block(then, tmp);
+        if is_let {
+            self.scopes.pop();
+        }
         match otherwise.as_deref() {
             Some(Else::Block(b)) => {
                 self.line("} else {");
@@ -714,6 +1243,10 @@ impl<'a> Gen<'a> {
                 self.line("}");
             }
             None => self.line("}"),
+        }
+        if is_let {
+            self.indent -= 1;
+            self.line("}");
         }
     }
 
@@ -731,7 +1264,7 @@ impl<'a> Gen<'a> {
     }
 
     fn assign_value(&mut self, e: &Expr, tmp: &str) {
-        if has_value(self.info.ty(e)) {
+        if has_value(self.info.final_ty(e)) {
             let c = self.expr(e);
             self.line(&format!("{tmp} = {c};"));
         } else {
@@ -839,5 +1372,11 @@ mod tests {
     fn escapes_c_strings() {
         assert_eq!(c_string("a\"b\\c?\n"), "a\\\"b\\\\c\\?\\n");
         assert_eq!(c_string("ñ"), "\\303\\261");
+    }
+
+    #[test]
+    fn type_keys_are_unique_and_readable() {
+        assert_eq!(type_key(&Ty::List(Box::new(Ty::Optional(Box::new(Ty::Str))))), "LOs");
+        assert_eq!(type_key(&Ty::Struct("A_b".into())), "T3A_b");
     }
 }

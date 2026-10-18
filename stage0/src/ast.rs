@@ -86,8 +86,18 @@ pub struct ConstDecl {
 
 #[derive(Debug, Clone)]
 pub struct TypeExpr {
-    pub name: String,
+    pub kind: TypeKind,
     pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub enum TypeKind {
+    /// `int`, `str`, `User`...
+    Named(String),
+    /// `[]T`
+    List(Box<TypeExpr>),
+    /// `?T`
+    Optional(Box<TypeExpr>),
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +156,13 @@ pub enum ForKind {
         start: Expr,
         end: Expr,
     },
+    /// `for x in list { }` or `for x in own list { }`
+    Each {
+        var: String,
+        var_span: Span,
+        owned: bool,
+        iter: Expr,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +186,8 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    /// `a ?? b`
+    Coalesce,
 }
 
 impl BinOp {
@@ -187,6 +206,7 @@ impl BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::Coalesce => "??",
         }
     }
 }
@@ -223,7 +243,13 @@ pub enum ExprKind {
     Int(i64),
     Bool(bool),
     Str(Vec<StrSegment>),
+    /// `none`
+    None,
+    /// `[a, b, c]`
+    List(Vec<Expr>),
     Ident(String),
+    /// `list[index]`
+    Index(Box<Expr>, Box<Expr>),
     Unary(UnOp, Box<Expr>),
     Binary(BinOp, Box<Expr>, Box<Expr>),
     Call {
@@ -248,6 +274,8 @@ pub enum ExprKind {
         fields: Vec<FieldInit>,
     },
     If {
+        /// `if let name = cond`: `cond` is optional and `name` holds its value in `then`.
+        binding: Option<(String, Span)>,
         cond: Box<Expr>,
         then: Block,
         otherwise: Option<Box<Else>>,

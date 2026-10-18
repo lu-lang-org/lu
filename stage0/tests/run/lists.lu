@@ -1,0 +1,67 @@
+struct Item {
+    name: str
+    qty: int
+}
+
+fn total(items: []Item) -> int {
+    var sum = 0
+    for item in items {
+        sum += item.qty
+    }
+    return sum
+}
+
+fn add_item(items: mut []Item, name: str, qty: int) {
+    items.push(Item{ name: name, qty: qty })
+}
+
+fn main() {
+    var nums = [3, 1, 4, 1, 5]
+    print(nums.len())
+    print(nums[2])
+    nums[2] = 40
+    nums[0] += 10
+    print(nums[0] + nums[2])
+    nums.push(9)
+    print(nums.len())
+
+    var empty: []str = []
+    print(empty.is_empty())
+    empty.push("a")
+    print(empty.is_empty())
+
+    if let last = nums.pop() {
+        print("popped {last}")
+    }
+    var drained: []int = []
+    let gone = drained.pop()
+    print(gone.is_none())
+
+    var items: []Item = []
+    add_item(mut items, "apple", 2)
+    add_item(mut items, "pear", 3)
+    items[1].qty += 1
+    print(total(items))
+
+    var copied = items.clone()
+    copied[0].qty = 100
+    print("{items[0].qty} {copied[0].qty}")
+
+    var grid: [][]int = [[1, 2], [3]]
+    grid[1].push(4)
+    grid.push([])
+    var cells = 0
+    for row in grid {
+        for cell in row {
+            cells += cell
+        }
+    }
+    print("{grid.len()} rows, sum {cells}")
+    let deep = grid.clone()
+    grid[0][0] = 99
+    print("{deep[0][0]} {grid[0][0]}")
+
+    for word in own ["x", "y"] {
+        print(word)
+    }
+}

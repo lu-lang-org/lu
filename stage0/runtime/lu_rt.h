@@ -120,6 +120,131 @@ static lu_str lu_bool_to_str(bool v) {
     return v ? LU_STR("true", 4) : LU_STR("false", 5);
 }
 
+__attribute__((noreturn)) static void lu_index_panic(int64_t index, int64_t len, int64_t line) {
+    char msg[96];
+    snprintf(msg, sizeof msg, "index out of bounds: the index is %lld but the length is %lld",
+             (long long)index, (long long)len);
+    lu_panic(msg, line);
+}
+
+static int64_t lu_str_byte(lu_str s, int64_t i, int64_t line) {
+    if (i < 0 || i >= s.len) lu_index_panic(i, s.len, line);
+    return s.ptr[i];
+}
+
+static bool lu_is_char_boundary(lu_str s, int64_t i) {
+    return i == 0 || i == s.len || (s.ptr[i] & 0xC0) != 0x80;
+}
+
+/* Strings are immutable, so a slice shares the original bytes. */
+static lu_str lu_str_slice(lu_str s, int64_t start, int64_t end, int64_t line) {
+    if (start < 0 || end < start || end > s.len) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "slice %lld..%lld out of bounds for a string of length %lld",
+                 (long long)start, (long long)end, (long long)s.len);
+        lu_panic(msg, line);
+    }
+    if (!lu_is_char_boundary(s, start) || !lu_is_char_boundary(s, end))
+        lu_panic("slice does not fall on a character boundary", line);
+    return (lu_str){s.ptr + start, end - start};
+}
+
+static int64_t lu_str_find(lu_str s, lu_str needle) {
+    if (needle.len == 0) return 0;
+    for (int64_t i = 0; i + needle.len <= s.len; i++) {
+        if (memcmp(s.ptr + i, needle.ptr, (size_t)needle.len) == 0) return i;
+    }
+    return -1;
+}
+
+static bool lu_str_contains(lu_str s, lu_str needle) {
+    return lu_str_find(s, needle) >= 0;
+}
+
+static bool lu_str_starts_with(lu_str s, lu_str prefix) {
+    return prefix.len <= s.len && (prefix.len == 0 || memcmp(s.ptr, prefix.ptr, (size_t)prefix.len) == 0);
+}
+
+static bool lu_str_ends_with(lu_str s, lu_str suffix) {
+    return suffix.len <= s.len &&
+           (suffix.len == 0 || memcmp(s.ptr + s.len - suffix.len, suffix.ptr, (size_t)suffix.len) == 0);
+}
+
+static bool lu_is_space(uint8_t c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static lu_str lu_str_trim(lu_str s) {
+    int64_t start = 0, end = s.len;
+    while (start < end && lu_is_space(s.ptr[start])) start++;
+    while (end > start && lu_is_space(s.ptr[end - 1])) end--;
+    return (lu_str){s.ptr + start, end - start};
+}
+
+static lu_str lu_str_repeat(lu_str s, int64_t n, int64_t line) {
+    if (n < 0) lu_panic("repeat count is negative", line);
+    if (s.len == 0) return s;
+    int64_t total;
+    if (__builtin_mul_overflow(s.len, n, &total)) lu_panic("integer overflow", line);
+    uint8_t *buf = lu_alloc(total);
+    for (int64_t i = 0; i < n; i++) memcpy(buf + i * s.len, s.ptr, (size_t)s.len);
+    return (lu_str){buf, total};
+}
+
+/* Decimal with an optional leading `-`; false on anything else or overflow. */
+static bool lu_str_parse_int(lu_str s, int64_t *out) {
+    int64_t i = 0;
+    bool negative = false;
+    if (s.len > 0 && s.ptr[0] == '-') {
+        negative = true;
+        i = 1;
+    }
+    if (i == s.len) return false;
+    int64_t value = 0;
+    for (; i < s.len; i++) {
+        uint8_t c = s.ptr[i];
+        if (c < '0' || c > '9') return false;
+        int64_t digit = c - '0';
+        if (__builtin_mul_overflow(value, 10, &value)) return false;
+        /* Accumulate negatively so that INT64_MIN parses. */
+        if (__builtin_sub_overflow(value, digit, &value)) return false;
+    }
+    if (!negative) {
+        if (value == INT64_MIN) return false;
+        value = -value;
+    }
+    *out = value;
+    return true;
+}
+
+/* UTF-8 encoding of one Unicode code point. */
+static lu_str lu_chr(int64_t code, int64_t line) {
+    if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+        lu_panic("chr: not a Unicode code point", line);
+    uint8_t *buf = lu_alloc(4);
+    int64_t n;
+    if (code < 0x80) {
+        buf[0] = (uint8_t)code;
+        n = 1;
+    } else if (code < 0x800) {
+        buf[0] = (uint8_t)(0xC0 | (code >> 6));
+        buf[1] = (uint8_t)(0x80 | (code & 0x3F));
+        n = 2;
+    } else if (code < 0x10000) {
+        buf[0] = (uint8_t)(0xE0 | (code >> 12));
+        buf[1] = (uint8_t)(0x80 | ((code >> 6) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | (code & 0x3F));
+        n = 3;
+    } else {
+        buf[0] = (uint8_t)(0xF0 | (code >> 18));
+        buf[1] = (uint8_t)(0x80 | ((code >> 12) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | ((code >> 6) & 0x3F));
+        buf[3] = (uint8_t)(0x80 | (code & 0x3F));
+        n = 4;
+    }
+    return (lu_str){buf, n};
+}
+
 /* ------------------------------------------------------------------ io */
 
 static void lu_print(lu_str s) {

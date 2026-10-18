@@ -1,0 +1,90 @@
+struct User {
+    name: str
+    email: ?str
+}
+
+fn find(users: []User, name: str) -> ?User {
+    for u in users {
+        if u.name == name {
+            return u
+        }
+    }
+    return none
+}
+
+fn first_even(nums: []int) -> ?int {
+    for n in nums {
+        if n % 2 == 0 {
+            return n
+        }
+    }
+    return none
+}
+
+enum Tree {
+    Leaf
+    Node(value: int, left: Tree, right: Tree)
+}
+
+fn max_of(t: Tree) -> ?int {
+    return match t {
+        Leaf => none
+        Node(v, l, r) => {
+            var best = v
+            if let lm = max_of(l) {
+                if lm > best { best = lm }
+            }
+            if let rm = max_of(r) {
+                if rm > best { best = rm }
+            }
+            best
+        }
+    }
+}
+
+fn count_call(c: mut int) -> int {
+    c += 1
+    return 0
+}
+
+fn main() {
+    let users = [
+        User{ name: "ana", email: "ana@lu.dev" },
+        User{ name: "bo" },
+    ]
+    if let u = find(users, "ana") {
+        print("found {u.name}")
+        if let e = u.email {
+            print("email {e}")
+        }
+    }
+    let bo = find(users, "bo")
+    if let u = bo {
+        let email = u.email ?? "no email"
+        print("{u.name}: {email}")
+    }
+    if let u = find(users, "cy") {
+        print("unexpected {u.name}")
+    } else if let u = find(users, "bo") {
+        print("cy not found, but {u.name} is")
+    }
+
+    print(first_even([1, 3, 6, 7]) ?? -1)
+    print(first_even([1, 3]) ?? -1)
+
+    let maybe: ?int = none
+    let fallback: ?int = maybe ?? first_even([8])
+    print(fallback.is_some())
+
+    let t = Tree.Node(5, Tree.Node(9, Tree.Leaf, Tree.Leaf), Tree.Node(2, Tree.Leaf, Tree.Leaf))
+    print(max_of(t) ?? 0)
+    print(max_of(Tree.Leaf).is_none())
+
+    var calls = 0
+    let present: ?int = 3
+    let v = present ?? count_call(mut calls)
+    print("{v} {calls}")
+
+    let label = if let n = first_even([4]) { "even {n}" } else { "none" }
+    print(label)
+}

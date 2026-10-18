@@ -1,0 +1,37 @@
+fn main() {
+    let s = "  hello, lu world  "
+    let t = s.trim()
+    print("[{t}]")
+    print(t.len())
+    print(t.byte(0))
+    print(t.slice(7, 9))
+    print(t.contains("lu"))
+    print(t.starts_with("hello"))
+    print(t.ends_with("planet"))
+    print(t.find("world") ?? -1)
+    print(t.find("mars") ?? -1)
+
+    let parts = "a,b,,c".split(",")
+    print(parts.len())
+    for p in parts {
+        print("<{p}>")
+    }
+    print("ab".repeat(3))
+    print(chr(65) + chr(241) + chr(128512))
+    print("ñ".len())
+
+    let n = "42".parse_int() ?? 0
+    let bad = "4x2".parse_int() ?? -1
+    let neg = "-7".parse_int() ?? 0
+    print(n + bad + neg)
+
+    var digits = 0
+    let text = "a1b22c333"
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 48 && b <= 57 {
+            digits += 1
+        }
+    }
+    print(digits)
+}

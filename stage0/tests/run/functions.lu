@@ -1,0 +1,44 @@
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn increment(counter: mut int, by: int) {
+    counter += by
+}
+
+fn shout(text: own str) -> str {
+    return text + "!"
+}
+
+fn first_multiple(of: int, above: int) -> int {
+    for i in above..above + of + 1 {
+        if i % of == 0 {
+            return i
+        }
+    }
+    panic("unreachable")
+}
+
+fn say(msg: str) {
+    if msg == "" {
+        return
+    }
+    print(msg)
+}
+
+fn main() {
+    print(fib(20))
+
+    var hits = 0
+    increment(mut hits, 2)
+    increment(mut hits, 3)
+    print(hits)
+
+    print(shout("hey"))
+    print(first_multiple(7, 30))
+    say("")
+    say("done")
+}

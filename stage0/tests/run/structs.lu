@@ -1,0 +1,43 @@
+copy struct Point {
+    x: int
+    y: int
+}
+
+struct Player {
+    name: str
+    pos: Point
+    score: int
+    alive: bool
+}
+
+fn moved(p: Point, dx: int) -> Point {
+    return Point{ x: p.x + dx, y: p.y }
+}
+
+fn reward(player: mut Player, points: int) {
+    player.score += points
+    player.pos.y += 1
+}
+
+fn describe(p: Player) -> str {
+    return "{p.name} at ({p.pos.x}, {p.pos.y}) with {p.score} points, alive: {p.alive}"
+}
+
+fn main() {
+    var ana = Player{
+        name: "Ana",
+        pos: Point{ x: 1, y: 2 },
+        alive: true,
+    }
+    print(describe(ana))
+
+    reward(mut ana, 10)
+    ana.pos = moved(ana.pos, 5)
+    print(describe(ana))
+
+    let ghost = Player{ name: "Ghost" }
+    print(describe(ghost))
+
+    let origin = Point{}
+    print(origin.x + origin.y)
+}

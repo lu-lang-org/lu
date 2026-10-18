@@ -1,0 +1,68 @@
+fn classify(n: int) -> str {
+    if n < 0 {
+        return "negative"
+    } else if n == 0 {
+        return "zero"
+    } else {
+        return "positive"
+    }
+}
+
+fn main() {
+    print(classify(-5))
+    print(classify(0))
+    print(classify(8))
+
+    let score = 72
+    let label = if score >= 90 { "A" } else if score >= 70 { "B" } else { "C" }
+    print(label)
+
+    var sum = 0
+    for i in 0..5 {
+        sum += i
+    }
+    print(sum)
+
+    var countdown = 3
+    for countdown > 0 {
+        print(countdown)
+        countdown -= 1
+    }
+
+    var odd = 0
+    for i in 0..10 {
+        if i % 2 == 0 {
+            continue
+        }
+        odd += 1
+    }
+    print(odd)
+
+    var steps = 0
+    for {
+        steps += 1
+        if steps == 4 {
+            break
+        }
+    }
+    print(steps)
+
+    var pairs = 0
+    for a in 0..3 {
+        for b in 0..3 {
+            if b > a {
+                break
+            }
+            pairs += 1
+        }
+    }
+    print(pairs)
+
+    let big = if sum > 5 {
+        let doubled = sum * 2
+        doubled + 1
+    } else {
+        0
+    }
+    print(big)
+}

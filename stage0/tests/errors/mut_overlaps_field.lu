@@ -1,0 +1,12 @@
+// error: `p` is borrowed with `mut` and also used by another argument
+struct P {
+    x: int
+}
+
+fn f(a: mut P, b: int) {
+}
+
+fn main() {
+    var p = P{ x: 1 }
+    f(mut p, p.x)
+}

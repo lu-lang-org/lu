@@ -1,0 +1,22 @@
+fn trace(label: str, value: int) -> int {
+    print(label)
+    return value
+}
+
+fn pair(a: int, b: int) -> int {
+    return a * 10 + b
+}
+
+struct Pair {
+    a: int
+    b: int
+}
+
+fn main() {
+    print(pair(trace("first", 1), trace("second", 2)))
+    print(trace("left", 3) - trace("right", 1))
+    let p = Pair{ b: trace("b", 2), a: trace("a", 1) }
+    print(p.a + p.b)
+    print("{trace("x", 1)}{trace("y", 2)}")
+    print(false && trace("never", 1) == 1)
+}

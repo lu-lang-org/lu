@@ -134,7 +134,7 @@ pub fn expand(program: &Program, info: &Info) -> Result<(Program, ExpansionHints
     if let Some(message) = mono.runaway {
         return Err(message);
     }
-    Ok((Program { items: mono.items, std_from: program.std_from }, mono.hints))
+    Ok((Program { items: mono.items, std_from: program.std_from, std_files: program.std_files.clone() }, mono.hints))
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.

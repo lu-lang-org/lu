@@ -1,0 +1,62 @@
+// Approvals: calls with the same id wait under ids of their own, and a
+// decision made as soon as the approval event arrives is not lost.
+import "std/ai"
+
+/// Does something that needs a person's approval.
+fn danger(
+    /// What to do.
+    what: str,
+) -> str {
+    return "did {what}"
+}
+
+// Calls `danger` with the call id `id` on the first turn, then answers.
+struct Scripted {
+    id: str
+}
+
+fn (m: Scripted) complete(request: ModelRequest) -> ModelResponse! {
+    if request.messages.len() == 1 {
+        let input = json("\{\"what\": \"x\"\}")?
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: m.id, name: "danger", input: input }] }
+    }
+    return ModelResponse{ text: "finished: {request.messages[request.messages.len() - 1].content}", tool_calls: [] }
+}
+
+fn make(approvals: Approvals, id: str) -> Agent[str] {
+    return Agent{ model: Scripted{ id: id }, instructions: "x", tools: [ai.tool(danger).needs_approval()], approvals: approvals }
+}
+
+fn main() -> ! {
+    let approvals = ai.approvals()
+    let first = make(approvals, "same")
+    let second = make(approvals, "same")
+    let r1 = spawn { return first.ask("go") or err { "error {err.message()}" } }
+    let r2 = spawn { return second.ask("go") or err { "error {err.message()}" } }
+    <-approvals.requests
+    <-approvals.requests
+    print("waiting: {approvals.pending().len()}")
+    print("decide same: {approvals.decide("same", true)}")
+    print("decide same-1: {approvals.decide("same-1", false)}")
+    print("decide same again: {approvals.decide("same", true)}")
+    let a = r1.wait()
+    let b = r2.wait()
+    // One call was approved and the other denied, in either order.
+    let results = if a.contains("did x") { [a, b] } else { [b, a] }
+    print("approved: {results[0]}")
+    print("denied: {results[1]}")
+
+    // Decided the moment the event arrives.
+    let agent = make(approvals, "now")
+    for event in agent.stream("go") {
+        if event.kind == "approval" {
+            print("approval {event.name} {event.id}")
+            approvals.decide(event.id, true)
+        } else if event.kind == "tool_result" || event.kind == "answer" {
+            print("{event.kind}: {event.text}")
+        } else {
+            print(event.kind)
+        }
+    }
+    print("waiting at the end: {approvals.pending().len()}")
+}

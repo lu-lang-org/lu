@@ -2730,6 +2730,42 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             }
             ("time", "sleep") => format!("lu_sleep_ms({})", cs[0]),
             ("time", "now_ms") => "lu_now_ms()".to_string(),
+            ("sys", "listen" | "connect" | "accept") => {
+                let r = c_type(&Ty::fallible(Ty::Int));
+                let call = match name {
+                    "listen" => format!("lu_sock_open({}, true, &{out}, &{err})", cs[0]),
+                    "connect" => format!("lu_sock_open({}, false, &{out}, &{err})", cs[0]),
+                    _ => format!("lu_sock_accept({}, &{out}, &{err})", cs[0]),
+                };
+                format!("({{ int64_t {out} = 0; lu_error {err} = {{0}}; bool {ok} = {call}; ({r}){{{ok}, {out}, {err}}}; }})")
+            }
+            ("sys", "write" | "ws_send") => {
+                let r = c_type(&Ty::fallible(Ty::Unit));
+                let call = if name == "write" { format!("lu_sock_write({}, {}, &{err})", cs[0], cs[1]) } else { format!("lu_ws_send({}, {}, {}, &{err})", cs[0], cs[1], cs[2]) };
+                format!("({{ lu_error {err} = {{0}}; bool {ok} = {call}; ({r}){{{ok}, {err}}}; }})")
+            }
+            ("sys", "read_until" | "read_n") => {
+                let r = c_type(&Ty::fallible(Ty::Str));
+                let call = if name == "read_until" { format!("lu_sock_read_until({}, {}, {}, &{out}, &{err})", cs[0], cs[1], cs[2]) } else { format!("lu_sock_read_n({}, {}, &{out}, &{err})", cs[0], cs[1]) };
+                format!("({{ lu_str {out} = {{0}}; lu_error {err} = {{0}}; bool {ok} = {call}; ({r}){{{ok}, {out}, {err}}}; }})")
+            }
+            ("sys", "ws_recv") => {
+                let r = c_type(&Ty::fallible(Ty::Optional(Box::new(Ty::Str))));
+                let some = self.fresh("t_some");
+                format!(
+                    "({{ lu_str {out} = {{0}}; lu_error {err} = {{0}}; bool {some} = false; bool {ok} = lu_ws_recv({}, {}, &{some}, &{out}, &{err}); ({r}){{.ok = {ok}, .value = ({opt_str}){{{some}, {out}}}, .err = {err}}}; }})",
+                    cs[0], cs[1]
+                )
+            }
+            ("sys", "close") => format!("lu_sock_close({})", cs[0]),
+            ("sys", "shutdown") => format!("lu_sock_shutdown({})", cs[0]),
+            ("sys", "timeout") => format!("lu_sock_timeout({}, {})", cs[0], cs[1]),
+            ("sys", "lower") => format!("lu_lower_ascii({})", cs[0]),
+            ("sys", "utf8_valid") => format!("({{ lu_str t_s = {}; lu_utf8_valid(t_s.ptr, t_s.len); }})", cs[0]),
+            ("sys", "ws_close") => format!("lu_ws_close({}, {})", cs[0], cs[1]),
+            ("sys", "percent_decode") => format!("lu_percent_decode({})", cs[0]),
+            ("sys", "ws_accept_key") => format!("lu_ws_accept_key({})", cs[0]),
+            ("sys", "ws_new_key") => "lu_ws_new_key()".to_string(),
             ("fs", "read_file") => {
                 let r = c_type(&Ty::fallible(Ty::Str));
                 format!(

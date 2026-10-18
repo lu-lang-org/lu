@@ -11,6 +11,8 @@ pub struct Program {
     /// The offset where the standard library written in Lu starts (`usize::MAX`
     /// without it): its declarations may use names containing `__`.
     pub std_from: usize,
+    /// The standard modules written in Lu, by the offset where each starts.
+    pub std_files: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone)]

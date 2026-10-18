@@ -1558,3 +1558,443 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     *out = content;
     return true;
 }
+
+/* -------------------------------------------------------------- sockets */
+/*
+ * The primitives of the server and WebSocket code in std/http (written in
+ * Lu): listening, accepting, connecting, reading and writing bytes, and
+ * WebSocket frames. A socket is its file descriptor.
+ */
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <sys/socket.h>
+
+static lu_error lu_sock_error(const char *what, lu_str addr) {
+    lu_buf b = {0};
+    lu_buf_cstr(&b, what);
+    if (addr.len > 0) {
+        lu_buf_cstr(&b, " `");
+        lu_buf_raw(&b, addr);
+        lu_buf_cstr(&b, "`");
+    }
+    lu_buf_cstr(&b, ": ");
+    lu_buf_cstr(&b, strerror(errno));
+    return (lu_error){lu_buf_str(&b)};
+}
+
+/* "host:port", ":port" or "[::1]:port" into C strings. */
+static bool lu_split_addr(lu_str addr, char *host, size_t hn, char *port, size_t pn) {
+    int64_t colon = -1;
+    for (int64_t i = addr.len - 1; i >= 0; i--) {
+        if (addr.ptr[i] == ':') {
+            colon = i;
+            break;
+        }
+    }
+    if (colon < 0 || colon + 1 >= addr.len) return false;
+    int64_t hs = 0, he = colon;
+    if (he > hs && addr.ptr[hs] == '[' && addr.ptr[he - 1] == ']') {
+        hs++;
+        he--;
+    }
+    if ((size_t)(he - hs) >= hn || (size_t)(addr.len - colon - 1) >= pn) return false;
+    memcpy(host, addr.ptr + hs, (size_t)(he - hs));
+    host[he - hs] = 0;
+    memcpy(port, addr.ptr + colon + 1, (size_t)(addr.len - colon - 1));
+    port[addr.len - colon - 1] = 0;
+    return true;
+}
+
+static void lu_no_sigpipe(void) {
+    static bool done = false;
+    if (!done) {
+        signal(SIGPIPE, SIG_IGN); /* a closed peer is an error, not a crash */
+        done = true;
+    }
+}
+
+/* Listening and connecting need `net("<host>")` inside a limited function. */
+static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
+    lu_buf url = {0};
+    lu_buf_cstr(&url, "tcp://");
+    lu_buf_raw(&url, addr);
+    lu_caps *c = lu_caps_deny("net", lu_buf_str(&url));
+    if (!c) return false;
+    *err = lu_caps_error(c, what, addr, "`net(\"<host>\")`");
+    return true;
+}
+
+static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err) {
+    lu_no_sigpipe();
+    if (lu_sock_denied(addr, listening ? "listen on" : "connect to", err)) return false;
+    char host[256], port[16];
+    if (!lu_split_addr(addr, host, sizeof host, port, sizeof port)) {
+        *err = lu_error_msg("not an address (host:port): ", addr);
+        return false;
+    }
+    struct addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (listening) hints.ai_flags = AI_PASSIVE;
+    int rc = getaddrinfo(host[0] ? host : NULL, port, &hints, &res);
+    if (rc != 0) {
+        lu_buf b = {0};
+        lu_buf_cstr(&b, "cannot resolve `");
+        lu_buf_raw(&b, addr);
+        lu_buf_cstr(&b, "`: ");
+        lu_buf_cstr(&b, gai_strerror(rc));
+        *err = (lu_error){lu_buf_str(&b)};
+        return false;
+    }
+    int s = -1;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (s < 0) continue;
+        int one = 1;
+#ifdef SO_NOSIGPIPE
+        setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+        if (listening) {
+            setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+            if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 128) == 0) break;
+        } else {
+            if (connect(s, a->ai_addr, a->ai_addrlen) == 0) {
+                setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+                break;
+            }
+        }
+        int saved = errno;
+        close(s);
+        errno = saved;
+        s = -1;
+    }
+    freeaddrinfo(res);
+    if (s < 0) {
+        *err = lu_sock_error(listening ? "cannot listen on" : "cannot connect to", addr);
+        return false;
+    }
+    *fd = s;
+    return true;
+}
+
+static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
+    for (;;) {
+        int c = accept((int)fd, NULL, NULL);
+        if (c >= 0) {
+            int one = 1;
+#ifdef SO_NOSIGPIPE
+            setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            *conn = c;
+            return true;
+        }
+        if (errno != EINTR) {
+            *err = lu_sock_error("cannot accept a connection", (lu_str){0});
+            return false;
+        }
+    }
+}
+
+static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
+    int64_t done = 0;
+    while (done < data.len) {
+        ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            *err = lu_sock_error("cannot write to the connection", (lu_str){0});
+            return false;
+        }
+        done += n;
+    }
+    return true;
+}
+
+/* Exactly `n` bytes, or fewer when the peer closes (a short read). */
+static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got, lu_error *err) {
+    *got = 0;
+    while (*got < n) {
+        ssize_t r = recv((int)fd, buf + *got, (size_t)(n - *got), 0);
+        if (r == 0) return true;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+            return false;
+        }
+        *got += r;
+    }
+    return true;
+}
+
+/* Bytes up to and including `end` (such as "\r\n\r\n"), at most `max`.
+ * "" when the peer closed before sending anything. */
+static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out, lu_error *err) {
+    lu_buf b = {0};
+    for (;;) {
+        uint8_t c;
+        int64_t got;
+        if (!lu_sock_read_exact(fd, &c, 1, &got, err)) return false;
+        if (got == 0) {
+            if (b.len == 0) {
+                *out = (lu_str){0};
+                return true;
+            }
+            *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+            return false;
+        }
+        lu_buf_put(&b, &c, 1);
+        if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) break;
+        if (b.len > max) {
+            *err = lu_error_msg("the message is too long", (lu_str){0});
+            return false;
+        }
+    }
+    *out = lu_buf_str(&b);
+    return true;
+}
+
+static bool lu_sock_read_n(int64_t fd, int64_t n, lu_str *out, lu_error *err) {
+    if (n < 0 || n > ((int64_t)1 << 30)) {
+        *err = lu_error_msg("invalid length to read", (lu_str){0});
+        return false;
+    }
+    uint8_t *buf = lu_alloc(n);
+    int64_t got;
+    if (!lu_sock_read_exact(fd, buf, n, &got, err)) return false;
+    if (got < n) {
+        *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+        return false;
+    }
+    *out = (lu_str){buf, n};
+    return true;
+}
+
+static void lu_sock_close(int64_t fd) { close((int)fd); }
+
+/* Stops reading and writing, but keeps the descriptor: only its owner
+ * closes it, so its number cannot go to another connection meanwhile. */
+static void lu_sock_shutdown(int64_t fd) { shutdown((int)fd, SHUT_RDWR); }
+
+/* A read that waits longer than `ms` fails (0: no limit). */
+static void lu_sock_timeout(int64_t fd, int64_t ms) {
+    struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
+    setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+}
+
+/* ASCII letters in lower case; other bytes as they are. */
+static lu_str lu_lower_ascii(lu_str s) {
+    uint8_t *buf = lu_alloc(s.len);
+    for (int64_t i = 0; i < s.len; i++) buf[i] = (s.ptr[i] >= 'A' && s.ptr[i] <= 'Z') ? (uint8_t)(s.ptr[i] + 32) : s.ptr[i];
+    return (lu_str){buf, s.len};
+}
+
+/* "%41b+c" is "Ab c". */
+static lu_str lu_percent_decode(lu_str s) {
+    lu_buf b = {0};
+    for (int64_t i = 0; i < s.len; i++) {
+        uint8_t c = s.ptr[i];
+        int hi, lo;
+#define LU_HEX(x) ((x) >= '0' && (x) <= '9' ? (x) - '0' : (x) >= 'a' && (x) <= 'f' ? (x) - 'a' + 10 : (x) >= 'A' && (x) <= 'F' ? (x) - 'A' + 10 : -1)
+        if (c == '%' && i + 2 < s.len && (hi = LU_HEX(s.ptr[i + 1])) >= 0 && (lo = LU_HEX(s.ptr[i + 2])) >= 0) {
+            uint8_t v = (uint8_t)(hi * 16 + lo);
+            lu_buf_put(&b, &v, 1);
+            i += 2;
+        } else if (c == '+') {
+            lu_buf_cstr(&b, " ");
+        } else {
+            lu_buf_put(&b, &c, 1);
+        }
+#undef LU_HEX
+    }
+    return lu_buf_str(&b);
+}
+
+/* ------------------------------------------------------------ websockets */
+
+static void lu_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
+    uint32_t h[5] = {0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0};
+    size_t total = ((len + 8) / 64 + 1) * 64;
+    uint8_t *m = lu_alloc((int64_t)total);
+    memset(m, 0, total);
+    memcpy(m, data, len);
+    m[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) m[total - 1 - i] = (uint8_t)(bits >> (8 * i));
+    for (size_t off = 0; off < total; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)m[off + 4 * i] << 24 | (uint32_t)m[off + 4 * i + 1] << 16 | (uint32_t)m[off + 4 * i + 2] << 8 | m[off + 4 * i + 3];
+        for (int i = 16; i < 80; i++) {
+            uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = x << 1 | x >> 31;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+            uint32_t t = (a << 5 | a >> 27) + f + e + k + w[i];
+            e = d; d = c; c = b << 30 | b >> 2; b = a; a = t;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
+    }
+    for (int i = 0; i < 5; i++) {
+        out[4 * i] = (uint8_t)(h[i] >> 24);
+        out[4 * i + 1] = (uint8_t)(h[i] >> 16);
+        out[4 * i + 2] = (uint8_t)(h[i] >> 8);
+        out[4 * i + 3] = (uint8_t)h[i];
+    }
+}
+
+static lu_str lu_base64(const uint8_t *data, size_t len) {
+    static const char *t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    lu_buf b = {0};
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = (uint32_t)data[i] << 16 | (i + 1 < len ? (uint32_t)data[i + 1] << 8 : 0) | (i + 2 < len ? data[i + 2] : 0);
+        char q[4] = {t[v >> 18 & 63], t[v >> 12 & 63], i + 1 < len ? t[v >> 6 & 63] : '=', i + 2 < len ? t[v & 63] : '='};
+        lu_buf_put(&b, q, 4);
+    }
+    return lu_buf_str(&b);
+}
+
+/* The `Sec-WebSocket-Accept` answer to a `Sec-WebSocket-Key`. */
+static lu_str lu_ws_accept_key(lu_str key) {
+    lu_buf b = {0};
+    lu_buf_raw(&b, key);
+    lu_buf_cstr(&b, "258EAFA5-E914-47DA-95CA-C5AB0DC11B85");
+    uint8_t digest[20];
+    lu_sha1(b.ptr, (size_t)b.len, digest);
+    return lu_base64(digest, 20);
+}
+
+/* A random key for a client's handshake. */
+static lu_str lu_ws_new_key(void) {
+    uint8_t r[16];
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f || fread(r, 1, 16, f) != 16) {
+        for (int i = 0; i < 16; i++) r[i] = (uint8_t)(rand() ^ (lu_now_ms() >> (i % 8)));
+    }
+    if (f) fclose(f);
+    return lu_base64(r, 16);
+}
+
+static bool lu_ws_frame(int64_t fd, int opcode, lu_str payload, bool mask, lu_error *err) {
+    lu_buf b = {0};
+    uint8_t head[14];
+    int n = 0;
+    head[n++] = (uint8_t)(0x80 | opcode);
+    uint8_t m = mask ? 0x80 : 0;
+    if (payload.len < 126) head[n++] = m | (uint8_t)payload.len;
+    else if (payload.len < 65536) {
+        head[n++] = m | 126;
+        head[n++] = (uint8_t)(payload.len >> 8);
+        head[n++] = (uint8_t)payload.len;
+    } else {
+        head[n++] = m | 127;
+        for (int i = 7; i >= 0; i--) head[n++] = (uint8_t)((uint64_t)payload.len >> (8 * i));
+    }
+    uint8_t key[4] = {0};
+    if (mask) {
+        uint32_t r = (uint32_t)rand() ^ (uint32_t)lu_now_ms();
+        memcpy(key, &r, 4);
+        memcpy(head + n, key, 4);
+        n += 4;
+    }
+    lu_buf_put(&b, head, n);
+    int64_t start = b.len;
+    lu_buf_put(&b, payload.ptr, payload.len);
+    if (mask) for (int64_t i = 0; i < payload.len; i++) b.ptr[start + i] ^= key[i % 4];
+    return lu_sock_write(fd, lu_buf_str(&b), err);
+}
+
+static bool lu_ws_send(int64_t fd, lu_str text, bool mask, lu_error *err) { return lu_ws_frame(fd, 1, text, mask, err); }
+
+static void lu_ws_close(int64_t fd, bool mask) {
+    lu_error ignored;
+    lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xe8", 2}, mask, &ignored); /* 1000: normal closure */
+}
+
+/* The next message: false in `*some` once the peer closed. Answers pings,
+ * and puts fragments together. */
+static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {
+    lu_buf msg = {0};
+    bool started = false; /* a fragmented message is going on */
+    for (;;) {
+        uint8_t h[2];
+        int64_t got;
+        if (!lu_sock_read_exact(fd, h, 2, &got, err)) return false;
+        if (got < 2) {
+            *some = false;
+            return true;
+        }
+        bool fin = h[0] & 0x80;
+        int opcode = h[0] & 0x0f;
+        bool masked = h[1] & 0x80;
+        /* A client masks its frames and a server does not (RFC 6455); no
+         * extensions are agreed, so the reserved bits are zero. */
+        bool bad = (h[0] & 0x70) || masked == mask_replies || (opcode >= 3 && opcode <= 7) || opcode > 10 ||
+                   (opcode >= 8 && (!fin || (h[1] & 0x7f) > 125)) || (opcode == 0 && msg.len == 0 && !started) ||
+                   (opcode != 0 && opcode < 8 && started);
+        if (bad) {
+            lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xea", 2}, mask_replies, err); /* 1002: protocol error */
+            *err = lu_error_msg("the WebSocket peer broke the protocol", (lu_str){0});
+            return false;
+        }
+        if (opcode == 2) {
+            lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xeb", 2}, mask_replies, err); /* 1003: unsupported data */
+            *err = lu_error_msg("binary WebSocket messages are not supported", (lu_str){0});
+            return false;
+        }
+        uint64_t len = h[1] & 0x7f;
+        uint8_t ext[8];
+        if (len == 126) {
+            if (!lu_sock_read_exact(fd, ext, 2, &got, err)) return false;
+            if (got < 2) { *some = false; return true; }
+            len = (uint64_t)ext[0] << 8 | ext[1];
+        } else if (len == 127) {
+            if (!lu_sock_read_exact(fd, ext, 8, &got, err)) return false;
+            if (got < 8) { *some = false; return true; }
+            len = 0;
+            for (int i = 0; i < 8; i++) len = len << 8 | ext[i];
+        }
+        if (len > ((uint64_t)1 << 30) || msg.len + (int64_t)len > ((int64_t)1 << 30)) {
+            *err = lu_error_msg("the WebSocket message is too long", (lu_str){0});
+            return false;
+        }
+        uint8_t key[4] = {0};
+        if (masked) {
+            if (!lu_sock_read_exact(fd, key, 4, &got, err)) return false;
+            if (got < 4) { *some = false; return true; }
+        }
+        uint8_t *data = lu_alloc((int64_t)len);
+        if (!lu_sock_read_exact(fd, data, (int64_t)len, &got, err)) return false;
+        if (got < (int64_t)len) { *some = false; return true; }
+        if (masked) for (uint64_t i = 0; i < len; i++) data[i] ^= key[i % 4];
+        lu_str payload = {data, (int64_t)len};
+        if (opcode == 8) { /* close: answer it */
+            lu_ws_frame(fd, 8, (lu_str){0}, mask_replies, err);
+            *some = false;
+            return true;
+        }
+        if (opcode == 9) { /* ping */
+            if (!lu_ws_frame(fd, 10, payload, mask_replies, err)) return false;
+            continue;
+        }
+        if (opcode == 10) continue; /* pong */
+        lu_buf_put(&msg, payload.ptr, payload.len);
+        started = true;
+        if (fin) break;
+    }
+    if (!lu_utf8_valid(msg.ptr, msg.len)) {
+        lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xef", 2}, mask_replies, err); /* 1007: invalid data */
+        *err = lu_error_msg("the WebSocket message is not valid UTF-8", (lu_str){0});
+        return false;
+    }
+    *some = true;
+    *out = lu_buf_str(&msg);
+    return true;
+}

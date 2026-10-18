@@ -622,6 +622,21 @@ pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
         ("http", "get") => sig(vec![("url", Ty::Str), ("headers", str_list())], fallible(Ty::Str)),
         ("http", "post") => sig(vec![("url", Ty::Str), ("headers", str_list()), ("body", Ty::Str)], fallible(Ty::Str)),
         ("time", "now_ms") => sig(vec![], Ty::Int),
+        ("sys", "listen" | "connect") => sig(vec![("addr", Ty::Str)], fallible(Ty::Int)),
+        ("sys", "accept") => sig(vec![("socket", Ty::Int)], fallible(Ty::Int)),
+        ("sys", "write") => sig(vec![("socket", Ty::Int), ("data", Ty::Str)], fallible(Ty::Unit)),
+        ("sys", "read_until") => sig(vec![("socket", Ty::Int), ("end", Ty::Str), ("max", Ty::Int)], fallible(Ty::Str)),
+        ("sys", "read_n") => sig(vec![("socket", Ty::Int), ("n", Ty::Int)], fallible(Ty::Str)),
+        ("sys", "close" | "shutdown") => sig(vec![("socket", Ty::Int)], Ty::Unit),
+        ("sys", "timeout") => sig(vec![("socket", Ty::Int), ("ms", Ty::Int)], Ty::Unit),
+        ("sys", "lower") => sig(vec![("text", Ty::Str)], Ty::Str),
+        ("sys", "utf8_valid") => sig(vec![("text", Ty::Str)], Ty::Bool),
+        ("sys", "percent_decode") => sig(vec![("text", Ty::Str)], Ty::Str),
+        ("sys", "ws_accept_key") => sig(vec![("key", Ty::Str)], Ty::Str),
+        ("sys", "ws_new_key") => sig(vec![], Ty::Str),
+        ("sys", "ws_send") => sig(vec![("socket", Ty::Int), ("text", Ty::Str), ("mask", Ty::Bool)], fallible(Ty::Unit)),
+        ("sys", "ws_recv") => sig(vec![("socket", Ty::Int), ("mask", Ty::Bool)], fallible(Ty::Optional(Box::new(Ty::Str)))),
+        ("sys", "ws_close") => sig(vec![("socket", Ty::Int), ("mask", Ty::Bool)], Ty::Unit),
         ("os", "env") => sig(vec![("name", Ty::Str)], Ty::Optional(Box::new(Ty::Str))),
         ("os", "exit") => sig(vec![("code", Ty::Int)], Ty::Never),
         ("io", "read_line") => sig(vec![], Ty::Optional(Box::new(Ty::Str))),
@@ -773,6 +788,7 @@ struct Checker {
     task_scopes: Vec<ScopeFrame>,
     /// Where the standard library written in Lu starts (see `Program::std_from`).
     std_from: usize,
+    std_files: Vec<(usize, String)>,
 }
 
 /// Decisions of the generic program that its expansion keeps, by the id of
@@ -836,6 +852,7 @@ fn check_with(program: &Program, allow_reserved: bool, hints: &ExpansionHints) -
         try_errors: Vec::new(),
         task_scopes: Vec::new(),
         std_from: program.std_from,
+        std_files: program.std_files.clone(),
     };
     checker.collect(program);
     // Constants first, so functions can use constants declared after them.
@@ -921,7 +938,8 @@ impl Checker {
                 checker.error(Diag::new(format!("`{name}` is a built-in bound and cannot be redefined"), span));
             } else if let Some(&first) = names.get(name) {
                 if span.start >= checker.std_from && first.start < checker.std_from {
-                    checker.error(Diag::new(format!("`{name}` is a name of `std/ai`, which this program uses"), first)
+                    let module = checker.std_files.iter().rev().find(|(base, _)| *base <= span.start).map_or("std", |(_, m)| m.as_str());
+                    checker.error(Diag::new(format!("`{name}` is a name of `{module}`, which this program uses"), first)
                         .with_help("choose another name for it"));
                 } else {
                     checker.error(Diag::new(format!("`{name}` is declared more than once"), span));
@@ -969,7 +987,9 @@ impl Checker {
                 }
                 Item::Const(c) => declare(self, &c.name, c.name_span),
                 Item::Import { path, span } => {
-                    if MODULES.contains(&path.as_str()) {
+                    // `std/sys`: the primitives under the standard library written in Lu.
+                    let std_only = path == "std/sys" && span.start >= self.std_from;
+                    if MODULES.contains(&path.as_str()) || std_only {
                         let short = path.rsplit('/').next().unwrap().to_string();
                         // Imports apply to the whole module, so several files may import the same module.
                         self.imports.insert(short);

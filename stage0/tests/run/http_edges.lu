@@ -1,0 +1,42 @@
+// Edge cases of the HTTP server: event text that looks like a field, every
+// kind of line break in an event, and a WebSocket used after it is closed.
+import "std/http"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    if req.path == "/events" {
+        let events = chan[str](4)
+        spawn {
+            events <- "event: fake\nretry: 1"
+            events <- "a\rb\r\nc"
+            events <- http.event("na\nme", "x")
+            events.close()
+        }
+        return http.sse(events)
+    }
+    if req.path == "/ws" {
+        return http.upgrade(req, fn(ws: WebSocket) {
+            let message = ws.receive() or err { return }
+            ws.close()
+            ws.send("late") or err { print("server send after close: {err.message()}") }
+            let after = ws.receive() or err { return }
+            print("server receive after close: {after ?? "none"}")
+        })
+    }
+    return http.text(404, "no page at {req.path}")
+}
+
+fn main() -> ! {
+    spawn {
+        http.serve("127.0.0.1:18933", handle) or err { print("serve failed: {err.message()}") }
+    }
+    time.sleep(100)
+    print(http.get("http://127.0.0.1:18933/events", [])?)
+    let ws = http.connect_ws("ws://127.0.0.1:18933/ws")?
+    ws.send("hi")?
+    time.sleep(100)
+    print("client receive: {ws.receive()? ?? "none"}")
+    ws.close()
+    ws.send("late") or err { print("client send after close: {err.message()}") }
+    print("client receive after close: {ws.receive()? ?? "none"}")
+}

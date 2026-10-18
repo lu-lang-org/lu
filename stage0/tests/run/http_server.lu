@@ -1,0 +1,64 @@
+// An HTTP server: queries, JSON, POST bodies, server-sent events and
+// WebSockets, with the client side in the same program.
+import "std/http"
+import "std/time"
+
+struct Hello {
+    greeting: str
+    n: int
+}
+
+fn handle(req: Request) -> Response {
+    if req.path == "/hello" {
+        let name = req.query.get("name") ?? "world"
+        return http.text(200, "hello {name}")
+    }
+    if req.path == "/json" {
+        return http.json(Hello{ greeting: "hi", n: 3 })
+    }
+    if req.path == "/echo" && req.method == "POST" {
+        return http.text(200, "got {req.body.len()} bytes: {req.body}")
+    }
+    if req.path == "/events" {
+        let events = chan[str](4)
+        spawn {
+            for i in 0..3 {
+                events <- "tick {i}"
+            }
+            events <- http.event("done", "bye\nnow")
+            events.close()
+        }
+        return http.sse(events)
+    }
+    if req.path == "/ws" {
+        return http.upgrade(req, fn(ws: WebSocket) {
+            for {
+                let message = ws.receive() or err { return }
+                if let text = message {
+                    ws.send("echo: {text}") or err { return }
+                } else {
+                    return
+                }
+            }
+        })
+    }
+    return http.text(404, "no page at {req.path}")
+}
+
+fn main() -> ! {
+    spawn {
+        http.serve("127.0.0.1:18931", handle) or err { print("serve failed: {err.message()}") }
+    }
+    time.sleep(100)
+    print(http.get("http://127.0.0.1:18931/hello?name=Ana%20Mar%C3%ADa", [])?)
+    print(http.get("http://127.0.0.1:18931/json", [])?)
+    print(http.post("http://127.0.0.1:18931/echo", ["content-type: text/plain"], "lu")?)
+    print(http.get("http://127.0.0.1:18931/missing", []) or err { err.message() })
+    print(http.get("http://127.0.0.1:18931/events", [])?)
+    let ws = http.connect_ws("ws://127.0.0.1:18931/ws")?
+    ws.send("hola")?
+    print(ws.receive()? ?? "closed")
+    ws.send("x".repeat(70000))?
+    print((ws.receive()? ?? "closed").len())
+    ws.close()
+}

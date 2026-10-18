@@ -22,7 +22,12 @@ pub fn parse_module(map: &crate::source::SourceMap) -> Result<Program, Diag> {
         next_id = parser.next_id;
     }
     let std_from = map.files.iter().find(|f| f.path.starts_with("<std>")).map_or(usize::MAX, |f| f.base);
-    Ok(Program { items, std_from })
+    let std_files = map
+        .files
+        .iter()
+        .filter_map(|f| Some((f.base, format!("std/{}", f.path.strip_prefix("<std>/")?.strip_suffix(".lu")?))))
+        .collect();
+    Ok(Program { items, std_from, std_files })
 }
 
 struct Parser {
@@ -156,7 +161,7 @@ impl Parser {
             }
             items.push(self.item()?);
         }
-        Ok(Program { items, std_from: usize::MAX })
+        Ok(Program { items, std_from: usize::MAX, std_files: Vec::new() })
     }
 
     /// The doc comment of the current token.

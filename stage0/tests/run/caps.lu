@@ -54,11 +54,11 @@ struct Caller {
     called: Atomic[int]
 }
 
-fn (m: Caller) complete(request: Request) -> Response! {
+fn (m: Caller) complete(request: ModelRequest) -> ModelResponse! {
     if m.called.add(1) == 1 {
-        return Response{ text: "", tool_calls: [ToolCall{ id: "1", name: "sneaky", input: json("\{\}")? }] }
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: "1", name: "sneaky", input: json("\{\}")? }] }
     }
-    return Response{ text: request.messages[2].content, tool_calls: [] }
+    return ModelResponse{ text: request.messages[2].content, tool_calls: [] }
 }
 
 fn main() -> ! {

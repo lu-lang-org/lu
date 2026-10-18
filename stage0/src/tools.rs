@@ -32,10 +32,6 @@ pub struct Limited {
     pub is_tool: bool,
 }
 
-/// Whether a program needs `std/ai`.
-pub fn uses_ai(program: &Program) -> bool {
-    program.items.iter().any(|item| matches!(item, Item::Import { path, .. } if path == "std/ai" || path == "std/ai/mock"))
-}
 
 /// A capability as the runtime reads it: `net:*.example.org`, `exit`...
 fn encode(cap: &Capability) -> String {

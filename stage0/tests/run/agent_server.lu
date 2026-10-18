@@ -1,0 +1,78 @@
+// An agent behind an HTTP server: its events go to the client as
+// server-sent events, and a tool that needs approval waits until someone
+// approves (or denies) the call through `/approve`.
+import "std/ai"
+import "std/ai/mock"
+import "std/http"
+import "std/time"
+
+/// Deletes a file (in this test, only pretends to).
+fn delete_file(
+    /// The file to delete.
+    path: str,
+) -> str {
+    return "deleted {path}"
+}
+
+fn agent(approvals: Approvals) -> Agent[str] {
+    let model = mock.model([
+        mock.tool_call("delete_file", "\{\"path\": \"notes.txt\"\}"),
+        mock.text("Finished."),
+    ])
+    let tools = [ai.tool(delete_file).needs_approval()]
+    return Agent{ model: model, instructions: "Clean up.", tools: tools, approvals: approvals }
+}
+
+fn route(req: Request, approvals: Approvals) -> Response {
+    if req.path == "/chat" {
+        let events = agent(approvals).stream(req.query.get("prompt") ?? "")
+        let out = chan[str](64)
+        spawn {
+            for e in events {
+                out <- http.event(e.kind, to_json(e))
+            }
+            out.close()
+        }
+        return http.sse(out)
+    }
+    if req.path == "/approve" {
+        let id = req.query.get("id") ?? ""
+        let yes = (req.query.get("yes") ?? "") == "true"
+        if approvals.decide(id, yes) {
+            return http.text(200, "decided")
+        }
+        return http.text(404, "nothing waits with id {id}")
+    }
+    return http.text(404, "not found")
+}
+
+// The person: waits for a call to approve, then answers through HTTP.
+fn person(approvals: Approvals, yes: bool) -> str! {
+    for _ in 0..200 {
+        let waiting = approvals.pending()
+        if waiting.len() > 0 {
+            return http.post("http://127.0.0.1:18932/approve?id={waiting[0].id}&yes={yes}", [], "")
+        }
+        time.sleep(10)
+    }
+    return error("nothing to approve")
+}
+
+fn chat(prompt: str) -> str! {
+    return http.get("http://127.0.0.1:18932/chat?prompt={prompt}", [])
+}
+
+fn main() -> ! {
+    let approvals = ai.approvals()
+    let server = approvals
+    spawn {
+        http.serve("127.0.0.1:18932", fn(req: Request) -> Response { return route(req, server) }) or err { print(err.message()) }
+    }
+    time.sleep(100)
+    for yes in [true, false] {
+        let client = spawn { return chat("clean") }
+        print(person(approvals, yes)?)
+        print(client.wait()?)
+    }
+    print(http.get("http://127.0.0.1:18932/approve?id=nope", []) or err { err.message() })
+}

@@ -25,7 +25,7 @@ impl Effect {
         Some(match (module, name) {
             ("fs", "read_file" | "exists" | "list_dir") => Effect::FsRead,
             ("fs", "write_file") => Effect::FsWrite,
-            ("http", _) => Effect::Net,
+            ("http", _) | ("sys", "listen" | "connect") => Effect::Net,
             ("os", "env") => Effect::Env,
             ("os", "exit") => Effect::Exit,
             _ => return None,

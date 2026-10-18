@@ -40,7 +40,7 @@ struct ToolSpec {
 }
 
 /// What an agent sends to its model.
-struct Request {
+struct ModelRequest {
     system: str
     messages: []Message
     tools: []ToolSpec
@@ -49,20 +49,29 @@ struct Request {
 }
 
 /// What a model answers: text, or tools to call.
-struct Response {
+struct ModelResponse {
     text: str
     tool_calls: []ToolCall
 }
 
 /// A language model. A provider is any type with this method.
 interface Model {
-    fn complete(request: Request) -> Response!
+    fn complete(request: ModelRequest) -> ModelResponse!
 }
 
 /// A tool an agent can call: what the model sees, and how to run it.
 struct Tool {
     spec: ToolSpec
     run: fn(Json) -> str!
+    /// A person must approve each call (see `Agent.approve`).
+    approval: bool
+}
+
+/// The same tool, but each call waits for a person's approval.
+fn (t: Tool) needs_approval() -> Tool {
+    var guarded = t.clone()
+    guarded.approval = true
+    return guarded
 }
 
 /// An agent whose answers are `T`s.
@@ -71,6 +80,33 @@ struct Agent[T] {
     instructions: str
     tools: []Tool
     max_turns: int
+    /// Where a person approves the calls of tools that need approval (see
+    /// `ai.approvals`). Without it (or `approve`), those calls are denied.
+    approvals: ?Approvals
+    /// Decides on those calls in code instead (`false` denies the call).
+    approve: ?fn(ToolCall) -> bool
+}
+
+/// What happens while an agent works, as `stream` reports it.
+struct Event {
+    /// "text", "tool_call", "approval", "tool_result", "answer", "error" or "done".
+    kind: str
+    /// The model's text, a tool's input or output, the answer (as JSON) or the error.
+    text: str
+    /// The tool, for tool and approval events.
+    name: str
+    /// The call, for tool and approval events.
+    id: str
+}
+
+fn Ai__event(kind: str, text: str, name: str, id: str) -> Event {
+    return Event{ kind: kind, text: text, name: name, id: id }
+}
+
+fn Ai__emit(events: ?chan[Event], event: own Event) {
+    if let c = events {
+        c <- event
+    }
 }
 
 // --------------------------------------------------------------- the agent loop
@@ -82,6 +118,30 @@ fn Ai__message(role: str, content: str) -> Message {
 /// Runs the agent: calls the model, runs the tools it asks for (in
 /// parallel), and repeats until it answers with a `T`.
 fn (a: Agent[T]) ask(prompt: str) -> T! {
+    return Ai__run(a, prompt, none)
+}
+
+/// Runs the agent in a task, and reports what happens: its text, the tools
+/// it calls, the approvals it waits for, and its answer (or error), then
+/// `done`. The channel closes at the end.
+fn (a: Agent[T]) stream(prompt: str) -> chan[Event] {
+    let events = chan[Event](64)
+    let agent = a.clone()
+    spawn {
+        let answer = Ai__run(agent, prompt, events) or err {
+            events <- Ai__event("error", err.message(), "", "")
+            events <- Ai__event("done", "", "", "")
+            events.close()
+            return
+        }
+        events <- Ai__event("answer", ai__to_json(answer), "", "")
+        events <- Ai__event("done", "", "", "")
+        events.close()
+    }
+    return events
+}
+
+fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event]) -> T! {
     let schema = ai__output_schema[T]()
     var system = a.instructions
     if let s = schema {
@@ -96,7 +156,7 @@ fn (a: Agent[T]) ask(prompt: str) -> T! {
     var invalid = ""
     let turns = if a.max_turns > 0 { a.max_turns } else { 10 }
     for turn in 0..turns {
-        let request = Request{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
+        let request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
         let response = a.model.complete(request)?
         if response.tool_calls.is_empty() {
             let answer = ai__output[T](response.text) or err {
@@ -113,19 +173,50 @@ fn (a: Agent[T]) ask(prompt: str) -> T! {
             }
             return answer
         }
+        if response.text != "" {
+            Ai__emit(events, Ai__event("text", response.text, "", ""))
+        }
         messages.push(Message{ role: "assistant", content: response.text, tool_calls: response.tool_calls.clone(), tool_call_id: "" })
-        // Each tool runs in its own task.
+        // Each tool runs in its own task, once approved if it needs it.
         var tasks: []Task[str] = []
         for call in response.tool_calls {
-            let run = Ai__find_tool(a.tools, call.name)
+            let tool = Ai__find_tool(a.tools, call.name)
+            Ai__emit(events, Ai__event("tool_call", call.input.text(), call.name, call.id))
+            let needs = if let t = tool { t.approval } else { false }
+            var denied = ""
+            if needs {
+                denied = "error: a person did not approve this call"
+                if let hub = a.approvals {
+                    // Waiting first, then said: an answer cannot come too early.
+                    let ticket = hub.Ai__wait_for(call)
+                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id))
+                    if (<-ticket.answer) ?? false {
+                        denied = ""
+                    }
+                } else if let decide = a.approve {
+                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id))
+                    if decide(call) {
+                        denied = ""
+                    }
+                } else {
+                    denied = "error: this tool needs a person's approval, and the agent has no `approvals`"
+                }
+            }
+            let run: ?fn(Json) -> str! = if let t = tool { t.run } else { none }
             let name = call.name
             let input = call.input
-            tasks.push(spawn { return Ai__run_tool(run, name, input) })
+            if denied != "" {
+                tasks.push(spawn { return denied })
+            } else {
+                tasks.push(spawn { return Ai__run_tool(run, name, input) })
+            }
         }
         var i = 0
         for t in own tasks {
             let output = t.wait()
-            messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: response.tool_calls[i].id })
+            let call = response.tool_calls[i].clone()
+            Ai__emit(events, Ai__event("tool_result", output, call.name, call.id))
+            messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: call.id })
             i += 1
         }
     }
@@ -135,13 +226,87 @@ fn (a: Agent[T]) ask(prompt: str) -> T! {
     return error("the agent did not finish in {turns} turns")
 }
 
-fn Ai__find_tool(tools: []Tool, name: str) -> ?fn(Json) -> str! {
+fn Ai__find_tool(tools: []Tool, name: str) -> ?Tool {
     for t in tools {
         if t.spec.name == name {
-            return t.run
+            return t.clone()
         }
     }
     return none
+}
+
+// ------------------------------------------------------------------ approvals
+
+/// Approvals of tool calls by a person, wherever the person is: a UI that
+/// gets the `approval` events of `stream` and answers with `decide`, or a
+/// program that reads `requests` or `pending`. Copies share the same waits.
+copy struct Approvals {
+    waiting: Mutex[map[str]Ai__Waiting]
+    /// The calls that start waiting, as they arrive (only while someone has
+    /// room for them: a full channel does not stop the agent). Their `id` is
+    /// the one to `decide`.
+    requests: chan[ToolCall]
+    count: Atomic[int]
+}
+
+struct Ai__Waiting {
+    call: ToolCall
+    answer: chan[bool]
+}
+
+struct Ai__Ticket {
+    id: str
+    answer: chan[bool]
+}
+
+fn ai__approvals() -> Approvals {
+    let waiting: map[str]Ai__Waiting = {}
+    return Approvals{ waiting: Mutex(waiting), requests: chan[ToolCall](64), count: Atomic(0) }
+}
+
+/// Registers a call that waits for a decision, under an id no other waiting
+/// call has (the call's own id, when it is free).
+fn (h: Approvals) Ai__wait_for(call: ToolCall) -> Ai__Ticket {
+    let answer = chan[bool](1)
+    let count = h.count
+    let id = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> str {
+        var id = call.id
+        if id == "" || m.has(id) {
+            id = "{call.id}-{count.add(1)}"
+        }
+        var waiting = call.clone()
+        waiting.id = id
+        m.set(id, Ai__Waiting{ call: waiting, answer: answer })
+        return id
+    })
+    var request = call.clone()
+    request.id = id
+    select {
+        h.requests <- request => {}
+        after(0) => {}
+    }
+    return Ai__Ticket{ id: id, answer: answer }
+}
+
+/// Approves (or denies) the call `id`; `false` if no call with that id waits.
+fn (h: Approvals) decide(id: str, approve: bool) -> bool {
+    let found = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> ?Ai__Waiting { return m.remove(id) })
+    if let w = found {
+        w.answer <- approve
+        return true
+    }
+    return false
+}
+
+/// The calls that wait for a decision.
+fn (h: Approvals) pending() -> []ToolCall {
+    return h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> []ToolCall {
+        var calls: []ToolCall = []
+        for w in m.values() {
+            calls.push(w.call.clone())
+        }
+        return calls
+    })
 }
 
 /// A failing tool tells the model why, so the agent can go on.
@@ -179,7 +344,7 @@ struct Ai__NoModel {
     reason: str
 }
 
-fn (m: Ai__NoModel) complete(request: Request) -> Response! {
+fn (m: Ai__NoModel) complete(request: ModelRequest) -> ModelResponse! {
     return error(m.reason)
 }
 
@@ -230,7 +395,7 @@ fn Ai__ablock(kind: str) -> Ai__ABlock {
     return Ai__ABlock{ type_: kind, text: none, id: none, name: none, input: none, tool_use_id: none, content: none }
 }
 
-fn Ai__anthropic_request(model: str, request: Request) -> Ai__ARequest {
+fn Ai__anthropic_request(model: str, request: ModelRequest) -> Ai__ARequest {
     var messages: []Ai__AMessage = []
     for m in request.messages {
         var blocks: []Ai__ABlock = []
@@ -271,9 +436,9 @@ fn Ai__anthropic_request(model: str, request: Request) -> Ai__ARequest {
     return Ai__ARequest{ model: model, max_tokens: 4096, system: request.system, messages: messages, tools: listed }
 }
 
-fn Ai__anthropic_reply(text: str) -> Response! {
+fn Ai__anthropic_reply(text: str) -> ModelResponse! {
     let reply = ai__from_json[Ai__AReply](text)?
-    var out = Response{ text: "", tool_calls: [] }
+    var out = ModelResponse{ text: "", tool_calls: [] }
     for block in reply.content {
         if block.type_ == "text" {
             out.text += block.text ?? ""
@@ -286,7 +451,7 @@ fn Ai__anthropic_reply(text: str) -> Response! {
     return out
 }
 
-fn (m: Ai__Anthropic) complete(request: Request) -> Response! {
+fn (m: Ai__Anthropic) complete(request: ModelRequest) -> ModelResponse! {
     let key = os.env("ANTHROPIC_API_KEY") ?? ""
     if key == "" {
         return error("ANTHROPIC_API_KEY is not set (or the capabilities of this code do not include `env(\"ANTHROPIC_API_KEY\")`)")
@@ -350,7 +515,7 @@ struct Ai__OReply {
     choices: []Ai__OChoice
 }
 
-fn Ai__openai_request(model: str, request: Request) -> Ai__ORequest {
+fn Ai__openai_request(model: str, request: ModelRequest) -> Ai__ORequest {
     var messages = [Ai__OMessage{ role: "system", content: request.system, tool_calls: none, tool_call_id: none }]
     for m in request.messages {
         var calls: []Ai__OToolCall = []
@@ -372,13 +537,13 @@ fn Ai__openai_request(model: str, request: Request) -> Ai__ORequest {
     return Ai__ORequest{ model: model, messages: messages, tools: listed }
 }
 
-fn Ai__openai_reply(text: str) -> Response! {
+fn Ai__openai_reply(text: str) -> ModelResponse! {
     let reply = ai__from_json[Ai__OReply](text)?
     if reply.choices.is_empty() {
         return error("the model returned no choices")
     }
     let message = reply.choices[0].message.clone()
-    var out = Response{ text: message.content ?? "", tool_calls: [] }
+    var out = ModelResponse{ text: message.content ?? "", tool_calls: [] }
     for call in message.tool_calls ?? [] {
         // Arguments that are not JSON reach the tool, which reports them to the model.
         let arguments = call.function.arguments
@@ -388,7 +553,7 @@ fn Ai__openai_reply(text: str) -> Response! {
     return out
 }
 
-fn (m: Ai__OpenAI) complete(request: Request) -> Response! {
+fn (m: Ai__OpenAI) complete(request: ModelRequest) -> ModelResponse! {
     var headers = ["content-type: application/json"]
     if m.key_var != "" {
         let key = os.env(m.key_var) ?? ""
@@ -406,11 +571,11 @@ fn (m: Ai__OpenAI) complete(request: Request) -> Response! {
 
 /// A model that gives prepared answers, in order, for tests.
 struct Mock__Model {
-    replies: Mutex[[]Response]
+    replies: Mutex[[]ModelResponse]
 }
 
-fn (m: Mock__Model) complete(request: Request) -> Response! {
-    let next = m.replies.with(fn(rs: mut []Response) -> ?Response { return rs.pop() })
+fn (m: Mock__Model) complete(request: ModelRequest) -> ModelResponse! {
+    let next = m.replies.with(fn(rs: mut []ModelResponse) -> ?ModelResponse { return rs.pop() })
     if let r = next {
         return r
     }
@@ -418,8 +583,8 @@ fn (m: Mock__Model) complete(request: Request) -> Response! {
 }
 
 /// A model answering with `replies`, one per call.
-fn mock__model(replies: own []Response) -> Model {
-    var reversed: []Response = []
+fn mock__model(replies: own []ModelResponse) -> Model {
+    var reversed: []ModelResponse = []
     var i = replies.len() - 1
     for i >= 0 {
         reversed.push(replies[i].clone())
@@ -429,17 +594,17 @@ fn mock__model(replies: own []Response) -> Model {
 }
 
 /// A reply with text.
-fn mock__text(text: str) -> Response {
-    return Response{ text: text, tool_calls: [] }
+fn mock__text(text: str) -> ModelResponse {
+    return ModelResponse{ text: text, tool_calls: [] }
 }
 
 /// A reply with a value, as JSON.
-fn mock__answer[T](value: T) -> Response {
-    return Response{ text: ai__to_json(value), tool_calls: [] }
+fn mock__answer[T](value: T) -> ModelResponse {
+    return ModelResponse{ text: ai__to_json(value), tool_calls: [] }
 }
 
 /// A reply that calls a tool; `input` is a JSON object.
-fn mock__tool_call(name: str, input: str) -> Response {
+fn mock__tool_call(name: str, input: str) -> ModelResponse {
     let args = ai__json(input) or panic("mock.tool_call: the input is not valid JSON")
-    return Response{ text: "", tool_calls: [ToolCall{ id: "call_{name}", name: name, input: args }] }
+    return ModelResponse{ text: "", tool_calls: [ToolCall{ id: "call_{name}", name: name, input: args }] }
 }

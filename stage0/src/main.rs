@@ -132,8 +132,11 @@ fn single_file(rest: &[String]) -> Result<&Path, String> {
     }
 }
 
-/// The standard library modules written in Lu.
-const STD_AI: &str = include_str!("../std/ai.lu");
+/// The standard library modules written in Lu: (import path, file name, source).
+const STD_LU: [(&str, &str, &str); 2] = [
+    ("std/http", "<std>/http.lu", include_str!("../std/http.lu")),
+    ("std/ai", "<std>/ai.lu", include_str!("../std/ai.lu")),
+];
 
 fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
     match rest {
@@ -143,14 +146,31 @@ fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
     }
 }
 
-/// Loads and parses a module, with `std/ai` when it uses it, and expands
-/// tools and capabilities.
+/// Loads and parses a module, with the standard modules written in Lu that
+/// it imports (and that those import), and expands tools and capabilities.
 fn front(path: &Path) -> Result<(SourceMap, ast::Program, tools::Expansion), String> {
     let mut map = SourceMap::load(path)?;
     let mut program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
-    // `std/ai` is written in Lu: it is part of the programs that use it.
-    if tools::uses_ai(&program) {
-        map.add("<std>/ai.lu".to_string(), STD_AI.to_string());
+    loop {
+        let imports: Vec<String> = program
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                ast::Item::Import { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .collect();
+        let needed = |module: &str| imports.iter().any(|i| i == module || i.starts_with(&format!("{module}/")));
+        let mut added = false;
+        for (module, file, src) in STD_LU {
+            if needed(module) && !map.files.iter().any(|f| f.path == file) {
+                map.add(file.to_string(), src.to_string());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
         program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
     }
     let generated = map.next_base();

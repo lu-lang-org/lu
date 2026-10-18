@@ -1,0 +1,345 @@
+// std/http: a server with server-sent events and WebSockets, written in Lu
+// over the socket primitives of `std/sys`. Requests to other servers
+// (`http.get`, `http.post`) are built in.
+//
+// The compiler adds this file to programs that import `std/http`. A function
+// `http__serve` is `http.serve`; `Http__` names are internal.
+
+import "std/sys"
+
+/// An HTTP request a server received.
+struct Request {
+    /// "GET", "POST"...
+    method: str
+    /// The path, without the query: "/chat".
+    path: str
+    /// The query parameters, decoded: "?q=lu%20lang" gives {"q": "lu lang"}.
+    query: map[str]str
+    /// The headers, with names in lower case.
+    headers: map[str]str
+    body: str
+    /// The connection, for an upgrade to a WebSocket.
+    socket: int
+}
+
+/// What a handler answers.
+struct Response {
+    status: int
+    headers: map[str]str
+    body: str
+    /// Server-sent events: each value received becomes an event, until the
+    /// channel is closed.
+    events: ?chan[str]
+    /// A WebSocket: after the upgrade, this runs with the connection.
+    websocket: ?fn(WebSocket)
+}
+
+/// A WebSocket connection, on either side. It can only be used while it is
+/// open: on a server, until its handler returns.
+struct WebSocket {
+    socket: int
+    /// A client masks what it sends.
+    client: bool
+    open: Mutex[bool]
+}
+
+/// Sends a text message.
+fn (ws: WebSocket) send(text: str) -> ! {
+    let socket = ws.socket
+    let client = ws.client
+    let sent = ws.open.with(fn(open: mut bool) -> str {
+        if !open {
+            return "the WebSocket is closed"
+        }
+        sys.ws_send(socket, text, client) or err { return err.message() }
+        return ""
+    })
+    if sent != "" {
+        return error(sent)
+    }
+}
+
+/// The next message; `none` once the connection is closed.
+fn (ws: WebSocket) receive() -> ?str! {
+    if !ws.open.get() {
+        return none
+    }
+    return sys.ws_recv(ws.socket, ws.client)
+}
+
+/// Closes the connection. On a server, the connection itself ends when the
+/// handler returns.
+fn (ws: WebSocket) close() {
+    let socket = ws.socket
+    let client = ws.client
+    ws.open.with(fn(open: mut bool) {
+        if open {
+            sys.ws_close(socket, client)
+            // Only the owner closes the descriptor: until then, its number
+            // cannot be given to another connection.
+            if client {
+                sys.close(socket)
+            } else {
+                sys.shutdown(socket)
+            }
+            open = false
+        }
+    })
+}
+
+// ------------------------------------------------------------------ responses
+
+fn Http__response(status: int, content_type: str, body: str) -> Response {
+    return Response{ status: status, headers: {"content-type": content_type}, body: body, events: none, websocket: none }
+}
+
+/// A plain text response.
+fn http__text(status: int, body: str) -> Response {
+    return Http__response(status, "text/plain; charset=utf-8", body)
+}
+
+/// An HTML page.
+fn http__html(body: str) -> Response {
+    return Http__response(200, "text/html; charset=utf-8", body)
+}
+
+/// A value as JSON.
+fn http__json[T](value: T) -> Response {
+    return Http__response(200, "application/json", ai__to_json(value))
+}
+
+/// Server-sent events: each value received from `events` is sent to the
+/// client as an event, until the channel is closed.
+fn http__sse(events: own chan[str]) -> Response {
+    return Response{ status: 200, headers: {"content-type": "text/event-stream"}, body: "", events: events, websocket: none }
+}
+
+/// An event with a name, to send through `sse`: the browser's
+/// `addEventListener(name, ...)` receives it.
+fn http__event(name: str, data: str) -> str {
+    // A first byte no text sends marks the name.
+    return "{chr(1)}{Http__one_line(name)}\n{data}"
+}
+
+fn Http__one_line(text: str) -> str {
+    return text.split("\r").join("").split("\n").join("")
+}
+
+/// Upgrades the request to a WebSocket: `handler` then runs with it.
+fn http__upgrade(req: Request, handler: own fn(WebSocket)) -> Response {
+    let upgrade = sys.lower(req.headers.get("upgrade") ?? "")
+    let key = req.headers.get("sec-websocket-key") ?? ""
+    let version = req.headers.get("sec-websocket-version") ?? ""
+    if req.method != "GET" || upgrade != "websocket" || key.len() != 24 || version != "13" {
+        return http__text(400, "this address only takes WebSocket connections")
+    }
+    let headers = {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-accept": sys.ws_accept_key(key)}
+    return Response{ status: 101, headers: headers, body: "", events: none, websocket: handler }
+}
+
+// --------------------------------------------------------------------- server
+
+/// Serves HTTP on `addr` ("127.0.0.1:8080", or ":8080" for every interface).
+/// Each connection runs in its own task. It only returns if it cannot listen.
+fn http__serve(addr: str, handler: own fn(Request) -> Response) -> ! {
+    let listener = sys.listen(addr)?
+    let active = Atomic(0)
+    for {
+        let socket = sys.accept(listener) or err { continue }
+        // Each connection takes a thread: past the limit, new ones are turned away.
+        if active.add(1) > Http__max_connections() {
+            active.add(-1)
+            sys.timeout(socket, 1000)
+            Http__respond(socket, http__text(503, "too many connections"))
+            sys.close(socket)
+            continue
+        }
+        spawn {
+            Http__connection(socket, handler)
+            active.add(-1)
+        }
+    }
+}
+
+fn Http__max_connections() -> int {
+    return 1024
+}
+
+fn Http__connection(socket: int, handler: fn(Request) -> Response) {
+    // A client that sends nothing for 30 seconds is let go.
+    sys.timeout(socket, 30000)
+    let read = Http__read(socket) or err {
+        Http__respond(socket, http__text(400, "bad request: {err.message()}"))
+        sys.close(socket)
+        return
+    }
+    if let req = read {
+        Http__respond(socket, handler(req))
+    }
+    sys.close(socket)
+}
+
+/// The next request; `none` when the client closed the connection first.
+fn Http__read(socket: int) -> ?Request! {
+    let head = sys.read_until(socket, "\r\n\r\n", 65536)?
+    if head == "" {
+        return none
+    }
+    if !sys.utf8_valid(head) {
+        return error("the request is not valid UTF-8")
+    }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 {
+        return error("the request line is `{lines[0]}`")
+    }
+    let target = first[1]
+    var path = target
+    var query: map[str]str = {}
+    if let q = target.find("?") {
+        path = target.slice(0, q)
+        for pair in target.slice(q + 1, target.len()).split("&") {
+            if pair == "" {
+                continue
+            }
+            let eq = pair.find("=") ?? pair.len()
+            let name = sys.percent_decode(pair.slice(0, eq))
+            let value = if eq < pair.len() { sys.percent_decode(pair.slice(eq + 1, pair.len())) } else { "" }
+            if !sys.utf8_valid(name) || !sys.utf8_valid(value) {
+                return error("the query is not valid UTF-8")
+            }
+            query.set(name, value)
+        }
+    }
+    var headers: map[str]str = {}
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if let colon = line.find(":") {
+            headers.set(sys.lower(line.slice(0, colon)), line.slice(colon + 1, line.len()).trim())
+        }
+    }
+    if headers.has("transfer-encoding") {
+        return error("chunked requests are not supported: send a content-length")
+    }
+    let length = (headers.get("content-length") ?? "0").parse_int() ?? -1
+    if length < 0 || length > 16777216 {
+        return error("the content-length is not valid")
+    }
+    var body = ""
+    if length > 0 {
+        body = sys.read_n(socket, length)?
+        if !sys.utf8_valid(body) {
+            return error("the body is not valid UTF-8")
+        }
+    }
+    return Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
+}
+
+fn Http__respond(socket: int, response: own Response) {
+    var head = "HTTP/1.1 {response.status} {Http__reason(response.status)}\r\n"
+    for key in response.headers.keys() {
+        let name = sys.lower(key)
+        let value = response.headers.get(key) ?? ""
+        // A line break would start a header (or the body) of its own; the
+        // server writes the framing headers itself.
+        let unsafe_text = name.contains("\r") || name.contains("\n") || value.contains("\r") || value.contains("\n")
+        let framing = name == "content-length" || name == "connection" || name == "transfer-encoding"
+        if !unsafe_text && !framing && name != "" {
+            head += "{name}: {value}\r\n"
+        }
+    }
+    if let websocket = response.websocket {
+        head += "\r\n"
+        sys.write(socket, head) or err { return }
+        sys.timeout(socket, 0)
+        let ws = WebSocket{ socket: socket, client: false, open: Mutex(true) }
+        websocket(ws.clone())
+        // Copies of the WebSocket kept elsewhere can no longer use it.
+        ws.open.set(false)
+        return
+    }
+    if let events = response.events {
+        head += "cache-control: no-cache\r\nconnection: close\r\n\r\n"
+        var open = true
+        sys.write(socket, head) or err { open = false }
+        // A client that left stops the writing, not the sender.
+        for event in events {
+            if open {
+                sys.write(socket, Http__event_text(event)) or err { open = false }
+            }
+        }
+        return
+    }
+    head += "content-length: {response.body.len()}\r\nconnection: close\r\n\r\n"
+    sys.write(socket, head + response.body) or err { return }
+}
+
+/// `data: ` before every line (`\r\n`, `\r` or `\n`), and an `event: `
+/// line first for a named event.
+fn Http__event_text(event: str) -> str {
+    let lines = event.split("\r\n").join("\n").split("\r").join("\n").split("\n")
+    var out = ""
+    var start = 0
+    if lines[0].starts_with(chr(1)) {
+        out = "event: {lines[0].slice(1, lines[0].len())}\n"
+        start = 1
+    }
+    for i in start..lines.len() {
+        out += "data: {lines[i]}\n"
+    }
+    return out + "\n"
+}
+
+fn Http__reason(status: int) -> str {
+    return match status {
+        101 => "Switching Protocols",
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        422 => "Unprocessable Content",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "",
+    }
+}
+
+// --------------------------------------------------------------------- client
+
+/// Connects to a WebSocket server: "ws://host:port/path" (`wss://` needs TLS,
+/// which stage0 does not have).
+fn http__connect_ws(url: str) -> WebSocket! {
+    if !url.starts_with("ws://") {
+        return error("only ws:// addresses are supported: `{url}`")
+    }
+    let rest = url.slice(5, url.len())
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest.slice(0, slash)
+    let addr = if host.contains(":") { host } else { "{host}:80" }
+    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
+    let socket = sys.connect(addr)?
+    let key = sys.ws_new_key()
+    let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
+    sys.write(socket, request) or err {
+        sys.close(socket)
+        return err
+    }
+    let head = sys.read_until(socket, "\r\n\r\n", 65536) or err {
+        sys.close(socket)
+        return err
+    }
+    let status = head.split("\r\n")[0]
+    if !status.starts_with("HTTP/1.1 101") || !head.contains(sys.ws_accept_key(key)) {
+        sys.close(socket)
+        return error("the server did not accept the WebSocket: `{status}`")
+    }
+    return WebSocket{ socket: socket, client: true, open: Mutex(true) }
+}

@@ -1,8 +1,8 @@
 //! luc0: the stage0 bootstrap compiler for Lu0, the subset of Lu used to
 //! write the real Lu compiler. It emits C and calls the system C compiler.
 
-mod agents;
 mod ast;
+mod caps;
 mod checker;
 mod codegen;
 mod diag;
@@ -11,6 +11,7 @@ mod mono;
 mod ownership;
 mod parser;
 mod source;
+mod tools;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -24,6 +25,7 @@ usage:
   luc0 build <module> [-o out]    compile to a native binary
   luc0 emit-c <module>            print the generated C
   luc0 check <module>             check for errors only
+  luc0 caps <module>              list what each limited function and tool may touch
   luc0 lex <file.lu>              print the tokens of a file
 
 A module is a `.lu` file or a directory of `.lu` files.
@@ -49,6 +51,16 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
     match command.as_str() {
         "check" => {
             compile_to_c(single_file(rest)?)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "caps" => {
+            let (_, _, expansion) = front(single_file(rest)?)?;
+            for l in &expansion.limited {
+                let caps: Vec<String> = l.caps.iter().map(tools::show).collect();
+                let caps = if caps.is_empty() { "nothing (pure)".to_string() } else { caps.join(", ") };
+                let what = if l.is_tool { "tool" } else { "fn" };
+                println!("{what} {}: {caps}", l.name);
+            }
             Ok(ExitCode::SUCCESS)
         }
         "emit-c" => {
@@ -131,28 +143,39 @@ fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
     }
 }
 
-/// Parses, checks and generates C for a module (a file or a directory).
-/// Diagnostics are returned as the error text.
-fn compile_to_c(path: &Path) -> Result<String, String> {
+/// Loads and parses a module, with `std/ai` when it uses it, and expands
+/// tools and capabilities.
+fn front(path: &Path) -> Result<(SourceMap, ast::Program, tools::Expansion), String> {
     let mut map = SourceMap::load(path)?;
     let mut program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
     // `std/ai` is written in Lu: it is part of the programs that use it.
-    if agents::uses_ai(&program) {
+    if tools::uses_ai(&program) {
         map.add("<std>/ai.lu".to_string(), STD_AI.to_string());
         program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
     }
     let generated = map.next_base();
-    match agents::expand(&mut program, generated) {
-        // The generated declarations get offsets in a file of their own.
-        Ok(used) if used > 0 => map.add("<generated>".to_string(), " ".repeat(used)),
-        Ok(_) => {}
+    let expansion = match tools::expand(&mut program, generated) {
+        Ok(expansion) => expansion,
         Err(diags) => {
             let n = diags.len();
             let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
             out.push_str(&format!("{n} error{} found", if n == 1 { "" } else { "s" }));
             return Err(out);
         }
+    };
+    // The generated declarations get offsets in a file of their own, and
+    // may use names with `__` like the standard library.
+    if expansion.used > 0 {
+        map.add("<generated>".to_string(), " ".repeat(expansion.used));
+        program.std_from = program.std_from.min(generated);
     }
+    Ok((map, program, expansion))
+}
+
+/// Parses, checks and generates C for a module (a file or a directory).
+/// Diagnostics are returned as the error text.
+fn compile_to_c(path: &Path) -> Result<String, String> {
+    let (map, program, expansion) = front(path)?;
     let report = |diags: Vec<diag::Diag>| {
         let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
         let n = diags.len();
@@ -161,6 +184,7 @@ fn compile_to_c(path: &Path) -> Result<String, String> {
     };
     let info = checker::check(&program).map_err(report)?;
     ownership::check(&program, &info).map_err(report)?;
+    caps::check(&program, &info, &expansion.limited).map_err(report)?;
     // Generics are expanded into concrete code, which is checked again; an
     // error there is a compiler bug, since the generic code was already checked.
     let (expanded, hints) = mono::expand(&program, &info)?;

@@ -170,7 +170,7 @@ impl Parser {
         self.eat(&Tok::Pub);
         let doc = doc.or_else(|| self.doc());
         match self.peek() {
-            Tok::Fn | Tok::Tool => {
+            Tok::Fn => {
                 let mut f = self.fn_decl()?;
                 f.doc = doc;
                 Ok(Item::Fn(f))
@@ -180,7 +180,6 @@ impl Parser {
                 s.doc = doc;
                 Ok(Item::Struct(s))
             }
-            Tok::Agent => Ok(Item::Agent(self.agent_decl()?)),
             Tok::Const => Ok(Item::Const(self.const_decl()?)),
             Tok::Enum => Ok(Item::Enum(self.enum_decl()?)),
             Tok::Interface => Ok(Item::Interface(self.interface_decl()?)),
@@ -204,36 +203,44 @@ impl Parser {
         }
     }
 
-    /// `agent Name -> T { field: value, ... }`
-    fn agent_decl(&mut self) -> PResult<AgentDecl> {
-        let start = self.expect(&Tok::Agent, "")?;
-        let (name, name_span) = self.ident("agent name")?;
-        let output = if self.eat(&Tok::Arrow) { Some(self.type_expr()?) } else { None };
-        self.expect(&Tok::LBrace, "to open the agent's fields")?;
-        let mut fields = Vec::new();
+    /// `uses net("host"), fs.read("dir"), exit`: what a function may touch.
+    fn uses_clause(&mut self) -> PResult<Option<Vec<Capability>>> {
+        if !self.eat(&Tok::Uses) {
+            return Ok(None);
+        }
+        let mut caps = Vec::new();
         loop {
-            while self.eat(&Tok::Semi) || self.eat(&Tok::Comma) {}
-            if self.at(&Tok::RBrace) {
+            let (mut kind, mut span) = self.ident("a capability, such as `net(\"host\")`")?;
+            if self.eat(&Tok::Dot) {
+                let (sub, sub_span) = self.ident("a capability, such as `fs.read(\"dir\")`")?;
+                kind = format!("{kind}.{sub}");
+                span = span.to(sub_span);
+            }
+            let arg = if self.eat(&Tok::LParen) {
+                let arg = match self.peek().clone() {
+                    Tok::Str(parts) => match parts.as_slice() {
+                        [StrPart::Text(text)] => text.clone(),
+                        [] => String::new(),
+                        _ => return Err(Diag::new("a capability takes a plain string, without interpolation", self.span())),
+                    },
+                    _ => return Err(self.error_expected("a string, such as `\"*.example.org\"`")),
+                };
+                self.bump();
+                span = span.to(self.expect(&Tok::RParen, "to close the capability")?);
+                Some(arg)
+            } else {
+                None
+            };
+            caps.push(Capability { kind, arg, span });
+            if !self.eat(&Tok::Comma) {
                 break;
             }
-            let (field, field_span) = self.ident("field name")?;
-            self.expect(&Tok::Colon, "after the field name")?;
-            let value = self.expr()?;
-            let span = field_span.to(value.span);
-            fields.push(FieldInit { name: field, value, span });
-            if !matches!(self.peek(), Tok::Semi | Tok::Comma | Tok::RBrace) {
-                return Err(self.error_expected("a new line or `,` after the field"));
-            }
         }
-        let end = self.expect(&Tok::RBrace, "to close the agent")?;
-        Ok(AgentDecl { name, name_span, output, fields, span: start.to(end) })
+        Ok(Some(caps))
     }
 
     fn fn_decl(&mut self) -> PResult<FnDecl> {
-        let is_tool = self.eat(&Tok::Tool);
-        if !is_tool {
-            self.expect(&Tok::Fn, "to start a function")?;
-        }
+        self.expect(&Tok::Fn, "to start a function")?;
         let receiver = if self.eat(&Tok::LParen) {
             let receiver = self.param()?;
             self.expect(&Tok::RParen, "to close the receiver")?;
@@ -254,8 +261,9 @@ impl Parser {
         }
         self.expect(&Tok::RParen, "to close the parameter list")?;
         let ret = self.ret_type()?;
+        let uses = self.uses_clause()?;
         let body = self.block()?;
-        Ok(FnDecl { name, name_span, doc: None, is_tool, type_params, receiver, params, ret, body })
+        Ok(FnDecl { name, name_span, doc: None, uses, type_params, receiver, params, ret, body })
     }
 
     /// An optional `-> T`, where `-> !` means "nothing, may fail" and

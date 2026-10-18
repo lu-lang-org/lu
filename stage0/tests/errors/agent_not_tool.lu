@@ -1,8 +1,6 @@
-// error: `helper` is not a tool
-fn helper() -> int { return 1 }
-agent Bad {
-    model: "anthropic/x"
-    instructions: "x"
-    tools: [helper]
+// error: `ai.tool` takes the name of a function declared with `fn`
+import "std/ai"
+fn main() {
+    let f = fn() -> int { return 1 }
+    let t = ai.tool(f)
 }
-fn main() { }

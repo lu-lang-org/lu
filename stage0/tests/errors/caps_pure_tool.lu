@@ -1,0 +1,8 @@
+// error: `peek` is a tool without a `uses` clause, so it cannot read the environment
+import "std/ai"
+import "std/os"
+/// Looks around.
+fn peek() -> str {
+    return os.env("HOME") ?? ""
+}
+fn main() { let t = ai.tool(peek) }

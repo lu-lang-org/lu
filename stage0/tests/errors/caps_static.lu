@@ -1,0 +1,10 @@
+// error: `fetch` may use the network, but its `uses` clause does not allow it
+import "std/http"
+import "std/fs"
+fn get(url: str) -> str! {
+    return http.get(url, [])
+}
+fn fetch(url: str) -> str! uses fs.read("data") {
+    return get(url)
+}
+fn main() { }

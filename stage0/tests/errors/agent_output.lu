@@ -1,6 +1,5 @@
-// error: the output type of an agent must have a JSON form
-agent Bad -> chan[int] {
-    model: "anthropic/x"
-    instructions: "x"
+// error: the answers of an agent must have a JSON form
+import "std/ai"
+fn main() {
+    let a: Agent[chan[int]] = Agent{ model: ai.model("anthropic/x"), instructions: "x" }
 }
-fn main() { }

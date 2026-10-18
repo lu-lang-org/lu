@@ -622,16 +622,18 @@ impl<'a> Gen<'a> {
         self.line("int main(int argc, char **argv) {");
         self.line("    lu_argc = argc;");
         self.line("    lu_argv = argv;");
+        // A `main` with a `uses` clause runs within its capabilities.
+        let main = if info.fns.contains_key("main__guard") { "lu_fn_main__guard" } else { "lu_fn_main" };
         if info.main_fallible {
             let result = c_type(&Ty::fallible(Ty::Unit));
-            self.line(&format!("    {result} r = lu_fn_main();"));
+            self.line(&format!("    {result} r = {main}();"));
             self.line("    if (!r.ok) {");
             self.line("        fflush(stdout);");
             self.line("        fprintf(stderr, \"error: %.*s\\n\", (int)r.err.message.len, (const char *)r.err.message.ptr);");
             self.line("        return 1;");
             self.line("    }");
         } else {
-            self.line("    lu_fn_main();");
+            self.line(&format!("    {main}();"));
         }
         self.line("    return 0;");
         self.line("}");
@@ -1652,6 +1654,12 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 self.value_call(&fn_ty, value, args)
             }
             ExprKind::Call { args, .. } if self.info.json_calls.contains_key(&expr.id) => self.json_call(expr, args),
+            ExprKind::Call { callee, args, .. } if callee == "ai__caps_push" => {
+                let (fname, caps) = (self.expr(&args[0].expr), self.expr(&args[1].expr));
+                let (t, l) = (self.fresh("t_fn"), self.fresh("t_caps"));
+                format!("({{ lu_str {t} = {fname}; {} {l} = {caps}; lu_caps_push({t}, {l}.ptr, {l}.len); }})", c_type(&Ty::List(Box::new(Ty::Str))))
+            }
+            ExprKind::Call { callee, .. } if callee == "ai__caps_pop" => "lu_caps_pop()".to_string(),
             ExprKind::Call { callee, args, .. }
                 if matches!(callee.as_str(), "Mutex" | "Shared" | "Atomic") && !self.info.fns.contains_key(callee) =>
             {
@@ -1821,8 +1829,9 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let env = format!("lu_env_{n}");
         let fn_name = format!("lu_{n}");
 
-        // The environment: pointers to the captured variables, or copies of them.
-        if !info.captures.is_empty() {
+        // The environment: the capability frames it was created under, and
+        // pointers to the captured variables, or copies of them.
+        {
             let fields: Vec<String> = info
                 .captures
                 .iter()
@@ -1830,7 +1839,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 .enumerate()
                 .map(|(i, ((_, t), by_ref))| format!("{}{}c{i};", c_type(t), if *by_ref { " *" } else { " " }))
                 .collect();
-            let _ = writeln!(self.lifted, "struct {env} {{ {} }};", fields.join(" "));
+            let _ = writeln!(self.lifted, "struct {env} {{ lu_caps *caps; {} }};", fields.join(" "));
         }
 
         // The function, generated with fresh state; nested closures land in `lifted` first.
@@ -1851,7 +1860,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             let local = self.declare(name, *mode == Mode::Mut);
             params.push(c_param(*mode, ty, &local));
         }
-        self.line(&format!("static {} {fn_name}({}) {{", c_type(&info.ret), params.join(", ")));
+        self.line(&format!("static {} {fn_name}_body({}) {{", c_type(&info.ret), params.join(", ")));
         self.indent += 1;
         if info.captures.is_empty() {
             self.line("(void)env_;");
@@ -1865,6 +1874,21 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         }
         self.indent -= 1;
         self.line("}");
+        // The closure runs within the capabilities of where it was created,
+        // wherever it is called.
+        let mut wrapper_params = vec!["void *env_".to_string()];
+        let mut args = vec!["env_".to_string()];
+        for (i, (_, mode, ty)) in info.params.iter().enumerate() {
+            wrapper_params.push(c_param(*mode, ty, &format!("a{i}")));
+            args.push(format!("a{i}"));
+        }
+        let call = format!("{fn_name}_body({})", args.join(", "));
+        let ret = c_type(&info.ret);
+        let (keep, give) = if has_value(&info.ret) { (format!("{ret} t_r = "), "return t_r; ") } else { (String::new(), "") };
+        self.line(&format!(
+            "static {ret} {fn_name}({}) {{ lu_caps *t_saved = lu_caps_top; lu_caps_enter(((struct {env} *)env_)->caps); {keep}{call}; lu_caps_top = t_saved; {give}}}",
+            wrapper_params.join(", ")
+        ));
         let function = std::mem::replace(&mut self.out, saved_out);
         self.lifted.push_str(&function);
         self.indent = saved_indent;
@@ -1875,9 +1899,6 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
 
         // The value.
         let fn_c = c_type(&fn_ty);
-        if info.captures.is_empty() {
-            return format!("(({fn_c}){{NULL, {fn_name}}})");
-        }
         let captured: Vec<(String, bool)> = info
             .captures
             .iter()
@@ -1890,7 +1911,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             // On the heap: copies (an escaping closure), values moved into a
             // task, or what a task of a `scope` borrows.
             let e = self.fresh("t_env");
-            let mut init = format!("struct {env} *{e} = lu_alloc(sizeof *{e}); ");
+            let mut init = format!("struct {env} *{e} = lu_alloc(sizeof *{e}); {e}->caps = lu_caps_top; ");
             for (i, (((c_name, is_ptr), (_, ty)), by_ref)) in captured.iter().zip(&info.captures).zip(&info.by_ref).enumerate() {
                 let init_value = if *by_ref {
                     if *is_ptr { c_name.clone() } else { format!("&{c_name}") }
@@ -1902,9 +1923,9 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             }
             format!("({{ {init}({fn_c}){{{e}, {fn_name}}}; }})")
         } else {
-            let addrs: Vec<String> =
-                captured.iter().map(|(c_name, is_ptr)| if *is_ptr { c_name.clone() } else { format!("&{c_name}") }).collect();
-            format!("(({fn_c}){{&(struct {env}){{{}}}, {fn_name}}})", addrs.join(", "))
+            let mut fields = vec!["lu_caps_top".to_string()];
+            fields.extend(captured.iter().map(|(c_name, is_ptr)| if *is_ptr { c_name.clone() } else { format!("&{c_name}") }));
+            format!("(({fn_c}){{&(struct {env}){{{}}}, {fn_name}}})", fields.join(", "))
         }
     }
 

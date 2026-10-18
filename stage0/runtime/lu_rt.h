@@ -8,6 +8,8 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <unistd.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -323,7 +325,248 @@ static bool lu_utf8_valid(const uint8_t *s, int64_t len) {
     return true;
 }
 
+/* A growing byte buffer. */
+typedef struct {
+    uint8_t *ptr;
+    int64_t len, cap;
+} lu_buf;
+
+static void lu_buf_put(lu_buf *b, const void *s, int64_t n) {
+    if (b->len + n > b->cap) {
+        int64_t cap = b->cap ? b->cap * 2 : 64;
+        while (cap < b->len + n) cap *= 2;
+        uint8_t *p = lu_alloc(cap);
+        if (b->len > 0) memcpy(p, b->ptr, (size_t)b->len);
+        b->ptr = p;
+        b->cap = cap;
+    }
+    if (n > 0) memcpy(b->ptr + b->len, s, (size_t)n);
+    b->len += n;
+}
+
+static void lu_buf_cstr(lu_buf *b, const char *s) { lu_buf_put(b, s, (int64_t)strlen(s)); }
+static void lu_buf_raw(lu_buf *b, lu_str s) { lu_buf_put(b, s.ptr, s.len); }
+static lu_str lu_buf_str(lu_buf *b) { return (lu_str){b->ptr, b->len}; }
+
+/* --------------------------------------------------------- capabilities */
+/*
+ * A function with a `uses` clause (and a tool) runs inside a frame with its
+ * capabilities; frames nest, and an operation must be allowed by every
+ * frame. The frames are per thread, and a task starts with its parent's.
+ * Capabilities are strings: "net:*.example.org", "fs.read:./data",
+ * "fs.write:./out", "env:API_*", "exit".
+ */
+
+typedef struct lu_caps {
+    lu_str fn;
+    const lu_str *items;
+    int64_t n;
+    /* A closure's frame: the frames where the closure was created, which
+     * still apply when it is called elsewhere (`items` is unused). */
+    struct lu_caps *link;
+    struct lu_caps *parent;
+} lu_caps;
+
+static __thread lu_caps *lu_caps_top = NULL;
+
+static void lu_caps_push(lu_str fn, const lu_str *items, int64_t n) {
+    lu_caps *c = lu_alloc(sizeof *c);
+    c->fn = fn;
+    c->items = items;
+    c->n = n;
+    c->link = NULL;
+    c->parent = lu_caps_top;
+    lu_caps_top = c;
+}
+
+/* Entering a closure created under the frames `link`. */
+static void lu_caps_enter(lu_caps *link) {
+    if (!link) return;
+    lu_caps *c = lu_alloc(sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->link = link;
+    c->parent = lu_caps_top;
+    lu_caps_top = c;
+}
+
+static void lu_caps_pop(void) {
+    if (lu_caps_top) lu_caps_top = lu_caps_top->parent;
+}
+
+static bool lu_ieq(const uint8_t *a, const uint8_t *b, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        uint8_t x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 32;
+        if (y >= 'A' && y <= 'Z') y += 32;
+        if (x != y) return false;
+    }
+    return true;
+}
+
+/* The host of a URL: no scheme, user, port or path. */
+static lu_str lu_url_host(lu_str url) {
+    int64_t i = 0;
+    for (int64_t k = 0; k + 2 < url.len; k++) {
+        if (url.ptr[k] == ':' && url.ptr[k + 1] == '/' && url.ptr[k + 2] == '/') {
+            i = k + 3;
+            break;
+        }
+        if (url.ptr[k] == '/') break;
+    }
+    int64_t end = i;
+    while (end < url.len && url.ptr[end] != '/' && url.ptr[end] != '?' && url.ptr[end] != '#') end++;
+    for (int64_t k = end - 1; k >= i; k--) {
+        if (url.ptr[k] == '@') {
+            i = k + 1;
+            break;
+        }
+    }
+    int64_t colon = end;
+    if (i < end && url.ptr[i] == '[') { /* [::1]:8080 */
+        while (colon > i && url.ptr[colon - 1] != ']') colon--;
+    } else {
+        for (int64_t k = i; k < end; k++) {
+            if (url.ptr[k] == ':') {
+                colon = k;
+                break;
+            }
+        }
+    }
+    return (lu_str){url.ptr + i, colon - i};
+}
+
+/* "*", "*.example.org" (the domain and its subdomains) or an exact host. */
+static bool lu_host_matches(lu_str pattern, lu_str host) {
+    if (pattern.len == 1 && pattern.ptr[0] == '*') return host.len > 0;
+    if (pattern.len >= 2 && pattern.ptr[0] == '*' && pattern.ptr[1] == '.') {
+        lu_str domain = {pattern.ptr + 2, pattern.len - 2};
+        if (host.len == domain.len && lu_ieq(host.ptr, domain.ptr, host.len)) return true;
+        return host.len > domain.len + 1 && host.ptr[host.len - domain.len - 1] == '.' &&
+               lu_ieq(host.ptr + host.len - domain.len, domain.ptr, domain.len);
+    }
+    return host.len == pattern.len && lu_ieq(host.ptr, pattern.ptr, host.len);
+}
+
+/* "NAME", or "PREFIX_*". */
+static bool lu_name_matches(lu_str pattern, lu_str name) {
+    if (pattern.len > 0 && pattern.ptr[pattern.len - 1] == '*') {
+        int64_t n = pattern.len - 1;
+        return name.len >= n && memcmp(name.ptr, pattern.ptr, (size_t)n) == 0;
+    }
+    return name.len == pattern.len && memcmp(name.ptr, pattern.ptr, (size_t)name.len) == 0;
+}
+
+/* An absolute path without `.`, `..` or symbolic links. Like the OS, it
+ * walks the path one name at a time and follows a link before applying a
+ * later `..`; a link whose target does not exist yet is followed too (a
+ * write through it would create its target). Names that do not exist are
+ * kept as they are. */
+static char *lu_path_abs(lu_str path) {
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof cwd)) strcpy(cwd, "/");
+    lu_buf rest = {0}; /* what is left to walk */
+    if (!(path.len > 0 && path.ptr[0] == '/')) {
+        lu_buf_cstr(&rest, cwd);
+        lu_buf_cstr(&rest, "/");
+    }
+    lu_buf_put(&rest, path.ptr, path.len);
+    lu_buf done = {0}; /* resolved so far: "/a/b", or empty for "/" */
+    int64_t pos = 0, links = 0;
+    while (pos < rest.len) {
+        int64_t end = pos;
+        while (end < rest.len && rest.ptr[end] != '/') end++;
+        const uint8_t *name = rest.ptr + pos;
+        int64_t n = end - pos;
+        pos = end + 1;
+        if (n == 0 || (n == 1 && name[0] == '.')) continue;
+        if (n == 2 && name[0] == '.' && name[1] == '.') {
+            while (done.len > 0 && done.ptr[done.len - 1] != '/') done.len--;
+            if (done.len > 0) done.len--;
+            continue;
+        }
+        int64_t before = done.len;
+        lu_buf_cstr(&done, "/");
+        lu_buf_put(&done, name, n);
+        lu_buf_put(&done, "", 1); /* a C string for lstat */
+        done.len--;
+        struct stat st;
+        if (lstat((const char *)done.ptr, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+        if (++links > 40) return "/\001too many symbolic links"; /* inside no directory */
+        char target[PATH_MAX];
+        ssize_t t = readlink((const char *)done.ptr, target, sizeof target - 1);
+        if (t < 0) continue;
+        done.len = before; /* the link's directory */
+        if (t > 0 && target[0] == '/') done.len = 0;
+        /* Walk the target, then what came after the link. */
+        lu_buf next = {0};
+        lu_buf_put(&next, target, (int64_t)t);
+        lu_buf_cstr(&next, "/");
+        if (pos < rest.len) lu_buf_put(&next, rest.ptr + pos, rest.len - pos);
+        rest = next;
+        pos = 0;
+    }
+    if (done.len == 0) lu_buf_cstr(&done, "/");
+    lu_buf_put(&done, "", 1);
+    return (char *)done.ptr;
+}
+
+static bool lu_path_within(lu_str root, lu_str target) {
+    char *r = lu_path_abs(root);
+    char *t = lu_path_abs(target);
+    size_t n = strlen(r);
+    if (n == 1) return true; /* "/" */
+    return strncmp(r, t, n) == 0 && (t[n] == 0 || t[n] == '/');
+}
+
+/* The innermost frame that does not allow `kind` on `value`; NULL if all do. */
+static lu_caps *lu_caps_deny_in(lu_caps *top, const char *kind, lu_str value) {
+    for (lu_caps *c = top; c; c = c->parent) {
+        if (c->link) {
+            lu_caps *denied = lu_caps_deny_in(c->link, kind, value);
+            if (denied) return denied;
+            continue;
+        }
+        bool allowed = false;
+        for (int64_t i = 0; i < c->n && !allowed; i++) {
+            lu_str item = c->items[i];
+            const uint8_t *colon = memchr(item.ptr, ':', (size_t)item.len);
+            int64_t klen = colon ? colon - item.ptr : item.len;
+            lu_str arg = colon ? (lu_str){colon + 1, item.len - klen - 1} : (lu_str){0};
+            bool is = (int64_t)strlen(kind) == klen && memcmp(item.ptr, kind, (size_t)klen) == 0;
+            if (strcmp(kind, "net") == 0) allowed = is && lu_host_matches(arg, lu_url_host(value));
+            else if (strcmp(kind, "env") == 0) allowed = is && lu_name_matches(arg, value);
+            else if (strcmp(kind, "exit") == 0) allowed = is;
+            else if (strcmp(kind, "fs.read") == 0) {
+                bool fs = is || (klen == 8 && memcmp(item.ptr, "fs.write", 8) == 0);
+                allowed = fs && lu_path_within(arg, value);
+            } else allowed = is && lu_path_within(arg, value);
+        }
+        if (!allowed) return c;
+    }
+    return NULL;
+}
+
+static lu_caps *lu_caps_deny(const char *kind, lu_str value) { return lu_caps_deny_in(lu_caps_top, kind, value); }
+
+/* "`f` is not allowed to read `x`: add `uses fs.read(...)`". */
+static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const char *cap) {
+    int64_t n = c->fn.len + value.len + (int64_t)strlen(what) + (int64_t)strlen(cap) + 80;
+    char *buf = lu_alloc(n);
+    int len = snprintf(buf, (size_t)n, "`%.*s` is not allowed to %s `%.*s`: its `uses` clause needs %s", (int)c->fn.len,
+                       (const char *)c->fn.ptr, what, (int)value.len, (const char *)value.ptr, cap);
+    return (lu_error){{(const uint8_t *)buf, len}};
+}
+
+static bool lu_fs_denied(const char *kind, lu_str path, lu_error *err) {
+    lu_caps *c = lu_caps_deny(kind, path);
+    if (!c) return false;
+    bool write = strcmp(kind, "fs.write") == 0;
+    *err = lu_caps_error(c, write ? "write" : "read", path, write ? "`fs.write(\"...\")`" : "`fs.read(\"...\")`");
+    return true;
+}
+
 static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
+    if (lu_fs_denied("fs.read", path, err)) return false;
     FILE *f = fopen(lu_cstr(path), "rb");
     if (!f) {
         *err = lu_error_from_errno("cannot read", path);
@@ -360,6 +603,7 @@ static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
 }
 
 static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
     FILE *f = fopen(lu_cstr(path), "wb");
     if (!f) {
         *err = lu_error_from_errno("cannot write", path);
@@ -372,6 +616,7 @@ static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
 }
 
 static bool lu_fs_exists(lu_str path) {
+    if (lu_caps_deny("fs.read", path)) return false;
     struct stat st;
     return stat(lu_cstr(path), &st) == 0;
 }
@@ -386,6 +631,7 @@ static int lu_compare_str(const void *a, const void *b) {
 
 /* Entry names, without `.` and `..`, sorted so the result is deterministic. */
 static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error *err) {
+    if (lu_fs_denied("fs.read", path, err)) return false;
     DIR *dir = opendir(lu_cstr(path));
     if (!dir) {
         *err = lu_error_from_errno("cannot list", path);
@@ -415,6 +661,7 @@ static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error
 }
 
 static bool lu_os_env(lu_str name, lu_str *out) {
+    if (lu_caps_deny("env", name)) return false;
     const char *value = getenv(lu_cstr(name));
     if (!value) return false;
     *out = (lu_str){(const uint8_t *)value, (int64_t)strlen(value)};
@@ -422,6 +669,13 @@ static bool lu_os_env(lu_str name, lu_str *out) {
 }
 
 __attribute__((noreturn)) static void lu_os_exit(int64_t code) {
+    lu_caps *c = lu_caps_deny("exit", (lu_str){0});
+    if (c) {
+        lu_error e = lu_caps_error(c, "end the program with", LU_STR("os.exit", 7), "`exit`");
+        fflush(stdout);
+        fprintf(stderr, "panic: %.*s\n", (int)e.message.len, (const char *)e.message.ptr);
+        exit(LU_PANIC_EXIT);
+    }
     fflush(stdout);
     exit((int)code);
 }
@@ -560,7 +814,24 @@ static void lu_sleep_ms(int64_t ms) {
 
 /* ---------------------------------------------------------------- tasks */
 
+/* A new thread starts with the capability frames of the one that spawned it. */
+typedef struct {
+    void *(*run)(void *);
+    void *arg;
+    lu_caps *caps;
+} lu_task_boot;
+
+static void *lu_task_boot_run(void *p) {
+    lu_task_boot *boot = p;
+    lu_caps_top = boot->caps;
+    return boot->run(boot->arg);
+}
+
 static void lu_task_start(void *(*run)(void *), void *arg) {
+    lu_task_boot *boot = lu_alloc(sizeof *boot);
+    boot->run = run;
+    boot->arg = arg;
+    boot->caps = lu_caps_top;
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -569,7 +840,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&attr, (size_t)64 << 20); /* like the main thread's, for deep recursion */
     pthread_t thread;
-    if (pthread_create(&thread, &attr, run, arg) != 0) {
+    if (pthread_create(&thread, &attr, lu_task_boot_run, boot) != 0) {
         fputs("fatal: cannot start a task\n", stderr);
         exit(LU_PANIC_EXIT);
     }
@@ -869,27 +1140,6 @@ static int64_t lu_atomic_add(lu_atomic *a, int64_t n, int64_t line) {
  * leaves a message in `err`.
  */
 
-typedef struct {
-    uint8_t *ptr;
-    int64_t len, cap;
-} lu_buf;
-
-static void lu_buf_put(lu_buf *b, const void *s, int64_t n) {
-    if (b->len + n > b->cap) {
-        int64_t cap = b->cap ? b->cap * 2 : 64;
-        while (cap < b->len + n) cap *= 2;
-        uint8_t *p = lu_alloc(cap);
-        if (b->len > 0) memcpy(p, b->ptr, (size_t)b->len);
-        b->ptr = p;
-        b->cap = cap;
-    }
-    if (n > 0) memcpy(b->ptr + b->len, s, (size_t)n);
-    b->len += n;
-}
-
-static void lu_buf_cstr(lu_buf *b, const char *s) { lu_buf_put(b, s, (int64_t)strlen(s)); }
-static void lu_buf_raw(lu_buf *b, lu_str s) { lu_buf_put(b, s.ptr, s.len); }
-static lu_str lu_buf_str(lu_buf *b) { return (lu_str){b->ptr, b->len}; }
 
 static void lu_jenc_s(lu_buf *b, lu_str s) {
     lu_buf_put(b, "\"", 1);
@@ -1233,6 +1483,11 @@ static void lu_shell_quote(lu_buf *b, lu_str s) {
 /* `method` is "GET" or "POST"; `headers` are "Name: value" lines. */
 static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64_t nheaders, lu_str body, bool has_body,
                     lu_str *out, lu_error *err) {
+    lu_caps *denied = lu_caps_deny("net", url);
+    if (denied) {
+        *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
+        return false;
+    }
     lu_buf hb = {0};
     for (int64_t i = 0; i < nheaders; i++) {
         if (memchr(headers[i].ptr, '\n', (size_t)headers[i].len) || memchr(headers[i].ptr, '\r', (size_t)headers[i].len)) {

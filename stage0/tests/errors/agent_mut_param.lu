@@ -1,4 +1,5 @@
-// error: tool parameters cannot be `mut`
+// error: the parameters of a tool cannot be `mut`
+import "std/ai"
 /// Adds one.
-tool inc(n: mut int) { n += 1 }
-fn main() { }
+fn inc(n: mut int) { n += 1 }
+fn main() { let t = ai.tool(inc) }

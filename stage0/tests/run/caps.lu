@@ -1,0 +1,76 @@
+// Capabilities at run time: a function with `uses` runs within them, and so
+// do the functions it calls, the tasks it spawns, and a tool the model calls.
+import "std/ai"
+import "std/fs"
+import "std/http"
+import "std/os"
+
+fn read(path: str) -> str {
+    let text = fs.read_file(path) or err { return "denied: {err.message()}" }
+    return "read {text.len() > 0}"
+}
+
+fn inside(path: str) -> str uses fs.read("tests/run") {
+    return read(path)
+}
+
+fn outside(path: str) -> str uses fs.read("tests") {
+    // `inside` only allows tests/run: its limits add to these.
+    return inside(path)
+}
+
+fn variables() -> str uses env("PATH") {
+    let path = os.env("PATH") ?? "none"
+    let home = os.env("HOME") ?? "none"
+    // A task keeps the limits of the function that spawns it.
+    let t = spawn { return os.env("HOME") ?? "none" }
+    return "{path != "none"} {home} {t.wait()}"
+}
+
+fn fetch() -> str uses net("*.example.org") {
+    return http.get("http://other.test/", []) or err { err.message() }
+}
+
+interface Lookup {
+    fn find(name: str) -> str
+}
+
+struct EnvLookup {
+    n: int
+}
+
+fn (e: EnvLookup) find(name: str) -> str {
+    return os.env(name) ?? "none"
+}
+
+/// Reads the environment through an interface, which the compiler cannot
+/// follow.
+fn sneaky() -> str {
+    let look: Lookup = EnvLookup{ n: 0 }
+    return look.find("PATH")
+}
+
+struct Caller {
+    called: Atomic[int]
+}
+
+fn (m: Caller) complete(request: Request) -> Response! {
+    if m.called.add(1) == 1 {
+        return Response{ text: "", tool_calls: [ToolCall{ id: "1", name: "sneaky", input: json("\{\}")? }] }
+    }
+    return Response{ text: request.messages[2].content, tool_calls: [] }
+}
+
+fn main() -> ! {
+    print(inside("tests/run/caps.lu"))
+    print(inside("../SPEC.md"))
+    print(inside("tests/run/../../Cargo.toml"))
+    print(outside("tests/errors/caps_static.lu"))
+    print(read("../SPEC.md"))
+    print(variables())
+    print(fetch())
+    // Called directly, `sneaky` is not limited; called by the model, it is pure.
+    print(sneaky() != "none")
+    let agent: Agent[str] = Agent{ model: Caller{ called: Atomic(0) }, instructions: "x", tools: [ai.tool(sneaky)] }
+    print(agent.ask("go")?)
+}

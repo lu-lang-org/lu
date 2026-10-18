@@ -22,18 +22,15 @@ pub enum Item {
     Const(ConstDecl),
     /// `import "std/fs"`
     Import { path: String, span: Span },
-    /// `agent Name -> T { model: ..., instructions: ..., tools: [...] }`,
-    /// turned into ordinary declarations before checking (see `agents`).
-    Agent(AgentDecl),
 }
 
+/// One capability of a `uses` clause: `net("*.wikipedia.org")`,
+/// `fs.read("./data")`, `exit`...
 #[derive(Debug, Clone)]
-pub struct AgentDecl {
-    pub name: String,
-    pub name_span: Span,
-    /// The output type; `None` for plain text.
-    pub output: Option<TypeExpr>,
-    pub fields: Vec<FieldInit>,
+pub struct Capability {
+    /// `net`, `fs.read`, `fs.write`, `env` or `exit`.
+    pub kind: String,
+    pub arg: Option<String>,
     pub span: Span,
 }
 
@@ -43,8 +40,8 @@ pub struct FnDecl {
     pub name_span: Span,
     /// The `///` comment before it.
     pub doc: Option<String>,
-    /// Declared with `tool` instead of `fn`.
-    pub is_tool: bool,
+    /// The `uses` clause: what the function may touch (`None` without one).
+    pub uses: Option<Vec<Capability>>,
     pub type_params: Vec<TypeParam>,
     /// `Some` for methods: `fn (u: User) greet()`.
     pub receiver: Option<Param>,

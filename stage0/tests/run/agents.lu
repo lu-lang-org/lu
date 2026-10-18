@@ -1,4 +1,5 @@
-// Tools, typed agents and the mock model of `std/ai`.
+// Tools (functions given to `ai.tool`), typed agents (`Agent[T]`) and the
+// mock model of `std/ai`.
 import "std/ai"
 import "std/ai/mock"
 
@@ -8,7 +9,7 @@ struct SearchResult {
 }
 
 /// Searches the web and returns the top results.
-tool search_web(
+fn search_web(
     /// What to search for.
     query: str,
     /// How many results to return (1-10).
@@ -28,39 +29,43 @@ struct Answer {
     sources: []str
 }
 
-agent Researcher -> Answer {
-    model: "anthropic/claude-opus-5-5"
-    instructions: "You research topics and always cite sources."
-    tools: [search_web]
-    max_turns: 5
+fn researcher(model: own Model) -> Agent[Answer] {
+    return Agent{
+        model: model,
+        instructions: "You research topics and always cite sources.",
+        tools: [ai.tool(search_web)],
+        max_turns: 5,
+    }
 }
 
-agent Greeter {
-    model: "nowhere/llama4"
-    instructions: "Greet the user warmly."
+fn greeter() -> Agent[str] {
+    return Agent{ model: ai.model("nowhere/llama4"), instructions: "Greet the user warmly." }
 }
 
 fn main() -> ! {
-    // Tools are ordinary functions too.
+    // A tool is an ordinary function too.
     print(search_web("lu", 3)?[0].title)
 
     let model = mock.model([
         mock.tool_call("search_web", "\{\"query\": \"fusion\", \"limit\": 2\}"),
         mock.answer(Answer{ summary: "Fusion joins nuclei.", sources: ["https://example.org/fusion"] }),
     ])
-    let answer = Researcher{ model: model }.ask("What is nuclear fusion?")?
+    let answer = researcher(model).ask("What is nuclear fusion?")?
     print(answer.summary)
     print(answer.sources[0])
 
-    let hello = Greeter{ model: mock.model([mock.text("Hola, Ana")]) }.ask("I'm Ana")?
-    print(hello)
+    // An agent is a value: change a field to get a variant.
+    var hello = greeter()
+    hello.model = mock.model([mock.text("Hola, Ana")])
+    print(hello.ask("I'm Ana")?)
 
-    // The agent is a value of type Agent[T].
-    let panel: []Agent[Answer] = [Researcher{ model: mock.model([mock.text("not json"), mock.text("\{\"summary\": \"ok\", \"sources\": []\}")]) }]
+    // Agents in a list; an invalid answer is sent back and the agent retries.
+    let retrying = mock.model([mock.text("not json"), mock.text("\{\"summary\": \"ok\", \"sources\": []\}")])
+    let panel: []Agent[Answer] = [researcher(retrying)]
     for a in panel {
         print(a.ask("again")?.summary)
     }
 
-    let failing = Greeter.ask("hi") or err { err.message() }
+    let failing = greeter().ask("hi") or err { err.message() }
     print(failing)
 }

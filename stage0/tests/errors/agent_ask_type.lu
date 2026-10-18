@@ -1,8 +1,6 @@
 // error: expected `int`, found `str`
-agent A {
-    model: "anthropic/x"
-    instructions: "x"
-}
+import "std/ai"
 fn main() -> ! {
-    let n: int = A.ask("hi")?
+    let a: Agent[str] = Agent{ model: ai.model("anthropic/x"), instructions: "x" }
+    let n: int = a.ask("hi")?
 }

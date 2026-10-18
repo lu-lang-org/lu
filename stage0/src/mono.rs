@@ -114,7 +114,6 @@ pub fn expand(program: &Program, info: &Info) -> Result<(Program, ExpansionHints
                 value: mono.expr(&c.value, &env),
             }),
             Item::Import { path, span } => Item::Import { path: path.clone(), span: *span },
-            Item::Agent(_) => unreachable!("agents are expanded before checking"),
         };
         mono.items.push(kept);
     }
@@ -414,7 +413,7 @@ impl<'a> Mono<'a> {
             .collect();
         FnDecl {
             doc: f.doc.clone(),
-            is_tool: f.is_tool,
+            uses: f.uses.clone(),
             name,
             name_span: f.name_span,
             type_params: Vec::new(),

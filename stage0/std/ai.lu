@@ -94,7 +94,8 @@ fn (a: Agent[T]) ask(prompt: str) -> T! {
     var messages = [Ai__message("user", prompt)]
     var retries = 0
     var invalid = ""
-    for turn in 0..a.max_turns {
+    let turns = if a.max_turns > 0 { a.max_turns } else { 10 }
+    for turn in 0..turns {
         let request = Request{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
         let response = a.model.complete(request)?
         if response.tool_calls.is_empty() {
@@ -131,7 +132,7 @@ fn (a: Agent[T]) ask(prompt: str) -> T! {
     if invalid != "" {
         return error("the answer of the model is not valid: {invalid}")
     }
-    return error("the agent did not finish in {a.max_turns} turns")
+    return error("the agent did not finish in {turns} turns")
 }
 
 fn Ai__find_tool(tools: []Tool, name: str) -> ?fn(Json) -> str! {
@@ -288,7 +289,7 @@ fn Ai__anthropic_reply(text: str) -> Response! {
 fn (m: Ai__Anthropic) complete(request: Request) -> Response! {
     let key = os.env("ANTHROPIC_API_KEY") ?? ""
     if key == "" {
-        return error("ANTHROPIC_API_KEY is not set")
+        return error("ANTHROPIC_API_KEY is not set (or the capabilities of this code do not include `env(\"ANTHROPIC_API_KEY\")`)")
     }
     let base = os.env("ANTHROPIC_BASE_URL") ?? "https://api.anthropic.com"
     let body = ai__to_json(Ai__anthropic_request(m.name, request))
@@ -392,7 +393,7 @@ fn (m: Ai__OpenAI) complete(request: Request) -> Response! {
     if m.key_var != "" {
         let key = os.env(m.key_var) ?? ""
         if key == "" {
-            return error("{m.key_var} is not set")
+            return error("{m.key_var} is not set (or the capabilities of this code do not include `env(\"{m.key_var}\")`)")
         }
         headers.push("authorization: Bearer {key}")
     }

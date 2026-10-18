@@ -968,7 +968,6 @@ impl Checker {
                     self.info.fns.insert(f.name.clone(), sig);
                 }
                 Item::Const(c) => declare(self, &c.name, c.name_span),
-                Item::Agent(_) => unreachable!("agents are expanded before checking"),
                 Item::Import { path, span } => {
                     if MODULES.contains(&path.as_str()) {
                         let short = path.rsplit('/').next().unwrap().to_string();
@@ -2447,7 +2446,7 @@ impl Checker {
             }
         };
         if let Some(problem) = self.schema_problem(&ty, &mut HashSet::new()) {
-            // The input of a tool (see `agents`): reported once, about the tool.
+            // The input of a tool (see `tools`): reported once, about the tool.
             let tool = match &ty {
                 Ty::Struct(name, _) => name.strip_suffix("__args"),
                 _ => None,
@@ -2844,7 +2843,17 @@ impl Checker {
                 }
             }
             ExprKind::StructLit { name, type_args, fields } => {
-                self.check_struct_lit(expr, name, type_args, fields, expected)
+                let ty = self.check_struct_lit(expr, name, type_args, fields, expected);
+                // The answers of an agent are decoded from JSON.
+                if let Ty::Struct(s, args) = &ty {
+                    if s == "Agent" && self.info.interfaces.contains_key("Model") {
+                        if let Some(problem) = args.first().and_then(|t| self.schema_problem(t, &mut HashSet::new())) {
+                            self.error(Diag::new(format!("the answers of an agent must have a JSON form, but `{}` does not: {problem}", args[0]), expr.span)
+                                .with_help("JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those"));
+                        }
+                    }
+                }
+                ty
             }
             ExprKind::If { .. } => self.check_if(expr, true, expected),
             ExprKind::Match { .. } => self.check_match(expr, true, expected),
@@ -3540,6 +3549,16 @@ impl Checker {
         args: &[Arg],
         expected: Option<&Ty>,
     ) -> Ty {
+        // Capability frames, around calls of limited functions (see `tools`).
+        if callee == "ai__caps_push" || callee == "ai__caps_pop" {
+            let params = if callee == "ai__caps_push" {
+                vec![("function".to_string(), Mode::Read, Ty::Str), ("caps".to_string(), Mode::Read, Ty::List(Box::new(Ty::Str)))]
+            } else {
+                Vec::new()
+            };
+            self.check_args(&format!("`{callee}`"), callee_span, &params, &[], args);
+            return Ty::Unit;
+        }
         if let Some(op) = JsonOp::from_name(callee) {
             if self.lookup(callee).is_none() && !self.info.fns.contains_key(callee) {
                 return self.check_json(expr, op, callee, callee_span, type_args, args, expected);
@@ -3597,7 +3616,8 @@ impl Checker {
             self.error(diag);
             return Ty::Error;
         };
-        let what = format!("`{callee}`");
+        // A guard the compiler adds around a function with `uses` is shown as the function.
+        let what = format!("`{}`", callee.strip_suffix("__guard").unwrap_or(callee));
         if sig.type_params.is_empty() {
             if !type_args.is_empty() {
                 self.error(Diag::new(format!("`{callee}` is not generic"), callee_span)

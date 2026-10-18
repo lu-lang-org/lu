@@ -1,5 +1,4 @@
-// A local variable may have the name of an agent, and a value of type
-// `Tool` may be listed with the tools.
+// A `Tool` built by hand from its parts works like one from `ai.tool`.
 import "std/ai"
 import "std/ai/mock"
 
@@ -19,19 +18,13 @@ fn run_hello(input: Json) -> str! {
     return "hello {g.name}"
 }
 
-agent Bot {
-    model: "anthropic/unused"
-    instructions: "x"
-}
-
 fn main() -> ! {
-    let Bot = 5
-    print(Bot + 1)
     let t = hello_tool()
     let model = mock.model([mock.tool_call("hello", "\{\"name\": \"Eva\"\}"), mock.text("done")])
     print(answer(model, t)?)
 }
 
 fn answer(model: own Model, t: own Tool) -> str! {
-    return Bot{ model: model, tools: [t] }.ask("hi")
+    let bot: Agent[str] = Agent{ model: model, instructions: "x", tools: [t] }
+    return bot.ask("hi")
 }

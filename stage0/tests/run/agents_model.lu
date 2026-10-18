@@ -5,7 +5,7 @@ import "std/ai"
 import "std/time"
 
 /// Doubles a number, slowly (150 ms).
-tool double(
+fn double(
     /// The number to double.
     n: int,
 ) -> int {
@@ -14,7 +14,7 @@ tool double(
 }
 
 /// Always fails.
-tool broken() -> int! {
+fn broken() -> int! {
     return error("the disk is full")
 }
 
@@ -45,15 +45,14 @@ fn (m: Scripted) complete(request: Request) -> Response! {
     return Response{ text: parts.join("\n"), tool_calls: [] }
 }
 
-agent Worker {
-    model: "anthropic/unused"
-    instructions: "Use the tools."
-    tools: [double, broken]
-}
-
 fn main() -> ! {
     let start = time.now_ms()
-    print(Worker{ model: Scripted{ calls: Atomic(0) } }.ask("go")?)
+    let worker: Agent[str] = Agent{
+        model: Scripted{ calls: Atomic(0) },
+        instructions: "Use the tools.",
+        tools: [ai.tool(double), ai.tool(broken)],
+    }
+    print(worker.ask("go")?)
     // The two calls of `double` ran at the same time (one after the other takes 300 ms).
     print(time.now_ms() - start < 280)
 }

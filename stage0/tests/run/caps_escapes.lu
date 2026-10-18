@@ -1,0 +1,50 @@
+// Ways out of capabilities that must stay closed: symbolic links followed
+// by `..`, a link to a file that does not exist yet, closures that leave
+// the function that created them, and a local variable named like a
+// limited function.
+import "std/fs"
+import "std/os"
+
+fn read(path: str) -> str uses fs.read("tests/fixtures/caps/data") {
+    return fs.read_file(path) or err { "denied" }
+}
+
+fn write(path: str) -> str uses fs.write("tests/fixtures/caps/data") {
+    fs.write_file(path, "x") or err { return "denied" }
+    return "written"
+}
+
+fn make() -> fn() -> str uses fs.read("tests/fixtures/caps/data") {
+    return fn() -> str { return fs.read_file("tests/fixtures/caps/outside/secret.txt") or err { "denied" } }
+}
+
+fn call(f: fn() -> str) -> str uses fs.read("tests/fixtures/caps/data") {
+    return f()
+}
+
+fn home() -> str uses env("NOT_HOME") {
+    return os.env("HOME") ?? "denied"
+}
+
+fn main() {
+    let base = "tests/fixtures/caps/data"
+    print(read("{base}/ok.txt").trim())
+    // `link` points outside; the `..` applies after following it.
+    print(read("{base}/link/../secret.txt"))
+    print(read("{base}/link/x.txt"))
+    // `dangling` points outside, to a file that does not exist yet.
+    print(write("{base}/dangling"))
+    print(fs.exists("tests/fixtures/caps/outside/new.txt"))
+    // A closure keeps the limits of where it was created, and gets the
+    // limits of where it is called.
+    let c = make()
+    print(c())
+    print(call(fn() -> str { return fs.read_file("tests/fixtures/caps/outside/secret.txt") or err { "denied" } }))
+    // A variable named like a limited function, in an inner block, does
+    // not turn off its limits elsewhere.
+    if true {
+        let home = 1
+        print(home)
+    }
+    print(home())
+}

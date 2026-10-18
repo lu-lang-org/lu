@@ -27,8 +27,9 @@ pub enum Ty {
     Optional(Box<Ty>),
     /// `map[K]V`
     Map(Box<Ty>, Box<Ty>),
-    /// `T!`; the inner type is `Unit` for `!`.
-    Result(Box<Ty>),
+    /// `T!E`: the value type (`Unit` for `!`) and the error type (`ErrorT`
+    /// for the general `Error`).
+    Result(Box<Ty>, Box<Ty>),
     /// `fn(A, mut B) -> R`: parameter modes and types, and the result (`Unit` for none).
     Fn(Vec<(Mode, Ty)>, Box<Ty>),
     /// The built-in `Error` type.
@@ -56,8 +57,16 @@ impl fmt::Display for Ty {
             Ty::List(inner) => write!(f, "[]{inner}"),
             Ty::Optional(inner) => write!(f, "?{inner}"),
             Ty::Map(k, v) => write!(f, "map[{k}]{v}"),
-            Ty::Result(inner) if **inner == Ty::Unit => write!(f, "!"),
-            Ty::Result(inner) => write!(f, "{inner}!"),
+            Ty::Result(value, err) => {
+                if **value != Ty::Unit {
+                    write!(f, "{value}")?;
+                }
+                write!(f, "!")?;
+                if **err != Ty::ErrorT {
+                    write!(f, "{err}")?;
+                }
+                Ok(())
+            }
             Ty::Fn(params, ret) => {
                 let params: Vec<String> = params.iter().map(|(m, t)| format!("{}{t}", mode_prefix(*m))).collect();
                 write!(f, "fn({})", params.join(", "))?;
@@ -78,13 +87,24 @@ impl Ty {
         matches!(self, Ty::Error)
     }
 
+    /// `T!`: a `T` or the general `Error`.
+    pub fn fallible(value: Ty) -> Ty {
+        Ty::Result(Box::new(value), Box::new(Ty::ErrorT))
+    }
+
+    /// `!E` for any `E`: nothing, may fail.
+    pub fn is_unit_result(&self) -> bool {
+        matches!(self, Ty::Result(value, _) if **value == Ty::Unit)
+    }
+
     /// Whether a value of type `self` can be used where `expected` is required.
     /// `Never` does not fit: an expression that never produces a value cannot
     /// be used as one (only `if`/`match` branches may diverge).
     fn fits(&self, expected: &Ty) -> bool {
         match (self, expected) {
             (Ty::Error, _) | (_, Ty::Error) => true,
-            (Ty::List(a), Ty::List(b)) | (Ty::Optional(a), Ty::Optional(b)) | (Ty::Result(a), Ty::Result(b)) => a.fits(b),
+            (Ty::List(a), Ty::List(b)) | (Ty::Optional(a), Ty::Optional(b)) => a.fits(b),
+            (Ty::Result(a, e1), Ty::Result(b, e2)) => a.fits(b) && e1.fits(e2),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.fits(k2) && v1.fits(v2),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len() && p1.iter().zip(p2).all(|((m1, t1), (m2, t2))| m1 == m2 && t1.fits(t2) && t2.fits(t1)) && r1.fits(r2) && r2.fits(r1)
@@ -117,7 +137,7 @@ impl Ty {
             Ty::Iface(name, a) => Ty::Iface(name.clone(), a.iter().map(|t| t.subst(args)).collect()),
             Ty::List(inner) => Ty::List(Box::new(inner.subst(args))),
             Ty::Optional(inner) => Ty::Optional(Box::new(inner.subst(args))),
-            Ty::Result(inner) => Ty::Result(Box::new(inner.subst(args))),
+            Ty::Result(value, err) => Ty::Result(Box::new(value.subst(args)), Box::new(err.subst(args))),
             Ty::Map(k, v) => Ty::Map(Box::new(k.subst(args)), Box::new(v.subst(args))),
             Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(|(m, t)| (*m, t.subst(args))).collect(), Box::new(r.subst(args))),
             other => other.clone(),
@@ -128,7 +148,8 @@ impl Ty {
         match self {
             Ty::Var(_) => true,
             Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_vars),
-            Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => t.has_vars(),
+            Ty::List(t) | Ty::Optional(t) => t.has_vars(),
+            Ty::Result(t, e) => t.has_vars() || e.has_vars(),
             Ty::Map(k, v) => k.has_vars() || v.has_vars(),
             Ty::Fn(ps, r) => ps.iter().any(|(_, t)| t.has_vars()) || r.has_vars(),
             _ => false,
@@ -140,7 +161,8 @@ impl Ty {
         match self {
             Ty::Error => true,
             Ty::Struct(_, a) | Ty::Enum(_, a) | Ty::Iface(_, a) => a.iter().any(Ty::has_error),
-            Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => t.has_error(),
+            Ty::List(t) | Ty::Optional(t) => t.has_error(),
+            Ty::Result(t, e) => t.has_error() || e.has_error(),
             Ty::Map(k, v) => k.has_error() || v.has_error(),
             Ty::Fn(ps, r) => ps.iter().any(|(_, t)| t.has_error()) || r.has_error(),
             _ => false,
@@ -151,7 +173,7 @@ impl Ty {
 /// `I` for `?I` and `I!`, else the type itself.
 fn peel_wrapper(ty: &Ty) -> &Ty {
     match ty {
-        Ty::Optional(t) | Ty::Result(t) => t,
+        Ty::Optional(t) | Ty::Result(t, _) => t,
         other => other,
     }
 }
@@ -328,6 +350,8 @@ pub struct Info {
     pub inst_args: HashMap<NodeId, Vec<Ty>>,
     /// Closure literals.
     pub closures: HashMap<NodeId, ClosureInfo>,
+    /// The type of the error a `try` passes to its `catch`.
+    pub catch_types: HashMap<NodeId, Ty>,
     /// Names of top-level functions used as values.
     pub fn_refs: HashSet<NodeId>,
     /// Calls `f(...)` of a local variable holding a function value, with its type.
@@ -373,6 +397,8 @@ pub enum Coercion {
     DynSome(Ty),
     /// A struct or enum used as an `I!`: a successful interface value.
     DynOk(Ty),
+    /// A struct or enum used as the error of a `T!I`: a failure holding an interface value.
+    DynErr(Ty),
 }
 
 impl Coercion {
@@ -384,7 +410,8 @@ impl Coercion {
             | Coercion::OkSome(t)
             | Coercion::Dyn(t)
             | Coercion::DynSome(t)
-            | Coercion::DynOk(t) => t,
+            | Coercion::DynOk(t)
+            | Coercion::DynErr(t) => t,
         }
     }
 
@@ -393,7 +420,11 @@ impl Coercion {
         match self {
             Coercion::Dyn(t) => Some(t),
             Coercion::DynSome(t) | Coercion::DynOk(t) => match t {
-                Ty::Optional(i) | Ty::Result(i) => Some(i),
+                Ty::Optional(i) | Ty::Result(i, _) => Some(i),
+                _ => None,
+            },
+            Coercion::DynErr(t) => match t {
+                Ty::Result(_, e) => Some(e),
                 _ => None,
             },
             _ => None,
@@ -435,7 +466,7 @@ pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
         ret,
     };
     let str_list = || Ty::List(Box::new(Ty::Str));
-    let fallible = |t: Ty| Ty::Result(Box::new(t));
+    let fallible = Ty::fallible;
     Some(match (module, name) {
         ("fs", "read_file") => sig(vec![("path", Ty::Str)], fallible(Ty::Str)),
         ("fs", "write_file") => sig(vec![("path", Ty::Str), ("content", Ty::Str)], fallible(Ty::Unit)),
@@ -570,20 +601,52 @@ struct Checker {
     nonescaping: HashSet<NodeId>,
     /// Borrowed functions passed directly to a function-typed parameter.
     fn_borrow_ok: HashSet<NodeId>,
+    /// In an expanded program: what the generic program decided.
+    hints: ExpansionHints,
+    /// For each enclosing `try`: the error types of its `?`s.
+    try_errors: Vec<Vec<(Ty, Span)>>,
+}
+
+/// Decisions of the generic program that its expansion keeps, by the id of
+/// the same expression in the expansion, even where the expansion's own
+/// types would allow another choice: how each expression is converted (a
+/// `T` that becomes the error type `E` of a `T!E` still succeeds), and the
+/// error type each `catch` receives (two error types that become the same
+/// one still arrive as `Error`).
+#[derive(Debug, Default, Clone)]
+pub struct ExpansionHints {
+    pub coercions: HashMap<NodeId, fn(Ty) -> Coercion>,
+    pub catch_types: HashMap<NodeId, Ty>,
+}
+
+impl Coercion {
+    /// The constructor of this kind of conversion.
+    pub fn kind(&self) -> fn(Ty) -> Coercion {
+        match self {
+            Coercion::Some(_) => Coercion::Some,
+            Coercion::Ok(_) => Coercion::Ok,
+            Coercion::Err(_) => Coercion::Err,
+            Coercion::OkSome(_) => Coercion::OkSome,
+            Coercion::Dyn(_) => Coercion::Dyn,
+            Coercion::DynSome(_) => Coercion::DynSome,
+            Coercion::DynOk(_) => Coercion::DynOk,
+            Coercion::DynErr(_) => Coercion::DynErr,
+        }
+    }
 }
 
 /// Checks a program as written, generic declarations included.
 pub fn check(program: &Program) -> Result<Info, Vec<Diag>> {
-    check_with(program, false)
+    check_with(program, false, &ExpansionHints::default())
 }
 
 /// Checks a program produced by the generic expansion (`mono`), whose names
 /// may contain `__`.
-pub fn check_expanded(program: &Program) -> Result<Info, Vec<Diag>> {
-    check_with(program, true)
+pub fn check_expanded(program: &Program, hints: &ExpansionHints) -> Result<Info, Vec<Diag>> {
+    check_with(program, true, hints)
 }
 
-fn check_with(program: &Program, allow_reserved: bool) -> Result<Info, Vec<Diag>> {
+fn check_with(program: &Program, allow_reserved: bool, hints: &ExpansionHints) -> Result<Info, Vec<Diag>> {
     let mut checker = Checker {
         info: Info::default(),
         diags: Vec::new(),
@@ -601,6 +664,8 @@ fn check_with(program: &Program, allow_reserved: bool) -> Result<Info, Vec<Diag>
         closures: Vec::new(),
         nonescaping: HashSet::new(),
         fn_borrow_ok: HashSet::new(),
+        hints: hints.clone(),
+        try_errors: Vec::new(),
     };
     checker.collect(program);
     // Constants first, so functions can use constants declared after them.
@@ -626,10 +691,32 @@ fn check_with(program: &Program, allow_reserved: bool) -> Result<Info, Vec<Diag>
 /// a `?Stack[int]` or `Stack[int]!` context ends up holding.
 fn peel(expected: Option<&Ty>) -> Option<&Ty> {
     let mut ty = expected?;
-    while let Ty::Optional(inner) | Ty::Result(inner) = ty {
+    while let Ty::Optional(inner) | Ty::Result(inner, _) = ty {
         ty = inner;
     }
     Some(ty)
+}
+
+/// Every type a value may end up as in a context: the context itself, and
+/// what its `?` and `!` layers hold, the success before the error
+/// (`Box[int]!Res[str]` gives `Box[int]` and `Res[str]`).
+fn layers(expected: Option<&Ty>) -> Vec<&Ty> {
+    fn walk<'t>(ty: &'t Ty, out: &mut Vec<&'t Ty>) {
+        out.push(ty);
+        match ty {
+            Ty::Optional(inner) => walk(inner, out),
+            Ty::Result(value, err) => {
+                walk(value, out);
+                walk(err, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(ty) = expected {
+        walk(ty, &mut out);
+    }
+    out
 }
 
 /// Unifies the types of `if`/`match` branches; `None` on a mismatch.
@@ -725,7 +812,7 @@ impl Checker {
                 if let Some(p) = main.type_params.first() {
                     self.error(Diag::new("`main` cannot have type parameters", p.span));
                 }
-                let fallible = matches!(&main.ret, Some(TypeExpr { kind: TypeKind::Result(None), .. }));
+                let fallible = main.ret.as_ref().is_some_and(|r| self.peek_type(r) == Ty::fallible(Ty::Unit));
                 if !main.params.is_empty() || (main.ret.is_some() && !fallible) {
                     self.error(Diag::new("`main` must take no parameters and return nothing or `!`", main.name_span)
                         .with_help("write `fn main()` or `fn main() -> !`"));
@@ -739,13 +826,20 @@ impl Checker {
         match &ty.kind {
             TypeKind::List(inner) => Ty::List(Box::new(self.resolve_type(inner))),
             TypeKind::Optional(inner) => Ty::Optional(Box::new(self.resolve_type(inner))),
-            TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
-            TypeKind::Result(Some(inner)) => {
-                let inner_ty = self.resolve_type(inner);
-                if matches!(inner_ty, Ty::Result(_)) {
+            TypeKind::Result(value, err) => {
+                let value_ty = value.as_ref().map_or(Ty::Unit, |v| self.resolve_type(v));
+                let err_ty = err.as_ref().map_or(Ty::ErrorT, |e| self.resolve_type(e));
+                if matches!(value_ty, Ty::Result(..)) {
                     self.error(Diag::new("a fallible type cannot be fallible again", ty.span));
+                } else if matches!(err_ty, Ty::Result(..)) {
+                    self.error(Diag::new(format!("`{err_ty}` cannot be an error type"), err.as_ref().unwrap().span)
+                        .with_help("use a struct or an enum for errors"));
+                } else if value_ty == err_ty && !value_ty.is_error() && !self.allow_reserved {
+                    // `return x` could not tell success from failure.
+                    self.error(Diag::new(format!("`{ty_text}` uses the same type for the value and the error", ty_text = Ty::Result(Box::new(value_ty.clone()), Box::new(err_ty.clone()))), ty.span)
+                        .with_help("wrap one of them in a struct, or use an enum for the error"));
                 }
-                Ty::Result(Box::new(inner_ty))
+                Ty::Result(Box::new(value_ty), Box::new(err_ty))
             }
             TypeKind::Map(key, value) => {
                 let key_ty = self.resolve_type(key);
@@ -823,8 +917,10 @@ impl Checker {
         match &ty.kind {
             TypeKind::List(inner) => Ty::List(Box::new(self.peek_type(inner))),
             TypeKind::Optional(inner) => Ty::Optional(Box::new(self.peek_type(inner))),
-            TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
-            TypeKind::Result(Some(inner)) => Ty::Result(Box::new(self.peek_type(inner))),
+            TypeKind::Result(value, err) => Ty::Result(
+                Box::new(value.as_ref().map_or(Ty::Unit, |v| self.peek_type(v))),
+                Box::new(err.as_ref().map_or(Ty::ErrorT, |e| self.peek_type(e))),
+            ),
             TypeKind::Map(key, value) => Ty::Map(Box::new(self.peek_type(key)), Box::new(self.peek_type(value))),
             TypeKind::Fn(params, ret) => Ty::Fn(
                 params.iter().map(|(m, t)| (*m, self.peek_type(t))).collect(),
@@ -1085,7 +1181,7 @@ impl Checker {
             Ty::Iface(n, a) => Ty::Iface(n.clone(), a.iter().map(|t| self.resolve_vars(t)).collect()),
             Ty::List(t) => Ty::List(Box::new(self.resolve_vars(t))),
             Ty::Optional(t) => Ty::Optional(Box::new(self.resolve_vars(t))),
-            Ty::Result(t) => Ty::Result(Box::new(self.resolve_vars(t))),
+            Ty::Result(t, e) => Ty::Result(Box::new(self.resolve_vars(t)), Box::new(self.resolve_vars(e))),
             Ty::Map(k, v) => Ty::Map(Box::new(self.resolve_vars(k)), Box::new(self.resolve_vars(v))),
             Ty::Fn(ps, r) => Ty::Fn(ps.iter().map(|(m, t)| (*m, self.resolve_vars(t))).collect(), Box::new(self.resolve_vars(r))),
             other => other.clone(),
@@ -1102,9 +1198,8 @@ impl Checker {
                 true
             }
             (Ty::Error, _) | (_, Ty::Error) => true,
-            (Ty::List(p), Ty::List(q)) | (Ty::Optional(p), Ty::Optional(q)) | (Ty::Result(p), Ty::Result(q)) => {
-                self.unify_types(p, q)
-            }
+            (Ty::List(p), Ty::List(q)) | (Ty::Optional(p), Ty::Optional(q)) => self.unify_types(p, q),
+            (Ty::Result(p, e1), Ty::Result(q, e2)) => self.unify_types(p, q) && self.unify_types(e1, e2),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => self.unify_types(k1, k2) && self.unify_types(v1, v2),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len()
@@ -1143,9 +1238,9 @@ impl Checker {
         if self.unify_types(wanted, actual) {
             return true;
         }
-        let plain = !matches!(actual, Ty::Optional(_) | Ty::Result(_) | Ty::Never | Ty::Unit);
+        let plain = !matches!(actual, Ty::Optional(_) | Ty::Result(..) | Ty::Never | Ty::Unit);
         match self.resolve_vars(wanted) {
-            Ty::Optional(inner) | Ty::Result(inner) if plain => self.unify_types(&inner, actual),
+            Ty::Optional(inner) | Ty::Result(inner, _) if plain => self.unify_types(&inner, actual),
             _ => false,
         }
     }
@@ -1157,10 +1252,14 @@ impl Checker {
         if !self.resolve_vars(ty).has_vars() {
             return;
         }
-        if !self.unify_types(ty, expected) {
-            if let Some(peeled) = peel(Some(expected)) {
-                self.unify_types(ty, peeled);
+        // The first layer of the context that fits: `let x: ?int = max(1, 2)`
+        // or `return empty()` in a `int!Box[int]` function.
+        for layer in layers(Some(expected)) {
+            let saved = self.vars.clone();
+            if self.unify_types(ty, layer) {
+                return;
             }
+            self.vars = saved;
         }
     }
 
@@ -1183,7 +1282,7 @@ impl Checker {
             // Types that cannot stand for a type parameter.
             let invalid = match &ty {
                 Ty::Unit | Ty::Never => Some(("this expression has no value, so it cannot be the type `{name}`", "")),
-                Ty::Result(_) => Some((
+                Ty::Result(..) => Some((
                     "a fallible value (`T!`) cannot be the type `{name}`",
                     "handle the error first, with `?` or `or`",
                 )),
@@ -1483,7 +1582,12 @@ impl Checker {
                 deps
             }
             Ty::Enum(name, _) => vec![name.clone()],
-            Ty::Optional(inner) | Ty::Result(inner) => self.value_deps_of(inner),
+            Ty::Optional(inner) => self.value_deps_of(inner),
+            Ty::Result(value, err) => {
+                let mut deps = self.value_deps_of(value);
+                deps.extend(self.value_deps_of(err));
+                deps
+            }
             _ => Vec::new(),
         }
     }
@@ -1504,7 +1608,8 @@ impl Checker {
     fn holds_param(&self, ty: &Ty, param: &str, visiting: &mut HashSet<String>) -> bool {
         match ty {
             Ty::Param(p) => p == param,
-            Ty::Optional(inner) | Ty::Result(inner) => self.holds_param(inner, param, visiting),
+            Ty::Optional(inner) => self.holds_param(inner, param, visiting),
+            Ty::Result(value, err) => self.holds_param(value, param, visiting) || self.holds_param(err, param, visiting),
             Ty::Struct(name, args) => self
                 .by_value_params(name, visiting)
                 .iter()
@@ -1560,7 +1665,7 @@ impl Checker {
                 visiting.remove(name);
                 result
             }
-            Ty::Enum(..) | Ty::Iface(..) | Ty::Unit | Ty::Never | Ty::Result(_) | Ty::ErrorT | Ty::Param(_) | Ty::Var(_) => false,
+            Ty::Enum(..) | Ty::Iface(..) | Ty::Unit | Ty::Never | Ty::Result(..) | Ty::ErrorT | Ty::Param(_) | Ty::Var(_) => false,
         }
     }
 
@@ -1654,7 +1759,7 @@ impl Checker {
         self.scopes.pop();
 
         // A function returning `!` succeeds implicitly when it reaches its end.
-        let implicit_ok = sig.ret == Ty::Result(Box::new(Ty::Unit));
+        let implicit_ok = sig.ret.is_unit_result();
         if sig.ret != Ty::Unit && !implicit_ok && !sig.ret.is_error() && !block_diverges(&f.body, &self.info) {
             let what = if f.receiver.is_some() { "method" } else { "function" };
             self.error(
@@ -1783,7 +1888,7 @@ impl Checker {
                             self.check_against(v, &expected);
                         }
                     }
-                    None if expected != Ty::Unit && expected != Ty::Result(Box::new(Ty::Unit)) && !expected.is_error() => {
+                    None if expected != Ty::Unit && !expected.is_unit_result() && !expected.is_error() => {
                         self.error(Diag::new(format!("this function must return a `{expected}`"), *span));
                     }
                     None => {}
@@ -1829,7 +1934,7 @@ impl Checker {
                             .with_help("assign it with `let`, or remove it"),
                     );
                 }
-                if matches!(ty, Ty::Result(_)) {
+                if matches!(ty, Ty::Result(..)) {
                     self.error(
                         Diag::new("the error of this call is not handled", e.span)
                             .with_help("propagate it with `?`, or handle it with `or err { ... }`"),
@@ -2066,6 +2171,12 @@ impl Checker {
     fn check_value(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.check_expr(expr, expected);
         let Some(target) = expected else { return ty };
+        if let Some(make) = self.hints.coercions.get(&expr.id) {
+            if !ty.is_error() {
+                self.info.coercions.insert(expr.id, make(target.clone()));
+                return target.clone();
+            }
+        }
         // A value that already has the expected type is never converted. Otherwise
         // the rules depend only on the types, so they give the same result in a
         // generic body and in each of its expansions (where `T` may be `?int`).
@@ -2077,31 +2188,42 @@ impl Checker {
         let coercion = match target {
             // A struct or enum (or a type parameter bounded by it) used as an
             // interface value, possibly inside `?I` or `I!`.
-            Ty::Iface(..) | Ty::Optional(_) | Ty::Result(_) if boxable && user_iface(peel_wrapper(target)) => {
+            Ty::Iface(..) | Ty::Optional(_) | Ty::Result(..) if boxable && user_iface(peel_wrapper(target)) => {
                 let iface = peel_wrapper(target);
                 match self.meets(&ty, iface) {
                     Ok(()) => match target {
                         Ty::Optional(_) => Coercion::DynSome(target.clone()),
-                        Ty::Result(_) => Coercion::DynOk(target.clone()),
+                        Ty::Result(..) => Coercion::DynOk(target.clone()),
                         _ => Coercion::Dyn(target.clone()),
                     },
+                    // Not a success in `I!E`, but maybe the failure.
+                    Err(_) if matches!(target, Ty::Result(_, err) if ty.fits(err)) => Coercion::Err(target.clone()),
                     Err(reason) => {
                         self.error(Diag::new(format!("`{ty}` cannot be used as `{iface}`: {reason}"), expr.span));
                         return target.clone();
                     }
                 }
             }
+            // A struct or enum used as the interface error of a `T!I`.
+            Ty::Result(inner, err) if boxable && user_iface(err) && !ty.fits(inner) => match self.meets(&ty, err) {
+                Ok(()) => Coercion::DynErr(target.clone()),
+                Err(reason) => {
+                    self.error(Diag::new(format!("`{ty}` cannot be used as `{err}`: {reason}"), expr.span));
+                    return target.clone();
+                }
+            },
             Ty::Iface(name, _) if !is_builtin_bound(name) && !matches!(ty, Ty::Iface(..)) => {
                 self.error(Diag::new(format!("expected `{target}`, found `{ty}`"), expr.span)
                     .with_help("only structs and enums can be used as interface values"));
                 return target.clone();
             }
             Ty::Optional(inner) if ty.fits(inner) => Coercion::Some(target.clone()),
-            // In a `T!` context, a `T` is the success and an `Error` the failure.
-            Ty::Result(inner) if ty.fits(inner) => Coercion::Ok(target.clone()),
-            Ty::Result(_) if ty == Ty::ErrorT => Coercion::Err(target.clone()),
+            // In a `T!E` context, a `T` is the success and an `E` the failure;
+            // success comes first.
+            Ty::Result(inner, _) if ty.fits(inner) => Coercion::Ok(target.clone()),
             // `return n` in a `?int!` function: a success holding a present value.
-            Ty::Result(inner) if matches!(inner.as_ref(), Ty::Optional(o) if ty.fits(o)) => Coercion::OkSome(target.clone()),
+            Ty::Result(inner, _) if matches!(inner.as_ref(), Ty::Optional(o) if ty.fits(o)) => Coercion::OkSome(target.clone()),
+            Ty::Result(_, err) if ty.fits(err) => Coercion::Err(target.clone()),
             _ => return ty,
         };
         self.info.coercions.insert(expr.id, coercion);
@@ -2111,7 +2233,7 @@ impl Checker {
     fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         // `none`, `[]` and `{}` in a `T!` context are typed by the success type.
         let lit_expected = match expected {
-            Some(Ty::Result(inner)) => Some(inner.as_ref()),
+            Some(Ty::Result(inner, _)) => Some(inner.as_ref()),
             other => other,
         };
         let ty = match &expr.kind {
@@ -2294,8 +2416,8 @@ impl Checker {
     /// or is returned from the enclosing function.
     fn check_propagate(&mut self, inner: &Expr, span: Span) -> Ty {
         let ty = self.check_value(inner, None);
-        let value = match ty {
-            Ty::Result(value) => *value,
+        let (value, err) = match ty {
+            Ty::Result(value, err) => (*value, *err),
             Ty::Error => return Ty::Error,
             Ty::Optional(_) => {
                 self.error(Diag::new("`?` works on fallible values (`T!`), not optionals", span)
@@ -2307,11 +2429,43 @@ impl Checker {
                 return Ty::Error;
             }
         };
-        if self.try_depth == 0 && !matches!(self.ret, Ty::Result(_) | Ty::Error) {
-            self.error(Diag::new("`?` can only be used in a function that returns `T!`, or inside `try`", span)
-                .with_help("change the return type to `T!` (or `!`), or handle the error with `or err { ... }`"));
+        if let Some(frame) = self.try_errors.last_mut() {
+            // The `catch` decides how errors arrive (see `check_try`).
+            frame.push((err, span));
+            return value;
+        }
+        match self.ret.clone() {
+            Ty::Result(_, wanted) => self.check_error_conversion(&err, &wanted, span),
+            Ty::Error => {}
+            _ => self.error(Diag::new("`?` can only be used in a function that returns `T!`, or inside `try`", span)
+                .with_help("change the return type to `T!` (or `!`), or handle the error with `or err { ... }`")),
         }
         value
+    }
+
+    /// An error of type `from` arriving where `to` is expected: the same type,
+    /// or a typed error converted to the general `Error` by its `message()`.
+    fn check_error_conversion(&mut self, from: &Ty, to: &Ty, span: Span) {
+        if from == to || from.is_error() || to.is_error() {
+            return;
+        }
+        if *to != Ty::ErrorT {
+            self.error(Diag::new(format!("`?` cannot turn an error of type `{from}` into a `{to}`"), span)
+                .with_help(format!("handle it with `or err {{ ... }}` and return a `{to}`")));
+            return;
+        }
+        let converts = self.method_sig(from, "message").is_some_and(|m| {
+            m.recv_mode == Mode::Read && m.sig.params.is_empty() && m.sig.ret == Ty::Str
+        });
+        if !converts {
+            let help = if from.type_name().is_some() {
+                format!("add `fn (e: {from}) message() -> str`, or handle the error with `or err {{ ... }}`")
+            } else {
+                "handle the error with `or err { ... }` and return an `error(...)`".to_string()
+            };
+            self.error(Diag::new(format!("`{from}` cannot be converted to `Error`: it has no method `message() -> str`"), span)
+                .with_help(help));
+        }
     }
 
     /// `fallible or fallback` and `fallible or err { ... }`.
@@ -2319,8 +2473,12 @@ impl Checker {
         let ExprKind::Or { value, binding, handler } = &expr.kind else { unreachable!() };
         // No coercion on the left: it must already be fallible.
         let ty = self.check_value(value, None);
+        let err_ty = match &ty {
+            Ty::Result(_, err) => (**err).clone(),
+            _ => Ty::Error,
+        };
         let inner = match ty {
-            Ty::Result(inner) => *inner,
+            Ty::Result(inner, _) => *inner,
             Ty::Error => Ty::Error,
             other => {
                 let mut diag = Diag::new(format!("`or` needs a fallible value (`T!`), found `{other}`"), value.span);
@@ -2351,7 +2509,7 @@ impl Checker {
                 self.scopes.push(HashMap::new());
                 if let Some((name, span)) = binding {
                     if name != "_" {
-                        self.declare_local(name, *span, Local { ty: Ty::ErrorT, kind: LocalKind::MatchBinding });
+                        self.declare_local(name, *span, Local { ty: err_ty.clone(), kind: LocalKind::MatchBinding });
                     }
                 }
                 let ty = if want_value && inner.has_value() {
@@ -2381,16 +2539,30 @@ impl Checker {
     fn check_try(&mut self, expr: &Expr, want_value: bool, expected: Option<&Ty>) -> Ty {
         let ExprKind::TryCatch { body, binding, handler } = &expr.kind else { unreachable!() };
         self.try_depth += 1;
+        self.try_errors.push(Vec::new());
         let body_ty = if want_value { self.check_value_block(body, expected) } else {
             self.check_block(body);
             Ty::Unit
         };
         self.try_depth -= 1;
+        // One error type for every `?` makes it the type of `err`; with
+        // several, each is converted to the general `Error`.
+        let errors = self.try_errors.pop().unwrap();
+        let known: Vec<&Ty> = errors.iter().map(|(t, _)| t).filter(|t| !t.is_error()).collect();
+        let catch_ty = match (self.hints.catch_types.get(&expr.id), known.first()) {
+            (Some(hinted), _) => hinted.clone(),
+            (None, Some(first)) if known.iter().all(|t| t == first) => (*first).clone(),
+            _ => Ty::ErrorT,
+        };
+        for (err, span) in &errors {
+            self.check_error_conversion(err, &catch_ty, *span);
+        }
+        self.info.catch_types.insert(expr.id, catch_ty.clone());
 
         self.scopes.push(HashMap::new());
         let (name, span) = binding;
         if name != "_" {
-            self.declare_local(name, *span, Local { ty: Ty::ErrorT, kind: LocalKind::MatchBinding });
+            self.declare_local(name, *span, Local { ty: catch_ty, kind: LocalKind::MatchBinding });
         }
         let known = (body_ty.has_value() && !body_ty.is_error()).then(|| body_ty.clone());
         let handler_ty = if want_value {
@@ -2529,6 +2701,7 @@ impl Checker {
         let saved_loop = std::mem::replace(&mut self.loop_depth, 0);
         let saved_header = std::mem::replace(&mut self.in_loop_header, false);
         let saved_try = std::mem::replace(&mut self.try_depth, 0);
+        let saved_try_errors = std::mem::take(&mut self.try_errors);
         self.closures.push(ClosureCtx { scope_base: self.scopes.len(), escaping, captures: Vec::new(), mutated: HashSet::new() });
         self.scopes.push(HashMap::new());
         for ((name, mode, ty), p) in params.iter().zip(&c.params) {
@@ -2541,13 +2714,14 @@ impl Checker {
         self.loop_depth = saved_loop;
         self.in_loop_header = saved_header;
         self.try_depth = saved_try;
+        self.try_errors = saved_try_errors;
 
         // A result left open by the context and never returned is nothing.
         if let Ty::Var(_) = self.resolve_vars(&ret) {
             self.unify_types(&ret, &Ty::Unit);
         }
         let ret = self.resolve_vars(&ret);
-        let implicit_ok = ret == Ty::Result(Box::new(Ty::Unit));
+        let implicit_ok = ret.is_unit_result();
         if ret != Ty::Unit && !implicit_ok && !ret.has_error() && !ret.has_vars() && !block_diverges(&c.body, &self.info) {
             self.error(Diag::new(format!("this closure may finish without returning a `{ret}`"), expr.span)
                 .with_help("add a `return` at the end"));
@@ -2619,8 +2793,9 @@ impl Checker {
         if !info.params.is_empty() {
             let what = format!("`{enum_name}`");
             let Some(map) = self.start_inst(&what, &info.params, explicit, base.span) else { return Ty::Error };
-            if let Some(Ty::Enum(name, expected_args)) = peel(expected) {
-                if name == enum_name {
+            let wanted = layers(expected).into_iter().find(|t| matches!(t, Ty::Enum(n, _) if n == enum_name)).cloned();
+            if let Some(Ty::Enum(name, expected_args)) = wanted {
+                if name == *enum_name {
                     let vars: Vec<Ty> = info.params.iter().map(|p| map[p].clone()).collect();
                     for (var, arg) in vars.iter().zip(expected_args.clone()) {
                         self.unify_types(var, &arg);
@@ -3244,7 +3419,8 @@ impl Checker {
         let mut mapping: Option<HashMap<String, Ty>> = None;
         if !info.params.is_empty() {
             let Some(map) = self.start_inst(&what, &info.params, type_args, span) else { return Ty::Error };
-            if let Some(Ty::Struct(expected_name, expected_args)) = peel(expected) {
+            let wanted = layers(expected).into_iter().find(|t| matches!(t, Ty::Struct(n, _) if n == name)).cloned();
+            if let Some(Ty::Struct(expected_name, expected_args)) = wanted {
                 if expected_name == name {
                     let vars: Vec<Ty> = info.params.iter().map(|p| map[p].clone()).collect();
                     for (var, arg) in vars.iter().zip(expected_args.clone()) {

@@ -1,0 +1,12 @@
+// error: `Code` cannot be converted to `Error`
+import "std/fs"
+struct Code { n: int }
+fn a() -> int!Code { return 1 }
+fn main() {
+    let x = try {
+        let n = a()?
+        fs.read_file("f")?
+    } catch err {
+        err.message()
+    }
+}

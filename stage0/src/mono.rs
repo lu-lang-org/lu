@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ast::*;
-use crate::checker::{Coercion, Info, Ty};
+use crate::checker::{Coercion, ExpansionHints, Info, Ty};
 use crate::diag::Span;
 
 /// More instantiations than this, or type arguments nested deeper than this,
@@ -48,9 +48,11 @@ struct Mono<'a> {
     next_id: NodeId,
     /// Set when the expansion runs away; reported at the end.
     runaway: Option<String>,
+    /// The conversions of the generic program, by expanded expression.
+    hints: ExpansionHints,
 }
 
-pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
+pub fn expand(program: &Program, info: &Info) -> Result<(Program, ExpansionHints), String> {
     let mut mono = Mono {
         info,
         generic_fns: HashMap::new(),
@@ -63,6 +65,7 @@ pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
         items: Vec::new(),
         next_id: 0,
         runaway: None,
+        hints: ExpansionHints::default(),
     };
     for item in &program.items {
         match item {
@@ -131,13 +134,14 @@ pub fn expand(program: &Program, info: &Info) -> Result<Program, String> {
     if let Some(message) = mono.runaway {
         return Err(message);
     }
-    Ok(Program { items: mono.items })
+    Ok((Program { items: mono.items }, mono.hints))
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
 fn size(ty: &Ty) -> usize {
     1 + match ty {
-        Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => size(t),
+        Ty::List(t) | Ty::Optional(t) => size(t),
+        Ty::Result(t, e) => size(t) + size(e),
         Ty::Map(k, v) => size(k) + size(v),
         Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(size).sum(),
         Ty::Fn(params, ret) => params.iter().map(|(_, t)| size(t)).sum::<usize>() + size(ret),
@@ -148,7 +152,8 @@ fn size(ty: &Ty) -> usize {
 /// How deeply a type nests: `int` is 1, `[][]int` is 3.
 fn depth(ty: &Ty) -> usize {
     1 + match ty {
-        Ty::List(t) | Ty::Optional(t) | Ty::Result(t) => depth(t),
+        Ty::List(t) | Ty::Optional(t) => depth(t),
+        Ty::Result(t, e) => depth(t).max(depth(e)),
         Ty::Map(k, v) => depth(k).max(depth(v)),
         Ty::Struct(_, args) | Ty::Enum(_, args) | Ty::Iface(_, args) => args.iter().map(depth).max().unwrap_or(0),
         Ty::Fn(params, ret) => params.iter().map(|(_, t)| depth(t)).max().unwrap_or(0).max(depth(ret)),
@@ -167,7 +172,7 @@ fn type_code(ty: &Ty) -> String {
         Ty::ErrorT => "e".into(),
         Ty::List(t) => format!("L{}", type_code(t)),
         Ty::Optional(t) => format!("O{}", type_code(t)),
-        Ty::Result(t) => format!("R{}", type_code(t)),
+        Ty::Result(t, e) => format!("R{}{}", type_code(t), type_code(e)),
         Ty::Map(k, v) => format!("M{}{}", type_code(k), type_code(v)),
         Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => {
             let full = if args.is_empty() { name.clone() } else { mangle(name, args) };
@@ -321,8 +326,10 @@ impl<'a> Mono<'a> {
             }
             TypeKind::List(t) => Ty::List(Box::new(self.ty_of(t, env))),
             TypeKind::Optional(t) => Ty::Optional(Box::new(self.ty_of(t, env))),
-            TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
-            TypeKind::Result(Some(t)) => Ty::Result(Box::new(self.ty_of(t, env))),
+            TypeKind::Result(t, e) => Ty::Result(
+                Box::new(t.as_ref().map_or(Ty::Unit, |t| self.ty_of(t, env))),
+                Box::new(e.as_ref().map_or(Ty::ErrorT, |e| self.ty_of(e, env))),
+            ),
             TypeKind::Map(k, v) => Ty::Map(Box::new(self.ty_of(k, env)), Box::new(self.ty_of(v, env))),
             TypeKind::Fn(params, ret) => Ty::Fn(
                 params.iter().map(|(m, t)| (*m, self.ty_of(t, env))).collect(),
@@ -342,8 +349,10 @@ impl<'a> Mono<'a> {
             Ty::Struct(name, args) | Ty::Enum(name, args) | Ty::Iface(name, args) => TypeKind::Named(self.request(name, args.clone(), false)),
             Ty::List(t) => TypeKind::List(Box::new(self.type_expr_of(t, span))),
             Ty::Optional(t) => TypeKind::Optional(Box::new(self.type_expr_of(t, span))),
-            Ty::Result(t) if **t == Ty::Unit => TypeKind::Result(None),
-            Ty::Result(t) => TypeKind::Result(Some(Box::new(self.type_expr_of(t, span)))),
+            Ty::Result(t, e) => TypeKind::Result(
+                if **t == Ty::Unit { None } else { Some(Box::new(self.type_expr_of(t, span))) },
+                if **e == Ty::ErrorT { None } else { Some(Box::new(self.type_expr_of(e, span))) },
+            ),
             Ty::Map(k, v) => TypeKind::Map(Box::new(self.type_expr_of(k, span)), Box::new(self.type_expr_of(v, span))),
             Ty::Fn(params, ret) => TypeKind::Fn(
                 params.iter().map(|(m, t)| (*m, self.type_expr_of(t, span))).collect(),
@@ -598,7 +607,13 @@ impl<'a> Mono<'a> {
                     })
                     .collect(),
             },
-            ExprKind::Propagate(x) => ExprKind::Propagate(Box::new(self.expr(x, env))),
+            ExprKind::Propagate(x) => {
+                // The error may be converted to `Error` with its `message()`.
+                if let Ty::Result(_, err) = self.info.ty(x).subst(env) {
+                    self.request_method_of(&err, "message");
+                }
+                ExprKind::Propagate(Box::new(self.expr(x, env)))
+            }
             ExprKind::Or { value, binding, handler } => ExprKind::Or {
                 value: Box::new(self.expr(value, env)),
                 binding: binding.clone(),
@@ -630,7 +645,16 @@ impl<'a> Mono<'a> {
                 body: self.block(&c.body, env),
             })),
         };
-        Expr { id: self.fresh_id(), kind, span: e.span }
+        let id = self.fresh_id();
+        if let Some(c) = self.info.coercions.get(&e.id) {
+            self.hints.coercions.insert(id, c.kind());
+        }
+        if let Some(t) = self.info.catch_types.get(&e.id) {
+            let t = t.subst(env);
+            self.request_method_of(&t, "message");
+            self.hints.catch_types.insert(id, t);
+        }
+        Expr { id, kind, span: e.span }
     }
 }
 

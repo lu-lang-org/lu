@@ -180,16 +180,29 @@ impl Parser {
         Ok(FnDecl { name, name_span, type_params, receiver, params, ret, body })
     }
 
-    /// An optional `-> T`, where `-> !` means "nothing, may fail".
+    /// An optional `-> T`, where `-> !` means "nothing, may fail" and
+    /// `-> !E` "nothing, may fail with an `E`".
     fn ret_type(&mut self) -> PResult<Option<TypeExpr>> {
         if !self.eat(&Tok::Arrow) {
             return Ok(None);
         }
         if self.at(&Tok::Bang) {
-            let span = self.bump().span;
-            return Ok(Some(TypeExpr { kind: TypeKind::Result(None), span }));
+            let mut span = self.bump().span;
+            let err = self.error_type()?;
+            if let Some(e) = &err {
+                span = span.to(e.span);
+            }
+            return Ok(Some(TypeExpr { kind: TypeKind::Result(None, err), span }));
         }
         Ok(Some(self.type_expr()?))
+    }
+
+    /// The `E` right after the `!` of `T!E`, if any.
+    fn error_type(&mut self) -> PResult<Option<Box<TypeExpr>>> {
+        if matches!(self.peek(), Tok::Ident(_)) {
+            return Ok(Some(Box::new(self.base_type()?)));
+        }
+        Ok(None)
     }
 
     fn mode(&mut self) -> Mode {
@@ -331,16 +344,7 @@ impl Parser {
                 }
             }
             self.expect(&Tok::RParen, "to close the parameter list")?;
-            let ret = if self.eat(&Tok::Arrow) {
-                if self.at(&Tok::Bang) {
-                    let span = self.bump().span;
-                    Some(TypeExpr { kind: TypeKind::Result(None), span })
-                } else {
-                    Some(self.type_expr()?)
-                }
-            } else {
-                None
-            };
+            let ret = self.ret_type()?;
             methods.push(InterfaceMethod { name: method, span: start.to(method_span), mode, params, ret });
             if !matches!(self.peek(), Tok::Semi | Tok::RBrace) {
                 return Err(self.error_expected("a new line after the interface method"));
@@ -365,13 +369,13 @@ impl Parser {
     fn type_expr(&mut self) -> PResult<TypeExpr> {
         let base = self.base_type()?;
         if self.at(&Tok::Bang) {
-            let end = self.bump().span;
-            if matches!(self.peek(), Tok::Ident(_)) {
-                return Err(unsupported("typed errors (`T!E`)", self.span())
-                    .with_help("Lu0 uses the built-in `Error` type: write `T!`"));
+            let mut end = self.bump().span;
+            let err = self.error_type()?;
+            if let Some(e) = &err {
+                end = e.span;
             }
             let span = base.span.to(end);
-            return Ok(TypeExpr { kind: TypeKind::Result(Some(Box::new(base))), span });
+            return Ok(TypeExpr { kind: TypeKind::Result(Some(Box::new(base)), err), span });
         }
         Ok(base)
     }
@@ -1046,7 +1050,7 @@ fn looks_like_type(ty: &TypeExpr) -> bool {
         TypeKind::Named(n) => type_name(n),
         TypeKind::App(n, args) => type_name(n) && args.iter().all(looks_like_type),
         TypeKind::List(t) | TypeKind::Optional(t) => looks_like_type(t),
-        TypeKind::Result(t) => t.as_deref().is_none_or(looks_like_type),
+        TypeKind::Result(t, e) => t.as_deref().is_none_or(looks_like_type) && e.as_deref().is_none_or(looks_like_type),
         TypeKind::Map(k, v) => looks_like_type(k) && looks_like_type(v),
         TypeKind::Fn(..) => true,
     }

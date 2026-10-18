@@ -140,8 +140,8 @@ fn compile_to_c(path: &Path) -> Result<String, String> {
     let info = checker::check(&program).map_err(report)?;
     // Generics are expanded into concrete code, which is checked again; an
     // error there is a compiler bug, since the generic code was already checked.
-    let expanded = mono::expand(&program, &info)?;
-    let info = checker::check_expanded(&expanded).map_err(|diags| {
+    let (expanded, hints) = mono::expand(&program, &info)?;
+    let info = checker::check_expanded(&expanded, &hints).map_err(|diags| {
         format!("internal error: the expansion of generics produced invalid code (this is a luc0 bug)\n{}", report(diags))
     })?;
     Ok(codegen::generate(&expanded, &info, &map))

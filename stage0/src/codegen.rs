@@ -72,8 +72,9 @@ struct Gen<'a> {
     map: &'a SourceMap,
     /// Return type of the function being generated.
     current_ret: Ty,
-    /// Enclosing `try` blocks: (catch label, error variable). `?` jumps to the last one.
-    try_stack: Vec<(String, String)>,
+    /// Enclosing `try` blocks: (catch label, error variable, its type). `?`
+    /// jumps to the last one.
+    try_stack: Vec<(String, String, Ty)>,
     /// Closure functions and environments of the function being generated,
     /// emitted before it.
     lifted: String,
@@ -124,7 +125,7 @@ fn type_key(ty: &Ty) -> String {
         Ty::List(inner) => format!("L{}", type_key(inner)),
         Ty::Optional(inner) => format!("O{}", type_key(inner)),
         Ty::Map(k, v) => format!("M{}{}", type_key(k), type_key(v)),
-        Ty::Result(inner) => format!("R{}", type_key(inner)),
+        Ty::Result(value, err) => format!("R{}{}", type_key(value), type_key(err)),
         // `F`, the parameter count, a mode letter and key per parameter, the result.
         Ty::Fn(params, ret) => {
             let keys: String = params.iter().map(|(m, t)| format!("{}{}", mode_key(*m), type_key(t))).collect();
@@ -156,7 +157,7 @@ fn c_type(ty: &Ty) -> String {
         Ty::Bool => "bool".into(),
         Ty::Str => "lu_str".into(),
         Ty::Struct(name, _) | Ty::Enum(name, _) | Ty::Iface(name, _) => format!("Lu_{name}"),
-        Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_) | Ty::Fn(..) => format!("lu_{}", type_key(ty)),
+        Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(..) | Ty::Fn(..) => format!("lu_{}", type_key(ty)),
         Ty::ErrorT => "lu_error".into(),
         Ty::Unit | Ty::Never | Ty::Error => "void".into(),
         Ty::Param(_) | Ty::Var(_) => unreachable!("generic types are expanded before code generation"),
@@ -169,7 +170,7 @@ fn has_value(ty: &Ty) -> bool {
 
 /// Whether `clone()` on this type needs a generated function.
 fn needs_clone_fn(ty: &Ty) -> bool {
-    matches!(ty, Ty::Struct(..) | Ty::Enum(..) | Ty::Iface(..) | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(_))
+    matches!(ty, Ty::Struct(..) | Ty::Enum(..) | Ty::Iface(..) | Ty::List(_) | Ty::Optional(_) | Ty::Map(..) | Ty::Result(..))
 }
 
 fn clone_expr(ty: &Ty, c: &str) -> String {
@@ -259,9 +260,15 @@ fn composite_types(info: &Info) -> Vec<Ty> {
                     add(&Ty::Optional(inner.clone()), set); // for `pop`
                 }
             }
-            Ty::Optional(inner) | Ty::Result(inner) => {
+            Ty::Optional(inner) => {
                 if set.insert(ty.clone()) {
                     add(inner, set);
+                }
+            }
+            Ty::Result(value, err) => {
+                if set.insert(ty.clone()) {
+                    add(value, set);
+                    add(err, set);
                 }
             }
             Ty::Map(k, v) => {
@@ -308,9 +315,9 @@ fn composite_types(info: &Info) -> Vec<Ty> {
         str_list.clone(),
         Ty::Optional(Box::new(Ty::Int)),
         Ty::Optional(Box::new(Ty::Str)),
-        Ty::Result(Box::new(Ty::Str)),
-        Ty::Result(Box::new(Ty::Unit)),
-        Ty::Result(Box::new(str_list)),
+        Ty::fallible(Ty::Str),
+        Ty::fallible(Ty::Unit),
+        Ty::fallible(str_list),
     ] {
         add(&ty, &mut set);
     }
@@ -330,7 +337,7 @@ enum Node {
 fn value_nodes(ty: &Ty) -> Vec<Node> {
     match ty {
         Ty::Struct(name, _) | Ty::Enum(name, _) => vec![Node::User(name.clone())],
-        Ty::Optional(_) | Ty::Result(_) => vec![Node::Wrapper(ty.clone())],
+        Ty::Optional(_) | Ty::Result(..) => vec![Node::Wrapper(ty.clone())],
         _ => Vec::new(), // lists and maps are defined first and hold only pointers
     }
 }
@@ -379,8 +386,10 @@ impl<'a> Gen<'a> {
         match &ty.kind {
             TypeKind::List(inner) => Ty::List(Box::new(self.resolve(inner))),
             TypeKind::Optional(inner) => Ty::Optional(Box::new(self.resolve(inner))),
-            TypeKind::Result(None) => Ty::Result(Box::new(Ty::Unit)),
-            TypeKind::Result(Some(inner)) => Ty::Result(Box::new(self.resolve(inner))),
+            TypeKind::Result(value, err) => Ty::Result(
+                Box::new(value.as_ref().map_or(Ty::Unit, |v| self.resolve(v))),
+                Box::new(err.as_ref().map_or(Ty::ErrorT, |e| self.resolve(e))),
+            ),
             TypeKind::Map(k, v) => Ty::Map(Box::new(self.resolve(k)), Box::new(self.resolve(v))),
             TypeKind::Fn(params, ret) => Ty::Fn(
                 params.iter().map(|(m, t)| (*m, self.resolve(t))).collect(),
@@ -398,9 +407,9 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// A successful `!` result.
+    /// A successful `!` (or `!E`) result of the current function.
     fn ok_unit(&self) -> String {
-        format!("(({}){{.ok = true}})", c_type(&Ty::Result(Box::new(Ty::Unit))))
+        format!("(({}){{.ok = true}})", c_type(&self.current_ret))
     }
 
     /// Runs `f` into a separate buffer and returns its output as one GNU
@@ -545,7 +554,7 @@ impl<'a> Gen<'a> {
         self.line("    lu_argc = argc;");
         self.line("    lu_argv = argv;");
         if info.main_fallible {
-            let result = c_type(&Ty::Result(Box::new(Ty::Unit)));
+            let result = c_type(&Ty::fallible(Ty::Unit));
             self.line(&format!("    {result} r = lu_fn_main();"));
             self.line("    if (!r.ok) {");
             self.line("        fflush(stdout);");
@@ -565,12 +574,17 @@ impl<'a> Gen<'a> {
         let info = self.info;
         let mut nodes: Vec<Node> = info.type_order.iter().map(|n| Node::User(n.clone())).collect();
         nodes.extend(
-            composites.iter().filter(|t| matches!(t, Ty::Optional(_) | Ty::Result(_))).map(|t| Node::Wrapper(t.clone())),
+            composites.iter().filter(|t| matches!(t, Ty::Optional(_) | Ty::Result(..))).map(|t| Node::Wrapper(t.clone())),
         );
 
         let deps = |node: &Node| -> Vec<Node> {
             match node {
-                Node::Wrapper(Ty::Optional(inner) | Ty::Result(inner)) => value_nodes(inner),
+                Node::Wrapper(Ty::Optional(inner)) => value_nodes(inner),
+                Node::Wrapper(Ty::Result(value, err)) => {
+                    let mut nodes = value_nodes(value);
+                    nodes.extend(value_nodes(err));
+                    nodes
+                }
                 Node::Wrapper(_) => Vec::new(),
                 Node::User(name) => {
                     if let Some(s) = info.structs.get(name) {
@@ -609,11 +623,11 @@ impl<'a> Gen<'a> {
                     Ty::Optional(inner) => {
                         self.line(&format!("struct {} {{ bool some; {} value; }};", c_type(&ty), c_type(inner)));
                     }
-                    Ty::Result(inner) if **inner == Ty::Unit => {
-                        self.line(&format!("struct {} {{ bool ok; lu_error err; }};", c_type(&ty)));
+                    Ty::Result(inner, err) if **inner == Ty::Unit => {
+                        self.line(&format!("struct {} {{ bool ok; {} err; }};", c_type(&ty), c_type(err)));
                     }
-                    Ty::Result(inner) => {
-                        self.line(&format!("struct {} {{ bool ok; {} value; lu_error err; }};", c_type(&ty), c_type(inner)));
+                    Ty::Result(inner, err) => {
+                        self.line(&format!("struct {} {{ bool ok; {} value; {} err; }};", c_type(&ty), c_type(inner), c_type(err)));
                     }
                     _ => unreachable!(),
                 },
@@ -826,10 +840,14 @@ static {e} *{l}_at({l} *l, int64_t i, int64_t line) {{
                         self.line(&format!("    if (v.some) r.value = {value};"));
                     }
                 }
-                Ty::Result(inner) => {
+                Ty::Result(inner, err) => {
                     if needs_clone_fn(inner) {
                         let value = clone_expr(inner, "v.value");
                         self.line(&format!("    if (v.ok) r.value = {value};"));
+                    }
+                    if needs_clone_fn(err) {
+                        let value = clone_expr(err, "v.err");
+                        self.line(&format!("    if (!v.ok) r.err = {value};"));
                     }
                 }
                 // The boxed value is copied through its method table.
@@ -1064,7 +1082,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         self.line(&format!("{proto} {{"));
         self.indent += 1;
         self.stmts(&f.body.stmts);
-        if self.current_ret == Ty::Result(Box::new(Ty::Unit)) {
+        if self.current_ret.is_unit_result() {
             // Reaching the end of a `-> !` function is a success.
             let ok = self.ok_unit();
             self.line(&format!("return {ok};"));
@@ -1117,7 +1135,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 }
             }
             Stmt::Return(None, _) => {
-                if self.current_ret == Ty::Result(Box::new(Ty::Unit)) {
+                if self.current_ret.is_unit_result() {
                     let ok = self.ok_unit();
                     self.line(&format!("return {ok};"));
                 } else {
@@ -1409,7 +1427,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             Some(Coercion::Some(opt)) => format!("(({}){{true, {c}}})", c_type(opt)),
             Some(Coercion::Ok(result)) => format!("(({}){{.ok = true, .value = {c}}})", c_type(result)),
             Some(Coercion::Err(result)) => format!("(({}){{.ok = false, .err = {c}}})", c_type(result)),
-            Some(coercion @ (Coercion::Dyn(_) | Coercion::DynSome(_) | Coercion::DynOk(_))) => {
+            Some(coercion @ (Coercion::Dyn(_) | Coercion::DynSome(_) | Coercion::DynOk(_) | Coercion::DynErr(_))) => {
                 let iface = coercion.iface().unwrap();
                 let source = self.info.ty(expr).clone();
                 let s = c_type(&source);
@@ -1418,12 +1436,13 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 let value = match coercion {
                     Coercion::DynSome(opt) => format!("({}){{true, {boxed}}}", c_type(opt)),
                     Coercion::DynOk(result) => format!("({}){{.ok = true, .value = {boxed}}}", c_type(result)),
+                    Coercion::DynErr(result) => format!("({}){{.ok = false, .err = {boxed}}}", c_type(result)),
                     _ => boxed,
                 };
                 format!("({{ {s} *{t} = lu_alloc(sizeof *{t}); *{t} = {c}; {value}; }})")
             }
             Some(Coercion::OkSome(result)) => {
-                let Ty::Result(opt) = result else { unreachable!() };
+                let Ty::Result(opt, _) = result else { unreachable!() };
                 format!("(({}){{.ok = true, .value = (({}){{true, {c}}})}})", c_type(result), c_type(opt))
             }
             None => c,
@@ -1679,7 +1698,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             self.line(&format!("struct {env} *env = env_;"));
         }
         self.stmts(&c.body.stmts);
-        if info.ret == Ty::Result(Box::new(Ty::Unit)) {
+        if info.ret.is_unit_result() {
             let ok = self.ok_unit();
             self.line(&format!("return {ok};"));
         }
@@ -1950,22 +1969,43 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         }
     }
 
-    /// The C statements that hand an error to the enclosing `catch`, or return
-    /// it from the current function.
-    fn fail_with(&self, err: &str) -> String {
+    /// The C statements that hand an error of type `from` to the enclosing
+    /// `catch`, or return it from the current function, converting it to the
+    /// general `Error` where that is expected.
+    fn fail_with(&mut self, err: &str, from: &Ty) -> String {
+        let to = match self.try_stack.last() {
+            Some((_, _, ty)) => ty.clone(),
+            None => match &self.current_ret {
+                Ty::Result(_, e) => (**e).clone(),
+                _ => unreachable!("`?` outside a fallible function"),
+            },
+        };
+        let err = if *from == to { err.to_string() } else { format!("((lu_error){{{}}})", self.error_message(from, err)) };
         match self.try_stack.last() {
-            Some((label, var)) => format!("{var} = {err}; goto {label};"),
+            Some((label, var, _)) => format!("{var} = {err}; goto {label};"),
             None => format!("return (({}){{.ok = false, .err = {err}}});", c_type(&self.current_ret)),
+        }
+    }
+
+    /// The message of a typed error, from its `message()` method.
+    fn error_message(&mut self, ty: &Ty, c: &str) -> String {
+        match ty {
+            Ty::ErrorT => format!("({c}).message"),
+            Ty::Iface(name, _) => {
+                let t = self.fresh("t_dyn");
+                format!("({{ Lu_{name} {t} = {c}; {t}.vt->m_message({t}.data); }})")
+            }
+            _ => format!("{}({c})", method_name(ty.type_name().expect("checked error type"), "message")),
         }
     }
 
     /// `fallible?`
     fn propagate(&mut self, inner: &Expr) -> String {
         let result_ty = self.info.final_ty(inner).clone();
-        let Ty::Result(value) = &result_ty else { unreachable!() };
+        let Ty::Result(value, err_ty) = &result_ty else { unreachable!() };
         let c = self.expr(inner);
         let t = self.fresh("t_res");
-        let fail = self.fail_with(&format!("{t}.err"));
+        let fail = self.fail_with(&format!("{t}.err"), err_ty);
         let r = c_type(&result_ty);
         if has_value(value) {
             format!("({{ {r} {t} = {c}; if (!{t}.ok) {{ {fail} }} {t}.value; }})")
@@ -1992,7 +2032,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
     fn or_lines(&mut self, expr: &Expr, tmp: Option<&str>) {
         let ExprKind::Or { value, binding, handler } = &expr.kind else { unreachable!() };
         let result_ty = self.info.final_ty(value).clone();
-        let Ty::Result(inner) = &result_ty else { unreachable!() };
+        let Ty::Result(inner, err_ty) = &result_ty else { unreachable!() };
         let c = self.expr(value);
         let t = self.fresh("t_res");
         self.line(&format!("{} {t} = {c};", c_type(&result_ty)));
@@ -2012,7 +2052,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 if let Some((name, _)) = binding {
                     if name != "_" {
                         let c_name = self.declare(name, false);
-                        self.line(&format!("lu_error {c_name} = {t}.err;"));
+                        self.line(&format!("{} {c_name} = {t}.err;", c_type(err_ty)));
                     }
                 }
                 if tmp.is_some() {
@@ -2051,9 +2091,10 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let label = self.fresh("lu_catch");
         let end = self.fresh("lu_end");
         let err = self.fresh("t_err");
-        self.line(&format!("lu_error {err};"));
+        let err_ty = self.info.catch_types[&expr.id].clone();
+        self.line(&format!("{} {err};", c_type(&err_ty)));
         self.line("{");
-        self.try_stack.push((label.clone(), err.clone()));
+        self.try_stack.push((label.clone(), err.clone(), err_ty.clone()));
         if tmp.is_some() {
             self.indent += 1;
             self.value_block(body, tmp);
@@ -2071,7 +2112,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let (name, _) = binding;
         if name != "_" {
             let c_name = self.declare(name, false);
-            self.line(&format!("lu_error {c_name} = {err};"));
+            self.line(&format!("{} {c_name} = {err};", c_type(&err_ty)));
         }
         if tmp.is_some() {
             self.value_block(handler, tmp);
@@ -2093,14 +2134,14 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
         let (out, err, ok) = (self.fresh("t_out"), self.fresh("t_err"), self.fresh("t_ok"));
         match (module, name) {
             ("fs", "read_file") => {
-                let r = c_type(&Ty::Result(Box::new(Ty::Str)));
+                let r = c_type(&Ty::fallible(Ty::Str));
                 format!(
                     "({{ lu_str {out} = {{0}}; lu_error {err} = {{0}}; bool {ok} = lu_fs_read_file({}, &{out}, &{err}); ({r}){{{ok}, {out}, {err}}}; }})",
                     cs[0]
                 )
             }
             ("fs", "write_file") => {
-                let r = c_type(&Ty::Result(Box::new(Ty::Unit)));
+                let r = c_type(&Ty::fallible(Ty::Unit));
                 format!(
                     "({{ lu_error {err} = {{0}}; bool {ok} = lu_fs_write_file({}, {}, &{err}); ({r}){{{ok}, {err}}}; }})",
                     cs[0], cs[1]
@@ -2109,7 +2150,7 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
             ("fs", "exists") => format!("lu_fs_exists({})", cs[0]),
             ("fs", "list_dir") => {
                 let l = c_type(&str_list);
-                let r = c_type(&Ty::Result(Box::new(str_list.clone())));
+                let r = c_type(&Ty::fallible(str_list.clone()));
                 let n = self.fresh("t_count");
                 format!(
                     "({{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = {{0}}; bool {ok} = lu_fs_list_dir({}, &{out}, &{n}, &{err}); ({r}){{{ok}, {ok} ? {l}_from({n}, {out}) : ({l}){{0}}, {err}}}; }})",

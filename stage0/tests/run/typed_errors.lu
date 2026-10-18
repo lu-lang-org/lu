@@ -1,0 +1,106 @@
+// Typed errors: `T!E`, `!E`, `?` with the same error type or converted to
+// `Error`, `or err` with the typed error, and the type of `catch`.
+import "std/fs"
+
+enum ConfigError {
+    NotFound(path: str)
+    Invalid(line: int, reason: str)
+}
+
+fn (e: ConfigError) message() -> str {
+    return match e {
+        NotFound(path) => "not found: {path}",
+        Invalid(line, reason) => "line {line}: {reason}",
+    }
+}
+
+struct Config {
+    port: int
+}
+
+fn load(path: str) -> Config!ConfigError {
+    if path == "" {
+        return ConfigError.NotFound("<empty>")
+    }
+    if path == "bad" {
+        return ConfigError.Invalid(3, "expected a number")
+    }
+    return Config{ port: 8080 }
+}
+
+fn check(port: int) -> !ConfigError {
+    if port < 1024 {
+        return ConfigError.Invalid(1, "port {port} is reserved")
+    }
+}
+
+// The same error type: `?` passes it on unchanged.
+fn port_of(path: str) -> int!ConfigError {
+    let cfg = load(path)?
+    check(cfg.port)?
+    return cfg.port
+}
+
+// The general `Error`: `?` converts with `message()`.
+fn start(path: str) -> str! {
+    let port = port_of(path)?
+    return "listening on {port}"
+}
+
+fn describe(path: str) -> str {
+    let port = port_of(path) or err {
+        match err {
+            NotFound(p) => {
+                return "missing {p}"
+            }
+            Invalid(line, _) => {
+                return "invalid at line {line}"
+            }
+        }
+    }
+    return "port {port}"
+}
+
+fn main() -> ! {
+    print(start("app.conf")?)
+    print(describe("app.conf"))
+    print(describe(""))
+    print(describe("bad"))
+    let failed = start("bad") or err { err.message() }
+    print(failed)
+
+    print(port_of("app.conf") or 0)
+    let typed = port_of("") or err {
+        match err {
+            NotFound(p) => print("not found {p}"),
+            Invalid(line, reason) => print("{line}: {reason}"),
+        }
+        0
+    }
+    print(typed)
+
+    // One error type in the block: `err` is a `ConfigError`.
+    let port = try {
+        let a = port_of("app.conf")?
+        let b = port_of("bad")?
+        a + b
+    } catch err {
+        match err {
+            NotFound(_) => -1,
+            Invalid(line, _) => line,
+        }
+    }
+    print(port)
+
+    // Several error types: `err` is an `Error`.
+    let text = try {
+        let p = port_of("")?
+        let content = fs.read_file("/definitely/missing/{p}")?
+        content
+    } catch err {
+        err.message()
+    }
+    print(text)
+
+    check(80) or err { print(err.message()) }
+}

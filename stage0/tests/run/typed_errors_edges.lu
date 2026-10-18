@@ -1,0 +1,135 @@
+// Typed errors in less common places: generic error types converted by `?`,
+// a catch type kept from the generic code, interfaces on either side of `!`,
+// generic variants typed by the error side, and success before failure.
+interface Msg {
+    fn message() -> str
+}
+
+interface Shape {
+    fn area() -> int
+}
+
+struct Box[T] { v: T }
+
+fn (b: Box[T]) message() -> str {
+    return "box"
+}
+
+enum PE {
+    Bad(n: int)
+    Worse
+}
+
+fn (e: PE) message() -> str {
+    return match e {
+        Bad(n) => "bad{n}",
+        Worse => "worse",
+    }
+}
+
+struct Sh { w: int }
+
+fn (s: Sh) area() -> int {
+    return s.w
+}
+
+struct Oops { c: int }
+
+fn (o: Oops) area() -> int {
+    return -o.c
+}
+
+enum Res[T] {
+    Good(v: T)
+    Bad(why: str)
+}
+
+// A generic error type, converted to `Error` by `?` with its `message()`.
+fn boxed[T](x: T, bad: bool) -> int!Box[T] {
+    if bad {
+        return Box[T]{ v: x }
+    }
+    return 1
+}
+
+fn through(bad: bool) -> int! {
+    let a = boxed(5, bad)?
+    return a + 1
+}
+
+// In the generic code `E` and `PE` differ, so `err` is an `Error`, also
+// when `E` turns out to be `PE`.
+fn sum[E: Msg](x: int!E, y: int!PE) -> int! {
+    let v = try {
+        let a = x?
+        let b = y?
+        a + b
+    } catch err {
+        return err
+    }
+    return v
+}
+
+fn p(n: int) -> int!PE {
+    if n < 0 {
+        return PE.Bad(n)
+    }
+    return n
+}
+
+// Not a `Shape`, so the failure.
+fn shape(bad: bool) -> Shape!Oops {
+    if bad {
+        return Oops{ c: 1 }
+    }
+    return Sh{ w: 3 }
+}
+
+// An interface as the error type.
+fn failing(bad: bool) -> int!Shape {
+    if bad {
+        return Sh{ w: 7 }
+    }
+    return 0
+}
+
+fn res() -> int!Res[int] {
+    return Res.Bad("e")
+}
+
+fn empty[T]() -> Box[[]T] {
+    return Box{ v: [] }
+}
+
+fn lists() -> int!Box[[]int] {
+    return empty()
+}
+
+// A `str` is both the present value and the error: success comes first.
+fn first(n: int) -> ?str!str {
+    if n > 0 {
+        return "x"
+    }
+    return none
+}
+
+fn main() -> !Error {
+    print(through(false)?)
+    print(through(true) or err { err.message().len() })
+    print(sum(p(1), p(2))?)
+    print(sum(p(-1), p(2)) or err { err.message().len() })
+    print((shape(false) or err { panic("no") }).area())
+    let s = shape(true) or err { let fallback: Shape = err; fallback }
+    print(s.area())
+    print(failing(true) or err { err.area() })
+    let r = res() or err {
+        match err {
+            Good(v) => v,
+            Bad(why) => why.len(),
+        }
+    }
+    print(r)
+    print(lists() or err { err.v.len() })
+    let got = first(1) or err { "failed: {err}" }
+    print(got ?? "none")
+}

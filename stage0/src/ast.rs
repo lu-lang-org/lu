@@ -135,8 +135,9 @@ pub enum TypeKind {
     Optional(Box<TypeExpr>),
     /// `map[K]V`
     Map(Box<TypeExpr>, Box<TypeExpr>),
-    /// `T!`, or `!` alone (`None`) for "nothing, may fail"
-    Result(Option<Box<TypeExpr>>),
+    /// `T!E`: the value type (`None` for `!E` alone, "nothing, may fail")
+    /// and the error type (`None` for the general `Error`).
+    Result(Option<Box<TypeExpr>>, Option<Box<TypeExpr>>),
     /// `fn(A, mut B) -> R`; no result type means nothing is returned.
     Fn(Vec<(Mode, TypeExpr)>, Option<Box<TypeExpr>>),
 }

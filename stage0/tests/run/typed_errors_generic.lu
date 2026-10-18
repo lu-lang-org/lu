@@ -1,0 +1,46 @@
+// Generic code with typed errors. An expansion keeps the conversions the
+// generic code chose, even when the value and error types coincide.
+fn pick[A, B](a: A, b: B, ok: bool) -> A!B {
+    if ok {
+        return a
+    }
+    return b
+}
+
+fn first_ok[T, E](attempts: []fn() -> T!E, fallback: E) -> T!E {
+    for attempt in attempts {
+        let r = attempt() or err { continue }
+        return r
+    }
+    return fallback
+}
+
+fn twice[T, E](f: fn() -> T!E) -> []T!E {
+    let a = f()?
+    let b = f()?
+    return [a, b]
+}
+
+struct Oops {
+    code: int
+}
+
+fn main() {
+    // `A` and `B` are both `int`: `return a` still succeeds, `return b` fails.
+    print(pick(1, 2, true) or -1)
+    print(pick(1, 2, false) or -1)
+    let failed = pick(1, 2, false) or err { err * 100 }
+    print(failed)
+
+    let fns: []fn() -> str!Oops = [
+        fn() -> str!Oops { return Oops{ code: 1 } },
+        fn() -> str!Oops { return "second" },
+    ]
+    print(first_ok(fns, Oops{ code: 9 }) or "none")
+    let none_ok: []fn() -> str!Oops = [fn() -> str!Oops { return Oops{ code: 2 } }]
+    let code = first_ok(none_ok, Oops{ code: 9 }) or err { "code {err.code}" }
+    print(code)
+
+    let pair = twice(fn() -> int!Oops { return 21 }) or err { [err.code] }
+    print(pair[0] + pair[1])
+}

@@ -186,7 +186,7 @@ The literal `{k: v, ...}` builds a map; `{}` is an empty map and needs a known t
 
 ### Copy, move and handle types
 
-- **Copy types** are duplicated on assignment: primitives, arrays/tuples of copy types, and structs declared with `copy struct` whose fields are all copy.
+- **Copy types** are duplicated on assignment: primitives, `str` and `Error` (both immutable), function values, enums without payloads, arrays/tuples of copy types, structs declared with `copy struct` whose fields are all copy, and optionals and results of copy types. A type parameter is a copy type when its bounds make it one (`Eq`, `Ordered` and `Hash` are only met by copy types).
 - **Handle types** (`chan[T]`, `Task[T]`, `Shared[T]`, `Weak[T]`) are duplicated on assignment by bumping an atomic reference count. Cheap, documented, never surprising.
 - **Everything else moves.** Assignment transfers ownership; the source becomes unusable. Explicit duplication is `.clone()`.
 
@@ -318,6 +318,33 @@ update(mut a, a)      // error: `a` read while borrowed mutably
 
 Functions always return **owned** values. There is no way to return a borrow, which is why no lifetime is ever needed.
 
+### Moves
+
+A value is **moved** when it is used in a move position: the value of a `let` or an assignment, an `own` argument, a `return`, an item of a list or map literal, a field of a struct literal, the payload of a variant, `??`, `?` and `or`. After a move the source cannot be used, on any path that reaches the use (moving inside one branch of an `if`, or in an earlier iteration of a loop, counts), until it is assigned a new value:
+
+```lu
+var xs = [1, 2]
+consume(xs)          // `consume(items: own []int)` takes ownership
+print(xs.len())      // error: use of moved value `xs`
+xs = [3]
+print(xs.len())      // ok: `xs` has a new value
+```
+
+What can be moved:
+
+- **Variables the function owns:** `let` and `var` variables, `own` parameters, the variables of `for x in own list`, and `or err` / `catch err` bindings.
+- **Fields of an owned variable**, one at a time: `let items = bag.items` moves `bag.items`, and the rest of `bag` stays usable (but not `bag` as a whole).
+- **Bindings of a match on an owned value**, which move that part of it: `match tree { Node(l, v, r) => ... size(l) }`. A match on a temporary (`match parse(s) { ... }`) owns its bindings.
+
+What cannot be moved, only borrowed (clone it to keep a copy):
+
+- **Borrows:** read and `mut` parameters, the variables of `for x in list`, and bindings of a match or `if let` on a borrowed value.
+- **List items:** `users[0]` (which item moves is only known at run time). Use `users[0].clone()`, or iterate with `for u in own users`.
+- **Captured variables** inside a closure: a closure only borrows (or copies) what it uses.
+- **A list while a `for` loop iterates over it.**
+
+A match binding that is part of a value stays tied to it: once the value is moved or assigned a new value, the binding cannot be used. A closure uses each captured variable as a whole, so it cannot capture a variable one of whose fields was moved.
+
 ### Fields and projections
 
 Field and index access inside an expression is a *projection*: it borrows a part of the value for the duration of that expression.
@@ -325,9 +352,9 @@ Field and index access inside an expression is a *projection*: it borrows a part
 ```lu
 print(user.name)          // borrows user.name for the call
 user.tags[0] = "admin"    // mutable projection, `user` must be `var`
-let n = user.name         // error: cannot move out of a field
-let n = user.name.clone() // ok
-let User{ name, age } = user // ok: destructuring moves the whole struct
+let t = user.tags         // moves `user.tags` out of `user` (if the function owns `user`)
+let t = user.tags.clone() // ok anywhere
+let n = user.name         // ok: `str` is a copy type
 ```
 
 Slicing produces a borrowed view, usable only where a borrow is allowed: `total(nums[1..3])`.
@@ -1203,8 +1230,6 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 
 ## 18. Implementation roadmap
 
-| Milestone | Scope |
-|---|---|
 | Milestone | Scope | Status |
 |---|---|---|
 | M0 | stage0: Lu0 slices S1–S4; stage1 lexer | Done |
@@ -1212,7 +1237,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | Done |
 | M3 | Closures, with captures inferred as borrows or moves | Done |
 | M4 | Typed errors (`T!E`) and full `try`/`catch` | Done |
-| M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Planned |
+| M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Done |
 | M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Planned |
 | M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Planned |
 | M8 | Capabilities: `uses` checking and runtime enforcement | Planned |

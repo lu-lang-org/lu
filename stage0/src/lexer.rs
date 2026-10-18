@@ -403,20 +403,21 @@ impl<'a> Lexer<'a> {
         if digits.is_empty() {
             return Err(Diag::new("integer literal has no digits", span));
         }
-        match u64::from_str_radix(&digits, radix) {
-            Ok(value) if value > 1 << 63 => Err(Diag::new("integer literal is too large for `int`", span)),
-            Ok(value) => {
-                self.push(Tok::Int(value), start);
-                Ok(())
-            }
-            Err(err) => {
-                let message = match err.kind() {
-                    std::num::IntErrorKind::PosOverflow => "integer literal is too large for `int`".to_string(),
-                    _ => format!("invalid integer literal `{}`", &self.src[start..self.pos]),
-                };
-                Err(Diag::new(message, span))
+        // Digit by digit, stopping at the first problem: an invalid digit, or a
+        // magnitude above 2^63 (the largest one `-<literal>` can use).
+        let mut value: u64 = 0;
+        for c in digits.chars() {
+            let Some(d) = c.to_digit(radix) else {
+                let message = format!("invalid integer literal `{}`", &self.src[start..self.pos]);
+                return Err(Diag::new(message, span));
+            };
+            match value.checked_mul(radix as u64).and_then(|v| v.checked_add(d as u64)) {
+                Some(v) if v <= 1 << 63 => value = v,
+                _ => return Err(Diag::new("integer literal is too large for `int`", span)),
             }
         }
+        self.push(Tok::Int(value), start);
+        Ok(())
     }
 
     fn string(&mut self) -> Result<(), Diag> {
@@ -506,7 +507,8 @@ impl<'a> Lexer<'a> {
         }
         let code = self.src[code_start..self.pos].to_string();
         self.pos += 1; // closing brace
-        if code.trim().is_empty() {
+        // ASCII whitespace only, like `str.trim()` in Lu.
+        if code.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')).is_empty() {
             return Err(Diag::new("empty interpolation in string", self.span(open, self.pos)));
         }
         Ok(StrPart::Code(code, self.base + code_start))
@@ -590,6 +592,50 @@ impl<'a> Lexer<'a> {
         self.push(tok, start);
         Ok(())
     }
+}
+
+/// Escapes bytes for the token dump: quotes, backslashes and control bytes.
+pub fn escape(text: &str) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    for &b in text.as_bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            0 => out.extend_from_slice(b"\\0"),
+            b if b < 0x20 || b == 0x7f => out.extend_from_slice(format!("\\x{b:02x}").as_bytes()),
+            _ => out.push(b), // UTF-8 bytes pass through unchanged
+        }
+    }
+    String::from_utf8(out).expect("escaping keeps UTF-8 valid")
+}
+
+/// One line per token, the format shared with the stage1 lexer:
+/// `<Kind> <start> <end>[ <payload>]`.
+pub fn dump(tokens: &[Token]) -> String {
+    let mut out = String::new();
+    for t in tokens {
+        let debug = format!("{:?}", t.tok);
+        let kind = debug.split('(').next().unwrap();
+        out.push_str(&format!("{kind} {} {}", t.span.start, t.span.end));
+        match &t.tok {
+            Tok::Ident(name) => out.push_str(&format!(" {name}")),
+            Tok::Int(v) => out.push_str(&format!(" {v}")),
+            Tok::Str(parts) => {
+                for part in parts {
+                    match part {
+                        StrPart::Text(text) => out.push_str(&format!(" text:\"{}\"", escape(text))),
+                        StrPart::Code(code, offset) => out.push_str(&format!(" code@{offset}:\"{}\"", escape(code))),
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]

@@ -242,6 +242,7 @@ pub fn builtin_method(recv: &Ty, name: &str) -> Option<MethodSig> {
             recv_mode: Mode::Mut,
             sig: FnSig { params: vec![], ret: Ty::Optional(item.clone()) },
         }),
+        (Ty::List(item), "join") if **item == Ty::Str => Some(read(vec![("separator", Ty::Str)], Ty::Str)),
         (Ty::Str, "byte") => Some(read(vec![("index", Ty::Int)], Ty::Int)),
         (Ty::Str, "slice") => Some(read(vec![("start", Ty::Int), ("end", Ty::Int)], Ty::Str)),
         (Ty::Str, "contains" | "starts_with" | "ends_with") => Some(read(vec![("text", Ty::Str)], Ty::Bool)),
@@ -401,9 +402,8 @@ impl Checker {
                 Item::Import { path, span } => {
                     if MODULES.contains(&path.as_str()) {
                         let short = path.rsplit('/').next().unwrap().to_string();
-                        if !self.imports.insert(short) {
-                            self.error(Diag::new(format!("`{path}` is imported more than once"), *span));
-                        }
+                        // Imports apply to the whole module, so several files may import the same module.
+                        self.imports.insert(short);
                     } else {
                         self.error(Diag::new(format!("unknown module `{path}`"), *span)
                             .with_help("Lu0 provides `std/fs`, `std/os` and `std/io`"));

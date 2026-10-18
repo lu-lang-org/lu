@@ -4,10 +4,23 @@ use crate::ast::*;
 use crate::diag::{Diag, Span};
 use crate::lexer::{self, StrPart, Tok, Token};
 
+#[cfg(test)]
 pub fn parse(src: &str) -> Result<Program, Diag> {
-    let tokens = lexer::lex(src)?;
-    let mut parser = Parser { tokens, pos: 0, next_id: 0, no_struct_lit: false };
-    parser.program()
+    parse_module(&crate::source::SourceMap::single("test.lu", src))
+}
+
+/// Parses every file of a module into one program. Each file is parsed on
+/// its own, so a declaration cannot start in one file and end in another.
+pub fn parse_module(map: &crate::source::SourceMap) -> Result<Program, Diag> {
+    let mut items = Vec::new();
+    let mut next_id = 0;
+    for file in &map.files {
+        let tokens = lexer::lex_at(&file.src, file.base)?;
+        let mut parser = Parser { tokens, pos: 0, next_id, no_struct_lit: false };
+        items.extend(parser.program()?.items);
+        next_id = parser.next_id;
+    }
+    Ok(Program { items })
 }
 
 struct Parser {

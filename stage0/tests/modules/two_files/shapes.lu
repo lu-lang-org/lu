@@ -1,0 +1,24 @@
+const LIMIT = 10
+
+enum Shape {
+    Square(side: int)
+    Circle(radius: int)
+}
+
+fn (s: Shape) area() -> int {
+    return match s {
+        Square(side) => side * side
+        Circle(r) => 3 * r * r
+    }
+}
+
+fn (s: Shape) name() -> str {
+    return match s {
+        Square(_) => "square"
+        Circle(_) => "circle"
+    }
+}
+
+fn nth(shapes: []Shape, i: int) -> Shape {
+    return shapes[i]
+}

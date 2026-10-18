@@ -87,6 +87,17 @@ pub fn render(diag: &Diag, path: &str, src: &str) -> String {
     out
 }
 
+/// Renders a diagnostic whose span is a global offset in `map`.
+pub fn render_in(diag: &Diag, map: &crate::source::SourceMap) -> String {
+    let file = map.file(diag.span.start);
+    let local = Diag {
+        message: diag.message.clone(),
+        span: Span::new(diag.span.start - file.base, diag.span.end.saturating_sub(file.base)),
+        help: diag.help.clone(),
+    };
+    render(&local, &file.path, &file.src)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

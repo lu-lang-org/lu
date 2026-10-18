@@ -7,17 +7,23 @@ mod codegen;
 mod diag;
 mod lexer;
 mod parser;
+mod source;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use source::SourceMap;
+
 const USAGE: &str = "luc0 - Lu0 bootstrap compiler
 
 usage:
-  luc0 run <file.lu> [args...]    compile and run, passing the arguments
-  luc0 build <file.lu> [-o out]   compile to a native binary
-  luc0 emit-c <file.lu>           print the generated C
-  luc0 check <file.lu>            check for errors only
+  luc0 run <module> [args...]     compile and run, passing the arguments
+  luc0 build <module> [-o out]    compile to a native binary
+  luc0 emit-c <module>            print the generated C
+  luc0 check <module>             check for errors only
+  luc0 lex <file.lu>              print the tokens of a file
+
+A module is a `.lu` file or a directory of `.lu` files.
 
 environment:
   CC   C compiler to use (default: cc)";
@@ -46,10 +52,29 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
             print!("{}", compile_to_c(single_file(rest)?)?);
             Ok(ExitCode::SUCCESS)
         }
+        "lex" => {
+            let path = single_file(rest)?;
+            if path.is_dir() {
+                return Err(format!("error: `{}` is a directory; `lex` takes one `.lu` file", path.display()));
+            }
+            let map = SourceMap::load(path)?;
+            let file = &map.files[0];
+            match lexer::lex(&file.src) {
+                Ok(tokens) => print!("{}", lexer::dump(&tokens)),
+                Err(d) => println!("error {} {} {}", d.span.start, d.span.end, d.message),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         "build" => {
             let (file, out) = build_args(rest)?;
             let c = compile_to_c(&file)?;
-            let out = out.unwrap_or_else(|| PathBuf::from(file.file_stem().unwrap_or_default()));
+            let out = match out {
+                Some(out) => out,
+                None => default_output(&file)?,
+            };
+            if out.is_dir() {
+                return Err(format!("error: `{}` is a directory; choose the output with `-o <file>`", out.display()));
+            }
             let work = WorkDir::new()?;
             build_binary(&c, &work, &out)?;
             Ok(ExitCode::SUCCESS)
@@ -75,6 +100,16 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
     }
 }
 
+/// The binary name for a module: the file name without `.lu`, or the directory name.
+fn default_output(module: &Path) -> Result<PathBuf, String> {
+    let full = module.canonicalize().map_err(|e| format!("error: cannot read `{}`: {e}", module.display()))?;
+    let name = if full.is_dir() { full.file_name() } else { full.file_stem() };
+    match name {
+        Some(name) => Ok(PathBuf::from(name)),
+        None => Err("error: cannot choose an output name; use `-o <file>`".to_string()),
+    }
+}
+
 fn single_file(rest: &[String]) -> Result<&Path, String> {
     match rest {
         [file] => Ok(Path::new(file)),
@@ -90,23 +125,18 @@ fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
     }
 }
 
-/// Parses, checks and generates C. Diagnostics are printed to stderr.
+/// Parses, checks and generates C for a module (a file or a directory).
+/// Diagnostics are returned as the error text.
 fn compile_to_c(path: &Path) -> Result<String, String> {
-    if path.extension().and_then(|e| e.to_str()) != Some("lu") {
-        return Err(format!("error: `{}` is not a `.lu` file", path.display()));
-    }
-    let src = std::fs::read_to_string(path)
-        .map_err(|e| format!("error: cannot read `{}`: {e}", path.display()))?;
-    let display = path.display().to_string();
-
-    let program = parser::parse(&src).map_err(|d| diag::render(&d, &display, &src))?;
+    let map = SourceMap::load(path)?;
+    let program = parser::parse_module(&map).map_err(|d| diag::render_in(&d, &map))?;
     let info = checker::check(&program).map_err(|diags| {
-        let mut out: String = diags.iter().map(|d| diag::render(d, &display, &src) + "\n").collect();
+        let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
         let n = diags.len();
         out.push_str(&format!("{n} error{} found", if n == 1 { "" } else { "s" }));
         out
     })?;
-    Ok(codegen::generate(&program, &info, &display, &src))
+    Ok(codegen::generate(&program, &info, &map))
 }
 
 fn build_binary(c: &str, work: &WorkDir, out: &Path) -> Result<(), String> {

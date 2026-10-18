@@ -39,10 +39,20 @@ fn name(path: &Path) -> String {
 #[test]
 fn run_cases() {
     let mut failures = Vec::new();
-    for path in cases("run") {
-        let src = std::fs::read_to_string(&path).unwrap();
-        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
-            panic!("missing {}", path.with_extension("out").display());
+    // Single files, and modules: directories in `tests/modules` with a
+    // `main.lu` (whose header comments apply) and an `expected.out`.
+    let mut runs: Vec<(PathBuf, PathBuf, PathBuf)> =
+        cases("run").into_iter().map(|p| (p.clone(), p.clone(), p.with_extension("out"))).collect();
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("modules");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&modules).unwrap().map(|e| e.unwrap().path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        runs.push((dir.clone(), dir.join("main.lu"), dir.join("expected.out")));
+    }
+    for (path, header_file, out_file) in runs {
+        let src = std::fs::read_to_string(&header_file).unwrap();
+        let expected = std::fs::read_to_string(&out_file).unwrap_or_else(|_| {
+            panic!("missing {}", out_file.display());
         });
         let args: Vec<String> = header(&src, "args")
             .map(|a| a.split_whitespace().map(str::to_string).collect())

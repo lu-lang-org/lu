@@ -321,7 +321,7 @@ copy struct Point {
 let u = User{ name: "Ana" } // omitted fields take their zero value (age = 0)
 ```
 
-Zero values: `0`, `0.0`, `false`, `""`, empty list/map, `none`. A field whose type has no zero value (`chan`, `Shared`, `Mutex`...) must be set explicitly.
+Zero values: `0`, `0.0`, `false`, `""`, empty list/map, `none`. A field whose type has no zero value (enums, `chan`, `Shared`, `Mutex`...) must be set explicitly. A struct has a zero value when all its fields do.
 
 ### Methods
 
@@ -345,21 +345,30 @@ Receivers are not marked at the call site (`user.birthday()`); the compiler requ
 
 ### Enums and match
 
-Enums are sum types. `match` is exhaustive.
+Enums are sum types. Each variant has no payload or a list of named fields. Values are built with the enum name: `Shape.Circle(2.0)`, `Shape.Empty`.
+
+`match` is exhaustive: it must cover every variant, or end with `_`. Patterns are variants (binding their fields by position, `_` to ignore one), literals (`1`, `"add"`, `true`), or `_`. An arm's body is an expression or a block, and `match` is an expression like `if`.
 
 ```lu
 enum Shape {
+    Empty
     Circle(radius: f64)
     Rect(w: f64, h: f64)
 }
 
 fn area(s: Shape) -> f64 {
     return match s {
+        Empty => 0.0
         Circle(r) => 3.14159 * r * r
-        Rect(w, h) => w * h
+        Rect(w, _) => {
+            let side = w
+            side * side
+        }
     }
 }
 ```
+
+Match bindings are read-only. Enums whose variants have no payload can be compared with `==` and `!=`; other enums are compared with `match`. Enums have no zero value.
 
 ### Interfaces
 
@@ -956,7 +965,7 @@ stage0 does **not** run the ownership checker: it trusts that programs are valid
 | Slice | Adds | Status |
 |---|---|---|
 | S1 | `fn`, `let`/`var`/`const`, `int`/`bool`/`str`, arithmetic with overflow checks, `if`/`else` (statement and expression), `for` (range, condition, infinite), `break`/`continue`, `struct` literals and fields, `mut`/`own` parameters, `print`, `panic`, string interpolation | Done |
-| S2 | `enum` + `match`, methods (receiver syntax) | Planned |
+| S2 | `enum` + `match` (variant, literal and `_` patterns), recursive enums (boxed automatically), methods (receiver syntax) | Done |
 | S3 | `[]T` lists, `for x in list`, string operations, `?T` | Planned |
 | S4 | `map[K]V`, `T!` with `?` and `or`, file I/O and command-line arguments | Planned |
 

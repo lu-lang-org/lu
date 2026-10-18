@@ -615,7 +615,7 @@ let port = env.get("PORT") ?? "8080"
 
 ### Fallible values
 
-`T!` means "a `T` or an `Error`". `Error` is a built-in interface: `interface Error { fn message() -> str }`.
+`T!` means "a `T` or an `Error`". `Error` is the built-in general error type: it carries a message, read with `err.message()`, and is created with `error(message)`.
 
 ```lu
 fn read_config(path: str) -> Config! {
@@ -658,7 +658,27 @@ fn load(path: str) -> Config!ConfigError {
 }
 ```
 
-In a `T!E` function, `return` with a `T` succeeds and `return` with an `E` fails. `T` and `E` must be different types.
+In a `T!E` function, `return` with a `T` succeeds and `return` with an `E` fails. `T` and `E` must be different types. `!E` alone means "returns nothing, may fail with an `E`", and `T!Error` is the same as `T!`.
+
+- **`or err { ... }`** gives `err` the error type of the value: an `E` for a `T!E`.
+- **`?`** propagates an `E` unchanged to a function (or `try`) whose error type is also `E`.
+- **Converting to `Error`.** Where the general `Error` is expected (`?` in a `T!` function), an `E` is converted with its `message()` method: the error type must have `fn message() -> str`. The conversion keeps the message only.
+- Any other combination is an error: handle it with `or err { ... }` and return the error you want.
+- **Interfaces** work on either side: `Shape!Oops` and `int!Shape` convert a struct or enum to the interface value where it fits, and a value that is not the success becomes the failure.
+
+```lu
+fn (e: ConfigError) message() -> str {
+    return match e {
+        NotFound(path) => "not found: {path}"
+        Invalid(line, reason) => "line {line}: {reason}"
+    }
+}
+
+fn start(path: str) -> Server! {
+    let cfg = load(path)?    // a ConfigError becomes an Error with its message
+    ...
+}
+```
 
 ### try / catch
 
@@ -678,7 +698,7 @@ fn start(path: str) -> Server! {
 }
 ```
 
-If every `?` in the block has the same error type `E`, `err` has type `E` and can be matched exhaustively:
+If every `?` in the block has the same error type `E`, `err` has type `E` and can be matched exhaustively (a `?` inside a nested `try` or a closure does not count):
 
 ```lu
 let cfg = try {
@@ -691,7 +711,7 @@ let cfg = try {
 }
 ```
 
-Otherwise `err` has the general `Error` type.
+Otherwise `err` has the general `Error` type, and every typed error is converted to it (so each needs a `message()` method).
 
 ### Panics
 
@@ -1191,7 +1211,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M1 | Generics: functions, structs and enums, monomorphised | Done |
 | M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | Done |
 | M3 | Closures, with captures inferred as borrows or moves | Done |
-| M4 | Typed errors (`T!E`) and full `try`/`catch` | Planned |
+| M4 | Typed errors (`T!E`) and full `try`/`catch` | Done |
 | M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Planned |
 | M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Planned |
 | M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Planned |

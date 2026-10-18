@@ -1164,6 +1164,7 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 - `import "std/fs"`, `import "github.com/user/pkg"`. Items are accessed as `fs.read_file`.
 - Everything is private to its module unless marked `pub`.
 - The entry point is `fn main()` (or `fn main() -> !`) in the root module. If `main` returns an error, the program prints `error: <message>` to stderr and exits with status 1.
+- The part of a program that runs in the browser starts at `fn browser()` (or `fn browser() -> !`), in the same module (see The browser).
 
 ### Standard library (first modules)
 
@@ -1188,6 +1189,12 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | | `sse(events)` | a `Response` that sends each value received from `events: chan[str]` as a server-sent event, until the channel closes; `event(name, data)` makes a named event |
 | | `upgrade(req, handler)` | a `Response` that turns the connection into a `WebSocket` for `handler: own fn(WebSocket)` |
 | | `connect_ws(url)` | `WebSocket!`, a client for `ws://host:port/path` |
+| | `events(url)` | `chan[str]!`: the events of a server-sent event stream, as `sse` sent them, until the server ends it |
+| | `script()` | a `Response` with the program's browser part, compiled to JavaScript (see The browser) |
+| `std/ui` | `el(tag, children)`, `text(t)` | `View`s: an element, or text |
+| | `view.attr(name, value)`, `view.on(event, handler)` | the `View` with an attribute, or an event handler `own fn(str)` |
+| | `html(view)` | `str`: the view as HTML, escaped |
+| | `render(selector, view)` | makes the element's content match `view` (browser only) |
 | `std/ai` | `model(name)` | `Model` for `"anthropic/..."`, `"openai/..."` or `"ollama/..."` (see §10) |
 | `std/ai/mock` | `model(replies)` | a `Model` that gives `replies` in order |
 | | `text(t)`, `answer(value)`, `tool_call(name, input)` | `ModelResponse`s for it |
@@ -1221,6 +1228,71 @@ fn main() -> ! {
 - stage0 serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
 - Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
 - A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
+
+### The browser
+
+A program can also run in the browser: `luc0` compiles it to JavaScript (one file, no dependencies, for browsers and Node). The browser part starts at `fn browser()`; it lives in the same module as the server, so both use the same types, and the compiler checks every message between them:
+
+```lu
+import "std/http"
+import "std/ui"
+
+// Used by both sides.
+struct Reply {
+    text: str
+    words: int
+}
+
+fn main() -> ! {
+    http.serve(":8080", fn(req: Request) -> Response {
+        if req.path == "/" {
+            return http.html("<div id=\"app\"></div><script src=\"/app.js\"></script>")
+        }
+        if req.path == "/app.js" {
+            return http.script()       // the browser part, compiled to JavaScript
+        }
+        if req.path == "/count" {
+            return http.json(Reply{ text: req.body, words: req.body.split(" ").len() })
+        }
+        return http.text(404, "not found")
+    })?
+}
+
+fn view(reply: ?Reply, typed: chan[str]) -> View {
+    let result = if let r = reply { "{r.words} words" } else { "" }
+    return ui.el("div", [
+        ui.el("input", []).attr("placeholder", "Say something").on("change", fn(text: str) { typed <- text }),
+        ui.el("p", [ui.text(result)]),
+    ])
+}
+
+fn browser() -> ! {
+    let typed = chan[str](8)
+    ui.render("#app", view(none, typed))
+    for text in typed {
+        let reply = from_json[Reply](http.post("/count", [], text)?)?
+        ui.render("#app", view(reply, typed))
+    }
+}
+```
+
+- **Building.** `luc0 build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `luc0 build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `luc0 run --js app.lu` runs it with Node, and `luc0 emit-js` prints it.
+- **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: the browser has no `std/fs`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
+- **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int` is exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow`, and a larger literal is a compile error.
+- **Tasks** run on one thread, each until it waits (a channel, `select`, `wait`, `time.sleep`, a `Mutex` or I/O): `time.sleep(0)` lets the others run, and a task that never waits keeps them waiting. Channels, `select`, `scope` and deadlock detection behave as in native code. Recursion is limited by the JavaScript engine's stack (about 10,000 calls in Node).
+- **I/O.** `http.get` and `http.post` use `fetch` (a URL may be relative to the page), `http.connect_ws` and `http.events` the browser's connections. Redirects are not followed, on either side. `print` and `io.eprint` write to the console. In the browser, `os.args()` is empty, `os.env` gives `none`, `io.read_line()` gives `none`, and `os.exit` stops the program. Capabilities are checked as in native code.
+
+#### Views: `std/ui`
+
+A view is a `View` value: an element (`ui.el(tag, children)`) with attributes and event handlers, or text (`ui.text(t)`). `ui.render(selector, view)` makes the content of the element that matches `selector` look like `view`, keeping the elements that stay, so an input keeps its focus and text. Children are matched by position. Rendering again is how a page changes: the program keeps its state in variables and renders after each change, as in the example above.
+
+An event handler is a function `own fn(str)`; it runs in a task of its own each time the event happens, with the element's value for `input` and `change` (`"true"` or `"false"` for a checkbox), the key for `keydown` and `keyup`, and `""` for the rest. A `submit` handler stops the browser's own submission. Handlers usually send to a channel that the program's loop receives from, so a page is driven by the same `for`, `select` and channels as a server.
+
+Attributes are checked the same on both sides: a tag or attribute name with characters other than letters, digits and `-` (and `_`, `:`, `.` in attributes) panics, and so does an attribute starting with `on`, since a handler is a function given to `.on`, never text. A `javascript:` URL in `href`, `src` and the like becomes `about:invalid`, and a boolean attribute (`checked`, `disabled`...) set to `"false"` is left out.
+
+`ui.html(view)` gives the HTML of a view (text and attribute values escaped), for pages built on the server.
+
+`examples/agent_ui.lu` puts it together: an agent whose tool needs approval streams its events to the page, and the person's answer goes back to it, in one program.
 
 ### JSON
 
@@ -1330,7 +1402,7 @@ fn main() -> ! {
 
 - **Agents:** multi-agent handoff (an agent used as another agent's tool?), token and cost budgets, tracing format.
 - **Human in the loop:** how a pending approval is persisted while waiting for a human (it only lives in memory in stage0), and timeouts for unanswered approvals.
-- **Full stack:** `std/http` server API with SSE and WebSockets; the JavaScript backend (how ownership maps onto a GC'd target, DOM/UI model); how shared server/UI types are declared.
+- **Full stack:** keyed lists in `ui.render` (stage0 matches children by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
@@ -1394,6 +1466,6 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M7 | Agents: `ai.tool`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Done |
 | M8 | Capabilities: `uses` checking and runtime enforcement | Done |
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Done |
-| M10 | JavaScript backend for agent UIs, with types shared between server and UI | Planned |
+| M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
 | M11 | Native backend via LLVM IR; WebAssembly target | Planned |
 | M12 | Self-hosting: stage1 written in Lu compiles itself | Planned |

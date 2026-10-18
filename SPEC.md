@@ -469,7 +469,28 @@ struct Stack[T] {
 fn (s: mut Stack[T]) push(item: own T) {
     s.items.push(item)
 }
+
+enum Tree[T] {
+    Leaf
+    Node(left: Tree[T], value: T, right: Tree[T])
+}
 ```
+
+- **Declaring.** Functions, structs and enums take type parameters in square brackets after their name, each with an optional bound: `fn sort[T: Ordered](items: mut []T)`. A method of a generic type uses the parameters of its receiver: `fn (s: Stack[T]) peek() -> ?T`.
+- **Using.** Type arguments are inferred from the arguments and, when that is not enough, from the expected type: `max(1, 2)`, `let s: Stack[int] = Stack{}`. They can also be written out: `max[int](a, b)`, `Stack[str]{}`, `Tree[int].Leaf`. Inference is local: when nothing around a value fixes `T`, write the type (`var r: Maybe[int] = Maybe.Nothing`).
+- **Not type arguments:** a fallible value (`T!`) or an expression without a value. Handle the error first, with `?` or `or`.
+- **Checked once.** The body of a generic function is checked a single time, with its type parameters abstract: it may only do with a `T` what its bound allows. Errors appear in the generic code, not at each use.
+- **Compiled per use.** Each instantiation (`max[int]`, `Stack[str]`...) is compiled separately (monomorphisation), so generics have no runtime cost.
+
+| Bound | Allows |
+|---|---|
+| (none) | Moving, passing, storing and `clone()`. |
+| `Eq` | `==` and `!=`. |
+| `Ordered` | `Eq`, plus `<`, `<=`, `>`, `>=`. |
+| `Hash` | `Eq`, plus being a map key. |
+| `Clone` | `clone()` (every type has it; the bound only documents intent). |
+
+Identifiers containing `__` are reserved for the compiler.
 
 Interfaces can be generic too, which is how patterns like repositories, pipelines or strategies are expressed:
 
@@ -1037,13 +1058,15 @@ fn main() -> ! {
 
 ## 17. Bootstrapping
 
-The Lu compiler is written in Lu. Because no Lu compiler exists yet, it is bootstrapped in stages:
+The Lu compiler will be written in Lu. Because no Lu compiler existed, it is bootstrapped in stages:
 
 | Stage | Written in | Role |
 |---|---|---|
-| **stage0** (`luc0`) | Rust | Minimal, throwaway compiler for the **Lu0** subset. Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
-| **stage1** | Lu0 | The real compiler, written in Lu. Compiled by stage0. |
+| **stage0** (`luc0`) | Rust | The first compiler. It started with the **Lu0** subset and grows into the full language (see the strategy below). Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
+| **stage1** | Lu | The compiler written in Lu, compiled by stage0. Its lexer exists, written in Lu0. |
 | **stage2** | Lu | stage1 compiling itself. When stage2's output equals stage1's, Lu is self-hosted and stage0 can be retired. |
+
+**Strategy: the language first, self-hosting last.** The whole language is built in stage0 first, so Lu becomes usable for agents early and every feature is written once. stage1 is completed at the end, when it can be written in full Lu (with generics, interfaces and closures), which is far easier than in Lu0. Go followed the same path: its compiler was written in C until Go 1.5.
 
 ### The Lu0 subset
 
@@ -1077,14 +1100,18 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 
 | Milestone | Scope |
 |---|---|
-| M0 | stage0: Lu0 slices S1–S4 |
-| M1 | stage1 in Lu0: lexer, parser, type checker, C backend |
-| M2 | Ownership checker (moves, borrow modes, exclusivity, escape analysis for closures) |
-| M3 | Self-hosting: stage1 compiles itself |
-| M4 | Full language: generics, interfaces, closures, `T!`, `Shared` |
-| M5 | Concurrency: M:N runtime, `spawn`, channels, `select`, `scope` |
-| M6 | Agents: `tool`, `agent`, schema derivation, `std/ai` with the first providers |
-| M7 | Capabilities: `uses` checking and runtime enforcement |
-| M8 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals |
-| M9 | JavaScript backend for agent UIs, with types shared between server and UI |
-| M10 | Native backend via LLVM IR, alongside the C backend; WebAssembly target |
+| Milestone | Scope | Status |
+|---|---|---|
+| M0 | stage0: Lu0 slices S1–S4; stage1 lexer | Done |
+| M1 | Generics: functions, structs and enums, monomorphised | Done |
+| M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | In progress |
+| M3 | Closures, with captures inferred as borrows or moves | Planned |
+| M4 | Typed errors (`T!E`) and full `try`/`catch` | Planned |
+| M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Planned |
+| M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Planned |
+| M7 | Agents: `tool`, `agent`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Planned |
+| M8 | Capabilities: `uses` checking and runtime enforcement | Planned |
+| M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Planned |
+| M10 | JavaScript backend for agent UIs, with types shared between server and UI | Planned |
+| M11 | Native backend via LLVM IR; WebAssembly target | Planned |
+| M12 | Self-hosting: stage1 written in Lu compiles itself | Planned |

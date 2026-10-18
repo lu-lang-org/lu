@@ -891,12 +891,12 @@ Lu never depends on a provider's wire format. Agents talk to models through one 
 
 ```lu
 interface Model {
-    fn complete(request: Request) -> Response!
-    fn stream(request: Request) -> chan[Delta]!
+    fn complete(request: ModelRequest) -> ModelResponse!
+    fn stream(request: ModelRequest) -> chan[Delta]!
 }
 ```
 
-- `Request` is provider-neutral: messages (system, user, assistant, tool results), tool definitions and the optional output schema. Schemas are standard JSON Schema.
+- `ModelRequest` is provider-neutral: messages (system, user, assistant, tool results), tool definitions and the optional output schema. Schemas are standard JSON Schema.
 - **Providers are adapters** that implement `Model`: `std/ai/anthropic`, `std/ai/openai`, `std/ai/ollama` for local models, or your own. Interfaces are structural, so any type with these methods is a model.
 - Each adapter maps features onto its provider. For example, it uses native structured output if the provider has it, and otherwise falls back to a forced tool call or validate-and-retry. Agent code never changes when you switch providers.
 
@@ -963,6 +963,8 @@ let greeter: Agent[str] = Agent{        // `str`: the answer is plain text
 | `instructions` | `str` | System prompt. |
 | `tools` | `[]Tool` | Tools the model may call (empty when left out). |
 | `max_turns` | `int` | Maximum model round-trips per `ask`; `0` (left out) means 10. |
+| `approvals` | `?Approvals` | Where the calls of tools that need approval wait for a person (see Human in the loop). |
+| `approve` | `?fn(ToolCall) -> bool` | Decides on those calls in code instead, when there is no `approvals`. |
 
 `T` must be a JSON type. An agent is an ordinary value: change a field to get a variant (`var fast = researcher()` then `fast.model = ai.model("openai/gpt-5")`), put agents in lists, or pass them to generic code:
 
@@ -1028,24 +1030,60 @@ A `Conversation` is an ordinary owned value: it can be moved into a task or sent
 
 ### Streaming
 
-`stream` returns a channel of events, so streaming uses the same `for` and `select` as any other concurrency:
+`stream` runs the agent in a task and returns a channel of events, so streaming uses the same `for` and `select` as any other concurrency, and goes straight into server-sent events:
 
 ```lu
-enum Event {
-    Text(chunk: str)
-    ToolCall(name: str, input: str)
-    ToolResult(name: str, output: str)
-    Done
+struct Event {
+    kind: str   // "text", "tool_call", "approval", "tool_result", "answer", "error", "done"
+    text: str   // the model's text, a tool's input or output, the answer (as JSON) or the error
+    name: str   // the tool, for tool and approval events
+    id: str     // the call, for tool and approval events
 }
 
 for event in researcher().stream("Explain fusion simply") {
-    match event {
-        Text(chunk) => io.write(chunk)
-        ToolCall(name, _) => log.info("calling {name}")
-        _ => {}
+    if event.kind == "text" {
+        io.write(event.text)
     }
 }
 ```
+
+The channel closes after `done`. An `Event` is a JSON type, so a server can send each one as it is (`to_json(event)`). In stage0, `text` arrives once per model turn, not token by token.
+
+### Human in the loop
+
+A tool can require a person's approval for each call: `ai.tool(delete_file).needs_approval()`. When the model calls it, the agent waits for a decision before running it: from its `approvals`, or else from its `approve` function. A denied call, or one an agent with neither cannot ask about, gives the model an error as the tool's result, and the agent goes on.
+
+`ai.approvals()` connects that wait to wherever the person is. The call is registered before its `approval` event is sent, so a decision made as soon as the event arrives is not lost:
+
+```lu
+let approvals = ai.approvals()
+let agent: Agent[str] = Agent{
+    model: ai.model("anthropic/claude-opus-5-5"),
+    instructions: "Keep the workspace tidy.",
+    tools: [ai.tool(delete_file).needs_approval()],
+    approvals: approvals,
+}
+
+// In the server: the UI gets the `approval` events through `stream`, and answers:
+fn route(req: Request, approvals: Approvals) -> Response {
+    if req.path == "/approve" {
+        let yes = (req.query.get("yes") ?? "") == "true"
+        if approvals.decide(req.query.get("id") ?? "", yes) {
+            return http.text(200, "decided")
+        }
+        return http.text(404, "nothing waits with that id")
+    }
+    ...
+}
+```
+
+| `Approvals` | |
+|---|---|
+| `decide(id, approve)` | answers the call `id`; `false` if no call with that id waits |
+| `pending()` | the calls waiting for a decision |
+| `requests` | a `chan[ToolCall]` that also receives each call as it starts waiting (it holds 64; past that, calls are only in `pending`) |
+
+The id to decide is the one in the `approval` event, in `pending` and in `requests`: the call's own id, or `"<id>-<n>"` when another waiting call already has it (two agents sharing one `Approvals`). `Approvals` is a copy type: every copy shares the same waits.
 
 ### Capabilities
 
@@ -1081,16 +1119,16 @@ Printing, the clock, `sleep` and spawning tasks need no capability.
 ### In stage0
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, `stream` (with M9's server-sent events), a timeout, and `test fn`.
+- **Not yet:** `chat()` and `Conversation`, streaming token by token, a timeout for an `ask` or an approval, and `test fn`.
 - `std/ai` is written in Lu (`stage0/std/ai.lu`). The provider-neutral types are:
 
 ```lu
 struct ToolCall { id: str, name: str, input: Json }
 struct Message { role: str, content: str, tool_calls: []ToolCall, tool_call_id: str }   // "user", "assistant", "tool"
 struct ToolSpec { name: str, description: str, schema: Json }
-struct Request { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json }
-struct Response { text: str, tool_calls: []ToolCall }
-interface Model { fn complete(request: Request) -> Response! }
+struct ModelRequest { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json }
+struct ModelResponse { text: str, tool_calls: []ToolCall }
+interface Model { fn complete(request: ModelRequest) -> ModelResponse! }
 struct Tool { spec: ToolSpec, run: fn(Json) -> str! }
 struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int }
 ```
@@ -1116,7 +1154,7 @@ test fn researcher_returns_sources() -> ! {
 }
 ```
 
-Any type with `fn complete(request: Request) -> Response!` is a model, so a test can also check what the agent sends.
+Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model, so a test can also check what the agent sends.
 
 ---
 
@@ -1145,9 +1183,44 @@ Any type with `fn complete(request: Request) -> Response!` is a model, so a test
 | | `now_ms()` | `int`, milliseconds since 1970 |
 | `std/http` | `get(url, headers)` | `str!`, the body; an error unless the status is 2xx |
 | | `post(url, headers, body)` | `str!`; `headers` are `"Name: value"` strings |
+| | `serve(addr, handler)` | `!`: serves HTTP on `addr` (`"127.0.0.1:8080"`, `":8080"`), each connection in its own task; `handler: own fn(Request) -> Response` |
+| | `text(status, body)`, `html(body)`, `json(value)` | `Response`s |
+| | `sse(events)` | a `Response` that sends each value received from `events: chan[str]` as a server-sent event, until the channel closes; `event(name, data)` makes a named event |
+| | `upgrade(req, handler)` | a `Response` that turns the connection into a `WebSocket` for `handler: own fn(WebSocket)` |
+| | `connect_ws(url)` | `WebSocket!`, a client for `ws://host:port/path` |
 | `std/ai` | `model(name)` | `Model` for `"anthropic/..."`, `"openai/..."` or `"ollama/..."` (see §10) |
 | `std/ai/mock` | `model(replies)` | a `Model` that gives `replies` in order |
-| | `text(t)`, `answer(value)`, `tool_call(name, input)` | `Response`s for it |
+| | `text(t)`, `answer(value)`, `tool_call(name, input)` | `ModelResponse`s for it |
+
+### HTTP servers
+
+```lu
+fn handle(req: Request) -> Response {
+    if req.path == "/hello" {
+        return http.text(200, "hello {req.query.get("name") ?? "world"}")
+    }
+    if req.path == "/ws" {
+        return http.upgrade(req, fn(ws: WebSocket) {
+            for {
+                let message = ws.receive() or err { return }
+                if let text = message { ws.send("echo: {text}") or err { return } } else { return }
+            }
+        })
+    }
+    return http.text(404, "not found")
+}
+
+fn main() -> ! {
+    http.serve(":8080", handle)?
+}
+```
+
+- `Request`: `method`, `path` (without the query), `query` (decoded), `headers` (names in lower case), `body`, and `socket` (the connection).
+- `Response`: `status`, `headers`, `body`, and optionally `events` (server-sent events) or `websocket`.
+- `WebSocket`: `send(text) -> !`, `receive() -> ?str!` (`none` once closed; pings are answered), `close()`.
+- stage0 serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
+- Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
+- A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
 
 ### JSON
 
@@ -1256,7 +1329,7 @@ fn main() -> ! {
 ## 16. Open questions
 
 - **Agents:** multi-agent handoff (an agent used as another agent's tool?), token and cost budgets, tracing format.
-- **Human in the loop:** how a tool declares that it needs approval (a capability such as `uses approval`?), how a pending approval is persisted while waiting for a human, timeouts for unanswered approvals.
+- **Human in the loop:** how a pending approval is persisted while waiting for a human (it only lives in memory in stage0), and timeouts for unanswered approvals.
 - **Full stack:** `std/http` server API with SSE and WebSockets; the JavaScript backend (how ownership maps onto a GC'd target, DOM/UI model); how shared server/UI types are declared.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
@@ -1320,7 +1393,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M6 | Concurrency: runtime, `spawn`, channels, `select`, `scope`, `Shared`, `Mutex`, `Atomic` | Done |
 | M7 | Agents: `ai.tool`, `Agent[T]`, schema derivation, `std/ai` with the first providers | Done |
 | M8 | Capabilities: `uses` checking and runtime enforcement | Done |
-| M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Planned |
+| M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Done |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Planned |
 | M11 | Native backend via LLVM IR; WebAssembly target | Planned |
 | M12 | Self-hosting: stage1 written in Lu compiles itself | Planned |

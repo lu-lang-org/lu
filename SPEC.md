@@ -453,6 +453,54 @@ interface Shape {
 - As a generic bound (`[T: Shape]`) → static dispatch, monomorphized.
 - As a value type (`[]Shape`) → dynamic dispatch through a boxed fat pointer.
 
+A type satisfies an interface when it has every method, with the same receiver mode (read or `mut`), the same parameter types and modes, and the same result type. Satisfaction is checked where it is needed: when a type argument meets a bound, and when a value is used as an interface value.
+
+```lu
+interface Shape {
+    fn area() -> int
+    fn name() -> str
+}
+
+struct Square {
+    side: int
+}
+
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+
+fn (s: Square) name() -> str {
+    return "square"
+}
+
+// Static dispatch: one copy of `total` per shape type.
+fn total[T: Shape](shapes: []T) -> int {
+    var sum = 0
+    for s in shapes {
+        sum += s.area()
+    }
+    return sum
+}
+
+// Dynamic dispatch: any shape, behind one interface type.
+fn describe(shapes: []Shape) {
+    for s in shapes {
+        print("{s.name()}: {s.area()}")
+    }
+}
+
+fn main() {
+    print(total([Square{ side: 2 }, Square{ side: 3 }]))
+    describe([Square{ side: 2 }, Circle{ radius: 1 }])
+}
+```
+
+- **Interface values.** A struct or enum value used where an interface is expected becomes an interface value: it is moved into a heap box, together with a table of its methods. Calling a method through it calls the concrete method. `clone()` copies the boxed value. The conversion also happens inside `?I` and `I!` (`return Square{ side: 2 }` in a function returning `?Shape`).
+- **Who meets an interface.** Structs and enums, with their own methods. A type parameter meets the interfaces listed as its bounds, and an interface value meets its own interface; neither is checked structurally against other interfaces. This keeps a generic body that turns a `T` into an interface value valid for every `T`. Built-in types (`int`, `str`, lists...) do not meet interfaces: wrap them in a struct.
+- **Conflicting bounds.** `[T: A + B]` is an error when `A` and `B` declare the same method with different signatures.
+- **Bounds** can be combined with `+`: `[T: Shape + Eq]`. A bound may be a generic interface: `[R: Repository[User]]`.
+- **Generic interfaces** take type parameters like structs: `interface Repository[T] { fn get(id: int) -> ?T }`.
+
 ### Generics
 
 Square brackets, like Go:
@@ -1104,7 +1152,7 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 |---|---|---|
 | M0 | stage0: Lu0 slices S1–S4; stage1 lexer | Done |
 | M1 | Generics: functions, structs and enums, monomorphised | Done |
-| M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | In progress |
+| M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | Done |
 | M3 | Closures, with captures inferred as borrows or moves | Planned |
 | M4 | Typed errors (`T!E`) and full `try`/`catch` | Planned |
 | M5 | Ownership checker: moves, borrow modes, exclusivity, escape analysis | Planned |

@@ -133,7 +133,7 @@ fn http__upgrade(req: Request, handler: own fn(WebSocket)) -> Response {
     if req.method != "GET" || upgrade != "websocket" || key.len() != 24 || version != "13" {
         return http__text(400, "this address only takes WebSocket connections")
     }
-    let headers = {"upgrade": "websocket", "connection": "Upgrade", "sec-websocket-accept": sys.ws_accept_key(key)}
+    let headers = {"upgrade": "websocket", "sec-websocket-accept": sys.ws_accept_key(key)}
     return Response{ status: 101, headers: headers, body: "", events: none, websocket: handler }
 }
 
@@ -249,13 +249,14 @@ fn Http__respond(socket: int, response: own Response) {
         }
     }
     if let websocket = response.websocket {
-        head += "\r\n"
+        head += "connection: Upgrade\r\n\r\n"
         sys.write(socket, head) or err { return }
         sys.timeout(socket, 0)
         let ws = WebSocket{ socket: socket, client: false, open: Mutex(true) }
         websocket(ws.clone())
-        // Copies of the WebSocket kept elsewhere can no longer use it.
-        ws.open.set(false)
+        // The client hears that the connection ends, and copies of the
+        // WebSocket kept elsewhere can no longer use it.
+        ws.close()
         return
     }
     if let events = response.events {

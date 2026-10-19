@@ -1865,7 +1865,7 @@ static lu_str lu_base64(const uint8_t *data, size_t len) {
 static lu_str lu_ws_accept_key(lu_str key) {
     lu_buf b = {0};
     lu_buf_raw(&b, key);
-    lu_buf_cstr(&b, "258EAFA5-E914-47DA-95CA-C5AB0DC11B85");
+    lu_buf_cstr(&b, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     uint8_t digest[20];
     lu_sha1(b.ptr, (size_t)b.len, digest);
     return lu_base64(digest, 20);

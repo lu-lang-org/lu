@@ -403,8 +403,12 @@ static bool lu_ieq(const uint8_t *a, const uint8_t *b, int64_t n) {
     return true;
 }
 
-/* The host of a URL: no scheme, user, port or path. */
+/* The host of a URL: no scheme, user, port or path. Parsers disagree on a
+ * URL with a backslash, a space or a control character: it has no host. */
 static lu_str lu_url_host(lu_str url) {
+    for (int64_t k = 0; k < url.len; k++) {
+        if (url.ptr[k] == '\\' || url.ptr[k] <= 0x20 || url.ptr[k] == 0x7f) return (lu_str){0};
+    }
     int64_t i = 0;
     for (int64_t k = 0; k + 2 < url.len; k++) {
         if (url.ptr[k] == ':' && url.ptr[k + 1] == '/' && url.ptr[k + 2] == '/') {

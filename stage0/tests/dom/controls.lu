@@ -1,0 +1,60 @@
+// `ui.render` keeps the elements that stay: attributes come and go,
+// handlers change, lists grow and shrink, and an element whose tag changes
+// is replaced.
+import "std/ui"
+
+enum Msg {
+    Add
+    Reset
+    Toggle(on: str)
+    Key(key: str)
+    Typed(text: str)
+}
+
+struct State {
+    count: int
+    on: bool
+    keys: []str
+    text: str
+}
+
+fn view(s: State, msgs: chan[Msg]) -> View {
+    var items: []View = []
+    for i in 0..s.count {
+        items.push(ui.el("li", [ui.text("item {i}")]))
+    }
+    var children = [
+        ui.el("button", [ui.text("+1")]).attr("id", "add").on("click", fn(v: str) { msgs <- Msg.Add }),
+        ui.el("button", [ui.text("reset")]).attr("id", "reset").on("click", fn(v: str) { msgs <- Msg.Reset }),
+        ui.el("input", []).attr("id", "on").attr("type", "checkbox").on("change", fn(v: str) { msgs <- Msg.Toggle(v) }),
+        ui.el("input", []).attr("id", "keys").on("keydown", fn(k: str) { msgs <- Msg.Key(k) }).on("input", fn(t: str) { msgs <- Msg.Typed(t) }),
+        ui.el("ul", items).attr("id", "list"),
+    ]
+    if s.on {
+        children.push(ui.el("p", [ui.text("on")]).attr("class", "on"))
+    } else {
+        children.push(ui.el("span", [ui.text("off")]))
+    }
+    children.push(ui.el("p", [ui.text("keys: {s.keys.join(",")} text: {s.text}")]).attr("id", "log"))
+    var root = ui.el("div", children)
+    if s.count > 1 {
+        root = root.attr("data-many", "yes")
+    }
+    return root
+}
+
+fn browser() {
+    let msgs = chan[Msg](16)
+    var s = State{ count: 0, on: false, keys: [], text: "" }
+    ui.render("#app", view(s, msgs))
+    for msg in msgs {
+        match msg {
+            Add => { s.count += 1 }
+            Reset => { s.count = 0 }
+            Toggle(on) => { s.on = on == "true" }
+            Key(key) => { s.keys.push(key) }
+            Typed(text) => { s.text = text }
+        }
+        ui.render("#app", view(s, msgs))
+    }
+}

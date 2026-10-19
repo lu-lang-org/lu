@@ -5,6 +5,10 @@
 //!   - `// panic: <text>`: the program panics (exit code 101) with `<text>` on stderr.
 //!   - `// exit: <code> <text>`: the program exits with `<code>` and `<text>` on stderr.
 //!   - `// args: a b c`: arguments passed to the program.
+//!   - `// js: no, <reason>`: the program does not run in JavaScript.
+//!   Every other one is also compiled to JavaScript and run with Node (when
+//!   it is installed), and must give the same results. `tests/js/*.lu` run
+//!   only in JavaScript.
 //! - `tests/errors/*.lu` must fail to compile. The first line is
 //!   `// error: <text>`, and `<text>` must appear in the compiler output.
 
@@ -38,11 +42,28 @@ fn name(path: &Path) -> String {
 
 #[test]
 fn run_cases() {
+    run_all(false);
+}
+
+#[test]
+fn run_cases_in_javascript() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("note: Node is not installed; the JavaScript cases did not run");
+        return;
+    }
+    run_all(true);
+}
+
+fn run_all(js: bool) {
     let mut failures = Vec::new();
     // Single files, and modules: directories in `tests/modules` with a
     // `main.lu` (whose header comments apply) and an `expected.out`.
     let mut runs: Vec<(PathBuf, PathBuf, PathBuf)> =
         cases("run").into_iter().map(|p| (p.clone(), p.clone(), p.with_extension("out"))).collect();
+    // `tests/js`: programs that only run in JavaScript.
+    if js {
+        runs.extend(cases("js").into_iter().map(|p| (p.clone(), p.clone(), p.with_extension("out"))));
+    }
     let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("modules");
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&modules).unwrap().map(|e| e.unwrap().path()).collect();
     dirs.sort();
@@ -51,13 +72,21 @@ fn run_cases() {
     }
     for (path, header_file, out_file) in runs {
         let src = std::fs::read_to_string(&header_file).unwrap();
+        if js && header(&src, "js").is_some() {
+            continue;
+        }
         let expected = std::fs::read_to_string(&out_file).unwrap_or_else(|_| {
             panic!("missing {}", out_file.display());
         });
         let args: Vec<String> = header(&src, "args")
             .map(|a| a.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default();
-        let output = Command::new(LUC0).arg("run").arg(&path).args(&args).output().unwrap();
+        let mut command = Command::new(LUC0);
+        command.arg("run");
+        if js {
+            command.arg("--js");
+        }
+        let output = command.arg(&path).args(&args).output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 

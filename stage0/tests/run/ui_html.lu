@@ -1,0 +1,32 @@
+// Views as HTML, the same on both sides: escaping, attributes in order,
+// elements without an end tag, and handlers left out.
+import "std/ui"
+
+struct Item {
+    name: str
+    done: bool
+}
+
+fn row(item: Item) -> View {
+    var box = ui.el("input", []).attr("type", "checkbox")
+    if item.done {
+        box = box.attr("checked", "true")
+    }
+    return ui.el("li", [box, ui.text(item.name)]).attr("class", if item.done { "done" } else { "todo" })
+}
+
+fn main() {
+    let items = [Item{ name: "Buy <milk> & \"bread\"", done: false }, Item{ name: "Learn Lu", done: true }]
+    var rows: []View = []
+    for item in items {
+        rows.push(row(item))
+    }
+    let page = ui.el("div", [
+        ui.el("h1", [ui.text("Tasks: {items.len()}")]),
+        ui.el("ul", rows),
+        ui.el("button", [ui.text("Add")]).on("click", fn(v: str) { print("clicked") }),
+        ui.el("br", []),
+    ]).attr("id", "app").attr("data-note", "a \"quoted\" <value>")
+    print(ui.html(page))
+    print(ui.html(ui.text("")))
+}

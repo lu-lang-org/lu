@@ -1,0 +1,125 @@
+// Values stay independent: copies of copy structs, `mut` parameters and
+// receivers, deep clones, map values, interface values and closures. The
+// JavaScript backend shares objects where it can, so this must hold there too.
+copy struct Point {
+    x: int
+    y: int
+}
+
+struct Shape {
+    name: str
+    corner: Point
+    tags: []str
+}
+
+interface Counter {
+    fn mut tick() -> int
+}
+
+struct Clicks {
+    n: int
+}
+
+fn (c: mut Clicks) tick() -> int {
+    c.n += 1
+    return c.n
+}
+
+fn bump(p: mut Point) {
+    p.x += 1
+}
+
+fn (p: mut Point) shift(d: int) {
+    p.x += d
+    p.y += d
+}
+
+fn rename(s: mut Shape, name: str) {
+    s.name = name
+    s.corner.y = 100
+    bump(mut s.corner)
+}
+
+fn reset(items: mut []int) {
+    items.push(3)
+    items = [7]
+}
+
+fn adder(p: Point) -> fn(int) -> int {
+    return fn(d: int) -> int { return p.x + d }
+}
+
+fn main() {
+    // Copies of a copy struct are independent.
+    var a = Point{ x: 1, y: 2 }
+    var b = a
+    b.x = 10
+    print("{a.x} {b.x}")
+    var ps = [a, b]
+    var q = ps[0]
+    q.y = 50
+    ps[1].y = 60
+    print("{ps[0].y} {ps[1].y} {q.y} {b.y}")
+
+    // `mut` parameters and receivers, also on list items.
+    bump(mut a)
+    bump(mut ps[0])
+    a.shift(5)
+    ps[1].shift(1)
+    print("{a.x} {a.y} {ps[0].x} {ps[1].x} {ps[1].y}")
+
+    // A copy struct inside a struct.
+    var s = Shape{ name: "box", corner: a, tags: ["x"] }
+    s.corner.x = 0
+    rename(mut s, "square")
+    print("{s.name} {s.corner.x} {s.corner.y} {a.x}")
+
+    // Clones are deep.
+    var t = s.clone()
+    t.tags.push("y")
+    t.corner.x = 7
+    print("{s.tags.len()} {t.tags.len()} {s.corner.x} {t.corner.x}")
+
+    // A `mut` list parameter can be given a new list.
+    var nums = [1, 2]
+    reset(mut nums)
+    print("{nums.len()} {nums[0]}")
+
+    // Map values come out as copies.
+    var m: map[str][]int = {"a": [1]}
+    var got = m.get("a") ?? []
+    got.push(2)
+    print("{(m.get("a") ?? []).len()} {got.len()}")
+    var found = [[1], [2, 2]].find(fn(l: []int) -> bool { return l.len() == 2 }) ?? []
+    found.push(3)
+    print(found.len())
+
+    // An interface value's `mut` method changes what it holds.
+    var c: Counter = Clicks{ n: 0 }
+    c.tick()
+    print(c.tick())
+
+    // A closure that does not escape changes what it borrows; one that
+    // escapes keeps the copies it made.
+    var total = 0
+    let any = [1, 2, 3].any(fn(x: int) -> bool {
+        total += x
+        return false
+    })
+    print("{total} {any}")
+    var origin = Point{ x: 1, y: 1 }
+    let f = adder(origin)
+    origin.x = 100
+    print(f(1))
+    var items = [1]
+    let count = fn() -> int { return items.len() }
+    items.push(2)
+    print("{count()} {items.len()}")
+
+    // A Mutex holds its own value.
+    let shared = Mutex(Point{ x: 0, y: 0 })
+    shared.with(fn(p: mut Point) { p.x = 42 })
+    var mine = shared.get()
+    mine.x = 1
+    print("{shared.get().x} {mine.x}")
+}

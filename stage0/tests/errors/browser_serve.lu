@@ -1,0 +1,12 @@
+// error: `http.serve` is not available in the browser
+import "std/http"
+
+fn handle(req: Request) -> Response {
+    return http.text(200, "hi")
+}
+
+fn main() {}
+
+fn browser() -> ! {
+    http.serve(":8080", handle)?
+}

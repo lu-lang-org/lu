@@ -1,0 +1,183 @@
+// std/ui: views for the browser, written in Lu. `ui.render` changes the
+// page (the JavaScript runtime provides it); `ui.html` works everywhere.
+//
+// The compiler adds this file to programs that import `std/ui`. A function
+// `ui__el` is `ui.el`; `Ui__` names are internal.
+
+/// A piece of a page: an element with attributes, event handlers and
+/// children, or text.
+struct View {
+    /// The element's tag; empty for text.
+    tag: str
+    text: str
+    attrs: map[str]str
+    children: []View
+    handlers: []Ui__Handler
+}
+
+/// An event handler: `run` gets the element's value (`input`, `change`), the
+/// key (`keydown`, `keyup`), or "".
+struct Ui__Handler {
+    event: str
+    run: fn(str)
+}
+
+/// An element: `ui.el("ul", items)`. The tag is letters, digits and `-`.
+fn ui__el(tag: str, children: own []View) -> View {
+    if !Ui__name(tag, false) {
+        panic("ui.el: `{tag}` is not a tag name")
+    }
+    return View{ tag: tag, text: "", attrs: {}, children: children, handlers: [] }
+}
+
+/// Text.
+fn ui__text(text: str) -> View {
+    return View{ tag: "", text: text, attrs: {}, children: [], handlers: [] }
+}
+
+/// The view with an attribute: `.attr("class", "primary")`. A boolean
+/// attribute (`checked`, `disabled`...) set to "false" is left out. Event
+/// handlers are set with `on`, not as attributes, and a `javascript:` URL
+/// becomes `about:invalid`.
+fn (v: own View) attr(name: str, value: str) -> View {
+    if !Ui__name(name, true) {
+        panic("attr: `{name}` is not an attribute name")
+    }
+    let lower = Ui__lower(name)
+    if lower.starts_with("on") {
+        panic("attr: `{name}` would run text as code; handle the event with `.on(\"{lower.slice(2, lower.len())}\", ...)`")
+    }
+    var out = v
+    if value == "false" && Ui__boolean(lower) {
+        out.attrs.remove(name)
+        return out
+    }
+    if Ui__url(lower) && Ui__starts_with_ascii(Ui__squeeze(value), "javascript:") {
+        out.attrs.set(name, "about:invalid")
+        return out
+    }
+    out.attrs.set(name, value)
+    return out
+}
+
+/// The view with an event handler, which runs in a task of its own each
+/// time the event happens.
+fn (v: own View) on(event: str, handler: own fn(str)) -> View {
+    var out = v
+    out.handlers.push(Ui__Handler{ event: event, run: handler })
+    return out
+}
+
+/// The view as HTML, with text and attribute values escaped.
+fn ui__html(view: View) -> str {
+    if view.tag == "" {
+        return Ui__escape(view.text)
+    }
+    var out = "<{view.tag}"
+    for name in view.attrs.keys() {
+        out += " {name}=\"{Ui__escape(view.attrs.get(name) ?? "")}\""
+    }
+    out += ">"
+    if Ui__void(view.tag) {
+        return out
+    }
+    for child in view.children {
+        out += ui__html(child)
+    }
+    return out + "</{view.tag}>"
+}
+
+/// A tag (letters, digits, `-`, starting with a letter) or an attribute
+/// name (also `_`, `:` and `.`).
+fn Ui__name(name: str, attribute: bool) -> bool {
+    if name == "" {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let letter = (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        let other = (c >= 48 && c <= 57) || c == 45 || (attribute && (c == 95 || c == 58 || c == 46))
+        if !letter && (i == 0 || !other) {
+            return false
+        }
+    }
+    return true
+}
+
+/// A name (ASCII, see `Ui__name`) in lower case.
+fn Ui__lower(name: str) -> str {
+    var out = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        out += chr(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    return out
+}
+
+/// Whether `text` starts with `prefix` (lower-case ASCII), ignoring case.
+fn Ui__starts_with_ascii(text: str, prefix: str) -> bool {
+    if text.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        var c = text.byte(i)
+        if c >= 65 && c <= 90 {
+            c += 32
+        }
+        if c != prefix.byte(i) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The text without spaces and control characters, which browsers skip in a URL.
+fn Ui__squeeze(text: str) -> str {
+    var out = ""
+    var start = 0
+    for i in 0..text.len() {
+        if text.byte(i) <= 32 {
+            out += text.slice(start, i)
+            start = i + 1
+        }
+    }
+    return out + text.slice(start, text.len())
+}
+
+fn Ui__boolean(name: str) -> bool {
+    for b in ["checked", "disabled", "selected", "hidden", "readonly", "required", "multiple", "autofocus", "open"] {
+        if b == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn Ui__url(name: str) -> bool {
+    for u in ["href", "src", "action", "formaction", "xlink:href", "srcdoc", "data"] {
+        if u == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn Ui__escape(text: str) -> str {
+    return text.split("&").join("&amp;").split("<").join("&lt;").split(">").join("&gt;").split("\"").join("&quot;")
+}
+
+/// Elements without content or an end tag.
+fn Ui__void(tag: str) -> bool {
+    for t in ["area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"] {
+        if t == tag {
+            return true
+        }
+    }
+    return false
+}
+
+/// Makes the content of the element that matches `selector` look like
+/// `view`, keeping the elements that stay. Only in the browser.
+fn ui__render(selector: str, view: own View) {
+    panic("ui.render only works in the browser")
+}

@@ -1,0 +1,113 @@
+// One program, two sides: the server (`main`) and the page (`browser`) share
+// `Count` and `Note`, and talk over JSON, server-sent events and a WebSocket.
+import "std/http"
+import "std/ui"
+
+struct Count {
+    text: str
+    words: int
+}
+
+struct Note {
+    n: int
+    text: str
+}
+
+// ------------------------------------------------------------------ server
+
+fn main() -> ! {
+    http.serve("127.0.0.1:18960", route)?
+}
+
+fn route(req: Request) -> Response {
+    if req.path == "/" {
+        return http.html("<!doctype html><title>Lu</title><div id=\"app\"></div><script src=\"/app.js\"></script>")
+    }
+    if req.path == "/app.js" {
+        return http.script()
+    }
+    if req.path == "/count" {
+        return http.json(Count{ text: req.body, words: req.body.split(" ").len() })
+    }
+    if req.path == "/notes" {
+        let events = chan[str](4)
+        spawn {
+            for i in 1..4 {
+                events <- to_json(Note{ n: i, text: "note {i}" })
+            }
+            events <- http.event("done", "no more\nnotes")
+            events.close()
+        }
+        return http.sse(events)
+    }
+    if req.path == "/ws" {
+        return http.upgrade(req, fn(ws: WebSocket) {
+            let message = ws.receive() or err { return }
+            if let text = message {
+                ws.send("echo: {text}") or err { return }
+            }
+        })
+    }
+    return http.text(404, "not found")
+}
+
+// -------------------------------------------------------------------- page
+
+struct State {
+    words: str
+    notes: []str
+    echo: str
+}
+
+enum Msg {
+    Typed(text: str)
+    Stream
+    Echo
+}
+
+fn view(state: State, msgs: chan[Msg]) -> View {
+    var notes: []View = []
+    for n in state.notes {
+        notes.push(ui.el("li", [ui.text(n)]))
+    }
+    return ui.el("main", [
+        ui.el("input", []).attr("id", "text").on("change", fn(text: str) { msgs <- Msg.Typed(text) }),
+        ui.el("p", [ui.text(state.words)]).attr("id", "words"),
+        ui.el("button", [ui.text("Stream")]).attr("id", "stream").on("click", fn(v: str) { msgs <- Msg.Stream }),
+        ui.el("ul", notes),
+        ui.el("button", [ui.text("Echo")]).attr("id", "echo").on("click", fn(v: str) { msgs <- Msg.Echo }),
+        ui.el("p", [ui.text(state.echo)]).attr("id", "echo-text"),
+    ])
+}
+
+fn browser() -> ! {
+    let msgs = chan[Msg](16)
+    var state = State{ words: "nothing yet", notes: [], echo: "" }
+    ui.render("#app", view(state, msgs))
+    for msg in msgs {
+        match msg {
+            Typed(text) => {
+                let reply = from_json[Count](http.post("/count", ["content-type: text/plain"], text)?)?
+                state.words = "{reply.words} words in `{reply.text}`"
+            }
+            Stream => {
+                for e in http.events("/notes")? {
+                    if e.starts_with(chr(1)) {
+                        state.notes.push("named: {e.slice(1, e.len()).split("\n").join(" / ")}")
+                    } else {
+                        let note = from_json[Note](e)?
+                        state.notes.push("{note.n}: {note.text}")
+                    }
+                    ui.render("#app", view(state, msgs))
+                }
+            }
+            Echo => {
+                let ws = http.connect_ws("ws://127.0.0.1:18960/ws")?
+                ws.send("ping")?
+                state.echo = ws.receive()? ?? "closed"
+                ws.close()
+            }
+        }
+        ui.render("#app", view(state, msgs))
+    }
+}

@@ -1,0 +1,8 @@
+// panic: attr: `onclick` would run text as code
+// Event handlers are functions (`.on`), never text.
+import "std/ui"
+
+fn main() {
+    let b = ui.el("button", [ui.text("x")]).attr("onclick", "alert(1)")
+    print(ui.html(b))
+}

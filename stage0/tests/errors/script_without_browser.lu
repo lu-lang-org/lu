@@ -1,0 +1,10 @@
+// error: `http.script` serves the program's browser part, but there is no `fn browser()`
+import "std/http"
+
+fn handle(req: Request) -> Response {
+    return http.script()
+}
+
+fn main() -> ! {
+    http.serve(":8080", handle)?
+}

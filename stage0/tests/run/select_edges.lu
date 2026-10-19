@@ -1,4 +1,4 @@
-// `select` edge cases: a huge timeout, a send that no receiver takes, and
+// `select` edge cases: a long timeout, a send that no receiver takes, and
 // a receive and a send on the same channel in one `select`.
 import "std/time"
 
@@ -10,7 +10,7 @@ fn main() {
     }
     select {
         x = <-c => print("got {x ?? 0}")
-        after(9223372036854775807) => print("timeout")
+        after(9007199254740991) => print("timeout")
     }
 
     // The only receiver picks its other case, so the send is taken back.

@@ -601,7 +601,7 @@ fn is_builtin_type(name: &str) -> bool {
 }
 
 /// The standard library modules Lu0 provides.
-const MODULES: [&str; 7] = ["std/fs", "std/os", "std/io", "std/time", "std/http", "std/ai", "std/ai/mock"];
+const MODULES: [&str; 8] = ["std/fs", "std/os", "std/io", "std/time", "std/http", "std/ai", "std/ai/mock", "std/ui"];
 
 /// Signatures of standard library functions: `fs.read_file`...
 pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
@@ -630,6 +630,7 @@ pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
         ("sys", "close" | "shutdown") => sig(vec![("socket", Ty::Int)], Ty::Unit),
         ("sys", "timeout") => sig(vec![("socket", Ty::Int), ("ms", Ty::Int)], Ty::Unit),
         ("sys", "lower") => sig(vec![("text", Ty::Str)], Ty::Str),
+        ("sys", "script") => sig(vec![], Ty::Str),
         ("sys", "utf8_valid") => sig(vec![("text", Ty::Str)], Ty::Bool),
         ("sys", "percent_decode") => sig(vec![("text", Ty::Str)], Ty::Str),
         ("sys", "ws_accept_key") => sig(vec![("key", Ty::Str)], Ty::Str),
@@ -995,7 +996,7 @@ impl Checker {
                         self.imports.insert(short);
                     } else {
                         self.error(Diag::new(format!("unknown module `{path}`"), *span)
-                            .with_help("Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai` and `std/ai/mock`"));
+                            .with_help("Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock` and `std/ui`"));
                     }
                 }
             }
@@ -1003,23 +1004,31 @@ impl Checker {
         self.check_copy_structs(program);
         self.order_types(program);
 
-        match program.items.iter().find_map(|i| match i {
-            Item::Fn(f) if f.name == "main" && f.receiver.is_none() => Some(f),
-            _ => None,
-        }) {
-            None => self.error(Diag::new("the program has no `main` function", Span::new(0, 0))
-                .with_help("add `fn main() { }`")),
-            Some(main) => {
-                if let Some(p) = main.type_params.first() {
-                    self.error(Diag::new("`main` cannot have type parameters", p.span));
-                }
-                let fallible = main.ret.as_ref().is_some_and(|r| self.peek_type(r) == Ty::fallible(Ty::Unit));
-                if !main.params.is_empty() || (main.ret.is_some() && !fallible) {
-                    self.error(Diag::new("`main` must take no parameters and return nothing or `!`", main.name_span)
-                        .with_help("write `fn main()` or `fn main() -> !`"));
-                }
+        // The entry points: `main`, and `browser` for the part that runs in the browser.
+        let mut entries = 0;
+        for entry in ["main", "browser"] {
+            let Some(f) = program.items.iter().find_map(|i| match i {
+                Item::Fn(f) if f.name == entry && f.receiver.is_none() => Some(f),
+                _ => None,
+            }) else {
+                continue;
+            };
+            entries += 1;
+            if let Some(p) = f.type_params.first() {
+                self.error(Diag::new(format!("`{entry}` cannot have type parameters"), p.span));
+            }
+            let fallible = f.ret.as_ref().is_some_and(|r| self.peek_type(r) == Ty::fallible(Ty::Unit));
+            if !f.params.is_empty() || (f.ret.is_some() && !fallible) {
+                self.error(Diag::new(format!("`{entry}` must take no parameters and return nothing or `!`"), f.name_span)
+                    .with_help(format!("write `fn {entry}()` or `fn {entry}() -> !`")));
+            }
+            if entry == "main" {
                 self.info.main_fallible = fallible;
             }
+        }
+        if entries == 0 {
+            self.error(Diag::new("the program has no `main` function", Span::new(0, 0))
+                .with_help("add `fn main() { }` (or `fn browser() { }` for a program that only runs in the browser)"));
         }
     }
 

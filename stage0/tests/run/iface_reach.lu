@@ -1,0 +1,34 @@
+// A type behind an interface value may do what the browser cannot, as long
+// as it is not the one used there: only a call would fail.
+import "std/fs"
+
+interface Store {
+    fn load() -> str
+}
+
+struct Disk {
+    path: str
+}
+
+fn (d: Disk) load() -> str {
+    return fs.read_file(d.path) or err { "missing" }
+}
+
+struct Memory {
+    text: str
+}
+
+fn (m: Memory) load() -> str {
+    return m.text
+}
+
+fn store(on_disk: bool) -> Store {
+    if on_disk {
+        return Disk{ path: "/definitely/missing.txt" }
+    }
+    return Memory{ text: "in memory" }
+}
+
+fn main() {
+    print(store(false).load())
+}

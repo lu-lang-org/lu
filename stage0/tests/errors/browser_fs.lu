@@ -1,0 +1,12 @@
+// error: `fs.read_file` is not available in the browser
+import "std/fs"
+
+fn load() -> str! {
+    return fs.read_file("notes.txt")
+}
+
+fn main() {}
+
+fn browser() -> ! {
+    print(load()?)
+}

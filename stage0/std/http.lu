@@ -3,7 +3,8 @@
 // (`http.get`, `http.post`) are built in.
 //
 // The compiler adds this file to programs that import `std/http`. A function
-// `http__serve` is `http.serve`; `Http__` names are internal.
+// `http__serve` is `http.serve`; `Http__` names are internal. In the
+// browser, the JavaScript runtime provides `connect_ws` and `events`.
 
 import "std/sys"
 
@@ -313,7 +314,175 @@ fn Http__reason(status: int) -> str {
     }
 }
 
+/// The program's browser part (`fn browser()` and what it uses), compiled
+/// to JavaScript.
+fn http__script() -> Response {
+    return Http__response(200, "text/javascript; charset=utf-8", sys.script())
+}
+
 // --------------------------------------------------------------------- client
+
+/// The events of a server-sent event stream at "http://host:port/path", as
+/// `sse` sent them (a named event as `event` makes it), until the server
+/// ends the stream.
+fn http__events(url: str) -> chan[str]! {
+    if !url.starts_with("http://") {
+        return error("only http:// addresses are supported: `{url}`")
+    }
+    let rest = url.slice(7, url.len())
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest.slice(0, slash)
+    let addr = if host.contains(":") { host } else { "{host}:80" }
+    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
+    let socket = sys.connect(addr)?
+    let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
+    sys.write(socket, request) or err {
+        sys.close(socket)
+        return err
+    }
+    let head = sys.read_until(socket, "\r\n\r\n", 65536) or err {
+        sys.close(socket)
+        return err
+    }
+    let status = head.split("\r\n")[0].split(" ")
+    let code = if status.len() > 1 { status[1] } else { "" }
+    if !code.starts_with("2") || code.len() != 3 {
+        sys.close(socket)
+        return error("HTTP {code} from {url}")
+    }
+    let chunked = sys.lower(head).contains("transfer-encoding: chunked")
+    let events = chan[str](16)
+    spawn {
+        Http__read_events(socket, chunked, events)
+        sys.close(socket)
+        events.close()
+    }
+    return events
+}
+
+/// Reads events until the stream ends, and sends each one.
+fn Http__read_events(socket: int, chunked: bool, events: chan[str]) {
+    var buffer = ""
+    var name = ""
+    var data: ?str = none
+    for {
+        let next = Http__next_line(socket, chunked, mut buffer) or err { return }
+        var line = next ?? ""
+        if next.is_none() {
+            return
+        }
+        if line.ends_with("\n") {
+            line = line.slice(0, line.len() - 1)
+        }
+        if line.ends_with("\r") {
+            line = line.slice(0, line.len() - 1)
+        }
+        // A lone `\r` ends a line too.
+        for part in line.split("\r") {
+            Http__event_line(part, mut name, mut data, events)
+        }
+    }
+}
+
+/// One line of an event stream: a field, a comment, or the blank line that
+/// sends the event.
+fn Http__event_line(line: str, name: mut str, data: mut ?str, events: chan[str]) {
+    if line == "" {
+        if let d = data {
+            if name == "" {
+                events <- d
+            } else {
+                events <- "{chr(1)}{name}\n{d}"
+            }
+        }
+        name = ""
+        data = none
+        return
+    }
+    if line.starts_with(":") {
+        return
+    }
+    let colon = line.find(":") ?? line.len()
+    let field = line.slice(0, colon)
+    var value = if colon < line.len() { line.slice(colon + 1, line.len()) } else { "" }
+    if value.starts_with(" ") {
+        value = value.slice(1, value.len())
+    }
+    if field == "data" {
+        if let d = data {
+            data = "{d}\n{value}"
+        } else {
+            data = value
+        }
+    } else if field == "event" {
+        name = value
+    }
+}
+
+/// The next line (with its line break), or `none` at the end of the stream.
+/// A chunked stream is read a chunk at a time into `buffer`.
+fn Http__next_line(socket: int, chunked: bool, buffer: mut str) -> ?str! {
+    if !chunked {
+        let line = sys.read_until(socket, "\n", 1048576)?
+        if line == "" {
+            return none
+        }
+        return line
+    }
+    for {
+        // A line ends at `\n`, `\r\n` or a lone `\r` (known once the next byte is).
+        let nl = buffer.find("\n") ?? buffer.len()
+        let cr = buffer.find("\r") ?? buffer.len()
+        if cr < nl && cr + 1 < buffer.len() {
+            let end = if buffer.byte(cr + 1) == 10 { cr + 2 } else { cr + 1 }
+            let line = buffer.slice(0, end)
+            buffer = buffer.slice(end, buffer.len())
+            return line
+        }
+        if nl < cr {
+            let line = buffer.slice(0, nl + 1)
+            buffer = buffer.slice(nl + 1, buffer.len())
+            return line
+        }
+        let size_line = sys.read_until(socket, "\r\n", 4096)?
+        // The size, without any `;extension`.
+        let size = Http__hex(size_line.split(";")[0].trim()) ?? 0
+        if size == 0 {
+            if buffer == "" {
+                return none
+            }
+            let rest = buffer
+            buffer = ""
+            return rest
+        }
+        buffer += sys.read_n(socket, size)?
+        sys.read_n(socket, 2)?
+    }
+}
+
+/// A hexadecimal number, such as a chunk size ("1a" is 26).
+fn Http__hex(text: str) -> ?int {
+    if text == "" || text.len() > 12 {
+        return none
+    }
+    var n = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        var digit = -1
+        if c >= 48 && c <= 57 {
+            digit = c - 48
+        } else if c >= 97 && c <= 102 {
+            digit = c - 87
+        } else if c >= 65 && c <= 70 {
+            digit = c - 55
+        }
+        if digit < 0 {
+            return none
+        }
+        n = n * 16 + digit
+    }
+    return n
+}
 
 /// Connects to a WebSocket server: "ws://host:port/path" (`wss://` needs TLS,
 /// which stage0 does not have).

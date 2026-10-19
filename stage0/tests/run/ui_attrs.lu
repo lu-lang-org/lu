@@ -1,0 +1,12 @@
+// Attributes that would be unsafe or ambiguous: a `javascript:` URL is
+// neutralized, a boolean attribute set to "false" is left out.
+import "std/ui"
+
+fn main() {
+    let link = ui.el("a", [ui.text("go")]).attr("href", " JavaScript:alert(1)").attr("title", "javascript: is fine here")
+    print(ui.html(link))
+    var box = ui.el("input", []).attr("type", "checkbox").attr("checked", "true")
+    print(ui.html(box))
+    box = box.attr("checked", "false").attr("disabled", "false").attr("data-x", "false")
+    print(ui.html(box))
+}

@@ -1,0 +1,15 @@
+// `time.sleep(0)` lets other tasks run, so a task can wait for one by polling.
+import "std/time"
+
+fn main() {
+    let flag = Atomic(0)
+    spawn {
+        flag.set(1)
+    }
+    var spins = 0
+    for flag.get() == 0 {
+        time.sleep(0)
+        spins += 1
+    }
+    print("done")
+}

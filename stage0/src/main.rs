@@ -6,10 +6,12 @@ mod caps;
 mod checker;
 mod codegen;
 mod diag;
+mod jsgen;
 mod lexer;
 mod mono;
 mod ownership;
 mod parser;
+mod reach;
 mod source;
 mod tools;
 
@@ -22,13 +24,18 @@ const USAGE: &str = "luc0 - Lu0 bootstrap compiler
 
 usage:
   luc0 run <module> [args...]     compile and run, passing the arguments
+  luc0 run --js <module> [args]   compile to JavaScript and run it with Node
   luc0 build <module> [-o out]    compile to a native binary
+  luc0 build --js <module> [-o out.js]
+                                  compile to JavaScript: the browser part
   luc0 emit-c <module>            print the generated C
+  luc0 emit-js <module>           print the generated JavaScript
   luc0 check <module>             check for errors only
   luc0 caps <module>              list what each limited function and tool may touch
   luc0 lex <file.lu>              print the tokens of a file
 
-A module is a `.lu` file or a directory of `.lu` files.
+A module is a `.lu` file or a directory of `.lu` files. Its browser part
+starts at `fn browser()` (or at `main` when it has none).
 
 environment:
   CC   C compiler to use (default: cc)";
@@ -50,7 +57,16 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
     let (command, rest) = args.split_first().ok_or_else(|| USAGE.to_string())?;
     match command.as_str() {
         "check" => {
-            compile_to_c(single_file(rest)?)?;
+            let checked = check_module(single_file(rest)?)?;
+            if checked.info.fns.contains_key("main") {
+                native_c(&checked)?;
+            } else {
+                browser_js(&checked)?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        "emit-js" => {
+            print!("{}", browser_js(&check_module(single_file(rest)?)?)?);
             Ok(ExitCode::SUCCESS)
         }
         "caps" => {
@@ -79,6 +95,30 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
                 Err(d) => println!("error {} {} {}", d.span.start, d.span.end, d.message),
             }
             Ok(ExitCode::SUCCESS)
+        }
+        "build" if rest.first().is_some_and(|a| a == "--js") => {
+            let (file, out) = build_args(&rest[1..])?;
+            let js = browser_js(&check_module(&file)?)?;
+            let out = match out {
+                Some(out) => out,
+                None => default_output(&file)?.with_extension("js"),
+            };
+            std::fs::write(&out, js).map_err(|e| format!("error: cannot write `{}`: {e}", out.display()))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        "run" if rest.first().is_some_and(|a| a == "--js") => {
+            let (file, program_args) = rest[1..].split_first().ok_or_else(|| USAGE.to_string())?;
+            let js = browser_js(&check_module(Path::new(file))?)?;
+            let work = WorkDir::new()?;
+            let script = work.path.join("program.js");
+            std::fs::write(&script, js).map_err(|e| format!("error: cannot write JavaScript file: {e}"))?;
+            let status = Command::new("node")
+                .arg(&script)
+                .args(program_args)
+                .status()
+                .map_err(|e| format!("error: running JavaScript needs Node (`node`): {e}"))?;
+            let code = status.code().unwrap_or(1);
+            Ok(ExitCode::from(code.clamp(0, 255) as u8))
         }
         "build" => {
             let (file, out) = build_args(rest)?;
@@ -133,9 +173,10 @@ fn single_file(rest: &[String]) -> Result<&Path, String> {
 }
 
 /// The standard library modules written in Lu: (import path, file name, source).
-const STD_LU: [(&str, &str, &str); 2] = [
+const STD_LU: [(&str, &str, &str); 3] = [
     ("std/http", "<std>/http.lu", include_str!("../std/http.lu")),
     ("std/ai", "<std>/ai.lu", include_str!("../std/ai.lu")),
+    ("std/ui", "<std>/ui.lu", include_str!("../std/ui.lu")),
 ];
 
 fn build_args(rest: &[String]) -> Result<(PathBuf, Option<PathBuf>), String> {
@@ -192,19 +233,27 @@ fn front(path: &Path) -> Result<(SourceMap, ast::Program, tools::Expansion), Str
     Ok((map, program, expansion))
 }
 
-/// Parses, checks and generates C for a module (a file or a directory).
-/// Diagnostics are returned as the error text.
-fn compile_to_c(path: &Path) -> Result<String, String> {
+/// A checked program, with its generics expanded.
+struct Checked {
+    map: SourceMap,
+    program: ast::Program,
+    info: checker::Info,
+}
+
+fn report(diags: &[diag::Diag], map: &SourceMap) -> String {
+    let mut out: String = diags.iter().map(|d| diag::render_in(d, map) + "\n").collect();
+    let n = diags.len();
+    out.push_str(&format!("{n} error{} found", if n == 1 { "" } else { "s" }));
+    out
+}
+
+/// Parses and checks a module (a file or a directory). Diagnostics are
+/// returned as the error text.
+fn check_module(path: &Path) -> Result<Checked, String> {
     let (map, program, expansion) = front(path)?;
-    let report = |diags: Vec<diag::Diag>| {
-        let mut out: String = diags.iter().map(|d| diag::render_in(d, &map) + "\n").collect();
-        let n = diags.len();
-        out.push_str(&format!("{n} error{} found", if n == 1 { "" } else { "s" }));
-        out
-    };
-    let info = checker::check(&program).map_err(report)?;
-    ownership::check(&program, &info).map_err(report)?;
-    caps::check(&program, &info, &expansion.limited).map_err(report)?;
+    let info = checker::check(&program).map_err(|d| report(&d, &map))?;
+    ownership::check(&program, &info).map_err(|d| report(&d, &map))?;
+    caps::check(&program, &info, &expansion.limited).map_err(|d| report(&d, &map))?;
     // Generics are expanded into concrete code, which is checked again; an
     // error there is a compiler bug, since the generic code was already checked.
     let (expanded, hints) = mono::expand(&program, &info)?;
@@ -212,11 +261,82 @@ fn compile_to_c(path: &Path) -> Result<String, String> {
         // A type argument without a JSON form, given to generic code that
         // converts it, is only found here; anything else is a bug.
         if diags.iter().all(|d| d.message.contains("must have a JSON form")) {
-            return report(diags);
+            return report(&diags, &map);
         }
-        format!("internal error: the expansion of generics produced invalid code (this is a luc0 bug)\n{}", report(diags))
+        format!("internal error: the expansion of generics produced invalid code (this is a luc0 bug)\n{}", report(&diags, &map))
     })?;
-    Ok(codegen::generate(&expanded, &info, &map))
+    Ok(Checked { map, program: expanded, info })
+}
+
+/// The entry of a side: `name`, or `name__guard` when it has a `uses` clause.
+fn entry_fn(info: &checker::Info, name: &str) -> Option<String> {
+    let guard = format!("{name}__guard");
+    if info.fns.contains_key(&guard) {
+        Some(guard)
+    } else {
+        info.fns.contains_key(name).then(|| name.to_string())
+    }
+}
+
+/// The browser part of a program as JavaScript: from `browser`, or from
+/// `main` when there is none.
+fn browser_js(c: &Checked) -> Result<String, String> {
+    let entry = entry_fn(&c.info, "browser").or_else(|| entry_fn(&c.info, "main")).expect("checked entry");
+    let reach = reach::reach(&c.program, &c.info, &entry, &jsgen::OVERRIDES);
+    jsgen::generate(&c.program, &c.info, &c.map, &reach, &entry).map_err(|errors| {
+        let mut seen = std::collections::HashSet::new();
+        let mut diags = Vec::new();
+        for e in errors {
+            let (span, message) = match &e.what {
+                Some(what) => {
+                    let (span, what) = reach.user_site(&e.key, e.span, what, c.program.std_from);
+                    (span, format!("`{what}` is not available in the browser"))
+                }
+                None => (e.span, e.message.clone()),
+            };
+            if seen.insert((span.start, message.clone())) {
+                let d = diag::Diag::new(message, span);
+                let help = if entry.starts_with("browser") {
+                    "this runs in the browser: `fn browser()` leads here"
+                } else {
+                    "the program has no `fn browser()`, so all of it runs in JavaScript"
+                };
+                diags.push(if e.what.is_some() { d.with_help(help) } else { d });
+            }
+        }
+        report(&diags, &c.map)
+    })
+}
+
+/// The native side as C, with the browser part inside for `http.script()`.
+fn native_c(c: &Checked) -> Result<String, String> {
+    let Some(entry) = entry_fn(&c.info, "main") else {
+        return Err("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `luc0 build --js`".to_string());
+    };
+    let reach = reach::reach(&c.program, &c.info, &entry, &[]);
+    let has_browser = c.info.fns.contains_key("browser");
+    let mut diags = Vec::new();
+    if let Some((span, what)) = reach.call_into("ui__render", c.program.std_from) {
+        diags.push(diag::Diag::new(format!("`{what}` only works in the browser"), span)
+            .with_help("call it from `fn browser()`, which runs in the browser"));
+    }
+    if !has_browser {
+        if let Some((span, what)) = reach.call_into("http__script", c.program.std_from) {
+            diags.push(diag::Diag::new(format!("`{what}` serves the program's browser part, but there is no `fn browser()`"), span)
+                .with_help("add `fn browser()`: the code that runs in the browser starts there"));
+        }
+    }
+    if !diags.is_empty() {
+        return Err(report(&diags, &c.map));
+    }
+    let script = if has_browser { Some(browser_js(c)?) } else { None };
+    Ok(codegen::generate(&c.program, &c.info, &c.map, script.as_deref()))
+}
+
+/// Parses, checks and generates C for a module (a file or a directory).
+/// Diagnostics are returned as the error text.
+fn compile_to_c(path: &Path) -> Result<String, String> {
+    native_c(&check_module(path)?)
 }
 
 fn build_binary(c: &str, work: &WorkDir, out: &Path) -> Result<(), String> {

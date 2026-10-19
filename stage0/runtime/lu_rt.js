@@ -1,0 +1,1430 @@
+// Lu runtime for JavaScript, embedded into every program luc0 compiles to
+// JavaScript. It runs in browsers and in Node.
+//
+// Values: `int` is a number (exact up to 2^53 - 1), `str` a string whose
+// lengths and offsets are counted in UTF-8 bytes, lists are arrays, maps are
+// `Map`s, `none` is `null`, a result is `{ok, v}` or `{ok, e}`, an `Error`
+// is `{message}`. Copy structs are never changed in place: assigning a field
+// makes a new object, so copies can share one.
+//
+// Tasks are generators run by the scheduler below, one at a time. A task
+// runs until it waits: it yields, and whatever wakes it puts it back in the
+// ready queue with the value its wait returns.
+
+const $node = typeof process !== "undefined" && !!(process.versions && process.versions.node);
+
+// ------------------------------------------------------------------ panics
+
+class $Panic {
+    constructor(message, site) {
+        this.message = message;
+        this.site = site;
+    }
+}
+
+class $Exit {
+    constructor(code) {
+        this.code = code;
+    }
+}
+
+function $panic(message, site) {
+    throw new $Panic(message, site);
+}
+
+// --------------------------------------------------------------------- output
+
+let $line = ""; // what io.write wrote since the last line break, in the browser
+
+function $out(text) {
+    if ($node) {
+        process.stdout.write(text);
+        return;
+    }
+    const lines = ($line + text).split("\n");
+    $line = lines.pop();
+    for (const l of lines) console.log(l);
+}
+
+function $err_out(text) {
+    if ($node) {
+        process.stderr.write(text + "\n");
+    } else {
+        console.error(text);
+    }
+}
+
+function $print(s) {
+    $out(s + "\n");
+}
+
+// -------------------------------------------------------------------- integers
+
+const $MAX = Number.MAX_SAFE_INTEGER;
+
+function $overflow(site) {
+    $panic("integer overflow", site);
+}
+
+function $add(a, b, site) {
+    const r = a + b;
+    return r <= $MAX && r >= -$MAX ? r : $overflow(site);
+}
+
+function $sub(a, b, site) {
+    const r = a - b;
+    return r <= $MAX && r >= -$MAX ? r : $overflow(site);
+}
+
+function $mul(a, b, site) {
+    const r = a * b;
+    if (r <= $MAX && r >= -$MAX) return r === 0 ? 0 : r; // no -0
+    return $overflow(site);
+}
+
+function $div(a, b, site) {
+    if (b === 0) $panic("division by zero", site);
+    const r = Math.trunc(a / b);
+    return r === 0 ? 0 : r;
+}
+
+function $rem(a, b, site) {
+    if (b === 0) $panic("division by zero", site);
+    const r = a % b;
+    return r === 0 ? 0 : r;
+}
+
+function $neg(a) {
+    return a === 0 ? 0 : -a;
+}
+
+// --------------------------------------------------------------------- strings
+// Offsets are UTF-8 bytes, as in native code. ASCII strings need no
+// conversion; for the others, the last string's bytes are kept.
+
+const $enc = new TextEncoder();
+const $dec = new TextDecoder();
+// What is known about the last strings used: whether each is ASCII, and its
+// bytes once needed. A string is found by identity, which is quick.
+const $cache = [];
+let $entry = { s: null, ascii: true, bytes: null };
+
+function $ascii(s) {
+    for (let i = 0; i < s.length; i++) {
+        if (s.charCodeAt(i) > 0x7f) return false;
+    }
+    return true;
+}
+
+function $prep(s) {
+    if ($entry.s === s) return $entry;
+    for (const e of $cache) {
+        if (e.s === s) {
+            $entry = e;
+            return e;
+        }
+    }
+    $entry = { s, ascii: $ascii(s), bytes: null };
+    $cache.unshift($entry);
+    if ($cache.length > 4) $cache.pop();
+    return $entry;
+}
+
+function $bytes(s) {
+    const e = $prep(s);
+    if (e.bytes === null) e.bytes = $enc.encode(s);
+    return e.bytes;
+}
+
+function $len(s) {
+    if (s.length < 32) return $len_scan(s);
+    return $prep(s).ascii ? s.length : $bytes(s).length;
+}
+
+function $len_scan(s) {
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c < 0x80) n += 1;
+        else if (c < 0x800) n += 2;
+        else if (c >= 0xd800 && c < 0xdc00) {
+            n += 4;
+            i++;
+        } else n += 3;
+    }
+    return n;
+}
+
+function $index_panic(i, len, site) {
+    $panic(`index out of bounds: the index is ${i} but the length is ${len}`, site);
+}
+
+function $byte(s, i, site) {
+    if ($prep(s).ascii) {
+        if (i < 0 || i >= s.length) $index_panic(i, s.length, site);
+        return s.charCodeAt(i);
+    }
+    const b = $bytes(s);
+    if (i < 0 || i >= b.length) $index_panic(i, b.length, site);
+    return b[i];
+}
+
+function $slice(s, start, end, site) {
+    if ($prep(s).ascii) {
+        if (start < 0 || end < start || end > s.length) {
+            $panic(`slice ${start}..${end} out of bounds for a string of length ${s.length}`, site);
+        }
+        return s.substring(start, end);
+    }
+    const b = $bytes(s);
+    if (start < 0 || end < start || end > b.length) {
+        $panic(`slice ${start}..${end} out of bounds for a string of length ${b.length}`, site);
+    }
+    const boundary = (i) => i === 0 || i === b.length || (b[i] & 0xc0) !== 0x80;
+    if (!boundary(start) || !boundary(end)) $panic("slice does not fall on a character boundary", site);
+    return $dec.decode(b.subarray(start, end));
+}
+
+function $find(s, needle) {
+    const i = s.indexOf(needle);
+    if (i <= 0) return i < 0 ? null : 0;
+    return $prep(s).ascii ? i : $len_scan(s.substring(0, i));
+}
+
+function $space(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+}
+
+function $trim(s) {
+    let start = 0;
+    let end = s.length;
+    while (start < end && $space(s.charCodeAt(start))) start++;
+    while (end > start && $space(s.charCodeAt(end - 1))) end--;
+    return s.substring(start, end);
+}
+
+function $repeat(s, n, site) {
+    if (n < 0) $panic("repeat count is negative", site);
+    if (s.length === 0) return s;
+    const total = $len(s) * n;
+    if (total > $MAX) $overflow(site);
+    if (total > 0x1fffffe8) $panic("repeat: the string would be too long", site);
+    return s.repeat(n);
+}
+
+function $split(s, sep, site) {
+    if (sep.length === 0) $panic("split: the separator is empty", site);
+    return s.split(sep);
+}
+
+function $parse_int(s) {
+    if (!/^-?[0-9]+$/.test(s)) return null;
+    const v = Number(s);
+    return Number.isSafeInteger(v) ? (v === 0 ? 0 : v) : null;
+}
+
+function $chr(code, site) {
+    if (code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) $panic("chr: not a Unicode code point", site);
+    return String.fromCodePoint(code);
+}
+
+// Compares like UTF-8 bytes: by code point.
+function $scmp(a, b) {
+    const n = Math.min(a.length, b.length);
+    for (let i = 0; i < n; i++) {
+        const x = a.charCodeAt(i);
+        const y = b.charCodeAt(i);
+        if (x === y) continue;
+        // A surrogate (above U+FFFF) sorts after every other code unit.
+        const sx = x >= 0xd800 && x < 0xe000;
+        const sy = y >= 0xd800 && y < 0xe000;
+        if (sx !== sy) return sx ? 1 : -1;
+        return x < y ? -1 : 1;
+    }
+    return a.length - b.length;
+}
+
+function $lower(s) {
+    return s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
+}
+
+function $percent_decode(s) {
+    const b = $enc.encode(s);
+    const out = [];
+    const hex = (c) => (c >= 48 && c <= 57 ? c - 48 : c >= 97 && c <= 102 ? c - 87 : c >= 65 && c <= 70 ? c - 55 : -1);
+    for (let i = 0; i < b.length; i++) {
+        if (b[i] === 37 && i + 2 < b.length && hex(b[i + 1]) >= 0 && hex(b[i + 2]) >= 0) {
+            out.push(hex(b[i + 1]) * 16 + hex(b[i + 2]));
+            i += 2;
+        } else if (b[i] === 43) {
+            out.push(32);
+        } else {
+            out.push(b[i]);
+        }
+    }
+    return $dec.decode(new Uint8Array(out));
+}
+
+// ------------------------------------------------------------ lists and values
+
+function $at(a, i, site) {
+    if (i < 0 || i >= a.length) $index_panic(i, a.length, site);
+    return a[i];
+}
+
+function $set_at(a, i, v, site) {
+    if (i < 0 || i >= a.length) $index_panic(i, a.length, site);
+    a[i] = v;
+}
+
+const $OK = { ok: true, v: undefined };
+
+function $ok(v) {
+    return { ok: true, v };
+}
+
+function $fail(e) {
+    return { ok: false, e };
+}
+
+function $error(message) {
+    return { message };
+}
+
+// `xs.map(f)` and the other list methods that call a function.
+function* $lmap(a, f) {
+    const out = [];
+    for (let i = 0; i < a.length; i++) out.push(yield* f(a[i]));
+    return out;
+}
+
+function* $lfilter(a, f, copy) {
+    const out = [];
+    for (let i = 0; i < a.length; i++) {
+        if (yield* f(a[i])) out.push(copy(a[i]));
+    }
+    return out;
+}
+
+// The index of the first item for which `f` is true, or -1.
+function* $lfind(a, f) {
+    for (let i = 0; i < a.length; i++) {
+        if (yield* f(a[i])) return i;
+    }
+    return -1;
+}
+
+function* $lany(a, f) {
+    for (let i = 0; i < a.length; i++) {
+        if (yield* f(a[i])) return true;
+    }
+    return false;
+}
+
+function* $lall(a, f) {
+    for (let i = 0; i < a.length; i++) {
+        if (!(yield* f(a[i]))) return false;
+    }
+    return true;
+}
+
+function $keys(m) {
+    return Array.from(m.keys());
+}
+
+// ------------------------------------------------------------------- scheduler
+
+class $Task {
+    constructor(gen, caps) {
+        this.gen = gen;
+        this.caps = caps;
+        this.done = false;
+        this.result = undefined;
+        this.resume = undefined;
+        this.waiters = [];
+    }
+}
+
+let $cur = null;
+let $readyQ = [];
+let $readyHead = 0;
+let $running = false;
+let $ended = false;
+let $mainTask = null;
+let $mainFallible = false;
+// Tasks waiting for something outside the program (a timer, the network):
+// while there are none, a program whose tasks all wait is deadlocked.
+let $pending = 0;
+// Set once the page has event handlers: they can always wake a task.
+let $live = false;
+
+function $wake(t, v) {
+    t.resume = v;
+    $readyQ.push(t);
+    $kick();
+}
+
+function $kick() {
+    if (!$running && !$ended) $loop();
+}
+
+function $spawn(body, scope) {
+    const t = new $Task(body(), $cur ? $cur.caps : null);
+    if (scope) scope.push(t);
+    $readyQ.push(t);
+    return t;
+}
+
+function $loop() {
+    $running = true;
+    try {
+        while ($readyHead < $readyQ.length && !$ended) {
+            const t = $readyQ[$readyHead++];
+            if ($readyHead > 1024 && $readyHead * 2 > $readyQ.length) {
+                $readyQ = $readyQ.slice($readyHead);
+                $readyHead = 0;
+            }
+            $cur = t;
+            const v = t.resume;
+            t.resume = undefined;
+            let r;
+            try {
+                r = t.gen.next(v);
+            } catch (e) {
+                $crash(e);
+                return;
+            }
+            if (r.done) $finish(t, r.value);
+        }
+    } finally {
+        $running = false;
+        $cur = null;
+    }
+    if (!$ended && $mainTask && !$mainTask.done && $pending === 0 && !$live) {
+        $err_out("fatal: all tasks are asleep: deadlock");
+        $end(101);
+    }
+}
+
+function $finish(t, v) {
+    t.done = true;
+    t.result = v;
+    for (const w of t.waiters) $wake(w, undefined);
+    t.waiters = [];
+    if (t === $mainTask) {
+        if ($mainFallible && !v.ok) {
+            $err_out("error: " + v.e.message);
+            $end(1);
+        } else {
+            $end(0);
+        }
+    }
+}
+
+function $crash(e) {
+    if (e instanceof $Exit) {
+        $end(e.code);
+    } else if (e instanceof $Panic) {
+        $err_out(e.site ? `panic: ${e.message}\n  at ${e.site}` : `panic: ${e.message}`);
+        $end(101);
+    } else if (e instanceof RangeError && /call stack/.test(e.message)) {
+        $err_out("fatal: stack overflow");
+        $end(101);
+    } else {
+        $err_out("fatal: " + (e && e.stack ? e.stack : e));
+        $end(101);
+    }
+}
+
+function $end(code) {
+    if ($ended) return;
+    $ended = true;
+    if (!$node) {
+        if ($line !== "") console.log($line);
+        return;
+    }
+    // Once everything written is out, whatever else is pending.
+    process.stdout.write("", () => process.stderr.write("", () => process.exit(code)));
+}
+
+// Runs the program: `entry` is a generator function.
+function $main(entry, fallible) {
+    $mainFallible = fallible;
+    $mainTask = $spawn(entry, null);
+    $kick();
+}
+
+// --------------------------------------------------------------------- waiting
+
+function* $wait(t) {
+    if (!t.done) {
+        t.waiters.push($cur);
+        yield;
+    }
+    return t.result;
+}
+
+function* $scope_wait(tasks) {
+    for (const t of tasks) yield* $wait(t);
+}
+
+function* $sleep(ms) {
+    if (ms <= 0) {
+        // Other tasks run first: one thread runs every task.
+        $readyQ.push($cur);
+        yield;
+        return;
+    }
+    const t = $cur;
+    $pending++;
+    setTimeout(() => {
+        $pending--;
+        $wake(t, undefined);
+    }, Math.min(ms, 2147483647));
+    yield;
+}
+
+function $now() {
+    return Date.now();
+}
+
+// ---------------------------------------------------------------------- queues
+
+// A FIFO queue whose `shift` takes constant time.
+class $Queue {
+    constructor() {
+        this.a = [];
+        this.h = 0;
+    }
+    get length() {
+        return this.a.length - this.h;
+    }
+    push(x) {
+        this.a.push(x);
+    }
+    shift() {
+        if (this.h >= this.a.length) return undefined;
+        const x = this.a[this.h];
+        this.a[this.h++] = undefined;
+        if (this.h > 64 && this.h * 2 > this.a.length) {
+            this.a = this.a.slice(this.h);
+            this.h = 0;
+        }
+        return x;
+    }
+    remove(x) {
+        const i = this.a.indexOf(x, this.h);
+        if (i >= 0) this.a.splice(i, 1);
+    }
+}
+
+// -------------------------------------------------------------------- channels
+// A waiting task is an entry `{t, sel, i, v}` in a queue of its channel:
+// `sel` is its `select` (with the case index `i`), `v` the value it sends.
+
+const $CLOSED = { closed: true };
+const $NOTREADY = { notready: true };
+
+class $Chan {
+    constructor(cap) {
+        this.cap = cap;
+        this.buf = new $Queue();
+        this.closed = false;
+        this.recvq = new $Queue();
+        this.sendq = new $Queue();
+    }
+}
+
+function $chan(cap, site) {
+    if (cap < 0) $panic("channel capacity is negative", site);
+    return new $Chan(cap);
+}
+
+function $sel_fire(sel) {
+    sel.done = true;
+    if (sel.timer !== undefined) {
+        clearTimeout(sel.timer);
+        sel.timer = undefined;
+        $pending--;
+    }
+}
+
+// The next waiting entry of a queue that has not gone elsewhere.
+function $take(q) {
+    while (q.length > 0) {
+        const e = q.shift();
+        if (!e.sel || !e.sel.done) return e;
+    }
+    return null;
+}
+
+function $deliver(e, v) {
+    if (e.sel) {
+        $sel_fire(e.sel);
+        $wake(e.t, { i: e.i, v });
+    } else {
+        $wake(e.t, v);
+    }
+}
+
+function $try_send(ch, v) {
+    const r = $take(ch.recvq);
+    if (r) {
+        $deliver(r, v);
+        return true;
+    }
+    if (ch.buf.length < ch.cap) {
+        ch.buf.push(v);
+        return true;
+    }
+    return false;
+}
+
+function $try_recv(ch) {
+    if (ch.buf.length > 0) {
+        const v = ch.buf.shift();
+        const s = $take(ch.sendq);
+        if (s) {
+            ch.buf.push(s.v);
+            $deliver(s, undefined);
+        }
+        return v;
+    }
+    const s = $take(ch.sendq);
+    if (s) {
+        $deliver(s, undefined);
+        return s.v;
+    }
+    return ch.closed ? $CLOSED : $NOTREADY;
+}
+
+function* $send(ch, v, site) {
+    if (ch.closed) $panic("send on a closed channel", site);
+    if ($try_send(ch, v)) return;
+    ch.sendq.push({ t: $cur, sel: null, i: 0, v });
+    if ((yield) === $CLOSED) $panic("send on a closed channel", site);
+}
+
+// The value, or $CLOSED once the channel is closed and empty.
+function* $recv(ch) {
+    const r = $try_recv(ch);
+    if (r !== $NOTREADY) return r;
+    ch.recvq.push({ t: $cur, sel: null, i: 0, v: undefined });
+    return yield;
+}
+
+function $close(ch, site) {
+    if (ch.closed) $panic("close of a closed channel", site);
+    ch.closed = true;
+    let e;
+    while ((e = $take(ch.recvq))) $deliver(e, $CLOSED);
+    while ((e = $take(ch.sendq))) $deliver(e, $CLOSED);
+}
+
+let $rotate = 0;
+
+// `cases` are `{send, ch, v}`; `timeout` is -1 without `after`. Returns
+// `{i, v}`: the case taken (`cases.length` for the timeout) and the value
+// received (or $CLOSED).
+function* $select(cases, timeout, site) {
+    const n = cases.length;
+    const start = n > 0 ? $rotate++ % n : 0;
+    for (let k = 0; k < n; k++) {
+        const i = (start + k) % n;
+        const c = cases[i];
+        if (c.send) {
+            if (c.ch.closed) $panic("send on a closed channel", site);
+            if ($try_send(c.ch, c.v)) return { i, v: undefined };
+        } else {
+            const r = $try_recv(c.ch);
+            if (r !== $NOTREADY) return { i, v: r };
+        }
+    }
+    if (timeout === 0) return { i: n, v: undefined };
+    const sel = { done: false, timer: undefined };
+    const t = $cur;
+    const entries = [];
+    for (let i = 0; i < n; i++) {
+        const c = cases[i];
+        const e = { t, sel, i, v: c.v };
+        entries.push(e);
+        (c.send ? c.ch.sendq : c.ch.recvq).push(e);
+    }
+    if (timeout > 0) {
+        $pending++;
+        sel.timer = setTimeout(() => {
+            sel.timer = undefined;
+            $pending--;
+            if (!sel.done) {
+                sel.done = true;
+                $wake(t, { i: n, v: undefined });
+            }
+        }, Math.min(timeout, 2147483647));
+    }
+    const r = yield;
+    // The cases not taken leave their channels' queues.
+    for (let i = 0; i < n; i++) {
+        if (i !== r.i) (cases[i].send ? cases[i].ch.sendq : cases[i].ch.recvq).remove(entries[i]);
+    }
+    if (r.i < n && cases[r.i].send && r.v === $CLOSED) $panic("send on a closed channel", site);
+    return r;
+}
+
+// ------------------------------------------------------- mutexes and atomics
+
+class $Mutex {
+    constructor(v) {
+        this.v = v;
+        this.locked = false;
+        this.owner = null;
+        this.q = new $Queue();
+    }
+}
+
+function* $lock(m, site) {
+    if (!m.locked) {
+        m.locked = true;
+        m.owner = $cur;
+        return;
+    }
+    if (m.owner === $cur) $panic("the Mutex is already locked by this task", site);
+    m.q.push($cur);
+    yield;
+}
+
+function $unlock(m) {
+    const next = m.q.shift();
+    if (next) {
+        m.owner = next;
+        $wake(next, undefined);
+    } else {
+        m.locked = false;
+        m.owner = null;
+    }
+}
+
+function $atomic_add(a, n, site) {
+    a.v = $add(a.v, n, site);
+    return a.v;
+}
+
+// ---------------------------------------------------------------- capabilities
+// As in native code: a task has a stack of frames; a closure carries the
+// frames it was created under (`link`).
+
+function $caps_push(fn, items) {
+    $cur.caps = { fn, items, link: null, parent: $cur.caps };
+}
+
+function $caps_pop() {
+    if ($cur.caps) $cur.caps = $cur.caps.parent;
+}
+
+// A closure that runs within the capabilities of where it was created.
+function $closure(f) {
+    const link = $cur ? $cur.caps : null;
+    if (!link) return f;
+    return function* (...args) {
+        const t = $cur;
+        const saved = t.caps;
+        t.caps = { fn: "", items: null, link, parent: saved };
+        const r = yield* f(...args);
+        t.caps = saved;
+        return r;
+    };
+}
+
+function $url_host(url) {
+    // Parsers disagree on these: such a URL matches no host.
+    if (/[\\\x00-\x20\x7f]/.test(url)) return "";
+    let i = 0;
+    for (let k = 0; k + 2 < url.length; k++) {
+        if (url[k] === ":" && url[k + 1] === "/" && url[k + 2] === "/") {
+            i = k + 3;
+            break;
+        }
+        if (url[k] === "/") break;
+    }
+    let end = i;
+    while (end < url.length && !"/?#".includes(url[end])) end++;
+    for (let k = end - 1; k >= i; k--) {
+        if (url[k] === "@") {
+            i = k + 1;
+            break;
+        }
+    }
+    let colon = end;
+    if (i < end && url[i] === "[") {
+        while (colon > i && url[colon - 1] !== "]") colon--;
+    } else {
+        const c = url.indexOf(":", i);
+        if (c >= 0 && c < end) colon = c;
+    }
+    return url.substring(i, colon);
+}
+
+function $host_matches(pattern, host) {
+    const p = pattern.toLowerCase();
+    const h = host.toLowerCase();
+    if (p === "*") return h.length > 0;
+    if (p.startsWith("*.")) {
+        const d = p.substring(2);
+        return h === d || (h.length > d.length + 1 && h.endsWith("." + d));
+    }
+    return h === p;
+}
+
+function $name_matches(pattern, name) {
+    if (pattern.endsWith("*")) return name.startsWith(pattern.substring(0, pattern.length - 1));
+    return name === pattern;
+}
+
+// The innermost frame that does not allow `kind` on `value`; null if all do.
+function $deny_in(top, kind, value) {
+    for (let c = top; c; c = c.parent) {
+        if (c.link) {
+            const d = $deny_in(c.link, kind, value);
+            if (d) return d;
+            continue;
+        }
+        let allowed = false;
+        for (const item of c.items) {
+            const colon = item.indexOf(":");
+            const k = colon >= 0 ? item.substring(0, colon) : item;
+            const arg = colon >= 0 ? item.substring(colon + 1) : "";
+            if (kind === "net") allowed = k === kind && $host_matches(arg, $url_host(value));
+            else if (kind === "env") allowed = k === kind && $name_matches(arg, value);
+            else if (kind === "exit") allowed = k === kind;
+            if (allowed) break;
+        }
+        if (!allowed) return c;
+    }
+    return null;
+}
+
+function $deny(kind, value) {
+    return $cur ? $deny_in($cur.caps, kind, value) : null;
+}
+
+function $caps_error(c, what, value, cap) {
+    return $error(`\`${c.fn}\` is not allowed to ${what} \`${value}\`: its \`uses\` clause needs ${cap}`);
+}
+
+// An absolute URL: a relative one is relative to the page.
+function $abs_url(url) {
+    if (typeof location !== "undefined" && location.href) {
+        try {
+            return new URL(url, location.href).href;
+        } catch (e) {
+            return url;
+        }
+    }
+    return url;
+}
+
+// ----------------------------------------------------------------- std/os, io
+
+function $args() {
+    return $node ? process.argv.slice(2) : [];
+}
+
+function $env(name) {
+    if ($deny("env", name)) return null;
+    if (!$node) return null;
+    const v = process.env[name];
+    return v === undefined ? null : v;
+}
+
+function $exit(code) {
+    const c = $deny("exit", "");
+    if (c) throw new $Panic($caps_error(c, "end the program with", "os.exit", "`exit`").message, null);
+    throw new $Exit(code);
+}
+
+let $stdin = null;
+
+function $read_line() {
+    if (!$node) return null;
+    if ($stdin === null) $stdin = { buf: new Uint8Array(0), eof: false };
+    const fs = require("fs");
+    for (;;) {
+        const nl = $stdin.buf.indexOf(10);
+        if (nl >= 0 || $stdin.eof) {
+            if (nl < 0 && $stdin.buf.length === 0) return null;
+            const end = nl >= 0 ? nl : $stdin.buf.length;
+            let line = $stdin.buf.subarray(0, end);
+            $stdin.buf = $stdin.buf.subarray(nl >= 0 ? nl + 1 : end);
+            if (line.length > 0 && line[line.length - 1] === 13) line = line.subarray(0, line.length - 1);
+            return $dec.decode(line);
+        }
+        const chunk = Buffer.alloc(65536);
+        let n = 0;
+        try {
+            n = fs.readSync(0, chunk, 0, chunk.length, null);
+        } catch (e) {
+            if (e.code === "EAGAIN") continue;
+            if (e.code === "EOF") n = 0;
+            else throw e;
+        }
+        if (n === 0) {
+            $stdin.eof = true;
+        } else {
+            const joined = new Uint8Array($stdin.buf.length + n);
+            joined.set($stdin.buf);
+            joined.set(chunk.subarray(0, n), $stdin.buf.length);
+            $stdin.buf = joined;
+        }
+    }
+}
+
+function $write(s) {
+    $out(s);
+}
+
+function $eprint(s) {
+    $err_out(s);
+}
+
+// --------------------------------------------------------------------- network
+
+// Waits for a promise: the task gets `{v}` or `{error}`.
+function* $await(promise) {
+    const t = $cur;
+    $pending++;
+    promise.then(
+        (v) => {
+            $pending--;
+            $wake(t, { v });
+        },
+        (error) => {
+            $pending--;
+            $wake(t, { error });
+        }
+    );
+    return yield;
+}
+
+function $reason(e) {
+    const cause = e && e.cause && e.cause.message;
+    return cause || (e && e.message) || String(e);
+}
+
+function $headers(lines) {
+    const h = new Headers();
+    for (const line of lines) {
+        if (line.includes("\n") || line.includes("\r")) return { error: "a header cannot contain a line break: " + line };
+        const colon = line.indexOf(":");
+        if (colon <= 0) continue;
+        try {
+            h.append(line.substring(0, colon).trim(), line.substring(colon + 1).trim());
+        } catch (e) {
+            return { error: "a header is not valid: " + line };
+        }
+    }
+    return { h };
+}
+
+// The host and port a URL connects to, for messages: "example.org:80".
+function $host_port(url) {
+    try {
+        const u = new URL($abs_url(url));
+        return u.hostname + ":" + (u.port || (u.protocol === "https:" || u.protocol === "wss:" ? "443" : "80"));
+    } catch (e) {
+        return url;
+    }
+}
+
+function* $http(method, url, lines, body) {
+    const denied = $deny("net", $abs_url(url));
+    if (denied) return $fail($caps_error(denied, "connect to", url, '`net("<host>")`'));
+    const headers = $headers(lines);
+    if (headers.error) return $fail($error(headers.error));
+    // As in native code: redirects are not followed (a capability allows
+    // the first host only), and a body is form data unless it says otherwise.
+    const init = { method, headers: headers.h, redirect: "manual" };
+    if (body !== null) {
+        init.body = body;
+        if (!headers.h.has("content-type")) headers.h.set("content-type", "application/x-www-form-urlencoded");
+    }
+    const r = yield* $await(
+        fetch($abs_url(url), init).then(async (res) => ({ status: res.status, redirect: res.type === "opaqueredirect", text: await res.text() }))
+    );
+    if (r.error) return $fail($error("request failed: " + $reason(r.error)));
+    const { status, text } = r.v;
+    if (r.v.redirect) return $fail($error(`HTTP redirect from ${url}`));
+    if (status < 200 || status > 299) return $fail($error(`HTTP ${status} from ${url}: ${text}`));
+    return $ok(text);
+}
+
+// The events of a server-sent event stream, as `http.sse` sent them: a
+// named event comes as `http.event` makes it.
+function* $events(url) {
+    if (!/^https?:\/\//.test($abs_url(url))) return $fail($error(`only http:// and https:// addresses are supported: \`${url}\``));
+    const denied = $deny("net", $abs_url(url));
+    if (denied) return $fail($caps_error(denied, "connect to", $host_port(url), '`net("<host>")`'));
+    const r = yield* $await(fetch($abs_url(url), { headers: { accept: "text/event-stream" }, redirect: "manual" }));
+    if (r.error) return $fail($error("request failed: " + $reason(r.error)));
+    const res = r.v;
+    if (res.type === "opaqueredirect") return $fail($error(`HTTP redirect from ${url}`));
+    if (res.status < 200 || res.status > 299) return $fail($error(`HTTP ${res.status} from ${url}`));
+    const ch = new $Chan(16);
+    const reader = res.body.getReader();
+    $spawn(function* () {
+        const dec = new TextDecoder();
+        let text = "";
+        let name = "";
+        let data = null;
+        for (;;) {
+            const chunk = yield* $await(reader.read());
+            const done = chunk.error || chunk.v.done;
+            text += done ? dec.decode() : dec.decode(chunk.v.value, { stream: true });
+            for (;;) {
+                const m = /\r\n|\r|\n/.exec(text);
+                // A `\r` at the end may be the start of `\r\n`.
+                if (!m || (m[0] === "\r" && m.index === text.length - 1 && !done)) break;
+                const line = text.substring(0, m.index);
+                text = text.substring(m.index + m[0].length);
+                if (line === "") {
+                    if (data !== null) yield* $send(ch, name === "" ? data : "\u0001" + name + "\n" + data, null);
+                    name = "";
+                    data = null;
+                    continue;
+                }
+                if (line.startsWith(":")) continue;
+                const colon = line.indexOf(":");
+                const field = colon >= 0 ? line.substring(0, colon) : line;
+                let value = colon >= 0 ? line.substring(colon + 1) : "";
+                if (value.startsWith(" ")) value = value.substring(1);
+                if (field === "data") data = data === null ? value : data + "\n" + value;
+                else if (field === "event") name = value;
+            }
+            if (done) break;
+        }
+        $close(ch, null);
+    }, null);
+    return $ok(ch);
+}
+
+// WebSocket clients, by number: the `socket` of a Lu `WebSocket`.
+const $sockets = new Map();
+let $next_socket = 1;
+
+function* $ws_connect(url) {
+    if (!url.startsWith("ws://") && !url.startsWith("wss://")) {
+        return $fail($error(`only ws:// and wss:// addresses are supported: \`${url}\``));
+    }
+    const denied = $deny("net", url);
+    if (denied) return $fail($caps_error(denied, "connect to", $host_port(url), '`net("<host>")`'));
+    let ws;
+    try {
+        ws = new WebSocket(url);
+    } catch (e) {
+        return $fail($error(`cannot connect to \`${url}\`: ${$reason(e)}`));
+    }
+    const s = { ws, inbox: [], waiters: [], closed: false };
+    const r = yield* $await(
+        new Promise((resolve, reject) => {
+            ws.onopen = () => resolve(true);
+            ws.onerror = () => reject(new Error("the connection failed"));
+            ws.onclose = () => reject(new Error("the server closed the connection"));
+        })
+    );
+    if (r.error) return $fail($error(`cannot connect to \`${url}\`: ${$reason(r.error)}`));
+    const deliver = (v) => {
+        if (v === null) {
+            // Closed: every waiting receiver gets `none`.
+            for (const w of s.waiters.splice(0)) {
+                $pending--;
+                $wake(w, null);
+            }
+        } else if (s.waiters.length > 0) {
+            $pending--;
+            $wake(s.waiters.shift(), v);
+        } else {
+            s.inbox.push(v);
+        }
+    };
+    ws.onmessage = (e) => {
+        if (typeof e.data === "string") {
+            deliver(e.data);
+        } else {
+            ws.close(1003);
+        }
+    };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+        s.closed = true;
+        deliver(null);
+    };
+    const id = $next_socket++;
+    $sockets.set(id, s);
+    return $ok({ socket: id, client: true, open: new $Mutex(true) });
+}
+
+function $ws_send(id, text) {
+    const s = $sockets.get(id);
+    if (!s || s.closed || s.ws.readyState !== 1) return $fail($error("the WebSocket is closed"));
+    s.ws.send(text);
+    return $OK;
+}
+
+function* $ws_recv(id) {
+    const s = $sockets.get(id);
+    if (!s) return $ok(null);
+    if (s.inbox.length > 0) return $ok(s.inbox.shift());
+    if (s.closed) return $ok(null);
+    s.waiters.push($cur);
+    $pending++;
+    return $ok(yield);
+}
+
+function $sock_close(id) {
+    const s = $sockets.get(id);
+    if (!s) return;
+    $sockets.delete(id);
+    if (!s.closed) s.ws.close(1000);
+    s.closed = true;
+    for (const w of s.waiters.splice(0)) {
+        $pending--;
+        $wake(w, null);
+    }
+}
+
+// ------------------------------------------------------------------------ json
+// The same parser as native code, on the UTF-8 bytes, with the same messages.
+
+function $jenc_s(s) {
+    let out = '"';
+    for (let i = 0; i < s.length; i++) {
+        const c = s.charCodeAt(i);
+        if (c === 34) out += '\\"';
+        else if (c === 92) out += "\\\\";
+        else if (c === 10) out += "\\n";
+        else if (c === 13) out += "\\r";
+        else if (c === 9) out += "\\t";
+        else if (c < 0x20) out += "\\u" + c.toString(16).padStart(4, "0");
+        else out += s[i];
+    }
+    return out + '"';
+}
+
+class $JP {
+    constructor(text) {
+        this.s = $enc.encode(text);
+        this.text = text;
+        this.pos = 0;
+        this.err = "";
+        this.failed = false;
+    }
+    ws() {
+        const s = this.s;
+        while (this.pos < s.length && (s[this.pos] === 32 || s[this.pos] === 10 || s[this.pos] === 13 || s[this.pos] === 9)) this.pos++;
+    }
+    fail(msg) {
+        if (!this.failed) {
+            this.failed = true;
+            this.err = `${msg} at offset ${this.pos}`;
+        }
+        return false;
+    }
+    wrap(what, name) {
+        this.err = `in ${what}${name ? ` \`${name}\`` : ""}: ${this.err}`;
+        return false;
+    }
+    peek(c) {
+        this.ws();
+        return this.pos < this.s.length && this.s[this.pos] === c.charCodeAt(0);
+    }
+    eat(c) {
+        if (!this.peek(c)) return false;
+        this.pos++;
+        return true;
+    }
+    expect(c, msg) {
+        return this.eat(c) || this.fail(msg);
+    }
+    word(w) {
+        this.ws();
+        if (this.pos + w.length > this.s.length) return false;
+        for (let i = 0; i < w.length; i++) {
+            if (this.s[this.pos + i] !== w.charCodeAt(i)) return false;
+        }
+        this.pos += w.length;
+        return true;
+    }
+    end() {
+        this.ws();
+        return this.pos === this.s.length || this.fail("unexpected text after the JSON value");
+    }
+    null() {
+        return this.word("null");
+    }
+    hex4() {
+        if (this.pos + 4 > this.s.length) return this.fail("bad \\u escape") || -1;
+        let v = 0;
+        for (let i = 0; i < 4; i++) {
+            const c = this.s[this.pos++];
+            v <<= 4;
+            if (c >= 48 && c <= 57) v |= c - 48;
+            else if (c >= 97 && c <= 102) v |= c - 87;
+            else if (c >= 65 && c <= 70) v |= c - 55;
+            else return this.fail("bad \\u escape") || -1;
+        }
+        return v;
+    }
+    // A string, or undefined (with the error set).
+    str() {
+        if (!this.eat('"')) return this.fail("expected a string") || undefined;
+        const s = this.s;
+        const out = [];
+        let start = this.pos;
+        const flush = (end) => {
+            if (end > start) out.push($dec.decode(s.subarray(start, end)));
+        };
+        for (;;) {
+            if (this.pos >= s.length) return this.fail("unterminated string") || undefined;
+            const c = s[this.pos++];
+            if (c === 34) {
+                flush(this.pos - 1);
+                break;
+            }
+            if (c < 0x20) return this.fail("control character in a string") || undefined;
+            if (c !== 92) continue;
+            flush(this.pos - 1);
+            if (this.pos >= s.length) return this.fail("unterminated string") || undefined;
+            const e = s[this.pos++];
+            if (e === 34 || e === 92 || e === 47) out.push(String.fromCharCode(e));
+            else if (e === 110) out.push("\n");
+            else if (e === 116) out.push("\t");
+            else if (e === 114) out.push("\r");
+            else if (e === 98) out.push("\b");
+            else if (e === 102) out.push("\f");
+            else if (e === 117) {
+                let cp = this.hex4();
+                if (cp < 0) return undefined;
+                if (cp >= 0xdc00 && cp < 0xe000) return this.fail("unpaired surrogate in a string") || undefined;
+                if (cp >= 0xd800 && cp < 0xdc00) {
+                    if (this.pos + 2 > s.length || s[this.pos] !== 92 || s[this.pos + 1] !== 117) {
+                        return this.fail("unpaired surrogate in a string") || undefined;
+                    }
+                    this.pos += 2;
+                    const low = this.hex4();
+                    if (low < 0) return undefined;
+                    if (low < 0xdc00 || low >= 0xe000) return this.fail("unpaired surrogate in a string") || undefined;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                }
+                out.push(String.fromCodePoint(cp));
+            } else {
+                return this.fail("bad escape in string") || undefined;
+            }
+            start = this.pos;
+        }
+        return out.join("");
+    }
+    // An integer, or undefined.
+    int() {
+        this.ws();
+        const s = this.s;
+        const start = this.pos;
+        if (this.pos < s.length && s[this.pos] === 45) this.pos++;
+        if (this.pos >= s.length || s[this.pos] < 48 || s[this.pos] > 57) {
+            this.pos = start;
+            return this.fail("expected an integer") || undefined;
+        }
+        let digits = "";
+        while (this.pos < s.length && s[this.pos] >= 48 && s[this.pos] <= 57) digits += String.fromCharCode(s[this.pos++]);
+        if (this.pos < s.length && (s[this.pos] === 46 || s[this.pos] === 101 || s[this.pos] === 69)) {
+            const save = this.pos;
+            if (s[this.pos] === 46) {
+                this.pos++;
+                while (this.pos < s.length && s[this.pos] === 48) this.pos++;
+                if (this.pos < s.length && s[this.pos] >= 49 && s[this.pos] <= 57) {
+                    this.pos = save;
+                    return this.fail("expected an integer, found a fraction") || undefined;
+                }
+            }
+            if (this.pos < s.length && (s[this.pos] === 101 || s[this.pos] === 69)) {
+                this.pos = save;
+                return this.fail("expected an integer, found an exponent") || undefined;
+            }
+        }
+        const v = Number((s[start] === 45 ? "-" : "") + digits);
+        if (!Number.isSafeInteger(v)) return this.fail("integer too large") || undefined;
+        return v === 0 ? 0 : v;
+    }
+    bool() {
+        if (this.word("true")) return true;
+        if (this.word("false")) return false;
+        return this.fail("expected `true` or `false`") || undefined;
+    }
+    number() {
+        const s = this.s;
+        let i = this.pos;
+        const digit = (k) => k < s.length && s[k] >= 48 && s[k] <= 57;
+        if (i < s.length && s[i] === 45) i++;
+        if (i < s.length && s[i] === 48) i++;
+        else if (digit(i)) while (digit(i)) i++;
+        else return this.fail("invalid number");
+        if (i < s.length && s[i] === 46) {
+            i++;
+            if (!digit(i)) return this.fail("invalid number");
+            while (digit(i)) i++;
+        }
+        if (i < s.length && (s[i] === 101 || s[i] === 69)) {
+            i++;
+            if (i < s.length && (s[i] === 43 || s[i] === 45)) i++;
+            if (!digit(i)) return this.fail("invalid number");
+            while (digit(i)) i++;
+        }
+        this.pos = i;
+        return true;
+    }
+    skip(depth = 0) {
+        this.ws();
+        const s = this.s;
+        if (this.pos >= s.length) return this.fail("expected a value");
+        if (depth > 512) return this.fail("too deeply nested");
+        const c = s[this.pos];
+        if (c === 34) return this.str() !== undefined;
+        if (c === 123 || c === 91) {
+            const close = c === 123 ? "}" : "]";
+            this.pos++;
+            if (this.eat(close)) return true;
+            for (;;) {
+                if (c === 123) {
+                    if (this.str() === undefined || !this.expect(":", "expected `:`")) return false;
+                }
+                if (!this.skip(depth + 1)) return false;
+                if (this.eat(close)) return true;
+                if (!this.expect(",", c === 123 ? "expected `,` or `}`" : "expected `,` or `]`")) return false;
+            }
+        }
+        if (this.word("true") || this.word("false") || this.word("null")) return true;
+        if (c === 45 || (c >= 48 && c <= 57)) return this.number();
+        return this.fail("expected a value");
+    }
+    // Any value, as its text.
+    raw() {
+        this.ws();
+        const start = this.pos;
+        if (!this.skip()) return undefined;
+        return $dec.decode(this.s.subarray(start, this.pos));
+    }
+    error() {
+        return $error("invalid JSON: " + this.err);
+    }
+}
+
+// Checks the text as JSON, then decodes it with `decode(p)` (undefined on failure).
+function $jdecode(text, decode) {
+    const check = new $JP(text);
+    if (!(check.skip() && check.end())) return $fail(check.error());
+    const p = new $JP(text);
+    const v = decode(p);
+    if (v === undefined || !p.end()) return $fail(p.error());
+    return $ok(v);
+}
+
+function $jparse(text) {
+    const p = new $JP(text);
+    if (!(p.skip() && p.end())) return $fail(p.error());
+    return $ok(text);
+}
+
+// The JSON inside a model's answer: without a ```json fence around it.
+function $json_unfence(s) {
+    s = $trim(s);
+    if (s.startsWith("```")) {
+        let i = 3;
+        while (i < s.length && /[a-zA-Z]/.test(s[i])) i++;
+        let end = s.length;
+        if (end >= i + 3 && s.endsWith("```")) end -= 3;
+        if (i < end) s = $trim(s.substring(i, end));
+    }
+    return s;
+}
+
+// -------------------------------------------------------------------------- ui
+// `ui.render`: the DOM is changed to match a `View` (`{tag, text, attrs,
+// children, handlers}`), keeping the elements that stay.
+
+function $ui_render(selector, view, site) {
+    if (typeof document === "undefined") $panic("ui.render needs a page: there is no `document`", site);
+    const root = document.querySelector(selector);
+    if (!root) $panic(`ui.render: no element matches \`${selector}\``, site);
+    $ui_children(root, [view]);
+}
+
+function $ui_children(parent, views) {
+    for (let i = 0; i < views.length; i++) {
+        const v = views[i];
+        const dom = parent.childNodes[i];
+        if (!dom) parent.appendChild($ui_create(v));
+        else if ($ui_same(dom, v)) $ui_update(dom, v);
+        else parent.replaceChild($ui_create(v), dom);
+    }
+    while (parent.childNodes.length > views.length) parent.removeChild(parent.lastChild);
+}
+
+function $ui_same(dom, v) {
+    if (v.tag === "") return dom.nodeType === 3;
+    return dom.nodeType === 1 && dom.$lu_tag === v.tag;
+}
+
+function $ui_create(v) {
+    if (v.tag === "") return document.createTextNode(v.text);
+    const el = document.createElement(v.tag);
+    el.$lu_tag = v.tag;
+    el.$lu_attrs = new Map();
+    el.$lu_handlers = new Map();
+    $ui_update(el, v);
+    return el;
+}
+
+function $ui_update(dom, v) {
+    if (v.tag === "") {
+        if (dom.data !== v.text) dom.data = v.text;
+        return;
+    }
+    const old = dom.$lu_attrs;
+    for (const name of old.keys()) {
+        if (!v.attrs.has(name)) {
+            dom.removeAttribute(name);
+            if (name === "value") dom.value = "";
+            if (name === "checked") dom.checked = false;
+        }
+    }
+    for (const [name, value] of v.attrs) {
+        if (old.get(name) !== value) dom.setAttribute(name, value);
+    }
+    dom.$lu_attrs = new Map(v.attrs);
+    const handlers = new Map();
+    for (const h of v.handlers) handlers.set(h.event, h.run);
+    for (const event of handlers.keys()) {
+        if (!dom.$lu_handlers.has(event)) dom.addEventListener(event, (e) => $ui_event(dom, event, e));
+    }
+    dom.$lu_handlers = handlers;
+    if (handlers.size > 0) $live = true;
+    $ui_children(dom, v.children);
+    // What the user typed or chose is in the properties, set last: a
+    // `<select>` needs its options, a range input its `max`.
+    if (v.attrs.has("value") && dom.value !== v.attrs.get("value")) dom.value = v.attrs.get("value");
+    if (v.attrs.has("checked")) dom.checked = true;
+}
+
+function $ui_event(dom, event, e) {
+    const run = dom.$lu_handlers.get(event);
+    if (!run || $ended) return;
+    if (event === "submit") e.preventDefault();
+    let value = "";
+    if (event === "input" || event === "change") {
+        const t = e.target;
+        value = t && t.type === "checkbox" ? String(!!t.checked) : t && t.value !== undefined ? String(t.value) : "";
+    } else if (event === "keydown" || event === "keyup") {
+        value = e.key || "";
+    }
+    $spawn(function* () {
+        yield* run(value);
+    }, null);
+    $kick();
+}

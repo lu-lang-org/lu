@@ -1,0 +1,16 @@
+// panic: integer overflow
+// In JavaScript, `int` is exact up to 2^53 - 1: beyond it is an overflow.
+fn main() {
+    let max = 9007199254740991
+    print(max)
+    print(-max)
+    print(max - 1 + 1)
+    print("{max / 2} {max % 10} {-7 / 2} {-7 % 2} {7 / -2}")
+    print("9007199254740991".parse_int() ?? 0)
+    print("9007199254740992".parse_int() ?? 0)
+    var n = max - 2
+    for i in 0..3 {
+        n += 1
+        print(n)
+    }
+}

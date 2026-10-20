@@ -6,6 +6,7 @@ mod caps;
 mod checker;
 mod codegen;
 mod diag;
+mod dump;
 mod jsgen;
 mod lexer;
 mod mono;
@@ -33,6 +34,7 @@ usage:
   luc0 check <module>             check for errors only
   luc0 caps <module>              list what each limited function and tool may touch
   luc0 lex <file.lu>              print the tokens of a file
+  luc0 parse <file.lu>            print the syntax tree of a file
 
 A module is a `.lu` file or a directory of `.lu` files. Its browser part
 starts at `fn browser()` (or at `main` when it has none).
@@ -81,6 +83,18 @@ fn run_cli(args: &[String]) -> Result<ExitCode, String> {
         }
         "emit-c" => {
             print!("{}", compile_to_c(single_file(rest)?)?);
+            Ok(ExitCode::SUCCESS)
+        }
+        "parse" => {
+            let path = single_file(rest)?;
+            if path.is_dir() {
+                return Err(format!("error: `{}` is a directory; `parse` takes one `.lu` file", path.display()));
+            }
+            let map = SourceMap::load(path)?;
+            match parser::parse_module(&map) {
+                Ok(program) => print!("{}", dump::program(&program)),
+                Err(d) => println!("error {} {} {}", d.span.start, d.span.end, d.message),
+            }
             Ok(ExitCode::SUCCESS)
         }
         "lex" => {

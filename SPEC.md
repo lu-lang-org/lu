@@ -1451,7 +1451,7 @@ Each phase is verified by **differential testing** against stage0, and `cargo te
 |---|---|---|
 | Lexer | `lu1 lex` and `luc0 lex` print the same tokens for every `.lu` file in the repository | Done |
 | Parser | `lu1 parse` and `luc0 parse` print the same syntax tree (or the same error) for every `.lu` file; the parser covers the whole language | Done |
-| Type checker | `lu1 check` accepts the Lu0 programs `luc0` accepts, and rejects the Lu0 error cases with the same message | Planned |
+| Type checker | `lu1 check` accepts the Lu0 programs `luc0` accepts, and rejects the Lu0 error cases with the same message (the ownership checks come with M12) | Done |
 | C backend | the Lu0 programs in `stage0/tests/run`, built by `lu1`, print the same as when built by `luc0` | Planned |
 | Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Planned |
 

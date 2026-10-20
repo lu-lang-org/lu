@@ -6,6 +6,9 @@
 //!   own sources and the edge cases in `stage1/tests/lex`.
 //! - Parser: `lu1 parse` must print the same syntax tree (or error) as
 //!   `luc0 parse`, also for the cases in `stage1/tests/parse`.
+//! - Checker: `lu1 check` accepts the Lu0 programs of `stage0/tests/run`
+//!   and stage1 itself, and rejects the Lu0 cases of `stage0/tests/errors`
+//!   with the same message as luc0.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -64,6 +67,57 @@ fn parsers_agree() {
     lu_files(&repo().join("stage1"), &mut files);
     lu_files(&repo().join("examples"), &mut files);
     compare("parse", "line", files);
+}
+
+#[test]
+fn checkers_agree() {
+    let lu1 = build_stage1();
+    let run = |path: &Path| Command::new(&lu1).arg("check").arg(path).output().unwrap();
+    let unsupported = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).contains("stage1 does not compile");
+    let mut failures = Vec::new();
+    let mut checked = 0;
+
+    // Valid programs: accepted, unless they use more than Lu0.
+    let mut valid = Vec::new();
+    lu_files(&repo().join("stage0").join("tests").join("run"), &mut valid);
+    lu_files(&repo().join("stage0").join("tests").join("js"), &mut valid);
+    valid.sort();
+    let mut programs: Vec<PathBuf> = valid;
+    programs.push(repo().join("stage1"));
+    for program in &programs {
+        let out = run(program);
+        if out.status.success() {
+            checked += 1;
+        } else if !unsupported(&out) {
+            failures.push(format!("{}: lu1 rejects it:\n{}", program.display(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    let valid_checked = checked;
+
+    // Error cases: the same message as luc0. stage1 has no ownership
+    // checker yet, so the cases of `ownership.rs` are left out.
+    let mut errors = Vec::new();
+    lu_files(&repo().join("stage0").join("tests").join("errors"), &mut errors);
+    errors.sort();
+    for file in &errors {
+        let src = std::fs::read_to_string(file).unwrap();
+        let Some(expected) = src.lines().next().and_then(|l| l.strip_prefix("// error: ")) else { continue };
+        if expected.starts_with("use of ") || expected.starts_with("cannot move ") {
+            continue;
+        }
+        let out = run(file);
+        if unsupported(&out) {
+            continue;
+        }
+        checked += 1;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || !stderr.contains(expected) {
+            failures.push(format!("{}: expected `{expected}`, got:\n{stderr}", file.display()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    assert!(valid_checked > 25 && checked > valid_checked + 50, "too few Lu0 cases: {valid_checked} valid, {checked} in all");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// Runs `luc0 <command>` and `lu1 <command>` on every file: their outputs

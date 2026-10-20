@@ -1,0 +1,202 @@
+// Types, as the checker sees them, and what it learns about a program.
+
+enum Ty {
+    Int
+    Bool
+    Str
+    /// No value: what a function without a result returns.
+    Unit
+    /// Never produces a value: `panic(...)`, `os.exit(...)`.
+    Never
+    /// The type `Error`.
+    ErrorT
+    /// After an error was reported: it fits everything, so each mistake is
+    /// reported once.
+    Bad
+    Struct(name: str)
+    Enum(name: str)
+    List(item: Ty)
+    Optional(inner: Ty)
+    Map(key: Ty, value: Ty)
+    /// `T!`: a `T`, or an `Error`.
+    Result(value: Ty)
+}
+
+/// Whether two types are the same.
+fn same(a: Ty, b: Ty) -> bool {
+    return match a {
+        Int => is_kind(b, 1)
+        Bool => is_kind(b, 2)
+        Str => is_kind(b, 3)
+        Unit => is_kind(b, 4)
+        Never => is_kind(b, 5)
+        ErrorT => is_kind(b, 6)
+        Bad => is_kind(b, 7)
+        Struct(name) => match b {
+            Struct(other) => name == other
+            _ => false
+        }
+        Enum(name) => match b {
+            Enum(other) => name == other
+            _ => false
+        }
+        List(item) => match b {
+            List(other) => same(item, other)
+            _ => false
+        }
+        Optional(inner) => match b {
+            Optional(other) => same(inner, other)
+            _ => false
+        }
+        Map(key, value) => match b {
+            Map(k, v) => same(key, k) && same(value, v)
+            _ => false
+        }
+        Result(value) => match b {
+            Result(other) => same(value, other)
+            _ => false
+        }
+    }
+}
+
+/// The variants without fields, numbered for `same`.
+fn is_kind(t: Ty, kind: int) -> bool {
+    let k = match t {
+        Int => 1
+        Bool => 2
+        Str => 3
+        Unit => 4
+        Never => 5
+        ErrorT => 6
+        Bad => 7
+        _ => 0
+    }
+    return k == kind
+}
+
+fn is_int(t: Ty) -> bool {
+    return is_kind(t, 1)
+}
+
+fn is_bool(t: Ty) -> bool {
+    return is_kind(t, 2)
+}
+
+fn is_str(t: Ty) -> bool {
+    return is_kind(t, 3)
+}
+
+fn is_unit(t: Ty) -> bool {
+    return is_kind(t, 4)
+}
+
+fn is_never(t: Ty) -> bool {
+    return is_kind(t, 5)
+}
+
+fn is_error_type(t: Ty) -> bool {
+    return is_kind(t, 6)
+}
+
+fn is_bad(t: Ty) -> bool {
+    return is_kind(t, 7)
+}
+
+fn is_optional(t: Ty) -> bool {
+    return match t {
+        Optional(inner) => true
+        _ => false
+    }
+}
+
+fn is_result(t: Ty) -> bool {
+    return match t {
+        Result(value) => true
+        _ => false
+    }
+}
+
+/// Whether the type is `!`: nothing, but may fail.
+fn is_unit_result(t: Ty) -> bool {
+    return match t {
+        Result(value) => is_unit(value)
+        _ => false
+    }
+}
+
+fn has_value(t: Ty) -> bool {
+    return !is_unit(t) && !is_never(t)
+}
+
+/// The name of a struct or enum type.
+fn type_name(t: Ty) -> ?str {
+    return match t {
+        Struct(name) => name
+        Enum(name) => name
+        _ => none
+    }
+}
+
+/// How a type is written, as in error messages.
+fn show(t: Ty) -> str {
+    return match t {
+        Int => "int"
+        Bool => "bool"
+        Str => "str"
+        Unit => "no value"
+        Never => "never"
+        ErrorT => "Error"
+        Bad => "<error>"
+        Struct(name) => name
+        Enum(name) => name
+        List(item) => "[]{show(item)}"
+        Optional(inner) => "?{show(inner)}"
+        Map(key, value) => "map[{show(key)}]{show(value)}"
+        Result(value) => if is_unit(value) { "!" } else { "{show(value)}!" }
+    }
+}
+
+/// Whether a value of type `actual` can be used where `expected` is wanted,
+/// as it is (a `T` used as a `?T` is a conversion, not a fit).
+fn fits(actual: Ty, expected: Ty) -> bool {
+    if is_bad(actual) || is_bad(expected) {
+        return true
+    }
+    return match actual {
+        List(a) => match expected {
+            List(b) => fits(a, b)
+            _ => false
+        }
+        Optional(a) => match expected {
+            Optional(b) => fits(a, b)
+            _ => false
+        }
+        Result(a) => match expected {
+            Result(b) => fits(a, b)
+            _ => false
+        }
+        Map(k1, v1) => match expected {
+            Map(k2, v2) => fits(k1, k2) && fits(v1, v2)
+            _ => false
+        }
+        _ => same(actual, expected)
+    }
+}
+
+/// A unique name for a type, used to name its C helpers: `i`, `s`,
+/// `T4Node`, `Li` (`[]int`), `Os` (`?str`), `Rse` (`str!`), the same as stage0.
+fn type_key(t: Ty) -> str {
+    return match t {
+        Int => "i"
+        Bool => "b"
+        Str => "s"
+        Struct(name) => "T{name.len()}{name}"
+        Enum(name) => "T{name.len()}{name}"
+        List(item) => "L{type_key(item)}"
+        Optional(inner) => "O{type_key(inner)}"
+        Map(key, value) => "M{type_key(key)}{type_key(value)}"
+        Result(value) => "R{type_key(value)}e"
+        ErrorT => "e"
+        _ => "v"
+    }
+}

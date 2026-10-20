@@ -1,0 +1,634 @@
+// What the checker needs to know about places and control flow: which
+// arguments of a call borrow the same place, and whether a block always
+// leaves (so a function cannot reach its end without returning).
+
+/// An operand of a call: an argument, or the receiver of a method.
+struct Operand {
+    is_mut: bool
+    e: Expr
+}
+
+/// The path of a place: `p.pos.x` is `["p", "pos", "x"]`; an index is
+/// `[]`. Empty when the expression is not a place.
+fn place_path(e: Expr) -> []str {
+    return match e.kind {
+        Ident(name) => [name]
+        Field(base, name, name_span) => {
+            var path = place_path(base)
+            if path.len() > 0 {
+                path.push(name)
+            }
+            path
+        }
+        Index(base, index) => {
+            var path = place_path(base)
+            if path.len() > 0 {
+                path.push("[]")
+            }
+            path
+        }
+        _ => []
+    }
+}
+
+/// A place path for messages: `bags[_].items`.
+fn show_path(path: []str) -> str {
+    var out = ""
+    for i in 0..path.len() {
+        if path[i] == "[]" {
+            out += "[_]"
+        } else {
+            if i > 0 {
+                out += "."
+            }
+            out += path[i]
+        }
+    }
+    return out
+}
+
+/// Two places overlap when one is a prefix of the other (`p` and `p.x`).
+fn overlaps(a: []str, b: []str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// A place borrowed with `mut` cannot be used by any other operand. With
+/// `two_phase`, the first operand (a receiver) may be read by the others.
+fn (c: mut Checker) check_exclusivity(operands: []Operand, two_phase: bool) {
+    for i in 0..operands.len() {
+        let path = place_path(operands[i].e)
+        if path.len() == 0 {
+            continue
+        }
+        for j in 0..operands.len() {
+            if i == j {
+                continue
+            }
+            if operands[i].is_mut {
+                var conflict = false
+                if operands[j].is_mut {
+                    // Each pair of `mut` operands is reported once.
+                    let other_path = place_path(operands[j].e)
+                    conflict = j > i && other_path.len() > 0 && overlaps(path, other_path)
+                } else if two_phase && i == 0 {
+                    // The arguments may read the receiver, but not modify it.
+                    conflict = c.may_mutate(operands[j].e, path)
+                } else {
+                    conflict = reads_overlap(operands[j].e, path)
+                }
+                if conflict {
+                    c.error("`{show_path(path)}` is borrowed with `mut` and also used by another argument", operands[j].e.span)
+                }
+            } else if !operands[j].is_mut && c.may_mutate(operands[j].e, path) {
+                c.error("`{show_path(path)}` is borrowed and also modified by another argument", operands[j].e.span)
+            }
+        }
+    }
+}
+
+/// Whether `e` is a place that overlaps `path`.
+fn touches(e: Expr, path: []str) -> bool {
+    let p = place_path(e)
+    return p.len() > 0 && overlaps(p, path)
+}
+
+/// Whether evaluating `e` may modify a place overlapping `path`: through a
+/// `mut` argument, a method with a `mut` receiver, or (conservatively) any
+/// block that mentions the root variable.
+fn (c: Checker) may_mutate(e: Expr, path: []str) -> bool {
+    return match e.kind {
+        Str(segments) => {
+            var any = false
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        any = any || c.may_mutate(x, path)
+                    }
+                    Text(text) => {}
+                }
+            }
+            any
+        }
+        List(items) => {
+            var any = false
+            for x in items {
+                any = any || c.may_mutate(x, path)
+            }
+            any
+        }
+        Map(entries) => {
+            var any = false
+            for entry in entries {
+                any = any || c.may_mutate(entry.key, path) || c.may_mutate(entry.value, path)
+            }
+            any
+        }
+        Unary(op, operand) => c.may_mutate(operand, path)
+        Field(base, name, name_span) => c.may_mutate(base, path)
+        Propagate(inner) => c.may_mutate(inner, path)
+        Index(base, index) => c.may_mutate(base, path) || c.may_mutate(index, path)
+        Binary(op, left, right) => c.may_mutate(left, path) || c.may_mutate(right, path)
+        StructLit(name, type_args, fields) => {
+            var any = false
+            for f in fields {
+                any = any || c.may_mutate(f.value, path)
+            }
+            any
+        }
+        Call(callee, callee_span, type_args, args) => c.args_mutate(args, path)
+        MethodCall(receiver, method, method_span, args) => {
+            var mutates_receiver = false
+            if !c.info.module_calls.has(e.id) {
+                let recv_ty = c.info.ty(receiver)
+                var found: ?MethodSig = none
+                if let tn = type_name(recv_ty) {
+                    found = c.info.method(tn, method)
+                }
+                if found.is_none() {
+                    found = builtin_method(recv_ty, method)
+                }
+                if let m = found {
+                    mutates_receiver = m.recv_mode == Mode.Mut
+                }
+            }
+            (mutates_receiver && touches(receiver, path)) || c.may_mutate(receiver, path) || c.args_mutate(args, path)
+        }
+        If(binding, cond, then, otherwise) => mentions(e, path[0])
+        Match(scrutinee, arms) => mentions(e, path[0])
+        Or(value, binding, handler) => mentions(e, path[0])
+        TryCatch(body, binding, handler) => mentions(e, path[0])
+        _ => false
+    }
+}
+
+fn (c: Checker) args_mutate(args: []Arg, path: []str) -> bool {
+    for a in args {
+        if (a.mut_mark && touches(a.e, path)) || c.may_mutate(a.e, path) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `e` reads any place that overlaps `path`.
+fn reads_overlap(e: Expr, path: []str) -> bool {
+    if touches(e, path) {
+        return true
+    }
+    return match e.kind {
+        Field(base, name, name_span) => reads_overlap(base, path)
+        Unary(op, operand) => reads_overlap(operand, path)
+        Index(base, index) => reads_overlap(base, path) || reads_overlap(index, path)
+        Binary(op, left, right) => reads_overlap(left, path) || reads_overlap(right, path)
+        List(items) => {
+            var any = false
+            for x in items {
+                any = any || reads_overlap(x, path)
+            }
+            any
+        }
+        Call(callee, callee_span, type_args, args) => {
+            var any = false
+            for a in args {
+                any = any || reads_overlap(a.e, path)
+            }
+            any
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            var any = reads_overlap(receiver, path)
+            for a in args {
+                any = any || reads_overlap(a.e, path)
+            }
+            any
+        }
+        StructLit(name, type_args, fields) => {
+            var any = false
+            for f in fields {
+                any = any || reads_overlap(f.value, path)
+            }
+            any
+        }
+        Str(segments) => {
+            var any = false
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        any = any || reads_overlap(x, path)
+                    }
+                    Text(text) => {}
+                }
+            }
+            any
+        }
+        Map(entries) => {
+            var any = false
+            for entry in entries {
+                any = any || reads_overlap(entry.key, path) || reads_overlap(entry.value, path)
+            }
+            any
+        }
+        Propagate(inner) => reads_overlap(inner, path)
+        Int(value) => false
+        Bool(value) => false
+        None => false
+        Ident(name) => false
+        TypePath(name, args) => false
+        // Conservative: any mention of the root variable counts.
+        _ => mentions(e, path[0])
+    }
+}
+
+/// Whether `e` refers to the variable `name` anywhere.
+fn mentions(e: Expr, name: str) -> bool {
+    return match e.kind {
+        Map(entries) => {
+            var any = false
+            for entry in entries {
+                any = any || mentions(entry.key, name) || mentions(entry.value, name)
+            }
+            any
+        }
+        Propagate(inner) => mentions(inner, name)
+        Or(value, binding, handler) => {
+            var shadowed = false
+            if let b = binding {
+                shadowed = b.name == name
+            }
+            let in_handler = match handler {
+                Value(fallback) => mentions(fallback, name)
+                Block(b) => !shadowed && block_mentions(b, name)
+            }
+            mentions(value, name) || in_handler
+        }
+        TryCatch(body, binding, handler) => block_mentions(body, name) || (binding.name != name && block_mentions(handler, name))
+        Ident(n) => n == name
+        Closure(closure) => {
+            var param = false
+            for p in closure.params {
+                param = param || p.name == name
+            }
+            !param && block_mentions(closure.body, name)
+        }
+        Spawn(closure) => block_mentions(closure.body, name)
+        Scope(body) => block_mentions(body, name)
+        ChanNew(item, cap) => {
+            var any = false
+            if let x = cap {
+                any = mentions(x, name)
+            }
+            any
+        }
+        Send(channel, value) => mentions(channel, name) || mentions(value, name)
+        Recv(channel) => mentions(channel, name)
+        Select(arms) => {
+            var any = false
+            for arm in arms {
+                var shadowed = false
+                let head = match arm.kind {
+                    Recv(binding, channel) => {
+                        if let b = binding {
+                            shadowed = b.name == name
+                        }
+                        mentions(channel, name)
+                    }
+                    Send(channel, value) => mentions(channel, name) || mentions(value, name)
+                    After(ms) => mentions(ms, name)
+                }
+                any = any || head || (!shadowed && arm_mentions(arm.body, name))
+            }
+            any
+        }
+        Str(segments) => {
+            var any = false
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        any = any || mentions(x, name)
+                    }
+                    Text(text) => {}
+                }
+            }
+            any
+        }
+        List(items) => {
+            var any = false
+            for x in items {
+                any = any || mentions(x, name)
+            }
+            any
+        }
+        Unary(op, operand) => mentions(operand, name)
+        Field(base, n, name_span) => mentions(base, name)
+        Index(base, index) => mentions(base, name) || mentions(index, name)
+        Binary(op, left, right) => mentions(left, name) || mentions(right, name)
+        Call(callee, callee_span, type_args, args) => {
+            var any = false
+            for a in args {
+                any = any || mentions(a.e, name)
+            }
+            any
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            var any = mentions(receiver, name)
+            for a in args {
+                any = any || mentions(a.e, name)
+            }
+            any
+        }
+        StructLit(n, type_args, fields) => {
+            var any = false
+            for f in fields {
+                any = any || mentions(f.value, name)
+            }
+            any
+        }
+        If(binding, cond, then, otherwise) => {
+            var shadowed = false
+            if let b = binding {
+                shadowed = b.name == name
+            }
+            var in_else = false
+            if let o = otherwise {
+                in_else = match o {
+                    Block(b) => block_mentions(b, name)
+                    If(x) => mentions(x, name)
+                }
+            }
+            mentions(cond, name) || (!shadowed && block_mentions(then, name)) || in_else
+        }
+        Match(scrutinee, arms) => {
+            var any = mentions(scrutinee, name)
+            for arm in arms {
+                // A binding with the same name shadows the variable in this arm.
+                var shadowed = false
+                match arm.pattern.kind {
+                    Variant(n, has_bindings, bindings) => {
+                        for b in bindings {
+                            shadowed = shadowed || b.name == name
+                        }
+                    }
+                    _ => {}
+                }
+                any = any || (!shadowed && arm_mentions(arm.body, name))
+            }
+            any
+        }
+        _ => false
+    }
+}
+
+fn arm_mentions(body: ArmBody, name: str) -> bool {
+    return match body {
+        Expr(e) => mentions(e, name)
+        Block(b) => block_mentions(b, name)
+    }
+}
+
+fn block_mentions(block: Block, name: str) -> bool {
+    for s in block.stmts {
+        if stmt_mentions(s, name) {
+            return true
+        }
+        // After `let name = ...`, later statements refer to the new variable.
+        match s {
+            Let(declared, name_span, mutable, ty, value) => {
+                if declared == name {
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn stmt_mentions(s: Stmt, name: str) -> bool {
+    return match s {
+        Let(declared, name_span, mutable, ty, value) => mentions(value, name)
+        Assign(target, op, value) => mentions(target, name) || mentions(value, name)
+        Expr(e) => mentions(e, name)
+        Return(value, span) => {
+            var any = false
+            if let v = value {
+                any = mentions(v, name)
+            }
+            any
+        }
+        Break(span) => false
+        Continue(span) => false
+        For(kind, body) => {
+            var in_header = false
+            var var_name = ""
+            match kind {
+                Infinite => {}
+                Cond(cond) => {
+                    in_header = mentions(cond, name)
+                }
+                Range(n, name_span, start, end) => {
+                    in_header = mentions(start, name) || mentions(end, name)
+                    var_name = n
+                }
+                Each(n, name_span, owned, iter) => {
+                    in_header = mentions(iter, name)
+                    var_name = n
+                }
+            }
+            in_header || (var_name != name && block_mentions(body, name))
+        }
+    }
+}
+
+/// Whether control can never reach the end of `block`.
+fn (c: Checker) block_diverges(block: Block) -> bool {
+    for s in block.stmts {
+        if c.stmt_diverges(s) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (c: Checker) stmt_diverges(s: Stmt) -> bool {
+    return match s {
+        Return(value, span) => true
+        Expr(e) => c.expr_diverges(e)
+        For(kind, body) => {
+            let infinite = match kind {
+                Infinite => true
+                _ => false
+            }
+            infinite && !block_breaks(body)
+        }
+        _ => false
+    }
+}
+
+fn (c: Checker) expr_diverges(e: Expr) -> bool {
+    return match e.kind {
+        Call(callee, callee_span, type_args, args) => callee == "panic"
+        MethodCall(receiver, method, method_span, args) => {
+            let is_os = match receiver.kind {
+                Ident(m) => m == "os"
+                _ => false
+            }
+            c.info.module_calls.has(e.id) && is_os && method == "exit"
+        }
+        TryCatch(body, binding, handler) => c.block_diverges(body) && c.block_diverges(handler)
+        If(binding, cond, then, otherwise) => {
+            var both = false
+            if let o = otherwise {
+                both = c.block_diverges(then) && match o {
+                    Block(b) => c.block_diverges(b)
+                    If(x) => c.expr_diverges(x)
+                }
+            }
+            both
+        }
+        // The checker guarantees that a `match` is exhaustive.
+        Match(scrutinee, arms) => {
+            var all = arms.len() > 0
+            for arm in arms {
+                let leaves = match arm.body {
+                    Expr(x) => c.expr_diverges(x)
+                    Block(b) => c.block_diverges(b)
+                }
+                all = all && leaves
+            }
+            all
+        }
+        _ => false
+    }
+}
+
+/// Whether `block` contains a `break` for the enclosing loop.
+fn block_breaks(block: Block) -> bool {
+    for s in block.stmts {
+        let breaks = match s {
+            Break(span) => true
+            // A nested loop owns its own breaks (none are allowed in headers).
+            For(kind, body) => false
+            Let(name, name_span, mutable, ty, value) => expr_breaks(value)
+            Assign(target, op, value) => expr_breaks(target) || expr_breaks(value)
+            Expr(e) => expr_breaks(e)
+            Return(value, span) => {
+                var any = false
+                if let v = value {
+                    any = expr_breaks(v)
+                }
+                any
+            }
+            Continue(span) => false
+        }
+        if breaks {
+            return true
+        }
+    }
+    return false
+}
+
+fn arm_breaks(body: ArmBody) -> bool {
+    return match body {
+        Expr(e) => expr_breaks(e)
+        Block(b) => block_breaks(b)
+    }
+}
+
+fn expr_breaks(e: Expr) -> bool {
+    return match e.kind {
+        Map(entries) => {
+            var any = false
+            for entry in entries {
+                any = any || expr_breaks(entry.key) || expr_breaks(entry.value)
+            }
+            any
+        }
+        Propagate(inner) => expr_breaks(inner)
+        Or(value, binding, handler) => {
+            let in_handler = match handler {
+                Value(fallback) => expr_breaks(fallback)
+                Block(b) => block_breaks(b)
+            }
+            expr_breaks(value) || in_handler
+        }
+        TryCatch(body, binding, handler) => block_breaks(body) || block_breaks(handler)
+        If(binding, cond, then, otherwise) => {
+            var in_else = false
+            if let o = otherwise {
+                in_else = match o {
+                    Block(b) => block_breaks(b)
+                    If(x) => expr_breaks(x)
+                }
+            }
+            expr_breaks(cond) || block_breaks(then) || in_else
+        }
+        Match(scrutinee, arms) => {
+            var any = expr_breaks(scrutinee)
+            for arm in arms {
+                any = any || arm_breaks(arm.body)
+            }
+            any
+        }
+        Unary(op, operand) => expr_breaks(operand)
+        Field(base, name, name_span) => expr_breaks(base)
+        Index(base, index) => expr_breaks(base) || expr_breaks(index)
+        Binary(op, left, right) => expr_breaks(left) || expr_breaks(right)
+        List(items) => {
+            var any = false
+            for x in items {
+                any = any || expr_breaks(x)
+            }
+            any
+        }
+        Call(callee, callee_span, type_args, args) => {
+            var any = false
+            for a in args {
+                any = any || expr_breaks(a.e)
+            }
+            any
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            var any = expr_breaks(receiver)
+            for a in args {
+                any = any || expr_breaks(a.e)
+            }
+            any
+        }
+        StructLit(name, type_args, fields) => {
+            var any = false
+            for f in fields {
+                any = any || expr_breaks(f.value)
+            }
+            any
+        }
+        Str(segments) => {
+            var any = false
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        any = any || expr_breaks(x)
+                    }
+                    Text(text) => {}
+                }
+            }
+            any
+        }
+        Send(channel, value) => expr_breaks(channel) || expr_breaks(value)
+        Recv(channel) => expr_breaks(channel)
+        Scope(body) => block_breaks(body)
+        Select(arms) => {
+            var any = false
+            for arm in arms {
+                any = any || arm_breaks(arm.body)
+            }
+            any
+        }
+        // A `break` inside a closure or a task belongs to it.
+        _ => false
+    }
+}

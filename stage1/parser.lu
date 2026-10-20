@@ -34,27 +34,60 @@ struct Args {
 }
 
 fn parse(src: str) -> ParseResult {
-    let lexed = lex(src)
+    return parse_at(src, 0, 0).result
+}
+
+/// Parses every file of a module into one program. Each file is parsed on
+/// its own, so a declaration cannot start in one file and end in another.
+fn parse_module(map: SourceMap) -> ParseResult {
+    var items: []Item = []
+    var next_id = 0
+    for file in map.files {
+        let parsed = parse_at(file.src, file.base, next_id)
+        if let d = parsed.result.error {
+            return ParseResult{ error: d }
+        }
+        if let program = parsed.result.program {
+            for item in own program.items {
+                items.push(item)
+            }
+        }
+        next_id = parsed.next_id
+    }
+    return ParseResult{ program: Program{ items: items } }
+}
+
+/// A parse, and the next free expression id.
+struct Parsed {
+    result: ParseResult
+    next_id: int
+}
+
+/// Parses a file that starts at global offset `base`; expressions are
+/// numbered from `next_id`.
+fn parse_at(src: str, base: int, next_id: int) -> Parsed {
+    let lexed = lex_at(src, base)
     if let d = lexed.error {
-        return ParseResult{ error: d }
+        return Parsed{ result: ParseResult{ error: d }, next_id: next_id }
     }
-    var p = Parser{ docs: doc_comments(src, lexed.tokens), tokens: lexed.tokens }
+    var p = Parser{ docs: doc_comments(src, base, lexed.tokens), tokens: lexed.tokens, next_id: next_id }
     let program = p.program() or err {
-        return ParseResult{ error: p.diag }
+        return Parsed{ result: ParseResult{ error: p.diag }, next_id: p.next_id }
     }
-    return ParseResult{ program: program }
+    return Parsed{ result: ParseResult{ program: program }, next_id: p.next_id }
 }
 
 /// The `///` comment lines right before each token (no other line between),
 /// by the token's offset, without the slashes.
-fn doc_comments(src: str, tokens: []Token) -> map[int]str {
+fn doc_comments(src: str, base: int, tokens: []Token) -> map[int]str {
     var docs: map[int]str = {}
     var prev_end = 0
     for t in tokens {
-        if t.start < prev_end {
+        let start = t.start - base
+        if start < prev_end {
             continue
         }
-        var lines = src.slice(prev_end, t.start).split("\n")
+        var lines = src.slice(prev_end, start).split("\n")
         lines.pop()
         var doc: []str = []
         var i = lines.len() - 1
@@ -80,7 +113,7 @@ fn doc_comments(src: str, tokens: []Token) -> map[int]str {
             }
             docs.set(t.start, ordered.join("\n").trim())
         }
-        prev_end = t.end
+        prev_end = t.end - base
     }
     return docs
 }

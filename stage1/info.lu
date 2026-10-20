@@ -1,0 +1,249 @@
+// What the checker learns about a program, for the C backend: the type of
+// every expression, the conversions the context applies, and the
+// declarations (the same as stage0's `Info`, for Lu0).
+
+struct Field {
+    name: str
+    ty: Ty
+}
+
+struct ParamSig {
+    name: str
+    mode: Mode
+    ty: Ty
+}
+
+struct FnSig {
+    params: []ParamSig
+    ret: Ty
+}
+
+struct MethodSig {
+    recv_mode: Mode
+    params: []ParamSig
+    ret: Ty
+}
+
+struct StructInfo {
+    fields: []Field
+    is_copy: bool
+}
+
+struct VariantInfo {
+    name: str
+    fields: []Field
+    /// For each field: whether it is boxed, because it can contain the enum.
+    boxed: []bool
+}
+
+struct EnumInfo {
+    variants: []VariantInfo
+}
+
+/// How the context converts a value (the target type is the converted one).
+enum Coercion {
+    /// A `T` used as a `?T`.
+    Some(target: Ty)
+    /// A `T` used as a `T!`: success.
+    Ok(target: Ty)
+    /// An `Error` used as a `T!`: failure.
+    Err(target: Ty)
+    /// A `T` used as a `?T!`: success with a present value.
+    OkSome(target: Ty)
+}
+
+/// `Enum.Variant`: the enum and the variant's position.
+copy struct VariantRef {
+    enum_name: str
+    index: int
+}
+
+struct Info {
+    expr_types: map[int]Ty
+    coercions: map[int]Coercion
+    structs: map[str]StructInfo
+    enums: map[str]EnumInfo
+    /// Structs and enums, each after the types it contains by value.
+    type_order: []str
+    fns: map[str]FnSig
+    /// User methods, by `Type.method`.
+    methods: map[str]MethodSig
+    consts: map[str]Ty
+    variant_refs: map[int]VariantRef
+    /// `module.function(...)` calls of the standard library.
+    module_calls: map[int]bool
+    main_fallible: bool
+    /// The mode each argument (and method receiver) is passed with.
+    arg_modes: map[int]Mode
+    /// The type of each local variable, by the offset of its declaration.
+    local_types: map[int]Ty
+}
+
+/// The type of an expression before any conversion.
+fn (i: Info) ty(e: Expr) -> Ty {
+    return i.expr_types.get(e.id) ?? Ty.Bad
+}
+
+/// The type of an expression after its conversion, if any.
+fn (i: Info) final_ty(e: Expr) -> Ty {
+    if let c = i.coercions.get(e.id) {
+        return coercion_target(c)
+    }
+    return i.ty(e)
+}
+
+fn coercion_target(c: Coercion) -> Ty {
+    return match c {
+        Some(target) => target.clone()
+        Ok(target) => target.clone()
+        Err(target) => target.clone()
+        OkSome(target) => target.clone()
+    }
+}
+
+fn (i: Info) is_enum(name: str) -> bool {
+    return i.enums.has(name)
+}
+
+/// Whether no variant of the enum has fields.
+fn (i: Info) is_plain(name: str) -> bool {
+    if let e = i.enums.get(name) {
+        for v in e.variants {
+            if v.fields.len() > 0 {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+/// Copy types are duplicated instead of moved: `int`, `bool`, `str`,
+/// `Error`, plain enums, copy structs, and optionals and results of those.
+fn (i: Info) is_copy(t: Ty) -> bool {
+    return match t {
+        Int => true
+        Bool => true
+        Str => true
+        ErrorT => true
+        Unit => true
+        Never => true
+        Bad => true
+        Struct(name) => {
+            var copy_struct = false
+            if let s = i.structs.get(name) {
+                copy_struct = s.is_copy
+            }
+            copy_struct
+        }
+        Enum(name) => i.enums.has(name) && i.is_plain(name)
+        Optional(inner) => i.is_copy(inner)
+        Result(value) => i.is_copy(value)
+        _ => false
+    }
+}
+
+fn (i: Info) field_type(struct_name: str, field: str) -> ?Ty {
+    if let s = i.structs.get(struct_name) {
+        for f in s.fields {
+            if f.name == field {
+                return f.ty.clone()
+            }
+        }
+    }
+    return none
+}
+
+fn (i: Info) method(type_name: str, method: str) -> ?MethodSig {
+    return i.methods.get("{type_name}.{method}")
+}
+
+fn param(name: str, ty: own Ty) -> ParamSig {
+    return ParamSig{ name: name, mode: Mode.Read, ty: ty }
+}
+
+/// The functions of the standard modules Lu0 has.
+fn module_fn(module: str, name: str) -> ?FnSig {
+    let key = "{module}.{name}"
+    return match key {
+        "fs.read_file" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Result(Ty.Str) }
+        "fs.write_file" => FnSig{ params: [param("path", Ty.Str), param("content", Ty.Str)], ret: Ty.Result(Ty.Unit) }
+        "fs.exists" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Bool }
+        "fs.list_dir" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Result(Ty.List(Ty.Str)) }
+        "os.args" => FnSig{ params: [], ret: Ty.List(Ty.Str) }
+        "os.env" => FnSig{ params: [param("name", Ty.Str)], ret: Ty.Optional(Ty.Str) }
+        "os.exit" => FnSig{ params: [param("code", Ty.Int)], ret: Ty.Never }
+        "io.read_line" => FnSig{ params: [], ret: Ty.Optional(Ty.Str) }
+        "io.write" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        _ => none
+    }
+}
+
+fn read_method(params: own []ParamSig, ret: own Ty) -> MethodSig {
+    return MethodSig{ recv_mode: Mode.Read, params: params, ret: ret }
+}
+
+/// The methods every list, string, optional and map has, and `clone` on
+/// every type.
+fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
+    if name == "clone" && has_value(recv) && !is_bad(recv) {
+        return read_method([], recv.clone())
+    }
+    match recv {
+        List(item) => {
+            return match name {
+                "len" => read_method([], Ty.Int)
+                "is_empty" => read_method([], Ty.Bool)
+                "push" => MethodSig{ recv_mode: Mode.Mut, params: [ParamSig{ name: "item", mode: Mode.Own, ty: item.clone() }], ret: Ty.Unit }
+                "pop" => MethodSig{ recv_mode: Mode.Mut, params: [], ret: Ty.Optional(item.clone()) }
+                "join" => if is_str(item) { read_method([param("separator", Ty.Str)], Ty.Str) } else { none }
+                _ => none
+            }
+        }
+        Str => {
+            return match name {
+                "len" => read_method([], Ty.Int)
+                "is_empty" => read_method([], Ty.Bool)
+                "byte" => read_method([param("index", Ty.Int)], Ty.Int)
+                "slice" => read_method([param("start", Ty.Int), param("end", Ty.Int)], Ty.Str)
+                "contains" => read_method([param("text", Ty.Str)], Ty.Bool)
+                "starts_with" => read_method([param("text", Ty.Str)], Ty.Bool)
+                "ends_with" => read_method([param("text", Ty.Str)], Ty.Bool)
+                "find" => read_method([param("text", Ty.Str)], Ty.Optional(Ty.Int))
+                "split" => read_method([param("separator", Ty.Str)], Ty.List(Ty.Str))
+                "trim" => read_method([], Ty.Str)
+                "repeat" => read_method([param("count", Ty.Int)], Ty.Str)
+                "parse_int" => read_method([], Ty.Optional(Ty.Int))
+                _ => none
+            }
+        }
+        Optional(inner) => {
+            if name == "is_some" || name == "is_none" {
+                return read_method([], Ty.Bool)
+            }
+            return none
+        }
+        ErrorT => {
+            if name == "message" {
+                return read_method([], Ty.Str)
+            }
+            return none
+        }
+        Map(key, value) => {
+            return match name {
+                "len" => read_method([], Ty.Int)
+                "is_empty" => read_method([], Ty.Bool)
+                "get" => read_method([param("key", key.clone())], Ty.Optional(value.clone()))
+                "has" => read_method([param("key", key.clone())], Ty.Bool)
+                "keys" => read_method([], Ty.List(key.clone()))
+                "values" => read_method([], Ty.List(value.clone()))
+                "set" => MethodSig{ recv_mode: Mode.Mut, params: [ParamSig{ name: "key", mode: Mode.Own, ty: key.clone() }, ParamSig{ name: "value", mode: Mode.Own, ty: value.clone() }], ret: Ty.Unit }
+                "remove" => MethodSig{ recv_mode: Mode.Mut, params: [param("key", key.clone())], ret: Ty.Optional(value.clone()) }
+                _ => none
+            }
+        }
+        _ => {
+            return none
+        }
+    }
+}

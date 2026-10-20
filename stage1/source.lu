@@ -1,0 +1,53 @@
+// Source files of a module: one `.lu` file, or a directory of them. Every
+// file gets its own range of global byte offsets (like stage0's
+// `SourceMap`), so a span tells its file.
+
+struct SourceFile {
+    path: str
+    src: str
+    /// The global offset of the file's first byte.
+    base: int
+}
+
+struct SourceMap {
+    files: []SourceFile
+}
+
+/// Loads a `.lu` file, or every `.lu` file in a directory (sorted by name).
+fn load_module(path: str) -> SourceMap! {
+    var paths: []str = []
+    if path.ends_with(".lu") {
+        paths.push(path)
+    } else {
+        for name in fs.list_dir(path)? {
+            if name.ends_with(".lu") {
+                let sep = if path.ends_with("/") { "" } else { "/" }
+                paths.push("{path}{sep}{name}")
+            }
+        }
+        if paths.len() == 0 {
+            return error("`{path}` contains no `.lu` files")
+        }
+    }
+    var map = SourceMap{}
+    var base = 0
+    for p in paths {
+        let src = fs.read_file(p)?
+        let len = src.len()
+        map.files.push(SourceFile{ path: p, src: src, base: base })
+        // A one-byte gap keeps end-of-file spans inside their file.
+        base += len + 1
+    }
+    return map
+}
+
+/// The index of the file that contains a global offset.
+fn (m: SourceMap) file_index(offset: int) -> int {
+    var found = 0
+    for i in 0..m.files.len() {
+        if m.files[i].base <= offset {
+            found = i
+        }
+    }
+    return found
+}

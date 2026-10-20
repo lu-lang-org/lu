@@ -1,0 +1,127 @@
+// Closures and function values without generics: borrowed and escaping
+// closures, named functions as values, function fields, the list methods
+// that take a function, and closures that fail.
+struct Button {
+    label: str
+    on_click: fn(str) -> str
+}
+
+struct Counter {
+    count: int
+}
+
+fn twice(f: fn(int) -> int, x: int) -> int {
+    return f(f(x))
+}
+
+fn each(xs: []int, f: fn(int)) {
+    for x in xs {
+        f(x)
+    }
+}
+
+fn adder(n: int) -> fn(int) -> int {
+    return fn(x: int) -> int {
+        return x + n
+    }
+}
+
+fn keep(f: own fn(int) -> int) -> fn(int) -> int {
+    return f
+}
+
+fn square(x: int) -> int {
+    return x * x
+}
+
+fn shout(s: str) -> str {
+    return s + "!"
+}
+
+fn bump(c: mut Counter, by: int) {
+    c.count += by
+}
+
+fn parse_all(items: []str, f: fn(str) -> int!) -> int! {
+    var total = 0
+    for s in items {
+        total += f(s)?
+    }
+    return total
+}
+
+fn main() -> ! {
+    // A closure that does not escape borrows what it uses, and may modify it.
+    var total = 0
+    each([1, 2, 3], fn(x) {
+        total += x
+    })
+    print("total {total}")
+
+    // Escaping closures keep their own copy.
+    let add5 = adder(5)
+    print("add5 {add5(1)} twice {twice(add5, 1)}")
+    let kept = keep(adder(10))
+    print("kept {kept(1)}")
+
+    // Named functions as values.
+    let sq = square
+    print("square {sq(7)} twice {twice(square, 3)}")
+    let b = Button{ label: "ok", on_click: shout }
+    print("click {b.on_click(b.label)}")
+    let maybe: ?fn(int) -> int = adder(1)
+    if let f = maybe {
+        print("maybe {f(41)}")
+    }
+
+    // The list methods that take a function.
+    let xs = [1, 2, 3, 4, 5, 6]
+    let doubled = xs.map(fn(x) { return x * 2 })
+    let names = xs.map(fn(x: int) -> str { return "n{x}" })
+    let evens = xs.filter(fn(x) { return x % 2 == 0 })
+    let limit = 4
+    let big = xs.find(fn(x) { return x > limit })
+    print("doubled {doubled.len()} {doubled[5]} names {names.join(",")} evens {evens.len()}")
+    print("big {big ?? 0} any {xs.any(fn(x) { return x > 5 })} all {xs.all(fn(x) { return x > 0 })}")
+    let lengths = ["a", "bb", "ccc"].map(fn(s: str) -> int { return s.len() })
+    print("lengths {lengths[0]}{lengths[1]}{lengths[2]}")
+
+    // `mut` parameters of closures.
+    var c = Counter{ count: 1 }
+    let inc = fn(k: mut Counter) {
+        bump(mut k, 2)
+    }
+    inc(mut c)
+    inc(mut c)
+    print("count {c.count}")
+
+    // Nested closures capture through the enclosing one.
+    let base = 100
+    let outer = fn(x: int) -> int {
+        let inner = fn(y: int) -> int {
+            return y + base
+        }
+        return inner(x) + 1
+    }
+    print("outer {outer(1)}")
+
+    // A closure that fails, called with `?`, and an `or` around one.
+    let n = parse_all(["1", "2", "3"], fn(s) -> int! {
+        if let v = s.parse_int() {
+            return v
+        }
+        return error("not a number: {s}")
+    })?
+    print("parsed {n}")
+    let bad = parse_all(["1", "x"], fn(s) -> int! {
+        let v = s.parse_int() ?? -1
+        if v < 0 {
+            return error("not a number: {s}")
+        }
+        return v
+    }) or err {
+        print("failed: {err.message()}")
+        0
+    }
+    print("bad {bad}")
+}

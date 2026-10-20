@@ -16,22 +16,35 @@ struct SourceMap {
 /// Loads a `.lu` file, or every `.lu` file in a directory (sorted by name).
 fn load_module(path: str) -> SourceMap! {
     var paths: []str = []
-    if path.ends_with(".lu") {
-        paths.push(path)
-    } else {
-        for name in fs.list_dir(path)? {
-            if name.ends_with(".lu") {
-                let sep = if path.ends_with("/") { "" } else { "/" }
-                paths.push("{path}{sep}{name}")
-            }
+    // Lu0 cannot ask whether a path is a directory: listing it tells.
+    let names = fs.list_dir(path) or err {
+        if !path.ends_with(".lu") {
+            return error("`{path}` is not a `.lu` file")
         }
-        if paths.len() == 0 {
-            return error("`{path}` contains no `.lu` files")
+        return load_files([path], false)
+    }
+    for name in names {
+        if name.ends_with(".lu") {
+            let sep = if path.ends_with("/") { "" } else { "/" }
+            paths.push("{path}{sep}{name}")
         }
     }
+    let map = load_files(paths, true)?
+    if map.files.len() == 0 {
+        return error("`{path}` contains no `.lu` files")
+    }
+    return map
+}
+
+/// Reads the files of a module. In a directory, entries that are not
+/// readable files (a directory named `x.lu`) are left out.
+fn load_files(paths: []str, in_dir: bool) -> SourceMap! {
     var map = SourceMap{}
     var base = 0
     for p in paths {
+        if in_dir && is_dir(p) {
+            continue
+        }
         let src = fs.read_file(p)?
         let len = src.len()
         map.files.push(SourceFile{ path: p, src: src, base: base })
@@ -50,4 +63,11 @@ fn (m: SourceMap) file_index(offset: int) -> int {
         }
     }
     return found
+}
+
+fn is_dir(path: str) -> bool {
+    fs.list_dir(path) or err {
+        return false
+    }
+    return true
 }

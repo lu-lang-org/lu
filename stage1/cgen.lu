@@ -1,0 +1,2328 @@
+// C backend: for a Lu0 program, the same C as stage0's (`stage0/src/
+// codegen.rs`), byte for byte, so the two can be compared and stage1 can
+// rebuild itself. It follows stage0 function by function: the temporaries
+// are numbered in the same order, and the types are emitted in the same order.
+
+/// A local variable in C: its name, and whether it is a pointer (a `mut`
+/// parameter or receiver).
+copy struct CLocal {
+    c_name: str
+    is_ptr: bool
+}
+
+/// An enclosing `try`: `?` stores the error and jumps to the label.
+struct TryCtx {
+    label: str
+    err: str
+    ty: Ty
+}
+
+/// Generated operands: a prelude of temporaries (when some operand has
+/// effects) and the C expressions to use.
+struct Seq {
+    prelude: str
+    cs: []str
+}
+
+/// The indentation saved by `begin_flat`.
+struct Saved {
+    indent: int
+}
+
+struct Gen {
+    info: Info
+    /// The output, in pieces; `begin_flat` starts a new buffer on top.
+    bufs: [][]str
+    indent: int
+    scopes: []map[str]CLocal
+    counter: int
+    /// For each file: where its lines start, and its global offset.
+    line_starts: [][]int
+    bases: []int
+    current_ret: Ty
+    try_stack: []TryCtx
+}
+
+/// The C of a checked Lu0 program. `runtime` is the text of `lu_rt.h`.
+fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str) -> str {
+    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit }
+    var paths: []str = []
+    for file in map.files {
+        var starts = [0]
+        for i in 0..file.src.len() {
+            if file.src.byte(i) == 10 {
+                starts.push(i + 1)
+            }
+        }
+        g.line_starts.push(starts)
+        g.bases.push(file.base)
+        paths.push("\"{c_string(file.path)}\"")
+    }
+    g.program(program, paths, runtime)
+    return g.bufs[0].join("")
+}
+
+// -------------------------------------------------------------- naming
+
+// Mangled names join a type name and a member name. The type name is
+// length-prefixed so that underscores cannot make two names collide.
+
+fn mangle(type_name: str, member: str) -> str {
+    return "{type_name.len()}{type_name}_{member}"
+}
+
+fn tag(enum_name: str, variant: str) -> str {
+    return "LU_TAG_{mangle(enum_name, variant)}"
+}
+
+fn ctor_name(enum_name: str, variant: str) -> str {
+    return "lu_mk_{mangle(enum_name, variant)}"
+}
+
+fn method_name(type_name: str, method: str) -> str {
+    return "lu_m_{mangle(type_name, method)}"
+}
+
+fn c_type(t: Ty) -> str {
+    return match t {
+        Int => "int64_t"
+        Bool => "bool"
+        Str => "lu_str"
+        Struct(name) => "Lu_{name}"
+        Enum(name) => "Lu_{name}"
+        List(item) => "lu_{type_key(t)}"
+        Optional(inner) => "lu_{type_key(t)}"
+        Map(key, value) => "lu_{type_key(t)}"
+        Result(value) => "lu_{type_key(t)}"
+        ErrorT => "lu_error"
+        _ => "void"
+    }
+}
+
+/// Whether a value of this type exists at run time.
+fn c_has_value(t: Ty) -> bool {
+    return has_value(t) && !is_bad(t)
+}
+
+/// Whether `clone()` on this type needs a generated function.
+fn needs_clone_fn(t: Ty) -> bool {
+    return match t {
+        Struct(name) => true
+        Enum(name) => true
+        List(item) => true
+        Optional(inner) => true
+        Map(key, value) => true
+        Result(value) => true
+        _ => false
+    }
+}
+
+fn clone_expr(t: Ty, c: str) -> str {
+    if needs_clone_fn(t) {
+        return "lu_clone_{type_key(t)}({c})"
+    }
+    // Ints, bools, strings and errors, which are immutable.
+    return c
+}
+
+/// Encodes bytes as a C string literal body, escaping anything unusual.
+fn c_string(text: str) -> str {
+    var pieces: []str = []
+    var run = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        var replacement = ""
+        if b == 34 {
+            replacement = "\\\""
+        } else if b == 92 {
+            replacement = "\\\\"
+        } else if b == 63 {
+            // `?`: avoids trigraphs.
+            replacement = "\\?"
+        } else if b == 10 {
+            replacement = "\\n"
+        } else if b == 9 {
+            replacement = "\\t"
+        } else if b < 32 || b > 126 {
+            replacement = "\\" + octal3(b)
+        }
+        if replacement != "" {
+            // A run of plain bytes is ASCII, so it starts and ends between characters.
+            if i > run {
+                pieces.push(text.slice(run, i))
+            }
+            pieces.push(replacement)
+            run = i + 1
+        }
+    }
+    if run < text.len() {
+        pieces.push(text.slice(run, text.len()))
+    }
+    return pieces.join("")
+}
+
+/// Three octal digits for a byte.
+fn octal3(b: int) -> str {
+    return "{b / 64}{(b / 8) % 8}{b % 8}"
+}
+
+/// A C integer literal. `INT64_MIN` has no literal form in C.
+fn int_literal(v: int) -> str {
+    if v == MIN_INT {
+        return "INT64_MIN"
+    }
+    return "INT64_C({v})"
+}
+
+fn str_literal(text: str) -> str {
+    return "LU_STR(\"{c_string(text)}\", {text.len()})"
+}
+
+/// Whether evaluating `e` can have side effects: calls, control flow, or
+/// operations that may panic (the first panic must be the leftmost one).
+fn has_effects(e: Expr) -> bool {
+    return match e.kind {
+        Int(value) => false
+        Bool(value) => false
+        None => false
+        Ident(name) => false
+        Closure(c) => false
+        TypePath(name, args) => false
+        Call(callee, callee_span, type_args, args) => true
+        Propagate(inner) => true
+        Or(value, binding, handler) => true
+        TryCatch(body, binding, handler) => true
+        MethodCall(receiver, method, method_span, args) => true
+        If(binding, cond, then, otherwise) => true
+        Match(scrutinee, arms) => true
+        Index(base, index) => true
+        Unary(op, operand) => op == "-" || has_effects(operand)
+        Binary(op, left, right) => {
+            op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || has_effects(left) || has_effects(right)
+        }
+        Str(segments) => {
+            var any = false
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        any = any || has_effects(x)
+                    }
+                    Text(text) => {}
+                }
+            }
+            any
+        }
+        List(items) => {
+            var any = false
+            for x in items {
+                any = any || has_effects(x)
+            }
+            any
+        }
+        Map(entries) => {
+            var any = false
+            for entry in entries {
+                any = any || has_effects(entry.key) || has_effects(entry.value)
+            }
+            any
+        }
+        Field(base, name, name_span) => has_effects(base)
+        StructLit(name, type_args, fields) => {
+            var any = false
+            for f in fields {
+                any = any || has_effects(f.value)
+            }
+            any
+        }
+        _ => true
+    }
+}
+
+fn contains_index(e: Expr) -> bool {
+    return match e.kind {
+        Index(base, index) => true
+        Field(base, name, name_span) => contains_index(base)
+        _ => false
+    }
+}
+
+/// Whether `a` sorts before `b`, byte by byte.
+fn str_less(a: str, b: str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x != y {
+            return x < y
+        }
+    }
+    return a.len() < b.len()
+}
+
+/// Strings in byte order (a merge sort).
+fn sort_strs(items: []str) -> []str {
+    if items.len() < 2 {
+        return items.clone()
+    }
+    let mid = items.len() / 2
+    var left: []str = []
+    var right: []str = []
+    for i in 0..items.len() {
+        if i < mid {
+            left.push(items[i])
+        } else {
+            right.push(items[i])
+        }
+    }
+    let a = sort_strs(left)
+    let b = sort_strs(right)
+    var out: []str = []
+    var i = 0
+    var j = 0
+    for i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && !str_less(b[j], a[i])) {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    return out
+}
+
+// ------------------------------------------------------------ type graph
+
+/// Adds a list, optional, map or result type and the ones it needs.
+fn add_composite(t: Ty, set: mut map[str]Ty) {
+    match t {
+        List(inner) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                add_composite(inner, mut set)
+                // For `pop`.
+                add_composite(Ty.Optional(inner.clone()), mut set)
+            }
+        }
+        Optional(inner) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                add_composite(inner, mut set)
+            }
+        }
+        Result(value) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                add_composite(value, mut set)
+            }
+        }
+        Map(key, value) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                // For `keys`, `values`, `get` and `remove`.
+                add_composite(Ty.List(key.clone()), mut set)
+                add_composite(Ty.List(value.clone()), mut set)
+                add_composite(Ty.Optional(value.clone()), mut set)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every list, optional, map and result type the program uses, plus the
+/// ones built-in methods and the standard library need, sorted by key.
+fn composite_types(info: Info) -> []Ty {
+    var set: map[str]Ty = {}
+    for name in info.structs.keys() {
+        if let s = info.structs.get(name) {
+            for f in s.fields {
+                add_composite(f.ty, mut set)
+            }
+        }
+    }
+    for name in info.enums.keys() {
+        if let e = info.enums.get(name) {
+            for v in e.variants {
+                for f in v.fields {
+                    add_composite(f.ty, mut set)
+                }
+            }
+        }
+    }
+    for name in info.fns.keys() {
+        if let sig = info.fns.get(name) {
+            for p in sig.params {
+                add_composite(p.ty, mut set)
+            }
+            add_composite(sig.ret, mut set)
+        }
+    }
+    for key in info.methods.keys() {
+        if let m = info.methods.get(key) {
+            for p in m.params {
+                add_composite(p.ty, mut set)
+            }
+            add_composite(m.ret, mut set)
+        }
+    }
+    for t in info.expr_types.values() {
+        add_composite(t, mut set)
+    }
+    for c in info.coercions.values() {
+        add_composite(coercion_target(c), mut set)
+    }
+    // Needed by string methods and the standard library.
+    add_composite(Ty.List(Ty.Str), mut set)
+    add_composite(Ty.Optional(Ty.Int), mut set)
+    add_composite(Ty.Optional(Ty.Str), mut set)
+    add_composite(Ty.Result(Ty.Str), mut set)
+    add_composite(Ty.Result(Ty.Unit), mut set)
+    add_composite(Ty.Result(Ty.List(Ty.Str)), mut set)
+    var types: []Ty = []
+    for key in sort_strs(set.keys()) {
+        if let t = set.get(key) {
+            types.push(t)
+        }
+    }
+    return types
+}
+
+/// A node of the value type graph: a struct or enum, or an optional or
+/// result type (which contains its inner type by value).
+struct VNode {
+    user: bool
+    name: str
+    wrapper: ?Ty
+}
+
+fn vnode_key(n: VNode) -> str {
+    if n.user {
+        return "U" + n.name
+    }
+    if let t = n.wrapper {
+        return "W" + type_key(t)
+    }
+    return ""
+}
+
+/// The definitions a value of type `t` needs to be complete.
+fn value_nodes(t: Ty) -> []VNode {
+    return match t {
+        Struct(name) => [VNode{ user: true, name: name }]
+        Enum(name) => [VNode{ user: true, name: name }]
+        Optional(inner) => [VNode{ wrapper: t.clone() }]
+        Result(value) => [VNode{ wrapper: t.clone() }]
+        // Lists and maps are defined first and hold only pointers.
+        _ => []
+    }
+}
+
+// ----------------------------------------------------------------- output
+
+fn (g: mut Gen) line(text: str) {
+    g.emit("    ".repeat(g.indent) + text + "\n")
+}
+
+fn (g: mut Gen) raw(text: str) {
+    g.emit(text + "\n")
+}
+
+fn (g: mut Gen) emit(text: str) {
+    let top = g.bufs.len() - 1
+    g.bufs[top].push(text)
+}
+
+/// The site of a global offset for runtime panics: file index << 32 | line.
+fn (g: Gen) src_line(offset: int) -> int {
+    var index = 0
+    for i in 0..g.bases.len() {
+        if g.bases[i] <= offset {
+            index = i
+        }
+    }
+    let local = offset - g.bases[index]
+    // The number of line starts at or before `local`.
+    var lo = 0
+    var hi = g.line_starts[index].len()
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if g.line_starts[index][mid] <= local {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return index * 4294967296 + lo
+}
+
+fn (g: mut Gen) fresh(prefix: str) -> str {
+    g.counter += 1
+    return "{prefix}_{g.counter}"
+}
+
+fn (g: mut Gen) declare(name: str, is_ptr: bool) -> str {
+    let c_name = g.fresh("l_{name}")
+    let last = g.scopes.len() - 1
+    g.scopes[last].set(name, CLocal{ c_name: c_name, is_ptr: is_ptr })
+    return c_name
+}
+
+fn (g: Gen) lookup(name: str) -> ?CLocal {
+    var i = g.scopes.len() - 1
+    for i >= 0 {
+        if let local = g.scopes[i].get(name) {
+            return local
+        }
+        i -= 1
+    }
+    return none
+}
+
+fn (g: Gen) resolve(t: TypeExpr) -> Ty {
+    return match t.kind {
+        List(inner) => Ty.List(g.resolve(inner))
+        Optional(inner) => Ty.Optional(g.resolve(inner))
+        Result(value, err) => {
+            var value_ty = Ty.Unit
+            if let v = value {
+                value_ty = g.resolve(v)
+            }
+            Ty.Result(value_ty)
+        }
+        Map(key, value) => Ty.Map(g.resolve(key), g.resolve(value))
+        Named(name) => {
+            if name == "Error" {
+                Ty.ErrorT
+            } else if name == "int" {
+                Ty.Int
+            } else if name == "bool" {
+                Ty.Bool
+            } else if name == "str" {
+                Ty.Str
+            } else if g.info.is_enum(name) {
+                Ty.Enum(name)
+            } else {
+                Ty.Struct(name)
+            }
+        }
+        _ => Ty.Bad
+    }
+}
+
+/// A successful `!` result of the current function.
+fn (g: Gen) ok_unit() -> str {
+    return "(({c_type(g.current_ret)})\{.ok = true\})"
+}
+
+/// Starts generating into a separate buffer; `end_flat` turns what was
+/// generated into one GNU statement expression: `({ ... })`.
+fn (g: mut Gen) begin_flat() -> Saved {
+    let saved = Saved{ indent: g.indent }
+    g.bufs.push([])
+    g.indent = 0
+    return saved
+}
+
+fn (g: mut Gen) end_flat(saved: Saved) -> str {
+    let pieces = g.bufs.pop() ?? []
+    let body = pieces.join("")
+    g.indent = saved.indent
+    var flat: []str = []
+    var lines = body.split("\n")
+    // `lines()` ignores the empty piece after the last line break.
+    if lines.len() > 0 && lines[lines.len() - 1] == "" {
+        lines.pop()
+    }
+    for l in lines {
+        flat.push(l.trim())
+    }
+    return "(\{ {flat.join(" ")} \})"
+}
+
+fn wrap(prelude: str, body: str) -> str {
+    if prelude == "" {
+        return body
+    }
+    return "(\{ {prelude}{body}; \})"
+}
+
+// --------------------------------------------------------------- program
+
+fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
+    g.line("/* Generated by luc0, the Lu0 bootstrap compiler. Do not edit. */")
+    g.line("#define LU_FILES \{{paths.join(", ")}\}")
+    g.emit(runtime)
+    g.line("")
+    g.line("static const lu_str lu_script = {str_literal("")};")
+
+    let composites = composite_types(g.info)
+    let order = g.info.type_order.clone()
+    for name in order {
+        g.line("typedef struct Lu_{name} Lu_{name};")
+    }
+    for t in composites {
+        let c = c_type(t)
+        g.line("typedef struct {c} {c};")
+    }
+    for name in order {
+        if let e = g.info.enums.get(name) {
+            var tags: []str = []
+            for i in 0..e.variants.len() {
+                tags.push("{tag(name, e.variants[i].name)} = {i}")
+            }
+            g.line("enum \{ {tags.join(", ")} \};")
+        }
+    }
+    g.line("")
+
+    // Lists and maps only point to their items, so they can be defined first.
+    for t in composites {
+        match t {
+            List(item) => {
+                g.line("struct {c_type(t)} \{ {c_type(item)} *ptr; int64_t len; int64_t cap; \};")
+            }
+            Map(key, value) => {
+                g.line("struct {c_type(t)} \{ {c_type(key)} *keys; {c_type(value)} *vals; bool *alive; int64_t n; int64_t cap; int64_t len; int64_t *slots; int64_t nslots; \};")
+            }
+            _ => {}
+        }
+    }
+    g.value_type_definitions(composites)
+    g.line("")
+
+    var clone_types: []Ty = []
+    for name in order {
+        clone_types.push(if g.info.is_enum(name) { Ty.Enum(name) } else { Ty.Struct(name) })
+    }
+    for t in composites {
+        clone_types.push(t.clone())
+    }
+    for t in clone_types {
+        let c = c_type(t)
+        g.line("static {c} lu_clone_{type_key(t)}({c} v);")
+    }
+    for t in composites {
+        match t {
+            List(item) => {
+                g.list_helpers(t, item)
+            }
+            _ => {}
+        }
+    }
+    for t in composites {
+        match t {
+            Map(key, value) => {
+                g.map_helpers(t, key, value)
+            }
+            _ => {}
+        }
+    }
+    g.clone_functions(clone_types)
+    g.string_split()
+    g.std_helpers()
+
+    for name in order {
+        if let e = g.info.enums.get(name) {
+            for v in e.variants {
+                g.constructor(name, v)
+            }
+        }
+    }
+
+    for item in program.items {
+        match item {
+            Const(decl) => {
+                let t = g.info.consts.get(decl.name) ?? Ty.Bad
+                let value = match decl.value.kind {
+                    Int(v) => int_literal(v)
+                    Bool(b) => "{b}"
+                    Str(segments) => {
+                        var text = ""
+                        for s in segments {
+                            match s {
+                                Text(piece) => {
+                                    text += piece
+                                }
+                                Code(x) => {}
+                            }
+                        }
+                        "\{(const uint8_t *)\"{c_string(text)}\", {text.len()}\}"
+                    }
+                    _ => ""
+                }
+                g.line("static const {c_type(t)} lu_c_{decl.name} = {value};")
+            }
+            _ => {}
+        }
+    }
+    g.line("")
+
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                let proto = g.prototype(f, false)
+                g.line("{proto};")
+            }
+            _ => {}
+        }
+    }
+    g.line("")
+    // The method tables of interface values: none in Lu0.
+    g.line("")
+
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                g.function(f)
+            }
+            _ => {}
+        }
+    }
+
+    g.line("int main(int argc, char **argv) \{")
+    g.line("    lu_argc = argc;")
+    g.line("    lu_argv = argv;")
+    if g.info.main_fallible {
+        let result = c_type(Ty.Result(Ty.Unit))
+        g.line("    {result} r = lu_fn_main();")
+        g.line("    if (!r.ok) \{")
+        g.line("        fflush(stdout);")
+        g.line("        fprintf(stderr, \"error: %.*s\\n\", (int)r.err.message.len, (const char *)r.err.message.ptr);")
+        g.line("        return 1;")
+        g.line("    \}")
+    } else {
+        g.line("    lu_fn_main();")
+    }
+    g.line("    return 0;")
+    g.line("\}")
+}
+
+/// Defines structs, enums, optionals and results so that every type comes
+/// after the types it contains by value.
+fn (g: mut Gen) value_type_definitions(composites: []Ty) {
+    var nodes: []VNode = []
+    for name in g.info.type_order {
+        nodes.push(VNode{ user: true, name: name })
+    }
+    for t in composites {
+        if is_optional(t) || is_result(t) {
+            nodes.push(VNode{ wrapper: t.clone() })
+        }
+    }
+    var done: map[str]bool = {}
+    var order: []VNode = []
+    for n in nodes {
+        g.visit_node(n, mut done, mut order)
+    }
+    for n in order {
+        if n.user {
+            g.type_definition(n.name)
+        } else if let t = n.wrapper {
+            match t {
+                Optional(inner) => {
+                    g.line("struct {c_type(t)} \{ bool some; {c_type(inner)} value; \};")
+                }
+                Result(value) => {
+                    if is_unit(value) {
+                        g.line("struct {c_type(t)} \{ bool ok; lu_error err; \};")
+                    } else {
+                        g.line("struct {c_type(t)} \{ bool ok; {c_type(value)} value; lu_error err; \};")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn (g: Gen) node_deps(n: VNode) -> []VNode {
+    var deps: []VNode = []
+    if n.user {
+        if let s = g.info.structs.get(n.name) {
+            for f in s.fields {
+                for d in own value_nodes(f.ty) {
+                    deps.push(d)
+                }
+            }
+        } else if let e = g.info.enums.get(n.name) {
+            for v in e.variants {
+                for i in 0..v.fields.len() {
+                    if !v.boxed[i] {
+                        for d in own value_nodes(v.fields[i].ty) {
+                            deps.push(d)
+                        }
+                    }
+                }
+            }
+        }
+    } else if let t = n.wrapper {
+        match t {
+            Optional(inner) => {
+                deps = value_nodes(inner)
+            }
+            Result(value) => {
+                deps = value_nodes(value)
+            }
+            _ => {}
+        }
+    }
+    return deps
+}
+
+fn (g: Gen) visit_node(n: VNode, done: mut map[str]bool, order: mut []VNode) {
+    let key = vnode_key(n)
+    if done.has(key) {
+        return
+    }
+    done.set(key, true)
+    for d in g.node_deps(n) {
+        g.visit_node(d, mut done, mut order)
+    }
+    order.push(n.clone())
+}
+
+fn (g: mut Gen) type_definition(name: str) {
+    g.line("struct Lu_{name} \{")
+    if let s = g.info.structs.get(name) {
+        if s.fields.len() == 0 {
+            g.line("    char _empty;")
+        }
+        for f in s.fields {
+            g.line("    {c_type(f.ty)} f_{f.name};")
+        }
+    } else if let e = g.info.enums.get(name) {
+        g.line("    int tag;")
+        var any_fields = false
+        for v in e.variants {
+            any_fields = any_fields || v.fields.len() > 0
+        }
+        if any_fields {
+            g.line("    union \{")
+            for v in e.variants {
+                if v.fields.len() == 0 {
+                    continue
+                }
+                var members: []str = []
+                for i in 0..v.fields.len() {
+                    let star = if v.boxed[i] { " *" } else { " " }
+                    members.push("{c_type(v.fields[i].ty)}{star}f_{v.fields[i].name};")
+                }
+                g.line("        struct \{ {members.join(" ")} \} v_{v.name};")
+            }
+            g.line("    \} u;")
+        }
+    }
+    g.line("\};")
+}
+
+fn (g: mut Gen) list_helpers(list: Ty, item: Ty) {
+    let l = c_type(list)
+    let e = c_type(item)
+    let opt = c_type(Ty.Optional(item.clone()))
+    g.raw("static {l} {l}_from(int64_t n, const {e} *items) \{")
+    g.raw("    {l} l = \{0\};")
+    g.raw("    if (n > 0) \{ l.ptr = lu_alloc(n * (int64_t)sizeof({e})); memcpy(l.ptr, items, (size_t)n * sizeof({e})); \}")
+    g.raw("    l.len = n; l.cap = n;")
+    g.raw("    return l;")
+    g.raw("\}")
+    g.raw("static void {l}_push({l} *l, {e} v) \{")
+    g.raw("    if (l->len == l->cap) \{")
+    g.raw("        int64_t cap = l->cap ? l->cap * 2 : 4;")
+    g.raw("        {e} *p = lu_alloc(cap * (int64_t)sizeof({e}));")
+    g.raw("        if (l->len > 0) memcpy(p, l->ptr, (size_t)l->len * sizeof({e}));")
+    g.raw("        l->ptr = p; l->cap = cap;")
+    g.raw("    \}")
+    g.raw("    l->ptr[l->len++] = v;")
+    g.raw("\}")
+    g.raw("static {opt} {l}_pop({l} *l) \{")
+    g.raw("    {opt} r = \{0\};")
+    g.raw("    if (l->len > 0) \{ r.some = true; r.value = l->ptr[--l->len]; \}")
+    g.raw("    return r;")
+    g.raw("\}")
+    g.raw("static {e} {l}_get({l} l, int64_t i, int64_t line) \{")
+    g.raw("    if (i < 0 || i >= l.len) lu_index_panic(i, l.len, line);")
+    g.raw("    return l.ptr[i];")
+    g.raw("\}")
+    g.raw("static {e} *{l}_at({l} *l, int64_t i, int64_t line) \{")
+    g.raw("    if (i < 0 || i >= l->len) lu_index_panic(i, l->len, line);")
+    g.raw("    return &l->ptr[i];")
+    g.raw("\}")
+}
+
+/// Definitions of the `lu_clone_*` functions, declared earlier: deep copies.
+fn (g: mut Gen) clone_functions(types: []Ty) {
+    for t in types {
+        let c = c_type(t)
+        g.line("static {c} lu_clone_{type_key(t)}({c} v) \{")
+        g.line("    {c} r = v;")
+        match t {
+            Struct(name) => {
+                if let s = g.info.structs.get(name) {
+                    for f in s.fields {
+                        if needs_clone_fn(f.ty) {
+                            g.line("    r.f_{f.name} = {clone_expr(f.ty, "v.f_{f.name}")};")
+                        }
+                    }
+                }
+            }
+            Enum(name) => {
+                if let e = g.info.enums.get(name) {
+                    for v in e.variants {
+                        var any = false
+                        for i in 0..v.fields.len() {
+                            any = any || v.boxed[i] || needs_clone_fn(v.fields[i].ty)
+                        }
+                        if !any {
+                            continue
+                        }
+                        g.line("    if (v.tag == {tag(name, v.name)}) \{")
+                        for i in 0..v.fields.len() {
+                            let fty = v.fields[i].ty.clone()
+                            if !v.boxed[i] && !needs_clone_fn(fty) {
+                                continue
+                            }
+                            let member = "u.v_{v.name}.f_{v.fields[i].name}"
+                            if v.boxed[i] {
+                                g.line("        \{ {c_type(fty)} *p = lu_alloc(sizeof *p); *p = {clone_expr(fty, "*v.{member}")}; r.{member} = p; \}")
+                            } else {
+                                g.line("        r.{member} = {clone_expr(fty, "v.{member}")};")
+                            }
+                        }
+                        g.line("    \}")
+                    }
+                }
+            }
+            List(item) => {
+                g.line("    r = {c}_from(v.len, v.ptr);")
+                if needs_clone_fn(item) {
+                    g.line("    for (int64_t i = 0; i < v.len; i++) r.ptr[i] = {clone_expr(item, "v.ptr[i]")};")
+                }
+            }
+            Optional(inner) => {
+                if needs_clone_fn(inner) {
+                    g.line("    if (v.some) r.value = {clone_expr(inner, "v.value")};")
+                }
+            }
+            Result(value) => {
+                if needs_clone_fn(value) {
+                    g.line("    if (v.ok) r.value = {clone_expr(value, "v.value")};")
+                }
+            }
+            Map(key, value) => {
+                let item = clone_expr(value, "v.vals[i]")
+                g.line("    r = ({c})\{0\};")
+                g.line("    for (int64_t i = 0; i < v.n; i++) if (v.alive[i]) {c}_set(&r, v.keys[i], {item});")
+            }
+            _ => {}
+        }
+        g.line("    return r;")
+        g.line("\}")
+    }
+}
+
+/// An insertion-ordered hash map: entries live in parallel arrays (with a
+/// tombstone flag for removed ones) and `slots` is an open-addressing index
+/// into them (0 = empty, -1 = removed, i + 1 = entry i).
+fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
+    let m = c_type(map_ty)
+    let k = c_type(key)
+    let v = c_type(value)
+    let h = type_key(key)
+    let opt = c_type(Ty.Optional(value.clone()))
+    // `get` and `values` return copies: the map keeps its own values.
+    let got = clone_expr(value, "m.vals[found]")
+    let each = clone_expr(value, "m.vals[i]")
+    let keys = c_type(Ty.List(key.clone()))
+    let vals = c_type(Ty.List(value.clone()))
+    g.raw("static int64_t {m}_slot(const {m} *m, {k} key) \{")
+    g.raw("    uint64_t mask = (uint64_t)m->nslots - 1;")
+    g.raw("    uint64_t i = lu_hash_{h}(key) & mask;")
+    g.raw("    for (;;) \{")
+    g.raw("        int64_t s = m->slots[i];")
+    g.raw("        if (s == 0 || (s > 0 && lu_eq_{h}(m->keys[s - 1], key))) return (int64_t)i;")
+    g.raw("        i = (i + 1) & mask;")
+    g.raw("    \}")
+    g.raw("\}")
+    g.raw("static int64_t {m}_find(const {m} *m, {k} key) \{")
+    g.raw("    if (m->nslots == 0) return -1;")
+    g.raw("    int64_t s = m->slots[{m}_slot(m, key)];")
+    g.raw("    return s > 0 ? s - 1 : -1;")
+    g.raw("\}")
+    g.raw("/* Compacts the live entries (keeping their order) and rebuilds the index. */")
+    g.raw("static void {m}_rebuild({m} *m, int64_t need) \{")
+    g.raw("    int64_t nslots = 8;")
+    g.raw("    /* Room for twice as many entries, so that churn near the limit stays amortized. */")
+    g.raw("    while (nslots * 3 / 4 <= need * 2) nslots *= 2;")
+    g.raw("    int64_t cap = need > 4 ? need : 4;")
+    g.raw("    {k} *keys = lu_alloc(cap * (int64_t)sizeof({k}));")
+    g.raw("    {v} *vals = lu_alloc(cap * (int64_t)sizeof({v}));")
+    g.raw("    bool *alive = lu_alloc(cap);")
+    g.raw("    int64_t n = 0;")
+    g.raw("    for (int64_t i = 0; i < m->n; i++) \{")
+    g.raw("        if (!m->alive[i]) continue;")
+    g.raw("        keys[n] = m->keys[i]; vals[n] = m->vals[i]; alive[n] = true; n++;")
+    g.raw("    \}")
+    g.raw("    int64_t *slots = lu_alloc(nslots * (int64_t)sizeof(int64_t));")
+    g.raw("    memset(slots, 0, (size_t)nslots * sizeof(int64_t));")
+    g.raw("    m->keys = keys; m->vals = vals; m->alive = alive; m->n = n; m->cap = cap; m->len = n;")
+    g.raw("    m->slots = slots; m->nslots = nslots;")
+    g.raw("    for (int64_t i = 0; i < n; i++) m->slots[{m}_slot(m, keys[i])] = i + 1;")
+    g.raw("\}")
+    g.raw("static void {m}_set({m} *m, {k} key, {v} value) \{")
+    g.raw("    int64_t found = {m}_find(m, key);")
+    g.raw("    if (found >= 0) \{ m->vals[found] = value; return; \}")
+    g.raw("    if ((m->n + 1) * 4 > m->nslots * 3) {m}_rebuild(m, m->len + 1);")
+    g.raw("    if (m->n == m->cap) \{")
+    g.raw("        int64_t cap = m->cap * 2;")
+    g.raw("        {k} *keys = lu_alloc(cap * (int64_t)sizeof({k}));")
+    g.raw("        {v} *vals = lu_alloc(cap * (int64_t)sizeof({v}));")
+    g.raw("        bool *alive = lu_alloc(cap);")
+    g.raw("        memcpy(keys, m->keys, (size_t)m->n * sizeof({k}));")
+    g.raw("        memcpy(vals, m->vals, (size_t)m->n * sizeof({v}));")
+    g.raw("        memcpy(alive, m->alive, (size_t)m->n);")
+    g.raw("        m->keys = keys; m->vals = vals; m->alive = alive; m->cap = cap;")
+    g.raw("    \}")
+    g.raw("    m->keys[m->n] = key; m->vals[m->n] = value; m->alive[m->n] = true;")
+    g.raw("    m->slots[{m}_slot(m, key)] = m->n + 1;")
+    g.raw("    m->n++; m->len++;")
+    g.raw("\}")
+    g.raw("static {opt} {m}_get({m} m, {k} key) \{")
+    g.raw("    {opt} r = \{0\};")
+    g.raw("    int64_t found = {m}_find(&m, key);")
+    g.raw("    if (found >= 0) \{ r.some = true; r.value = {got}; \}")
+    g.raw("    return r;")
+    g.raw("\}")
+    g.raw("static bool {m}_has({m} m, {k} key) \{")
+    g.raw("    return {m}_find(&m, key) >= 0;")
+    g.raw("\}")
+    g.raw("static {opt} {m}_remove({m} *m, {k} key) \{")
+    g.raw("    {opt} r = \{0\};")
+    g.raw("    if (m->nslots == 0) return r;")
+    g.raw("    int64_t slot = {m}_slot(m, key);")
+    g.raw("    int64_t s = m->slots[slot];")
+    g.raw("    if (s <= 0) return r;")
+    g.raw("    r.some = true; r.value = m->vals[s - 1];")
+    g.raw("    m->alive[s - 1] = false; m->slots[slot] = -1; m->len--;")
+    g.raw("    return r;")
+    g.raw("\}")
+    g.raw("static {keys} {m}_keys({m} m) \{")
+    g.raw("    {keys} out = \{0\};")
+    g.raw("    for (int64_t i = 0; i < m.n; i++) if (m.alive[i]) {keys}_push(&out, m.keys[i]);")
+    g.raw("    return out;")
+    g.raw("\}")
+    g.raw("static {vals} {m}_values({m} m) \{")
+    g.raw("    {vals} out = \{0\};")
+    g.raw("    for (int64_t i = 0; i < m.n; i++) if (m.alive[i]) {vals}_push(&out, {each});")
+    g.raw("    return out;")
+    g.raw("\}")
+}
+
+/// Helpers for standard library functions that build Lu values.
+fn (g: mut Gen) std_helpers() {
+    let list = c_type(Ty.List(Ty.Str))
+    g.raw("static {list} lu_os_args(void) \{")
+    g.raw("    {list} out = \{0\};")
+    g.raw("    for (int i = 1; i < lu_argc; i++) {list}_push(&out, (lu_str)\{(const uint8_t *)lu_argv[i], (int64_t)strlen(lu_argv[i])\});")
+    g.raw("    return out;")
+    g.raw("\}")
+}
+
+fn (g: mut Gen) string_split() {
+    let list = c_type(Ty.List(Ty.Str))
+    g.raw("static lu_str lu_str_list_join({list} parts, lu_str sep) \{")
+    g.raw("    int64_t total = 0;")
+    g.raw("    for (int64_t i = 0; i < parts.len; i++) total += parts.ptr[i].len + (i > 0 ? sep.len : 0);")
+    g.raw("    uint8_t *buf = lu_alloc(total);")
+    g.raw("    int64_t at = 0;")
+    g.raw("    for (int64_t i = 0; i < parts.len; i++) \{")
+    g.raw("        if (i > 0 && sep.len > 0) \{ memcpy(buf + at, sep.ptr, (size_t)sep.len); at += sep.len; \}")
+    g.raw("        if (parts.ptr[i].len > 0) \{ memcpy(buf + at, parts.ptr[i].ptr, (size_t)parts.ptr[i].len); at += parts.ptr[i].len; \}")
+    g.raw("    \}")
+    g.raw("    return (lu_str)\{buf, total\};")
+    g.raw("\}")
+    g.raw("static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) \{")
+    g.raw("    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);")
+    g.raw("    {list} out = \{0\};")
+    g.raw("    int64_t start = 0;")
+    g.raw("    for (int64_t i = 0; i + sep.len <= s.len;) \{")
+    g.raw("        if (memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) \{")
+    g.raw("            {list}_push(&out, (lu_str)\{s.ptr + start, i - start\});")
+    g.raw("            i += sep.len;")
+    g.raw("            start = i;")
+    g.raw("        \} else \{")
+    g.raw("            i++;")
+    g.raw("        \}")
+    g.raw("    \}")
+    g.raw("    {list}_push(&out, (lu_str)\{s.len > 0 ? s.ptr + start : s.ptr, s.len - start\});")
+    g.raw("    return out;")
+    g.raw("\}")
+}
+
+fn (g: mut Gen) constructor(enum_name: str, v: VariantInfo) {
+    var params: []str = []
+    for i in 0..v.fields.len() {
+        params.push("{c_type(v.fields[i].ty)} a{i}")
+    }
+    let shown = if params.len() == 0 { "void" } else { params.join(", ") }
+    g.line("static Lu_{enum_name} {ctor_name(enum_name, v.name)}({shown}) \{")
+    g.line("    Lu_{enum_name} v = \{0\};")
+    g.line("    v.tag = {tag(enum_name, v.name)};")
+    for i in 0..v.fields.len() {
+        let member = "v.u.v_{v.name}.f_{v.fields[i].name}"
+        if v.boxed[i] {
+            g.line("    \{ {c_type(v.fields[i].ty)} *p = lu_alloc(sizeof *p); *p = a{i}; {member} = p; \}")
+        } else {
+            g.line("    {member} = a{i};")
+        }
+    }
+    g.line("    return v;")
+    g.line("\}")
+}
+
+/// With `declare_params`, also registers the receiver and parameters as locals.
+fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
+    var names: []str = []
+    var modes: []Mode = []
+    var types: []Ty = []
+    var c_name = "lu_fn_{f.name}"
+    var ret = Ty.Unit
+    if let receiver = f.receiver {
+        let recv_ty = g.resolve(receiver.ty)
+        let tn = type_name(recv_ty) ?? ""
+        c_name = method_name(tn, f.name)
+        names.push(receiver.name)
+        modes.push(receiver.mode)
+        types.push(recv_ty.clone())
+        if let m = g.info.method(tn, f.name) {
+            for p in m.params {
+                names.push(p.name)
+                modes.push(p.mode)
+                types.push(p.ty.clone())
+            }
+            ret = m.ret
+        }
+    } else if let sig = g.info.fns.get(f.name) {
+        for p in sig.params {
+            names.push(p.name)
+            modes.push(p.mode)
+            types.push(p.ty.clone())
+        }
+        ret = sig.ret
+    }
+    var params: []str = []
+    for i in 0..names.len() {
+        let is_ptr = modes[i] == Mode.Mut
+        let local = if declare_params { g.declare(names[i], is_ptr) } else { "l_{names[i]}" }
+        let star = if is_ptr { " *" } else { " " }
+        params.push("{c_type(types[i])}{star}{local}")
+    }
+    let shown = if params.len() == 0 { "void" } else { params.join(", ") }
+    return "static {c_type(ret)} {c_name}({shown})"
+}
+
+fn (g: mut Gen) function(f: FnDecl) {
+    g.scopes.push({})
+    let proto = g.prototype(f, true)
+    if let receiver = f.receiver {
+        let tn = type_name(g.resolve(receiver.ty)) ?? ""
+        if let m = g.info.method(tn, f.name) {
+            g.current_ret = m.ret
+        }
+    } else if let sig = g.info.fns.get(f.name) {
+        g.current_ret = sig.ret
+    }
+    g.line("{proto} \{")
+    g.indent += 1
+    g.stmts(f.body.stmts)
+    if is_unit_result(g.current_ret) {
+        // Reaching the end of a `-> !` function is a success.
+        g.line("return {g.ok_unit()};")
+    }
+    g.indent -= 1
+    g.line("\}")
+    g.line("")
+    g.scopes.pop()
+}
+
+// ------------------------------------------------------------ statements
+
+fn (g: mut Gen) block(b: Block) {
+    g.scopes.push({})
+    g.indent += 1
+    g.stmts(b.stmts)
+    g.indent -= 1
+    g.scopes.pop()
+}
+
+fn (g: mut Gen) stmts(stmts: []Stmt) {
+    for s in stmts {
+        g.stmt(s)
+    }
+}
+
+fn (g: mut Gen) stmt(s: Stmt) {
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            let value_c = g.expr(value)
+            var t = Ty.Bad
+            if let annotation = ty {
+                t = g.resolve(annotation)
+            } else {
+                t = g.info.final_ty(value)
+            }
+            if name == "_" || !c_has_value(t) {
+                g.line("(void)({value_c});")
+            } else {
+                let c_name = g.declare(name, false)
+                g.line("{c_type(t)} {c_name} = {value_c};")
+            }
+        }
+        Assign(target, op, value) => {
+            g.assign(target, op, value)
+        }
+        Expr(e) => {
+            g.discard(e)
+        }
+        Return(value, span) => {
+            if let v = value {
+                let c = g.expr(v)
+                if c_has_value(g.info.final_ty(v)) {
+                    g.line("return {c};")
+                } else {
+                    g.line("{c};")
+                }
+            } else if is_unit_result(g.current_ret) {
+                g.line("return {g.ok_unit()};")
+            } else {
+                g.line("return;")
+            }
+        }
+        Break(span) => {
+            g.line("break;")
+        }
+        Continue(span) => {
+            g.line("continue;")
+        }
+        For(kind, body) => {
+            g.for_stmt(kind, body)
+        }
+    }
+}
+
+fn combine(op: str, target_ty: Ty, current: str, v: str, line: int) -> str {
+    if op == "=" {
+        return v
+    }
+    if op == "+=" && is_str(target_ty) {
+        return "lu_str_concat({current}, {v})"
+    }
+    let name = match op {
+        "+=" => "lu_add"
+        "-=" => "lu_sub"
+        "*=" => "lu_mul"
+        "/=" => "lu_div"
+        _ => "lu_rem"
+    }
+    return "{name}({current}, {v}, {line})"
+}
+
+fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
+    let line = g.src_line(value.span.start)
+    let value_c = g.expr(value)
+    let target_ty = g.info.ty(target)
+    if contains_index(target) {
+        // Evaluate the value, then the place, exactly once each.
+        let tv = g.fresh("t_value")
+        let tp = g.fresh("t_place")
+        let place = g.place(target)
+        let rhs = combine(op, target_ty, "*{tp}", tv, line)
+        let vt = c_type(g.info.final_ty(value))
+        let pt = c_type(target_ty)
+        g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; *{tp} = {rhs}; \}")
+    } else {
+        let place = g.place(target)
+        let rhs = combine(op, target_ty, place, value_c, line)
+        g.line("{place} = {rhs};")
+    }
+}
+
+/// Emits an expression whose value is not used.
+fn (g: mut Gen) discard(e: Expr) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            g.if_stmt(e, false)
+        }
+        Or(value, binding, handler) => {
+            g.line("\{")
+            g.indent += 1
+            g.or_lines(e, none)
+            g.indent -= 1
+            g.line("\}")
+        }
+        TryCatch(body, binding, handler) => {
+            g.line("\{")
+            g.indent += 1
+            g.try_lines(e, none)
+            g.indent -= 1
+            g.line("\}")
+        }
+        Match(scrutinee, arms) => {
+            g.line("\{")
+            g.indent += 1
+            g.match_chain(e, none)
+            g.indent -= 1
+            g.line("\}")
+        }
+        _ => {
+            let c = g.expr(e)
+            if c_has_value(g.info.final_ty(e)) {
+                g.line("(void)({c});")
+            } else {
+                g.line("{c};")
+            }
+        }
+    }
+}
+
+/// Opens an `if`. For `if let`, it first opens a C block holding the
+/// optional in a temporary, and declares the binding (in a new scope the
+/// caller pops) at the start of the `then` block. Returns whether it did.
+fn (g: mut Gen) open_if(e: Expr) -> bool {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            let cond_c = g.expr(cond)
+            if let b = binding {
+                let opt_ty = g.info.ty(cond)
+                var inner = Ty.Bad
+                match opt_ty {
+                    Optional(i) => {
+                        inner = i.clone()
+                    }
+                    _ => {}
+                }
+                let t = g.fresh("t_opt")
+                g.line("\{")
+                g.indent += 1
+                g.line("{c_type(opt_ty)} {t} = {cond_c};")
+                g.line("if ({t}.some) \{")
+                g.scopes.push({})
+                if b.name != "_" {
+                    let c_name = g.declare(b.name, false)
+                    g.line("    {c_type(inner)} {c_name} = {t}.value;")
+                }
+                return true
+            }
+            g.line("if ({cond_c}) \{")
+            return false
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if is_else_if {
+                // Continues the line opened by the previous `} else`.
+                let top = g.bufs.len() - 1
+                let last = g.bufs[top].len() - 1
+                g.bufs[top][last] = trim_newlines(g.bufs[top][last]) + " "
+                let saved = g.indent
+                g.indent = 0
+                let cond_c = g.expr(cond)
+                g.line("if ({cond_c}) \{")
+                g.indent = saved
+            }
+            let is_let = if is_else_if { false } else { g.open_if(e) }
+            g.block(then)
+            if is_let {
+                g.scopes.pop()
+            }
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        g.line("\} else \{")
+                        g.block(b)
+                        g.line("\}")
+                    }
+                    If(x) => {
+                        let nested_let = match x.kind {
+                            If(nb, nc, nt, no) => nb.is_some()
+                            _ => false
+                        }
+                        if nested_let {
+                            // An `if let` needs its own block for the temporary.
+                            g.line("\} else \{")
+                            g.indent += 1
+                            g.if_stmt(x, false)
+                            g.indent -= 1
+                            g.line("\}")
+                        } else {
+                            g.line("\} else")
+                            g.if_stmt(x, true)
+                        }
+                    }
+                }
+            } else {
+                g.line("\}")
+            }
+            if is_let {
+                g.indent -= 1
+                g.line("\}")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The text without its trailing line breaks.
+fn trim_newlines(text: str) -> str {
+    var end = text.len()
+    for end > 0 && text.byte(end - 1) == 10 {
+        end -= 1
+    }
+    return text.slice(0, end)
+}
+
+fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
+    match kind {
+        Infinite => {
+            g.line("for (;;) \{")
+            g.block(body)
+            g.line("\}")
+        }
+        Cond(cond) => {
+            let c = g.expr(cond)
+            g.line("while ({c}) \{")
+            g.block(body)
+            g.line("\}")
+        }
+        Range(name, name_span, start, end) => {
+            let start_c = g.expr(start)
+            let end_c = g.expr(end)
+            let start_tmp = g.fresh("t_start")
+            let end_tmp = g.fresh("t_end")
+            g.line("\{")
+            g.indent += 1
+            g.line("int64_t {start_tmp} = {start_c};")
+            g.line("int64_t {end_tmp} = {end_c};")
+            g.scopes.push({})
+            let i = g.declare(name, false)
+            g.line("for (int64_t {i} = {start_tmp}; {i} < {end_tmp}; {i}++) \{")
+            g.block(body)
+            g.line("\}")
+            g.scopes.pop()
+            g.indent -= 1
+            g.line("\}")
+        }
+        Each(name, name_span, owned, iter) => {
+            let list_ty = g.info.ty(iter)
+            var item = Ty.Bad
+            match list_ty {
+                List(i) => {
+                    item = i.clone()
+                }
+                _ => {}
+            }
+            let iter_c = g.expr(iter)
+            let t_list = g.fresh("t_list")
+            let t_i = g.fresh("t_i")
+            g.line("\{")
+            g.indent += 1
+            g.line("{c_type(list_ty)} {t_list} = {iter_c};")
+            g.line("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) \{")
+            g.scopes.push({})
+            let x = g.declare(name, false)
+            g.line("    {c_type(item)} {x} = {t_list}.ptr[{t_i}];")
+            g.block(body)
+            g.scopes.pop()
+            g.line("\}")
+            g.indent -= 1
+            g.line("\}")
+        }
+    }
+}
+
+// ----------------------------------------------------------- expressions
+
+/// Generates operands in source order, with a prelude of temporaries when
+/// some operand has effects.
+fn (g: mut Gen) sequenced(operands: []Expr) -> Seq {
+    var generated: []str = []
+    for e in operands {
+        generated.push(g.expr(e))
+    }
+    var effects = false
+    for e in operands {
+        effects = effects || has_effects(e)
+    }
+    if operands.len() < 2 || !effects {
+        return Seq{ prelude: "", cs: generated }
+    }
+    // Pieces joined once: adding to a string copies it.
+    var prelude: []str = []
+    var names: []str = []
+    for i in 0..operands.len() {
+        let tmp = g.fresh("t")
+        prelude.push("{c_type(g.info.final_ty(operands[i]))} {tmp} = {generated[i]}; ")
+        names.push(tmp)
+    }
+    return Seq{ prelude: prelude.join(""), cs: names }
+}
+
+/// Generates call operands: `mut` ones as addresses of places, the rest in
+/// source order.
+fn (g: mut Gen) call_operands(operands: []Operand) -> Seq {
+    // A `mut` place with an index can panic, so it must be evaluated in order too.
+    var ordered = false
+    if operands.len() > 1 {
+        for o in operands {
+            if (o.is_mut && contains_index(o.e)) || (!o.is_mut && has_effects(o.e)) {
+                ordered = true
+            }
+        }
+    }
+    if ordered {
+        var prelude: []str = []
+        var cs: []str = []
+        for o in operands {
+            let tmp = g.fresh("t")
+            let ty = c_type(g.info.final_ty(o.e))
+            if o.is_mut {
+                let place = g.place(o.e)
+                prelude.push("{ty} *{tmp} = &{place}; ")
+            } else {
+                let value = g.expr(o.e)
+                prelude.push("{ty} {tmp} = {value}; ")
+            }
+            cs.push(tmp)
+        }
+        return Seq{ prelude: prelude.join(""), cs: cs }
+    }
+    var by_value: []Expr = []
+    for o in operands {
+        if !o.is_mut {
+            by_value.push(o.e.clone())
+        }
+    }
+    let seq = g.sequenced(by_value)
+    var cs: []str = []
+    var next = 0
+    for o in operands {
+        if o.is_mut {
+            cs.push("&{g.place(o.e)}")
+        } else {
+            cs.push(seq.cs[next])
+            next += 1
+        }
+    }
+    return Seq{ prelude: seq.prelude, cs: cs }
+}
+
+/// An lvalue for a checked place (`x`, `p.field`, `list[i]`, ...).
+fn (g: mut Gen) place(e: Expr) -> str {
+    match e.kind {
+        Field(base, field, field_span) => {
+            return "({g.place(base)}).f_{field}"
+        }
+        Index(base, index) => {
+            let list = c_type(g.info.ty(base))
+            let line = g.src_line(e.span.start)
+            let base_c = g.place(base)
+            let index_c = g.expr(index)
+            return "(*{list}_at(&{base_c}, {index_c}, {line}))"
+        }
+        _ => {
+            return g.expr(e)
+        }
+    }
+}
+
+fn (g: mut Gen) expr(e: Expr) -> str {
+    let c = g.raw_expr(e)
+    if let coercion = g.info.coercions.get(e.id) {
+        return match coercion {
+            Some(opt) => "(({c_type(opt)})\{true, {c}\})"
+            Ok(result) => "(({c_type(result)})\{.ok = true, .value = {c}\})"
+            Err(result) => "(({c_type(result)})\{.ok = false, .err = {c}\})"
+            OkSome(result) => {
+                var opt = Ty.Bad
+                match result {
+                    Result(value) => {
+                        opt = value.clone()
+                    }
+                    _ => {}
+                }
+                "(({c_type(result)})\{.ok = true, .value = (({c_type(opt)})\{true, {c}\})\})"
+            }
+        }
+    }
+    return c
+}
+
+fn (g: mut Gen) raw_expr(e: Expr) -> str {
+    let line = g.src_line(e.span.start)
+    match e.kind {
+        Int(v) => {
+            return int_literal(v)
+        }
+        Bool(b) => {
+            return "{b}"
+        }
+        Str(segments) => {
+            return g.string(segments)
+        }
+        None => {
+            return "(({c_type(g.info.ty(e))})\{0\})"
+        }
+        Map(entries) => {
+            let m = c_type(g.info.ty(e))
+            var operands: []Expr = []
+            for entry in entries {
+                operands.push(entry.key.clone())
+                operands.push(entry.value.clone())
+            }
+            let seq = g.sequenced(operands)
+            let t = g.fresh("t_map")
+            var body = ["(\{ {seq.prelude}{m} {t} = \{0\}; "]
+            var i = 0
+            for i < seq.cs.len() {
+                body.push("{m}_set(&{t}, {seq.cs[i]}, {seq.cs[i + 1]}); ")
+                i += 2
+            }
+            body.push("{t}; \})")
+            return body.join("")
+        }
+        Propagate(inner) => {
+            return g.propagate(inner)
+        }
+        Or(value, binding, handler) => {
+            return g.or_expr(e)
+        }
+        TryCatch(body, binding, handler) => {
+            return g.try_expr(e)
+        }
+        List(items) => {
+            let list_ty = g.info.ty(e)
+            if items.len() == 0 {
+                return "(({c_type(list_ty)})\{0\})"
+            }
+            var item = Ty.Bad
+            match list_ty {
+                List(i) => {
+                    item = i.clone()
+                }
+                _ => {}
+            }
+            let seq = g.sequenced(items)
+            let t = g.fresh("t_items")
+            let l = c_type(list_ty)
+            return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
+        }
+        Ident(name) => {
+            if let local = g.lookup(name) {
+                if local.is_ptr {
+                    return "(*{local.c_name})"
+                }
+                return local.c_name
+            }
+            return "lu_c_{name}"
+        }
+        Unary(op, operand) => {
+            if op == "-" {
+                return "lu_neg({g.expr(operand)}, {line})"
+            }
+            return "(!{g.expr(operand)})"
+        }
+        Binary(op, left, right) => {
+            return g.binary(op, left, right, line)
+        }
+        Call(callee, callee_span, type_args, args) => {
+            return g.call(callee, args, line)
+        }
+        Field(base, field, field_span) => {
+            if let r = g.info.variant_refs.get(e.id) {
+                var variant = ""
+                if let info = g.info.enums.get(r.enum_name) {
+                    variant = info.variants[r.index].name
+                }
+                return "{ctor_name(r.enum_name, variant)}()"
+            }
+            return "({g.expr(base)}).f_{field}"
+        }
+        Index(base, index) => {
+            let list = c_type(g.info.ty(base))
+            let seq = g.sequenced([base.clone(), index.clone()])
+            return wrap(seq.prelude, "{list}_get({seq.cs[0]}, {seq.cs[1]}, {line})")
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            return g.method_call(e, receiver, method, args, line)
+        }
+        StructLit(name, type_args, fields) => {
+            var values: []Expr = []
+            for f in fields {
+                values.push(f.value.clone())
+            }
+            let seq = g.sequenced(values)
+            var inits: []str = []
+            for i in 0..fields.len() {
+                inits.push(".f_{fields[i].name} = {seq.cs[i]}")
+            }
+            let body = if inits.len() == 0 { "((Lu_{name})\{0\})" } else { "((Lu_{name})\{{inits.join(", ")}\})" }
+            return wrap(seq.prelude, body)
+        }
+        If(binding, cond, then, otherwise) => {
+            return g.if_expr(e)
+        }
+        Match(scrutinee, arms) => {
+            return g.match_expr(e)
+        }
+        _ => {
+            return "0"
+        }
+    }
+}
+
+fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, line: int) -> str {
+    if g.info.module_calls.has(e.id) {
+        let module = match receiver.kind {
+            Ident(m) => m
+            _ => ""
+        }
+        var operands: []Operand = []
+        for a in args {
+            operands.push(Operand{ is_mut: false, e: a.e.clone() })
+        }
+        let seq = g.call_operands(operands)
+        let body = g.module_call(module, method, seq.cs)
+        return wrap(seq.prelude, body)
+    }
+    if let r = g.info.variant_refs.get(e.id) {
+        var variant = ""
+        if let info = g.info.enums.get(r.enum_name) {
+            variant = info.variants[r.index].name
+        }
+        var operands: []Operand = []
+        for a in args {
+            operands.push(Operand{ is_mut: false, e: a.e.clone() })
+        }
+        let seq = g.call_operands(operands)
+        return wrap(seq.prelude, "{ctor_name(r.enum_name, variant)}({seq.cs.join(", ")})")
+    }
+    let recv_ty = g.info.ty(receiver)
+    var user: ?MethodSig = none
+    if let tn = type_name(recv_ty) {
+        user = g.info.method(tn, method)
+    }
+    var recv_mode = Mode.Read
+    if let m = user {
+        recv_mode = m.recv_mode
+    } else if let m = builtin_method(recv_ty, method) {
+        recv_mode = m.recv_mode
+    }
+    var operands: []Operand = [Operand{ is_mut: recv_mode == Mode.Mut, e: receiver.clone() }]
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    let seq = g.call_operands(operands)
+    var body = ""
+    if user.is_some() {
+        body = "{method_name(type_name(recv_ty) ?? "", method)}({seq.cs.join(", ")})"
+    } else {
+        body = g.builtin_method_call(recv_ty, method, seq.cs, line)
+    }
+    return wrap(seq.prelude, body)
+}
+
+/// `cs[0]` is the receiver (an address for `mut` methods), then the arguments.
+fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: int) -> str {
+    let r = cs[0]
+    let opt_int = c_type(Ty.Optional(Ty.Int))
+    if method == "clone" {
+        return clone_expr(recv_ty, r)
+    }
+    match recv_ty {
+        List(item) => {
+            return match method {
+                "len" => "({r}).len"
+                "is_empty" => "(({r}).len == 0)"
+                "push" => "{c_type(recv_ty)}_push({r}, {cs[1]})"
+                "pop" => "{c_type(recv_ty)}_pop({r})"
+                _ => "lu_str_list_join({r}, {cs[1]})"
+            }
+        }
+        Str => {
+            if method == "find" {
+                let t = g.fresh("t_found")
+                return "(\{ int64_t {t} = lu_str_find({r}, {cs[1]}); ({opt_int})\{{t} >= 0, {t}\}; \})"
+            }
+            if method == "parse_int" {
+                let t = g.fresh("t_parsed")
+                return "(\{ int64_t {t} = 0; bool {t}_ok = lu_str_parse_int({r}, &{t}); ({opt_int})\{{t}_ok, {t}\}; \})"
+            }
+            return match method {
+                "len" => "({r}).len"
+                "is_empty" => "(({r}).len == 0)"
+                "byte" => "lu_str_byte({r}, {cs[1]}, {line})"
+                "slice" => "lu_str_slice({r}, {cs[1]}, {cs[2]}, {line})"
+                "contains" => "lu_str_contains({r}, {cs[1]})"
+                "starts_with" => "lu_str_starts_with({r}, {cs[1]})"
+                "ends_with" => "lu_str_ends_with({r}, {cs[1]})"
+                "split" => "lu_str_split({r}, {cs[1]}, {line})"
+                "trim" => "lu_str_trim({r})"
+                _ => "lu_str_repeat({r}, {cs[1]}, {line})"
+            }
+        }
+        Optional(inner) => {
+            return if method == "is_some" { "({r}).some" } else { "(!({r}).some)" }
+        }
+        ErrorT => {
+            return "({r}).message"
+        }
+        Map(key, value) => {
+            return match method {
+                "len" => "({r}).len"
+                "is_empty" => "(({r}).len == 0)"
+                "set" => "{c_type(recv_ty)}_set({r}, {cs[1]}, {cs[2]})"
+                "remove" => "{c_type(recv_ty)}_remove({r}, {cs[1]})"
+                _ => "{c_type(recv_ty)}_{method}({cs.join(", ")})"
+            }
+        }
+        _ => {
+            return r
+        }
+    }
+}
+
+fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
+    if op == "&&" || op == "||" {
+        // Short-circuit: the right operand must stay unevaluated.
+        let lc = g.expr(left)
+        let rc = g.expr(right)
+        return "({lc} {op} {rc})"
+    }
+    if op == "??" {
+        // The right side is only evaluated when the left one is `none`.
+        let opt_ty = g.info.ty(left)
+        let lc = g.expr(left)
+        let rc = g.expr(right)
+        let t = g.fresh("t_opt")
+        // When the right side has the same optional type as the left, the result is that optional.
+        let present = if same(g.info.final_ty(right), opt_ty) { t } else { "{t}.value" }
+        if !c_has_value(g.info.final_ty(right)) {
+            // `opt ?? panic(...)`: a C conditional cannot have a `void` branch.
+            return "(\{ {c_type(opt_ty)} {t} = {lc}; if (!{t}.some) \{ {rc}; \} {t}.value; \})"
+        }
+        return "(\{ {c_type(opt_ty)} {t} = {lc}; {t}.some ? {present} : ({rc}); \})"
+    }
+    let operand_ty = g.info.ty(left)
+    let seq = g.sequenced([left.clone(), right.clone()])
+    let a = seq.cs[0]
+    let b = seq.cs[1]
+    var body = ""
+    if op == "+" && is_str(operand_ty) {
+        body = "lu_str_concat({a}, {b})"
+    } else if op == "+" {
+        body = "lu_add({a}, {b}, {line})"
+    } else if op == "-" {
+        body = "lu_sub({a}, {b}, {line})"
+    } else if op == "*" {
+        body = "lu_mul({a}, {b}, {line})"
+    } else if op == "/" {
+        body = "lu_div({a}, {b}, {line})"
+    } else if op == "%" {
+        body = "lu_rem({a}, {b}, {line})"
+    } else if op == "==" && is_str(operand_ty) {
+        body = "lu_str_eq({a}, {b})"
+    } else if op == "!=" && is_str(operand_ty) {
+        body = "(!lu_str_eq({a}, {b}))"
+    } else if (op == "==" || op == "!=") && type_name(operand_ty).is_some() {
+        body = "(({a}).tag {op} ({b}).tag)"
+    } else {
+        body = "({a} {op} {b})"
+    }
+    return wrap(seq.prelude, body)
+}
+
+fn (g: Gen) as_str(e: Expr, c: str) -> str {
+    let t = g.info.ty(e)
+    if is_int(t) {
+        return "lu_int_to_str({c})"
+    }
+    if is_bool(t) {
+        return "lu_bool_to_str({c})"
+    }
+    return c
+}
+
+fn (g: mut Gen) string(segments: []StrSegment) -> str {
+    if segments.len() == 0 {
+        return str_literal("")
+    }
+    if segments.len() == 1 {
+        match segments[0] {
+            Text(text) => {
+                return str_literal(text)
+            }
+            _ => {}
+        }
+    }
+    var exprs: []Expr = []
+    for s in segments {
+        match s {
+            Code(x) => {
+                exprs.push(x.clone())
+            }
+            _ => {}
+        }
+    }
+    let seq = g.sequenced(exprs)
+    var parts: []str = []
+    var next = 0
+    for s in segments {
+        match s {
+            Text(text) => {
+                parts.push(str_literal(text))
+            }
+            Code(x) => {
+                parts.push(g.as_str(exprs[next], seq.cs[next]))
+                next += 1
+            }
+        }
+    }
+    let body = "lu_str_join({parts.len()}, (lu_str[])\{{parts.join(", ")}\})"
+    return wrap(seq.prelude, body)
+}
+
+fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
+    if callee == "print" {
+        let c = g.expr(args[0].e)
+        return "lu_print({g.as_str(args[0].e, c)})"
+    }
+    if callee == "panic" {
+        return "lu_panic_str({g.expr(args[0].e)}, {line})"
+    }
+    if callee == "error" {
+        return "((lu_error)\{{g.expr(args[0].e)}\})"
+    }
+    if callee == "chr" {
+        return "lu_chr({g.expr(args[0].e)}, {line})"
+    }
+    var operands: []Operand = []
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    let seq = g.call_operands(operands)
+    return wrap(seq.prelude, "lu_fn_{callee}({seq.cs.join(", ")})")
+}
+
+/// `if` as a value: `({ T t; if (c) { ...; t = v; } else { ... } t; })`.
+fn (g: mut Gen) if_expr(e: Expr) -> str {
+    let ty = g.info.ty(e)
+    let has = c_has_value(ty)
+    let tmp = if has { g.fresh("t_if") } else { "" }
+    let saved = g.begin_flat()
+    if has {
+        g.line("{c_type(ty)} {tmp};")
+    }
+    g.if_value_chain(e, tmp)
+    if has {
+        g.line("{tmp};")
+    }
+    return g.end_flat(saved)
+}
+
+/// `tmp` is the variable that gets the value; empty when there is none.
+fn (g: mut Gen) if_value_chain(e: Expr, tmp: str) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            let is_let = g.open_if(e)
+            g.value_block(then, tmp)
+            if is_let {
+                g.scopes.pop()
+            }
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        g.line("\} else \{")
+                        g.value_block(b, tmp)
+                        g.line("\}")
+                    }
+                    If(x) => {
+                        g.line("\} else \{")
+                        g.if_value_chain(x, tmp)
+                        g.line("\}")
+                    }
+                }
+            } else {
+                g.line("\}")
+            }
+            if is_let {
+                g.indent -= 1
+                g.line("\}")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A block whose last expression, if any, is stored in `tmp`.
+fn (g: mut Gen) value_block(b: Block, tmp: str) {
+    g.scopes.push({})
+    if b.stmts.len() > 0 {
+        let last = b.stmts.len() - 1
+        for i in 0..last {
+            g.stmt(b.stmts[i])
+        }
+        var done = false
+        if tmp != "" {
+            match b.stmts[last] {
+                Expr(x) => {
+                    g.assign_value(x, tmp)
+                    done = true
+                }
+                _ => {}
+            }
+        }
+        if !done {
+            g.stmt(b.stmts[last])
+        }
+    }
+    g.scopes.pop()
+}
+
+fn (g: mut Gen) assign_value(e: Expr, tmp: str) {
+    if c_has_value(g.info.final_ty(e)) {
+        let c = g.expr(e)
+        g.line("{tmp} = {c};")
+    } else {
+        g.discard(e)
+    }
+}
+
+/// The C statements that hand an error to the enclosing `catch`, or return
+/// it from the current function.
+fn (g: Gen) fail_with(err: str) -> str {
+    if g.try_stack.len() > 0 {
+        let t = g.try_stack.len() - 1
+        return "{g.try_stack[t].err} = {err}; goto {g.try_stack[t].label};"
+    }
+    return "return (({c_type(g.current_ret)})\{.ok = false, .err = {err}\});"
+}
+
+/// `fallible?`
+fn (g: mut Gen) propagate(inner: Expr) -> str {
+    let result_ty = g.info.final_ty(inner)
+    var value = Ty.Bad
+    match result_ty {
+        Result(v) => {
+            value = v.clone()
+        }
+        _ => {}
+    }
+    let c = g.expr(inner)
+    let t = g.fresh("t_res")
+    let fail = g.fail_with("{t}.err")
+    let r = c_type(result_ty)
+    if c_has_value(value) {
+        return "(\{ {r} {t} = {c}; if (!{t}.ok) \{ {fail} \} {t}.value; \})"
+    }
+    return "(\{ {r} {t} = {c}; if (!{t}.ok) \{ {fail} \} \})"
+}
+
+/// `fallible or ...` as a value.
+fn (g: mut Gen) or_expr(e: Expr) -> str {
+    let ty = g.info.ty(e)
+    let has = c_has_value(ty)
+    let tmp = if has { g.fresh("t_or") } else { "" }
+    let saved = g.begin_flat()
+    if has {
+        g.line("{c_type(ty)} {tmp};")
+    }
+    g.or_lines(e, tmp)
+    if has {
+        g.line("{tmp};")
+    }
+    return g.end_flat(saved)
+}
+
+fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
+    match e.kind {
+        Or(value, binding, handler) => {
+            let result_ty = g.info.final_ty(value)
+            var inner = Ty.Bad
+            match result_ty {
+                Result(v) => {
+                    inner = v.clone()
+                }
+                _ => {}
+            }
+            let c = g.expr(value)
+            let t = g.fresh("t_res")
+            g.line("{c_type(result_ty)} {t} = {c};")
+            g.line("if ({t}.ok) \{")
+            let target = tmp ?? ""
+            if target != "" && c_has_value(inner) {
+                g.line("    {target} = {t}.value;")
+            }
+            g.line("\} else \{")
+            g.indent += 1
+            g.scopes.push({})
+            match handler {
+                Value(fallback) => {
+                    if target != "" {
+                        g.assign_value(fallback, target)
+                    } else {
+                        g.discard(fallback)
+                    }
+                }
+                Block(block) => {
+                    if let b = binding {
+                        if b.name != "_" {
+                            let c_name = g.declare(b.name, false)
+                            g.line("lu_error {c_name} = {t}.err;")
+                        }
+                    }
+                    if target != "" {
+                        g.value_block(block, target)
+                    } else {
+                        g.indent -= 1
+                        g.block(block)
+                        g.indent += 1
+                    }
+                }
+            }
+            g.scopes.pop()
+            g.indent -= 1
+            g.line("\}")
+        }
+        _ => {}
+    }
+}
+
+/// `try { ... } catch err { ... }` as a value.
+fn (g: mut Gen) try_expr(e: Expr) -> str {
+    let ty = g.info.ty(e)
+    let has = c_has_value(ty)
+    let tmp = if has { g.fresh("t_try") } else { "" }
+    let saved = g.begin_flat()
+    if has {
+        g.line("{c_type(ty)} {tmp};")
+    }
+    g.try_lines(e, tmp)
+    if has {
+        g.line("{tmp};")
+    }
+    return g.end_flat(saved)
+}
+
+/// The body runs with a `catch` label on the stack, so `?` inside it jumps
+/// there with the error in `err`.
+fn (g: mut Gen) try_lines(e: Expr, tmp: ?str) {
+    match e.kind {
+        TryCatch(body, binding, handler) => {
+            let label = g.fresh("lu_catch")
+            let end = g.fresh("lu_end")
+            let err = g.fresh("t_err")
+            let target = tmp ?? ""
+            g.line("lu_error {err};")
+            g.line("\{")
+            g.try_stack.push(TryCtx{ label: label, err: err, ty: Ty.ErrorT })
+            if target != "" {
+                g.indent += 1
+                g.value_block(body, target)
+                g.indent -= 1
+            } else {
+                g.block(body)
+            }
+            g.try_stack.pop()
+            g.line("\}")
+            g.line("goto {end};")
+            g.line("{label}: ;")
+            g.line("\{")
+            g.indent += 1
+            g.scopes.push({})
+            if binding.name != "_" {
+                let c_name = g.declare(binding.name, false)
+                g.line("lu_error {c_name} = {err};")
+            }
+            if target != "" {
+                g.value_block(handler, target)
+            } else {
+                g.indent -= 1
+                g.block(handler)
+                g.indent += 1
+            }
+            g.scopes.pop()
+            g.indent -= 1
+            g.line("\}")
+            g.line("{end}: ;")
+        }
+        _ => {}
+    }
+}
+
+/// Calls into `std/fs`, `std/os` and `std/io`; `cs` are the arguments.
+fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
+    let opt_str = c_type(Ty.Optional(Ty.Str))
+    let str_list = Ty.List(Ty.Str)
+    let out = g.fresh("t_out")
+    let err = g.fresh("t_err")
+    let ok = g.fresh("t_ok")
+    let key = "{module}.{name}"
+    if key == "fs.read_file" {
+        let r = c_type(Ty.Result(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_fs_read_file({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if key == "fs.write_file" {
+        let r = c_type(Ty.Result(Ty.Unit))
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = lu_fs_write_file({cs[0]}, {cs[1]}, &{err}); ({r})\{{ok}, {err}\}; \})"
+    }
+    if key == "fs.exists" {
+        return "lu_fs_exists({cs[0]})"
+    }
+    if key == "fs.list_dir" {
+        let l = c_type(str_list)
+        let r = c_type(Ty.Result(str_list.clone()))
+        let n = g.fresh("t_count")
+        return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; \})"
+    }
+    if key == "os.args" {
+        return "lu_os_args()"
+    }
+    if key == "os.env" {
+        return "(\{ lu_str {out} = \{0\}; bool {ok} = lu_os_env({cs[0]}, &{out}); ({opt_str})\{{ok}, {out}\}; \})"
+    }
+    if key == "os.exit" {
+        return "lu_os_exit({cs[0]})"
+    }
+    if key == "io.read_line" {
+        return "(\{ lu_str {out} = \{0\}; bool {ok} = lu_io_read_line(&{out}); ({opt_str})\{{ok}, {out}\}; \})"
+    }
+    if key == "io.write" {
+        return "lu_io_write({cs[0]})"
+    }
+    return "lu_io_eprint({cs[0]})"
+}
+
+/// `match` as a value, built on the same chain as the statement form.
+fn (g: mut Gen) match_expr(e: Expr) -> str {
+    let ty = g.info.ty(e)
+    let has = c_has_value(ty)
+    let tmp = if has { g.fresh("t_match") } else { "" }
+    let saved = g.begin_flat()
+    if has {
+        g.line("{c_type(ty)} {tmp};")
+    }
+    g.match_chain(e, tmp)
+    if has {
+        g.line("{tmp};")
+    }
+    return g.end_flat(saved)
+}
+
+/// Emits `T s = scrutinee; if (<arm 1>) { ... } else if ...`. Arm values go
+/// to `tmp` when the match is used as a value.
+fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
+    match e.kind {
+        Match(scrutinee, arms) => {
+            let scrut_ty = g.info.ty(scrutinee)
+            let scrut_c = g.expr(scrutinee)
+            let s = g.fresh("t_scrut")
+            g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
+            let target = tmp ?? ""
+            let enum_name = type_name(scrut_ty) ?? ""
+            var ends_with_wildcard = false
+            for i in 0..arms.len() {
+                let cond = match arms[i].pattern.kind {
+                    Wildcard => ""
+                    Int(v) => "{s} == {int_literal(v)}"
+                    Bool(b) => "{s} == {b}"
+                    Str(text) => "lu_str_eq({s}, {str_literal(text)})"
+                    Variant(name, has_bindings, bindings) => "{s}.tag == {tag(enum_name, name)}"
+                }
+                var opener = ""
+                if cond != "" && i == 0 {
+                    opener = "if ({cond}) \{"
+                } else if cond != "" {
+                    opener = "\} else if ({cond}) \{"
+                } else if i == 0 {
+                    opener = "\{"
+                } else {
+                    opener = "\} else \{"
+                }
+                ends_with_wildcard = cond == ""
+                g.line(opener)
+                g.indent += 1
+                g.scopes.push({})
+                g.bind_pattern(arms[i].pattern, enum_name, s)
+                match arms[i].body {
+                    Expr(x) => {
+                        if target != "" {
+                            g.assign_value(x, target)
+                        } else {
+                            g.discard(x)
+                        }
+                    }
+                    Block(b) => {
+                        if target != "" {
+                            g.value_block(b, target)
+                        } else {
+                            // `block` indents by itself.
+                            g.indent -= 1
+                            g.block(b)
+                            g.indent += 1
+                        }
+                    }
+                }
+                g.scopes.pop()
+                g.indent -= 1
+                if ends_with_wildcard {
+                    break
+                }
+            }
+            if ends_with_wildcard {
+                g.line("\}")
+            } else {
+                let line = g.src_line(e.span.start)
+                g.line("\} else \{")
+                g.line("    lu_panic(\"unreachable match\", {line});")
+                g.line("\}")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Declares the variables bound by a variant pattern.
+fn (g: mut Gen) bind_pattern(p: Pattern, enum_name: str, s: str) {
+    match p.kind {
+        Variant(name, has_bindings, bindings) => {
+            if !has_bindings {
+                return
+            }
+            var fields: []Field = []
+            var boxed: []bool = []
+            if let info = g.info.enums.get(enum_name) {
+                for v in info.variants {
+                    if v.name == name {
+                        fields = v.fields.clone()
+                        boxed = v.boxed.clone()
+                    }
+                }
+            }
+            for i in 0..bindings.len() {
+                if bindings[i].name == "_" || i >= fields.len() {
+                    continue
+                }
+                let member = "{s}.u.v_{name}.f_{fields[i].name}"
+                let value = if boxed[i] { "*{member}" } else { member }
+                let c_name = g.declare(bindings[i].name, false)
+                g.line("{c_type(fields[i].ty)} {c_name} = {value};")
+            }
+        }
+        _ => {}
+    }
+}

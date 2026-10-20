@@ -9,6 +9,10 @@
 //! - Checker: `lu1 check` accepts the Lu0 programs of `stage0/tests/run`
 //!   and stage1 itself, and rejects the Lu0 cases of `stage0/tests/errors`
 //!   with the same message as luc0.
+//! - C backend: `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for
+//!   byte, for those programs and for stage1.
+//! - Self-hosting: the compiler built from lu1's C builds stage1 again into
+//!   the same C.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -118,6 +122,77 @@ fn checkers_agree() {
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
     assert!(valid_checked > 25 && checked > valid_checked + 50, "too few Lu0 cases: {valid_checked} valid, {checked} in all");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `lu1 emit-c` with the runtime header.
+fn emit_c(compiler: &Path, module: &Path) -> std::process::Output {
+    let runtime = repo().join("stage0").join("runtime").join("lu_rt.h");
+    Command::new(compiler).arg("emit-c").arg(module).arg(runtime).output().unwrap()
+}
+
+#[test]
+fn backends_agree() {
+    let lu1 = build_stage1();
+    let mut programs = Vec::new();
+    lu_files(&repo().join("stage0").join("tests").join("run"), &mut programs);
+    programs.sort();
+    programs.push(repo().join("stage1"));
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for program in &programs {
+        let check = Command::new(&lu1).arg("check").arg(program).output().unwrap();
+        if !check.status.success() {
+            continue; // more than Lu0 (see `checkers_agree`)
+        }
+        compared += 1;
+        let expected = Command::new(LUC0).arg("emit-c").arg(program).output().unwrap();
+        let actual = emit_c(&lu1, program);
+        if !actual.status.success() || expected.stdout != actual.stdout {
+            let (e, a) = (String::from_utf8_lossy(&expected.stdout), String::from_utf8_lossy(&actual.stdout));
+            let first = e.lines().zip(a.lines()).position(|(x, y)| x != y).unwrap_or(e.lines().count().min(a.lines().count()));
+            failures.push(format!(
+                "{}: the C differs at line {}\n  luc0: {}\n  lu1:  {}\n{}",
+                program.display(),
+                first + 1,
+                e.lines().nth(first).unwrap_or("<end>"),
+                a.lines().nth(first).unwrap_or("<end>"),
+                String::from_utf8_lossy(&actual.stderr)
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    assert!(compared > 25, "too few Lu0 programs: {compared}");
+    assert!(failures.is_empty(), "{} of {compared} programs differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Builds the C that `compiler` emits for stage1 into a new compiler.
+fn rebuild(compiler: &Path, out: &Path) -> Vec<u8> {
+    let c = emit_c(compiler, &repo().join("stage1"));
+    assert!(c.status.success(), "{} could not compile stage1:\n{}", compiler.display(), String::from_utf8_lossy(&c.stderr));
+    let source = out.with_extension("c");
+    std::fs::write(&source, &c.stdout).unwrap();
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let mut command = Command::new(&cc);
+    command.args(["-std=gnu11", "-O2", "-w", "-pthread"]);
+    let version = Command::new(&cc).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    if version.contains("clang") {
+        command.arg("-fbracket-depth=4096");
+    }
+    let built = command.arg("-o").arg(out).arg(&source).output().unwrap();
+    assert!(built.status.success(), "the C of stage1 did not compile:\n{}", String::from_utf8_lossy(&built.stderr));
+    c.stdout
+}
+
+/// Self-hosting: lu1 (built by luc0) builds lu2 from stage1, and lu2 builds
+/// lu3; lu2 and lu3 come from the same C, so stage1 compiles itself.
+#[test]
+fn stage1_builds_itself() {
+    let lu1 = build_stage1();
+    let dir = lu1.parent().unwrap().to_path_buf();
+    let c2 = rebuild(&lu1, &dir.join("lu2"));
+    let c3 = rebuild(&dir.join("lu2"), &dir.join("lu3"));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(c2 == c3, "lu2 emits different C for stage1 than lu1: not a fixed point");
 }
 
 /// Runs `luc0 <command>` and `lu1 <command>` on every file: their outputs

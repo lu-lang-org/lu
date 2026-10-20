@@ -1784,6 +1784,15 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
         return c.check_builtin(callee, callee_span, args)
     }
+    // A variable whose type is already an error: reported where it was declared.
+    if let local = c.lookup(callee) {
+        if is_bad(local.ty) {
+            for a in args {
+                c.check_value(a.e, none)
+            }
+            return Ty.Bad
+        }
+    }
     if let sig = c.info.fns.get(callee) {
         if type_args.len() > 0 {
             c.error_help("`{callee}` is not generic", callee_span, "call it as `{callee}(...)`")
@@ -1814,6 +1823,14 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
 fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
     let recv_ty = c.check_value(receiver, none)
     if is_bad(recv_ty) {
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
+    // The list methods that take a function.
+    if is_list(recv_ty) && (method == "map" || method == "filter" || method == "find" || method == "any" || method == "all") {
+        c.unsupported("closures (`{method}` takes one)", span)
         for a in args {
             c.check_value(a.e, none)
         }

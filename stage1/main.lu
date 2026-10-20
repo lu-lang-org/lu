@@ -119,6 +119,11 @@ fn report(map: SourceMap, diags: []Diagnostic, count: bool) {
         if let help = d.help {
             io.eprint("  = help: {help}")
         }
+        if let note = d.note {
+            let n = map.file_index(d.note_at)
+            io.eprint("note: {note}")
+            io.eprint("  --> {map.files[n].path}:{line_col(map.files[n].src, d.note_at - map.files[n].base)}")
+        }
         io.eprint("")
     }
     if count {

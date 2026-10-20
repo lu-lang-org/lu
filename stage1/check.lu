@@ -70,6 +70,11 @@ fn check(program: Program) -> CheckResult {
             _ => {}
         }
     }
+    // Ownership is checked once the program is well typed (SPEC §6).
+    if c.diags.len() == 0 {
+        let moves = check_ownership(program, c.info.clone())
+        return CheckResult{ info: c.info, diags: moves }
+    }
     return CheckResult{ info: c.info, diags: sort_diags(c.diags) }
 }
 
@@ -200,7 +205,7 @@ fn (c: mut Checker) collect(program: Program) {
                 } else if path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" {
                     c.unsupported("`{path}`", span)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os` and `std/io`")
+                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock` and `std/ui`")
                 }
             }
             Interface(i) => {}
@@ -229,7 +234,7 @@ fn (c: mut Checker) collect(program: Program) {
         }
     }
     if !found_main {
-        c.error_help("the program has no `main` function", Span{ start: 0, end: 0 }, "add `fn main() \{ \}`")
+        c.error_help("the program has no `main` function", Span{ start: 0, end: 0 }, "add `fn main() \{ \}` (or `fn browser() \{ \}` for a program that only runs in the browser)")
     }
 }
 

@@ -8,7 +8,8 @@
 //!   `luc0 parse`, also for the cases in `stage1/tests/parse`.
 //! - Checker: `lu1 check` accepts the Lu0 programs of `stage0/tests/run`
 //!   and stage1 itself, and rejects the Lu0 cases of `stage0/tests/errors`
-//!   with the same message as luc0.
+//!   (type and ownership errors) with the same diagnostics as luc0: message,
+//!   location, help and note (lu1 prints no source snippets).
 //! - C backend: `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for
 //!   byte, for those programs and for stage1.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
@@ -98,30 +99,50 @@ fn checkers_agree() {
     }
     let valid_checked = checked;
 
-    // Error cases: the same message as luc0. stage1 has no ownership
-    // checker yet, so the cases of `ownership.rs` are left out.
+    // Error cases: the same diagnostics as luc0.
     let mut errors = Vec::new();
     lu_files(&repo().join("stage0").join("tests").join("errors"), &mut errors);
     errors.sort();
+    let mut moves = 0;
     for file in &errors {
         let src = std::fs::read_to_string(file).unwrap();
         let Some(expected) = src.lines().next().and_then(|l| l.strip_prefix("// error: ")) else { continue };
-        if expected.starts_with("use of ") || expected.starts_with("cannot move ") {
-            continue;
-        }
         let out = run(file);
         if unsupported(&out) {
             continue;
         }
         checked += 1;
+        if expected.starts_with("use of ") || expected.starts_with("cannot move ") {
+            moves += 1;
+        }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if out.status.success() || !stderr.contains(expected) {
-            failures.push(format!("{}: expected `{expected}`, got:\n{stderr}", file.display()));
+        let reference = Command::new(LUC0).arg("check").arg(file).output().unwrap();
+        let want = diagnostics(&String::from_utf8_lossy(&reference.stderr));
+        if out.status.success() || !stderr.contains(expected) || diagnostics(&stderr) != want {
+            failures.push(format!("{}: expected:\n{want}\ngot:\n{stderr}", file.display()));
         }
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
     assert!(valid_checked > 25 && checked > valid_checked + 50, "too few Lu0 cases: {valid_checked} valid, {checked} in all");
+    assert!(moves >= 15, "too few ownership cases: {moves}");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The lines of a diagnostic report both compilers print: the messages,
+/// locations, helps and notes, without luc0's source snippets.
+fn diagnostics(stderr: &str) -> String {
+    let mut out = String::new();
+    for line in stderr.lines() {
+        let t = line.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit());
+        if line.starts_with("error") || line.starts_with("note: ") || line.ends_with(" found") {
+            out.push_str(line);
+            out.push('\n');
+        } else if t.starts_with("--> ") || t.starts_with("= help: ") {
+            out.push_str(t);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// `lu1 emit-c` with the runtime header.

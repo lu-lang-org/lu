@@ -1,0 +1,945 @@
+// Ownership checker (SPEC §6), the same as stage0's (`stage0/src/
+// ownership.rs`) for Lu0: every value has one owner. Using a value in a move
+// position (a `let`, an assignment, an `own` argument, a `return`, a
+// literal...) moves it, and the source cannot be used again until it is
+// assigned a new value. A field of a variable the function owns can be moved
+// on its own. Borrows (read and `mut` parameters, loop variables, match
+// bindings of a place) cannot be moved out of, and neither can list items.
+//
+// The analysis is per function and flow-sensitive: what may have been moved
+// is joined after branches, and loop bodies are analysed with what the
+// previous iteration moved.
+
+/// A move: of the variable declared at `key`, at `path` (empty for the whole
+/// variable), where it happened.
+struct Move {
+    key: int
+    path: []str
+    span: Span
+}
+
+/// What may have been moved; nothing matters where the code is unreachable.
+struct State {
+    live: bool
+    moves: map[str]Move
+}
+
+fn live_state() -> State {
+    return State{ live: true }
+}
+
+fn dead_state() -> State {
+    return State{ live: false }
+}
+
+/// Both paths may have been taken: moved on either means maybe moved.
+fn join_states(a: own State, b: own State) -> State {
+    if !a.live {
+        return b
+    }
+    if !b.live {
+        return a
+    }
+    var out = a
+    for k in b.moves.keys() {
+        if !out.moves.has(k) {
+            if let m = b.moves.get(k) {
+                out.moves.set(k, m)
+            }
+        }
+    }
+    return out
+}
+
+fn move_key(key: int, path: []str) -> str {
+    return "{key}:{path.join("/")}"
+}
+
+/// The path element marking that a match binding was moved out of a value.
+const PART = "#part"
+/// The path marking a match binding whose value an assignment replaced.
+const REPLACED = "#replaced"
+
+/// Two paths overlap when one is a prefix of the other (`a` and `a.b`). A
+/// marker stands for an unknown part, so it overlaps any field.
+fn paths_overlap(a: []str, b: []str) -> bool {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] != b[i] && !a[i].starts_with("#") && !b[i].starts_with("#") {
+            return false
+        }
+    }
+    return true
+}
+
+fn starts_with_path(path: []str, prefix: []str) -> bool {
+    if prefix.len() > path.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if path[i] != prefix[i] {
+            return false
+        }
+    }
+    return true
+}
+
+/// `p.body.left` for display.
+fn show_moved(root: str, path: []str) -> str {
+    var text = root
+    for part in path {
+        if part == PART || part == REPLACED {
+            continue
+        }
+        if part == "[]" {
+            text += "[...]"
+        } else {
+            text += "." + part
+        }
+    }
+    return text
+}
+
+enum Access {
+    Owned
+    Param
+    MutParam
+    LoopVar
+    MatchBinding
+}
+
+fn param_access(mode: Mode) -> Access {
+    return match mode {
+        Own => Access.Owned
+        Read => Access.Param
+        Mut => Access.MutParam
+    }
+}
+
+/// The value a match binding is part of.
+struct PartOf {
+    key: int
+    path: []str
+}
+
+struct OwnBinding {
+    ty: Ty
+    access: Access
+    /// The scope that declares it.
+    depth: int
+    parent: ?PartOf
+}
+
+/// Who owns the bindings of `match` or `if let`.
+enum Scrutinee {
+    /// A temporary: the bindings own its parts.
+    Temporary
+    /// A place the function owns: moving a binding moves the place.
+    Owned(key: int, path: []str)
+    /// A borrowed place: the bindings borrow it.
+    Borrowed
+}
+
+struct LoopFrame {
+    breaks: State
+    continues: State
+}
+
+/// A loop pass: the state at the end of an iteration and at its `break`s.
+struct Pass {
+    end: State
+    breaks: State
+}
+
+/// `x.a.b`: the variable's name and the fields.
+struct FieldPath {
+    root: str
+    path: []str
+}
+
+struct Owner {
+    info: Info
+    diags: []Diagnostic
+    /// (use offset, variable) pairs already reported.
+    reported: map[str]bool
+    scopes: []map[str]int
+    bindings: map[int]OwnBinding
+    state: State
+    /// Above zero while computing a loop's first iteration: no errors.
+    quiet: int
+    loops: []LoopFrame
+    /// For each enclosing `try`: the states at its `?`s, where `catch` starts.
+    tries: []State
+    /// The places that enclosing `for x in place` loops iterate over.
+    iterating: []PartOf
+}
+
+fn check_ownership(program: Program, info: own Info) -> []Diagnostic {
+    var o = Owner{ info: info, state: live_state() }
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                o.function(f)
+            }
+            _ => {}
+        }
+    }
+    return sort_diags(o.diags)
+}
+
+fn (o: mut Owner) error(start: int, key: int, d: own Diagnostic) {
+    let id = "{start}:{key}"
+    if o.quiet == 0 && !o.reported.has(id) {
+        o.reported.set(id, true)
+        o.diags.push(d)
+    }
+}
+
+fn (o: mut Owner) declare(name: str, key: int, ty: Ty, access: Access) {
+    let depth = o.scopes.len() - 1
+    o.scopes[depth].set(name, key)
+    o.bindings.set(key, OwnBinding{ ty: ty.clone(), access: access, depth: depth })
+    o.reinit(key, [])
+}
+
+/// The match bindings that are parts of `key` at `path` belong to its old
+/// value, which an assignment replaces: they cannot be used any more.
+fn (o: mut Owner) detach_bindings(key: int, path: []str, span: Span) {
+    var visible: []int = []
+    for s in o.scopes {
+        for name in s.keys() {
+            visible.push(s.get(name) ?? 0)
+        }
+    }
+    for b in visible {
+        var detach = false
+        if let binding = o.bindings.get(b) {
+            if let parent = binding.parent {
+                detach = parent.key == key && paths_overlap(parent.path, path)
+            }
+        }
+        if detach {
+            o.record(b, [REPLACED], span)
+        }
+    }
+}
+
+/// Records a move, unless an earlier one of the same place is recorded.
+fn (o: mut Owner) record(key: int, path: []str, span: Span) {
+    if !o.state.live {
+        return
+    }
+    let k = move_key(key, path)
+    if !o.state.moves.has(k) {
+        o.state.moves.set(k, Move{ key: key, path: path.clone(), span: span })
+    }
+}
+
+/// `key` at `path` holds a value again: forget the moves inside it.
+fn (o: mut Owner) reinit(key: int, path: []str) {
+    if !o.state.live {
+        return
+    }
+    var gone: []str = []
+    for k in o.state.moves.keys() {
+        if let m = o.state.moves.get(k) {
+            if m.key == key && starts_with_path(m.path, path) {
+                gone.push(k)
+            }
+        }
+    }
+    for k in gone {
+        o.state.moves.remove(k)
+    }
+}
+
+fn (o: Owner) lookup(name: str) -> ?int {
+    var i = o.scopes.len() - 1
+    for i >= 0 {
+        if let key = o.scopes[i].get(name) {
+            return key
+        }
+        i -= 1
+    }
+    return none
+}
+
+fn (o: Owner) local_ty(span: Span) -> Ty {
+    return o.info.local_types.get(span.start) ?? Ty.Bad
+}
+
+/// The first move recorded for `key` that overlaps `path` (`overlap`), or
+/// that `path` starts with (otherwise).
+fn (o: Owner) find_move(key: int, path: []str, overlap: bool) -> ?Move {
+    if !o.state.live {
+        return none
+    }
+    var found: ?Move = none
+    for k in o.state.moves.keys() {
+        if let m = o.state.moves.get(k) {
+            let hit = if overlap { paths_overlap(m.path, path) } else { starts_with_path(path, m.path) }
+            if m.key == key && hit {
+                var earlier = true
+                if let f = found {
+                    earlier = m.span.start < f.span.start
+                }
+                if earlier {
+                    found = m
+                }
+            }
+        }
+    }
+    return found
+}
+
+/// A use of `name` (the variable `key`) at `path`: nothing overlapping it
+/// may have been moved, nor the value a match binding is part of.
+fn (o: mut Owner) check_not_moved(key: int, name: str, path: []str, span: Span) {
+    if let m = o.find_move(key, path, true) {
+        var marker = ""
+        if m.path.len() > 0 {
+            marker = m.path[m.path.len() - 1]
+        }
+        o.report_moved(key, show_moved(name, m.path), marker, m.span, span)
+        return
+    }
+    // A binding of `match t { Node(l) => ... }` is part of `t`.
+    var parent: ?PartOf = none
+    if let b = o.bindings.get(key) {
+        parent = b.parent
+    }
+    if let p = parent {
+        if let m = o.find_move(p.key, p.path, false) {
+            o.error(span.start, key, Diagnostic{ message: "use of `{name}` after the value it is part of was moved", help: "clone `{name}` before that, if both are needed", start: span.start, end: span.end, note: "the value was moved here", note_at: m.span.start })
+        }
+    }
+}
+
+/// `marker` is the last element of the moved path, which tells how it moved.
+fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span, span: Span) {
+    // A move after the use in the source happened in an earlier iteration.
+    let earlier = if moved_at.start >= span.start { ", in an earlier iteration of the loop" } else { "" }
+    var message = "use of moved value `{what}`"
+    var note = "`{what}` moved here{earlier}"
+    var help = "use `{what}.clone()` where it is moved, if both places need it"
+    if marker == PART {
+        message = "use of `{what}` after a part of it was moved"
+        note = "a part of `{what}` moved here{earlier}"
+        help = "a match binding moved that part; clone the binding instead, if both are needed"
+    } else if marker == REPLACED {
+        message = "use of `{what}` after the value it is part of was replaced"
+        note = "replaced here{earlier}"
+        help = "use `{what}` before the assignment, or clone it"
+    }
+    o.error(span.start, key, Diagnostic{ message: message, help: help, start: span.start, end: span.end, note: note, note_at: moved_at.start })
+}
+
+// ------------------------------------------------------------- functions
+
+fn (o: mut Owner) function(f: FnDecl) {
+    var params: []ParamSig = []
+    if let receiver = f.receiver {
+        let type_name = match receiver.ty.kind {
+            Named(n) => n
+            _ => ""
+        }
+        if let m = o.info.method(type_name, f.name) {
+            params = m.params
+        } else {
+            return
+        }
+    } else if let sig = o.info.fns.get(f.name) {
+        params = sig.params
+    }
+    o.state = live_state()
+    o.scopes = [{}]
+    if let receiver = f.receiver {
+        let type_name = match receiver.ty.kind {
+            Named(n) => n
+            _ => ""
+        }
+        let ty = if o.info.is_enum(type_name) { Ty.Enum(type_name) } else { Ty.Struct(type_name) }
+        o.declare(receiver.name, receiver.span.start, ty, param_access(receiver.mode))
+    }
+    for i in 0..f.params.len() {
+        if i < params.len() {
+            o.declare(f.params[i].name, f.params[i].span.start, params[i].ty, param_access(params[i].mode))
+        }
+    }
+    o.block(f.body)
+}
+
+// ------------------------------------------------------------ statements
+
+fn (o: mut Owner) block(b: Block) {
+    o.value_block(b, false)
+}
+
+/// A block whose last expression is its value, moved out with `consume`.
+fn (o: mut Owner) value_block(b: Block, consume: bool) {
+    o.scopes.push({})
+    for i in 0..b.stmts.len() {
+        var done = false
+        if consume && i + 1 == b.stmts.len() {
+            match b.stmts[i] {
+                Expr(e) => {
+                    o.expr(e, true)
+                    done = true
+                }
+                _ => {}
+            }
+        }
+        if !done {
+            o.stmt(b.stmts[i])
+        }
+    }
+    o.scopes.pop()
+}
+
+fn (o: mut Owner) stmt(s: Stmt) {
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            o.expr(value, true)
+            if name != "_" {
+                o.declare(name, name_span.start, o.local_ty(name_span), Access.Owned)
+            }
+        }
+        Assign(target, op, value) => {
+            o.expr(value, true)
+            var handled = false
+            if op == "=" {
+                if let fp = o.field_path(target) {
+                    handled = true
+                    if let key = o.lookup(fp.root) {
+                        // Writing a field of a value moved as a whole is a use.
+                        if fp.path.len() > 0 {
+                            var parent: []str = []
+                            for i in 0..fp.path.len() - 1 {
+                                parent.push(fp.path[i])
+                            }
+                            if let m = o.find_move(key, parent, false) {
+                                o.report_moved(key, show_moved(fp.root, m.path), "", m.span, target.span)
+                            }
+                        }
+                        o.reinit(key, fp.path)
+                        o.detach_bindings(key, fp.path, target.span)
+                    }
+                }
+            }
+            if !handled {
+                o.expr(target, false)
+            }
+        }
+        Expr(e) => {
+            o.expr(e, false)
+        }
+        Return(value, span) => {
+            if let v = value {
+                o.expr(v, true)
+            }
+            o.state = dead_state()
+        }
+        Break(span) => {
+            let current = o.take_state()
+            if o.loops.len() > 0 {
+                let top = o.loops.len() - 1
+                let breaks = o.loops[top].breaks.clone()
+                o.loops[top].breaks = join_states(breaks, current)
+            }
+        }
+        Continue(span) => {
+            let current = o.take_state()
+            if o.loops.len() > 0 {
+                let top = o.loops.len() - 1
+                let continues = o.loops[top].continues.clone()
+                o.loops[top].continues = join_states(continues, current)
+            }
+        }
+        For(kind, body) => {
+            o.for_loop(kind, body)
+        }
+    }
+}
+
+/// The current state, leaving the code unreachable.
+fn (o: mut Owner) take_state() -> State {
+    let current = o.state.clone()
+    o.state = dead_state()
+    return current
+}
+
+fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
+    o.scopes.push({})
+    var iterated = false
+    // The header runs once, before the first iteration (a condition runs
+    // before each one, so it belongs to the body).
+    match kind {
+        Range(name, name_span, start, end) => {
+            o.expr(start, false)
+            o.expr(end, false)
+            if name != "_" {
+                o.declare(name, name_span.start, Ty.Int, Access.Owned)
+            }
+        }
+        Each(name, name_span, owned, iter) => {
+            o.expr(iter, owned)
+            if !owned {
+                if let fp = o.field_path(iter) {
+                    if let key = o.lookup(fp.root) {
+                        o.iterating.push(PartOf{ key: key, path: fp.path })
+                        iterated = true
+                    }
+                }
+            }
+            if name != "_" {
+                let access = if owned { Access.Owned } else { Access.LoopVar }
+                o.declare(name, name_span.start, o.local_ty(name_span), access)
+            }
+        }
+        _ => {}
+    }
+    // The first pass finds what an iteration moves; the second checks the
+    // body with that moved at its start, as in any later iteration.
+    let entry = o.state.clone()
+    o.quiet += 1
+    let first = o.loop_pass(kind, body)
+    o.quiet -= 1
+    o.state = join_states(entry, first.end)
+    let head = o.state.clone()
+    let second = o.loop_pass(kind, body)
+    o.state = match kind {
+        Infinite => second.breaks
+        _ => join_states(second.breaks, head)
+    }
+    if iterated {
+        o.iterating.pop()
+    }
+    o.scopes.pop()
+}
+
+/// One iteration from the current state.
+fn (o: mut Owner) loop_pass(kind: ForKind, body: Block) -> Pass {
+    let start = o.state.clone()
+    o.loops.push(LoopFrame{ breaks: dead_state(), continues: dead_state() })
+    match kind {
+        Cond(cond) => {
+            o.expr(cond, false)
+        }
+        // Each iteration has a new loop variable.
+        Range(name, name_span, first, last) => {
+            o.reinit(name_span.start, [])
+        }
+        Each(name, name_span, owned, iter) => {
+            o.reinit(name_span.start, [])
+        }
+        Infinite => {}
+    }
+    let after_cond = o.state.clone()
+    o.block(body)
+    let frame = o.loops.pop() ?? LoopFrame{ breaks: dead_state(), continues: dead_state() }
+    let end = join_states(o.take_state(), frame.continues)
+    o.state = start
+    let breaks = match kind {
+        // Leaving because the condition is false.
+        Cond(cond) => join_states(frame.breaks, after_cond)
+        _ => frame.breaks
+    }
+    return Pass{ end: end, breaks: breaks }
+}
+
+// ----------------------------------------------------------- expressions
+
+/// Visits an expression; with `consume`, its value is moved.
+fn (o: mut Owner) expr(e: Expr, consume: bool) {
+    match e.kind {
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        o.expr(x, false)
+                    }
+                    Text(text) => {}
+                }
+            }
+        }
+        Ident(name) => {
+            if !o.info.variant_refs.has(e.id) {
+                o.place(e, consume)
+            }
+        }
+        Field(base, name, name_span) => {
+            if !o.info.variant_refs.has(e.id) {
+                o.place(e, consume)
+            }
+        }
+        Index(base, index) => {
+            o.place(e, consume)
+        }
+        Unary(op, operand) => {
+            o.expr(operand, false)
+        }
+        Binary(op, left, right) => {
+            if op == "??" {
+                o.expr(left, true)
+                let before = o.state.clone()
+                o.expr(right, consume)
+                o.state = join_states(before, o.take_state())
+            } else if op == "&&" || op == "||" {
+                o.expr(left, false)
+                let before = o.state.clone()
+                o.expr(right, false)
+                o.state = join_states(before, o.take_state())
+            } else {
+                o.expr(left, false)
+                o.expr(right, false)
+            }
+        }
+        List(items) => {
+            for x in items {
+                o.expr(x, true)
+            }
+        }
+        Map(entries) => {
+            for entry in entries {
+                o.expr(entry.key, true)
+                o.expr(entry.value, true)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            for f in fields {
+                o.expr(f.value, true)
+            }
+        }
+        Propagate(inner) => {
+            o.expr(inner, true)
+            // On failure, the error goes to the enclosing `catch`.
+            if o.tries.len() > 0 {
+                let top = o.tries.len() - 1
+                let frame = o.tries[top].clone()
+                o.tries[top] = join_states(frame, o.state.clone())
+            }
+        }
+        Or(value, binding, handler) => {
+            o.expr(value, true)
+            let before = o.state.clone()
+            match handler {
+                Value(fallback) => {
+                    o.expr(fallback, consume)
+                }
+                Block(block) => {
+                    o.scopes.push({})
+                    if let b = binding {
+                        if b.name != "_" {
+                            o.declare(b.name, b.span.start, o.local_ty(b.span), Access.Owned)
+                        }
+                    }
+                    o.value_block(block, consume)
+                    o.scopes.pop()
+                }
+            }
+            o.state = join_states(before, o.take_state())
+        }
+        TryCatch(body, binding, handler) => {
+            o.tries.push(dead_state())
+            o.value_block(body, consume)
+            let body_end = o.take_state()
+            o.state = o.tries.pop() ?? dead_state()
+            o.scopes.push({})
+            if binding.name != "_" {
+                o.declare(binding.name, binding.span.start, o.local_ty(binding.span), Access.Owned)
+            }
+            o.value_block(handler, consume)
+            o.scopes.pop()
+            o.state = join_states(body_end, o.take_state())
+        }
+        Call(callee, callee_span, type_args, args) => {
+            o.args(args)
+            if callee == "panic" {
+                o.state = dead_state()
+            }
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            let is_module = o.info.module_calls.has(e.id)
+            if !is_module && !o.info.variant_refs.has(e.id) {
+                let mode = o.info.arg_modes.get(receiver.id) ?? Mode.Read
+                o.expr(receiver, mode == Mode.Own)
+            }
+            o.args(args)
+            let is_os = match receiver.kind {
+                Ident(m) => m == "os"
+                _ => false
+            }
+            if is_module && method == "exit" && is_os {
+                o.state = dead_state()
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            let scrutinee = if binding.is_some() { o.scrutinee(cond) } else { Scrutinee.Temporary }
+            let temporary = match scrutinee {
+                Temporary => true
+                _ => false
+            }
+            o.expr(cond, binding.is_some() && temporary)
+            let after_cond = o.state.clone()
+            o.scopes.push({})
+            if let b = binding {
+                o.declare_binding(b.name, b.span, scrutinee)
+            }
+            o.value_block(then, consume)
+            o.scopes.pop()
+            let then_end = o.take_state()
+            o.state = after_cond
+            if let other = otherwise {
+                match other {
+                    Block(b) => {
+                        o.value_block(b, consume)
+                    }
+                    If(x) => {
+                        o.expr(x, consume)
+                    }
+                }
+            }
+            o.state = join_states(then_end, o.take_state())
+        }
+        Match(scrutinee, arms) => {
+            let owner = o.scrutinee(scrutinee)
+            let temporary = match owner {
+                Temporary => true
+                _ => false
+            }
+            o.expr(scrutinee, temporary)
+            let start = o.state.clone()
+            var end = dead_state()
+            for arm in arms {
+                o.state = start.clone()
+                o.scopes.push({})
+                match arm.pattern.kind {
+                    Variant(name, has_bindings, bindings) => {
+                        for b in bindings {
+                            if b.name != "_" {
+                                o.declare_binding(b.name, b.span, owner)
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                match arm.body {
+                    Expr(x) => {
+                        o.expr(x, consume)
+                    }
+                    Block(b) => {
+                        o.value_block(b, consume)
+                    }
+                }
+                o.scopes.pop()
+                end = join_states(end, o.take_state())
+            }
+            o.state = if arms.len() == 0 { start } else { end }
+        }
+        _ => {}
+    }
+}
+
+/// Arguments, moved into `own` parameters and borrowed by the others.
+fn (o: mut Owner) args(args: []Arg) {
+    for a in args {
+        let mode = o.info.arg_modes.get(a.e.id) ?? Mode.Read
+        o.expr(a.e, mode == Mode.Own)
+    }
+}
+
+/// `x.a.b` as the variable's name and the fields; none for anything else.
+fn (o: Owner) field_path(e: Expr) -> ?FieldPath {
+    match e.kind {
+        Ident(name) => {
+            return FieldPath{ root: name, path: [] }
+        }
+        Field(base, field, field_span) => {
+            if o.info.variant_refs.has(e.id) {
+                return none
+            }
+            if let fp = o.field_path(base) {
+                var path = fp.path
+                path.push(field)
+                return FieldPath{ root: fp.root, path: path }
+            }
+            return none
+        }
+        _ => {
+            return none
+        }
+    }
+}
+
+/// Whether `e` is a place rooted in a variable (fields and items of it).
+fn (o: Owner) is_place(e: Expr) -> bool {
+    return match e.kind {
+        Ident(name) => o.lookup(name).is_some()
+        Field(base, name, name_span) => !o.info.variant_refs.has(e.id) && o.is_place(base)
+        Index(base, index) => o.is_place(base)
+        _ => false
+    }
+}
+
+/// Who owns what `match` or `if let` binds out of `e`.
+fn (o: Owner) scrutinee(e: Expr) -> Scrutinee {
+    if !o.is_place(e) {
+        return Scrutinee.Temporary
+    }
+    if let fp = o.field_path(e) {
+        let key = o.lookup(fp.root) ?? 0
+        var owned = false
+        if let b = o.bindings.get(key) {
+            owned = match b.access {
+                Owned => true
+                _ => false
+            }
+        }
+        if owned {
+            return Scrutinee.Owned(key, fp.path)
+        }
+        return Scrutinee.Borrowed
+    }
+    // An item of a list.
+    return Scrutinee.Borrowed
+}
+
+fn (o: mut Owner) declare_binding(name: str, span: Span, scrutinee: Scrutinee) {
+    let access = match scrutinee {
+        Borrowed => Access.MatchBinding
+        _ => Access.Owned
+    }
+    o.declare(name, span.start, o.local_ty(span), access)
+    match scrutinee {
+        Owned(key, path) => {
+            if let b = o.bindings.get(span.start) {
+                var with_parent = b
+                with_parent.parent = PartOf{ key: key, path: path.clone() }
+                o.bindings.set(span.start, with_parent)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn access_is(a: Access, b: Access) -> bool {
+    return access_code(a) == access_code(b)
+}
+
+fn access_code(a: Access) -> int {
+    return match a {
+        Owned => 0
+        Param => 1
+        MutParam => 2
+        LoopVar => 3
+        MatchBinding => 4
+    }
+}
+
+/// `x`, `x.f` or `x[i]`: a use of `x`, and with `consume` a move.
+fn (o: mut Owner) place(e: Expr, consume: bool) {
+    // The root variable, and the path to the place (reversed while walking).
+    var reversed: []str = []
+    var root = ""
+    var cur = e.clone()
+    for {
+        var next: ?Expr = none
+        var stop = false
+        match cur.kind {
+            Ident(name) => {
+                root = name
+                stop = true
+            }
+            Field(base, field, field_span) => {
+                if o.info.variant_refs.has(cur.id) {
+                    o.expr(cur, false)
+                    return
+                }
+                reversed.push(field)
+                next = base.clone()
+            }
+            Index(base, index) => {
+                o.expr(index, false)
+                reversed.push("[]")
+                next = base.clone()
+            }
+            // A temporary: its parts can be moved out.
+            _ => {
+                o.expr(cur, false)
+                return
+            }
+        }
+        if stop {
+            break
+        }
+        if let n = next {
+            cur = n
+        }
+    }
+    // A constant.
+    let key = o.lookup(root) ?? -1
+    if key < 0 {
+        return
+    }
+    var path: []str = []
+    var i = reversed.len() - 1
+    for i >= 0 {
+        path.push(reversed[i])
+        i -= 1
+    }
+    o.check_not_moved(key, root, path, e.span)
+    if !consume || o.info.is_copy(o.info.ty(e)) {
+        return
+    }
+    let binding = o.bindings.get(key) ?? OwnBinding{ ty: Ty.Bad, access: Access.Owned, depth: 0 }
+    let text = show_moved(root, path)
+    // Which item would move is only known at run time.
+    for p in path {
+        if p == "[]" {
+            o.error(e.span.start, key, Diagnostic{ message: "cannot move an item out of `{root}`: `{text}`", help: "clone it: `{text}.clone()`, or pass it where a borrow is enough", start: e.span.start, end: e.span.end })
+            return
+        }
+    }
+    var help = ""
+    var iterated = false
+    for it in o.iterating {
+        if it.key == key && paths_overlap(it.path, path) {
+            iterated = true
+        }
+    }
+    match binding.access {
+        Owned => {
+            if !iterated {
+                o.record(key, path, e.span)
+                if let parent = binding.parent {
+                    var parent_path = parent.path.clone()
+                    parent_path.push(PART)
+                    o.record(parent.key, parent_path, e.span)
+                }
+                return
+            }
+            help = "the loop borrows `{text}` while it runs; clone it, or move it after the loop"
+        }
+        Param => {
+            help = "`{root}` is borrowed from the caller; take it as `{root}: own {show(binding.ty)}` to move it, or clone it: `{text}.clone()`"
+        }
+        MutParam => {
+            help = "`{root}` is a `mut` borrow; clone it: `{text}.clone()`"
+        }
+        LoopVar => {
+            help = "`{root}` borrows an item of the list; clone it: `{text}.clone()`, or loop with `for {root} in own ...` to own the items"
+        }
+        MatchBinding => {
+            help = "`{root}` borrows part of the matched value; clone it: `{text}.clone()`"
+        }
+    }
+    var message = ""
+    if access_is(binding.access, Access.Owned) {
+        message = "cannot move `{text}` while iterating over it"
+    } else if path.len() == 0 {
+        message = "cannot move out of `{root}`, which is borrowed"
+    } else {
+        message = "cannot move `{text}` out of `{root}`, which is borrowed"
+    }
+    o.error(e.span.start, key, Diagnostic{ message: message, help: help, start: e.span.start, end: e.span.end })
+}

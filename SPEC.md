@@ -1463,6 +1463,22 @@ lu1 emit-c stage1 stage0/runtime/lu_rt.h > lu2.c
 cc -std=gnu11 -O2 -pthread lu2.c -o lu2       # stage1, built by itself
 ```
 
+### Completing stage1 (M12)
+
+stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte. stage1 stays written in Lu0, so luc0 can always build it.
+
+| Slice | Adds to stage1 | Status |
+|---|---|---|
+| Ownership | moves, borrow modes, exclusivity and escapes (stage0's `ownership.rs`) | Planned |
+| Typed errors | `T!E`, and `try`/`catch` with typed errors | Planned |
+| Closures | function values and closures | Planned |
+| Generics | generic functions, structs and enums, expanded like stage0 | Planned |
+| Interfaces | interfaces as bounds and as values | Planned |
+| Concurrency | `spawn`, channels, `select`, `scope`, `Mutex`, `Shared`, `Atomic` | Planned |
+| The rest of the language | `uses`, the JSON built-ins, `ai.tool`, and the standard modules written in Lu (`std/http`, `std/ai`, `std/ui`) | Planned |
+| JavaScript | the browser backend | Planned |
+| Retirement | `lu`, built from stage1, replaces luc0: the runtimes and standard modules are embedded, and every test passes with it | Planned |
+
 ## 18. Implementation roadmap
 
 | Milestone | Scope | Status |
@@ -1479,5 +1495,5 @@ cc -std=gnu11 -O2 -pthread lu2.c -o lu2       # stage1, built by itself
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Done |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
 | M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
-| M12 | stage1 compiles the whole language; stage0 is retired | Planned |
+| M12 | stage1 compiles the whole language; stage0 is retired (§17, "Completing stage1") | In progress |
 | M13 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

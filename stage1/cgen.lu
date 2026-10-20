@@ -93,7 +93,7 @@ fn c_type(t: Ty) -> str {
         List(item) => "lu_{type_key(t)}"
         Optional(inner) => "lu_{type_key(t)}"
         Map(key, value) => "lu_{type_key(t)}"
-        Result(value) => "lu_{type_key(t)}"
+        Result(value, err) => "lu_{type_key(t)}"
         ErrorT => "lu_error"
         _ => "void"
     }
@@ -112,7 +112,7 @@ fn needs_clone_fn(t: Ty) -> bool {
         List(item) => true
         Optional(inner) => true
         Map(key, value) => true
-        Result(value) => true
+        Result(value, err) => true
         _ => false
     }
 }
@@ -310,10 +310,11 @@ fn add_composite(t: Ty, set: mut map[str]Ty) {
                 add_composite(inner, mut set)
             }
         }
-        Result(value) => {
+        Result(value, err) => {
             if !set.has(type_key(t)) {
                 set.set(type_key(t), t.clone())
                 add_composite(value, mut set)
+                add_composite(err, mut set)
             }
         }
         Map(key, value) => {
@@ -375,9 +376,9 @@ fn composite_types(info: Info) -> []Ty {
     add_composite(Ty.List(Ty.Str), mut set)
     add_composite(Ty.Optional(Ty.Int), mut set)
     add_composite(Ty.Optional(Ty.Str), mut set)
-    add_composite(Ty.Result(Ty.Str), mut set)
-    add_composite(Ty.Result(Ty.Unit), mut set)
-    add_composite(Ty.Result(Ty.List(Ty.Str)), mut set)
+    add_composite(fallible(Ty.Str), mut set)
+    add_composite(fallible(Ty.Unit), mut set)
+    add_composite(fallible(Ty.List(Ty.Str)), mut set)
     var types: []Ty = []
     for key in sort_strs(set.keys()) {
         if let t = set.get(key) {
@@ -411,7 +412,7 @@ fn value_nodes(t: Ty) -> []VNode {
         Struct(name) => [VNode{ user: true, name: name }]
         Enum(name) => [VNode{ user: true, name: name }]
         Optional(inner) => [VNode{ wrapper: t.clone() }]
-        Result(value) => [VNode{ wrapper: t.clone() }]
+        Result(value, err) => [VNode{ wrapper: t.clone() }]
         // Lists and maps are defined first and hold only pointers.
         _ => []
     }
@@ -487,7 +488,11 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
             if let v = value {
                 value_ty = g.resolve(v)
             }
-            Ty.Result(value_ty)
+            var err_ty = Ty.ErrorT
+            if let e = err {
+                err_ty = g.resolve(e)
+            }
+            Ty.Result(value_ty, err_ty)
         }
         Map(key, value) => Ty.Map(g.resolve(key), g.resolve(value))
         Named(name) => {
@@ -683,7 +688,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
     g.line("    lu_argc = argc;")
     g.line("    lu_argv = argv;")
     if g.info.main_fallible {
-        let result = c_type(Ty.Result(Ty.Unit))
+        let result = c_type(fallible(Ty.Unit))
         g.line("    {result} r = lu_fn_main();")
         g.line("    if (!r.ok) \{")
         g.line("        fflush(stdout);")
@@ -722,11 +727,11 @@ fn (g: mut Gen) value_type_definitions(composites: []Ty) {
                 Optional(inner) => {
                     g.line("struct {c_type(t)} \{ bool some; {c_type(inner)} value; \};")
                 }
-                Result(value) => {
+                Result(value, err) => {
                     if is_unit(value) {
-                        g.line("struct {c_type(t)} \{ bool ok; lu_error err; \};")
+                        g.line("struct {c_type(t)} \{ bool ok; {c_type(err)} err; \};")
                     } else {
-                        g.line("struct {c_type(t)} \{ bool ok; {c_type(value)} value; lu_error err; \};")
+                        g.line("struct {c_type(t)} \{ bool ok; {c_type(value)} value; {c_type(err)} err; \};")
                     }
                 }
                 _ => {}
@@ -760,8 +765,11 @@ fn (g: Gen) node_deps(n: VNode) -> []VNode {
             Optional(inner) => {
                 deps = value_nodes(inner)
             }
-            Result(value) => {
+            Result(value, err) => {
                 deps = value_nodes(value)
+                for d in own value_nodes(err) {
+                    deps.push(d)
+                }
             }
             _ => {}
         }
@@ -903,9 +911,12 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
                     g.line("    if (v.some) r.value = {clone_expr(inner, "v.value")};")
                 }
             }
-            Result(value) => {
+            Result(value, err) => {
                 if needs_clone_fn(value) {
                     g.line("    if (v.ok) r.value = {clone_expr(value, "v.value")};")
+                }
+                if needs_clone_fn(err) {
+                    g.line("    if (!v.ok) r.err = {clone_expr(err, "v.err")};")
                 }
             }
             Map(key, value) => {
@@ -1550,7 +1561,7 @@ fn (g: mut Gen) expr(e: Expr) -> str {
             OkSome(result) => {
                 var opt = Ty.Bad
                 match result {
-                    Result(value) => {
+                    Result(value, err) => {
                         opt = value.clone()
                     }
                     _ => {}
@@ -2002,29 +2013,55 @@ fn (g: mut Gen) assign_value(e: Expr, tmp: str) {
     }
 }
 
-/// The C statements that hand an error to the enclosing `catch`, or return
-/// it from the current function.
-fn (g: Gen) fail_with(err: str) -> str {
+/// The C statements that hand an error of type `from` to the enclosing
+/// `catch`, or return it from the current function, converting it to the
+/// general `Error` where that is expected.
+fn (g: mut Gen) fail_with(err: str, from: Ty) -> str {
+    var to = Ty.ErrorT
+    if g.try_stack.len() > 0 {
+        to = g.try_stack[g.try_stack.len() - 1].ty.clone()
+    } else {
+        match g.current_ret {
+            Result(value, e) => {
+                to = e.clone()
+            }
+            _ => {}
+        }
+    }
+    var converted = err
+    if !same(from, to) {
+        converted = "((lu_error)\{{g.error_message(from, err)}\})"
+    }
     if g.try_stack.len() > 0 {
         let t = g.try_stack.len() - 1
-        return "{g.try_stack[t].err} = {err}; goto {g.try_stack[t].label};"
+        return "{g.try_stack[t].err} = {converted}; goto {g.try_stack[t].label};"
     }
-    return "return (({c_type(g.current_ret)})\{.ok = false, .err = {err}\});"
+    return "return (({c_type(g.current_ret)})\{.ok = false, .err = {converted}\});"
+}
+
+/// The message of a typed error, from its `message()` method.
+fn (g: Gen) error_message(t: Ty, c: str) -> str {
+    if is_error_type(t) {
+        return "({c}).message"
+    }
+    return "{method_name(type_name(t) ?? "", "message")}({c})"
 }
 
 /// `fallible?`
 fn (g: mut Gen) propagate(inner: Expr) -> str {
     let result_ty = g.info.final_ty(inner)
     var value = Ty.Bad
+    var err_ty = Ty.ErrorT
     match result_ty {
-        Result(v) => {
+        Result(v, e) => {
             value = v.clone()
+            err_ty = e.clone()
         }
         _ => {}
     }
     let c = g.expr(inner)
     let t = g.fresh("t_res")
-    let fail = g.fail_with("{t}.err")
+    let fail = g.fail_with("{t}.err", err_ty)
     let r = c_type(result_ty)
     if c_has_value(value) {
         return "(\{ {r} {t} = {c}; if (!{t}.ok) \{ {fail} \} {t}.value; \})"
@@ -2053,9 +2090,11 @@ fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
         Or(value, binding, handler) => {
             let result_ty = g.info.final_ty(value)
             var inner = Ty.Bad
+            var err_ty = Ty.ErrorT
             match result_ty {
-                Result(v) => {
+                Result(v, e) => {
                     inner = v.clone()
+                    err_ty = e.clone()
                 }
                 _ => {}
             }
@@ -2082,7 +2121,7 @@ fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
                     if let b = binding {
                         if b.name != "_" {
                             let c_name = g.declare(b.name, false)
-                            g.line("lu_error {c_name} = {t}.err;")
+                            g.line("{c_type(err_ty)} {c_name} = {t}.err;")
                         }
                     }
                     if target != "" {
@@ -2127,9 +2166,10 @@ fn (g: mut Gen) try_lines(e: Expr, tmp: ?str) {
             let end = g.fresh("lu_end")
             let err = g.fresh("t_err")
             let target = tmp ?? ""
-            g.line("lu_error {err};")
+            let err_ty = g.info.catch_types.get(e.id) ?? Ty.ErrorT
+            g.line("{c_type(err_ty)} {err};")
             g.line("\{")
-            g.try_stack.push(TryCtx{ label: label, err: err, ty: Ty.ErrorT })
+            g.try_stack.push(TryCtx{ label: label, err: err, ty: err_ty.clone() })
             if target != "" {
                 g.indent += 1
                 g.value_block(body, target)
@@ -2146,7 +2186,7 @@ fn (g: mut Gen) try_lines(e: Expr, tmp: ?str) {
             g.scopes.push({})
             if binding.name != "_" {
                 let c_name = g.declare(binding.name, false)
-                g.line("lu_error {c_name} = {err};")
+                g.line("{c_type(err_ty)} {c_name} = {err};")
             }
             if target != "" {
                 g.value_block(handler, target)
@@ -2173,11 +2213,11 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     let ok = g.fresh("t_ok")
     let key = "{module}.{name}"
     if key == "fs.read_file" {
-        let r = c_type(Ty.Result(Ty.Str))
+        let r = c_type(fallible(Ty.Str))
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_fs_read_file({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
     if key == "fs.write_file" {
-        let r = c_type(Ty.Result(Ty.Unit))
+        let r = c_type(fallible(Ty.Unit))
         return "(\{ lu_error {err} = \{0\}; bool {ok} = lu_fs_write_file({cs[0]}, {cs[1]}, &{err}); ({r})\{{ok}, {err}\}; \})"
     }
     if key == "fs.exists" {
@@ -2185,7 +2225,7 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     }
     if key == "fs.list_dir" {
         let l = c_type(str_list)
-        let r = c_type(Ty.Result(str_list.clone()))
+        let r = c_type(fallible(str_list.clone()))
         let n = g.fresh("t_count")
         return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; \})"
     }

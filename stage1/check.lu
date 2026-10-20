@@ -42,8 +42,14 @@ struct Checker {
     iter_borrows: []IterBorrow
     /// Short names of imported modules (`fs` for `import "std/fs"`).
     imports: map[str]bool
-    /// Number of enclosing `try` blocks: inside one, `?` jumps to `catch`.
-    try_depth: int
+    /// For each enclosing `try`: the errors its `?`s send to `catch`.
+    try_errors: [][]TryError
+}
+
+/// An error that a `?` inside `try` sends to `catch`, and where.
+struct TryError {
+    ty: Ty
+    span: Span
 }
 
 fn is_builtin(name: str) -> bool {
@@ -220,14 +226,14 @@ fn (c: mut Checker) collect(program: Program) {
             Fn(f) => {
                 if f.name == "main" && f.receiver.is_none() {
                     found_main = true
-                    var fallible = false
+                    var main_fallible = false
                     if let r = f.ret {
-                        fallible = is_unit_result(c.peek_type(r))
+                        main_fallible = same(c.peek_type(r), fallible(Ty.Unit))
                     }
-                    if f.params.len() > 0 || (f.ret.is_some() && !fallible) {
+                    if f.params.len() > 0 || (f.ret.is_some() && !main_fallible) {
                         c.error_help("`main` must take no parameters and return nothing or `!`", f.name_span, "write `fn main()` or `fn main() -> !`")
                     }
-                    c.info.main_fallible = fallible
+                    c.info.main_fallible = main_fallible
                 }
             }
             _ => {}
@@ -368,7 +374,13 @@ fn value_deps(t: Ty) -> []str {
         Struct(name) => [name]
         Enum(name) => [name]
         Optional(inner) => value_deps(inner)
-        Result(value) => value_deps(value)
+        Result(value, err) => {
+            var deps = value_deps(value)
+            for d in own value_deps(err) {
+                deps.push(d)
+            }
+            deps
+        }
         _ => []
     }
 }
@@ -520,16 +532,21 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if let v = value {
                 value_ty = c.resolve_type(v)
             }
+            var err_ty = Ty.ErrorT
+            var err_span = t.span
             if let e = err {
-                c.unsupported("an error type after `!`", e.span)
-                return Ty.Bad
+                err_ty = c.resolve_type(e)
+                err_span = e.span
             }
             if is_result(value_ty) {
                 c.error("a fallible type cannot be fallible again", t.span)
-            } else if is_error_type(value_ty) {
-                c.error_help("`{show(Ty.Result(value_ty.clone()))}` uses the same type for the value and the error", t.span, "wrap one of them in a struct, or use an enum for the error")
+            } else if is_result(err_ty) {
+                c.error_help("`{show(err_ty)}` cannot be an error type", err_span, "use a struct or an enum for errors")
+            } else if same(value_ty, err_ty) && !is_bad(value_ty) {
+                // `return x` could not tell success from failure.
+                c.error_help("`{show(Ty.Result(value_ty.clone(), err_ty.clone()))}` uses the same type for the value and the error", t.span, "wrap one of them in a struct, or use an enum for the error")
             }
-            return Ty.Result(value_ty)
+            return Ty.Result(value_ty, err_ty)
         }
         Map(key, value) => {
             let key_ty = c.resolve_type(key)
@@ -598,7 +615,11 @@ fn (c: Checker) peek_type(t: TypeExpr) -> Ty {
             if let v = value {
                 value_ty = c.peek_type(v)
             }
-            Ty.Result(value_ty)
+            var err_ty = Ty.ErrorT
+            if let e = err {
+                err_ty = c.peek_type(e)
+            }
+            Ty.Result(value_ty, err_ty)
         }
         Map(key, value) => Ty.Map(c.peek_type(key), c.peek_type(value))
         Named(name) => c.named(name)
@@ -1128,8 +1149,8 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     return target.clone()
                 }
             }
-            Result(inner) => {
-                // In a `T!` context, a `T` is the success and an `Error` the
+            Result(inner, err) => {
+                // In a `T!E` context, a `T` is the success and an `E` the
                 // failure; success comes first.
                 if fits(ty, inner) {
                     c.info.coercions.set(e.id, Coercion.Ok(target.clone()))
@@ -1144,7 +1165,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     }
                     _ => {}
                 }
-                if is_error_type(ty) {
+                if fits(ty, err) {
                     c.info.coercions.set(e.id, Coercion.Err(target.clone()))
                     return target.clone()
                 }
@@ -1170,7 +1191,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
     var lit_expected = expected.clone()
     if let x = expected {
         match x {
-            Result(inner) => {
+            Result(inner, err) => {
                 lit_expected = inner.clone()
             }
             _ => {}
@@ -1400,9 +1421,21 @@ fn (c: mut Checker) check_map(entries: []MapEntry, expected: ?Ty, span: Span) ->
 fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
     let ty = c.check_value(inner, none)
     match ty {
-        Result(value) => {
-            if c.try_depth == 0 && !is_result(c.ret) && !is_bad(c.ret) {
-                c.error_help("`?` can only be used in a function that returns `T!`, or inside `try`", span, "change the return type to `T!` (or `!`), or handle the error with `or err \{ ... \}`")
+        Result(value, err) => {
+            if c.try_errors.len() > 0 {
+                // The `catch` decides how errors arrive (see `check_try`).
+                let top = c.try_errors.len() - 1
+                c.try_errors[top].push(TryError{ ty: err.clone(), span: span })
+                return value.clone()
+            }
+            match c.ret {
+                Result(v, wanted) => {
+                    c.check_error_conversion(err, wanted, span)
+                }
+                Bad => {}
+                _ => {
+                    c.error_help("`?` can only be used in a function that returns `T!`, or inside `try`", span, "change the return type to `T!` (or `!`), or handle the error with `or err \{ ... \}`")
+                }
             }
             return value.clone()
         }
@@ -1420,6 +1453,39 @@ fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
     }
 }
 
+/// An error of type `from` arriving where `to` is expected: the same type,
+/// or a typed error converted to the general `Error` by its `message()`.
+fn (c: mut Checker) check_error_conversion(from: Ty, to: Ty, span: Span) {
+    if same(from, to) || is_bad(from) || is_bad(to) {
+        return
+    }
+    if !is_error_type(to) {
+        c.error_help("`?` cannot turn an error of type `{show(from)}` into a `{show(to)}`", span, "handle it with `or err \{ ... \}` and return a `{show(to)}`")
+        return
+    }
+    var converts = false
+    if let m = c.method_sig(from, "message") {
+        converts = m.recv_mode == Mode.Read && m.params.len() == 0 && is_str(m.ret)
+    }
+    if !converts {
+        var help = "handle the error with `or err \{ ... \}` and return an `error(...)`"
+        if type_name(from).is_some() {
+            help = "add `fn (e: {show(from)}) message() -> str`, or handle the error with `or err \{ ... \}`"
+        }
+        c.error_help("`{show(from)}` cannot be converted to `Error`: it has no method `message() -> str`", span, help)
+    }
+}
+
+/// A method of a user type, or a built-in one.
+fn (c: Checker) method_sig(t: Ty, method: str) -> ?MethodSig {
+    if let name = type_name(t) {
+        if let m = c.info.method(name, method) {
+            return m
+        }
+    }
+    return builtin_method(t, method)
+}
+
 /// `fallible or fallback` and `fallible or err { ... }`.
 fn (c: mut Checker) check_or(e: Expr, want_value: bool) -> Ty {
     var result = Ty.Bad
@@ -1428,9 +1494,11 @@ fn (c: mut Checker) check_or(e: Expr, want_value: bool) -> Ty {
             // No conversion on the left: it must already be fallible.
             let ty = c.check_value(value, none)
             var inner = Ty.Bad
+            var err_ty = Ty.Bad
             match ty {
-                Result(v) => {
+                Result(v, err) => {
                     inner = v.clone()
+                    err_ty = err.clone()
                 }
                 Bad => {}
                 Optional(o) => {
@@ -1459,7 +1527,7 @@ fn (c: mut Checker) check_or(e: Expr, want_value: bool) -> Ty {
                     c.scopes.push({})
                     if let b = binding {
                         if b.name != "_" {
-                            c.declare_local(b.name, b.span, Local{ ty: Ty.ErrorT, kind: LocalKind.MatchBinding, mode: Mode.Read })
+                            c.declare_local(b.name, b.span, Local{ ty: err_ty.clone(), kind: LocalKind.MatchBinding, mode: Mode.Read })
                         }
                     }
                     if want_value && has_value(inner) {
@@ -1507,17 +1575,43 @@ fn (c: mut Checker) check_try(e: Expr, want_value: bool, expected: ?Ty) -> Ty {
     var ty = Ty.Unit
     match e.kind {
         TryCatch(body, binding, handler) => {
-            c.try_depth += 1
+            c.try_errors.push([])
             var body_ty = Ty.Unit
             if want_value {
                 body_ty = c.check_value_block(body, expected.clone())
             } else {
                 c.check_block(body)
             }
-            c.try_depth -= 1
+            // One error type for every `?` makes it the type of `err`; with
+            // several, each is converted to the general `Error`.
+            let errors = c.try_errors.pop() ?? []
+            var catch_ty = Ty.ErrorT
+            var first: ?Ty = none
+            var all_same = true
+            for err in errors {
+                if is_bad(err.ty) {
+                    continue
+                }
+                if let f = first {
+                    if !same(f, err.ty) {
+                        all_same = false
+                    }
+                } else {
+                    first = err.ty.clone()
+                }
+            }
+            if let f = first {
+                if all_same {
+                    catch_ty = f
+                }
+            }
+            for err in errors {
+                c.check_error_conversion(err.ty, catch_ty, err.span)
+            }
+            c.info.catch_types.set(e.id, catch_ty.clone())
             c.scopes.push({})
             if binding.name != "_" {
-                c.declare_local(binding.name, binding.span, Local{ ty: Ty.ErrorT, kind: LocalKind.MatchBinding, mode: Mode.Read })
+                c.declare_local(binding.name, binding.span, Local{ ty: catch_ty.clone(), kind: LocalKind.MatchBinding, mode: Mode.Read })
             }
             var handler_ty = Ty.Unit
             if want_value {

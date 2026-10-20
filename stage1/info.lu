@@ -77,6 +77,8 @@ struct Info {
     arg_modes: map[int]Mode
     /// The type of each local variable, by the offset of its declaration.
     local_types: map[int]Ty
+    /// The type of `err` in each `try ... catch err`.
+    catch_types: map[int]Ty
 }
 
 /// The type of an expression before any conversion.
@@ -137,7 +139,7 @@ fn (i: Info) is_copy(t: Ty) -> bool {
         }
         Enum(name) => i.enums.has(name) && i.is_plain(name)
         Optional(inner) => i.is_copy(inner)
-        Result(value) => i.is_copy(value)
+        Result(value, err) => i.is_copy(value) && i.is_copy(err)
         _ => false
     }
 }
@@ -165,10 +167,10 @@ fn param(name: str, ty: own Ty) -> ParamSig {
 fn module_fn(module: str, name: str) -> ?FnSig {
     let key = "{module}.{name}"
     return match key {
-        "fs.read_file" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Result(Ty.Str) }
-        "fs.write_file" => FnSig{ params: [param("path", Ty.Str), param("content", Ty.Str)], ret: Ty.Result(Ty.Unit) }
+        "fs.read_file" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Str) }
+        "fs.write_file" => FnSig{ params: [param("path", Ty.Str), param("content", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.exists" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Bool }
-        "fs.list_dir" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Result(Ty.List(Ty.Str)) }
+        "fs.list_dir" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.List(Ty.Str)) }
         "os.args" => FnSig{ params: [], ret: Ty.List(Ty.Str) }
         "os.env" => FnSig{ params: [param("name", Ty.Str)], ret: Ty.Optional(Ty.Str) }
         "os.exit" => FnSig{ params: [param("code", Ty.Int)], ret: Ty.Never }

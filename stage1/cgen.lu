@@ -2,6 +2,12 @@
 // codegen.rs`), byte for byte, so the two can be compared and stage1 can
 // rebuild itself. It follows stage0 function by function: the temporaries
 // are numbered in the same order, and the types are emitted in the same order.
+//
+// A function value is `{env, call}`: `call(env, args...)` runs it. Each
+// closure literal becomes a C function taking its environment, the struct of
+// its captures. A closure that does not escape points to the captured
+// variables, in a compound literal that lives until the call returns; one
+// that escapes owns a heap copy of them.
 
 /// A local variable in C: its name, and whether it is a pointer (a `mut`
 /// parameter or receiver).
@@ -41,6 +47,11 @@ struct Gen {
     bases: []int
     current_ret: Ty
     try_stack: []TryCtx
+    /// Closure functions and environments of the function being generated,
+    /// emitted before it.
+    lifted: []str
+    /// Named functions used as values, whose adapter is already generated.
+    fn_ref_thunks: map[str]bool
 }
 
 /// The C of a checked Lu0 program. `runtime` is the text of `lu_rt.h`.
@@ -83,6 +94,11 @@ fn method_name(type_name: str, method: str) -> str {
     return "lu_m_{mangle(type_name, method)}"
 }
 
+fn c_param(mode: Mode, t: Ty, name: str) -> str {
+    let star = if mode == Mode.Mut { " *" } else { " " }
+    return "{c_type(t)}{star}{name}"
+}
+
 fn c_type(t: Ty) -> str {
     return match t {
         Int => "int64_t"
@@ -94,6 +110,7 @@ fn c_type(t: Ty) -> str {
         Optional(inner) => "lu_{type_key(t)}"
         Map(key, value) => "lu_{type_key(t)}"
         Result(value, err) => "lu_{type_key(t)}"
+        Fn(params, ret) => "lu_{type_key(t)}"
         ErrorT => "lu_error"
         _ => "void"
     }
@@ -317,6 +334,15 @@ fn add_composite(t: Ty, set: mut map[str]Ty) {
                 add_composite(err, mut set)
             }
         }
+        Fn(params, ret) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                for p in params {
+                    add_composite(p.ty, mut set)
+                }
+                add_composite(ret, mut set)
+            }
+        }
         Map(key, value) => {
             if !set.has(type_key(t)) {
                 set.set(type_key(t), t.clone())
@@ -495,6 +521,17 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
             Ty.Result(value_ty, err_ty)
         }
         Map(key, value) => Ty.Map(g.resolve(key), g.resolve(value))
+        Fn(params, ret) => {
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: g.resolve(p.ty) })
+            }
+            var r = Ty.Unit
+            if let x = ret {
+                r = g.resolve(x)
+            }
+            Ty.Fn(ps, r)
+        }
         Named(name) => {
             if name == "Error" {
                 Ty.ErrorT
@@ -588,6 +625,13 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
             }
             Map(key, value) => {
                 g.line("struct {c_type(t)} \{ {c_type(key)} *keys; {c_type(value)} *vals; bool *alive; int64_t n; int64_t cap; int64_t len; int64_t *slots; int64_t nslots; \};")
+            }
+            Fn(params, ret) => {
+                var ps = ["void *env"]
+                for i in 0..params.len() {
+                    ps.push(c_param(params[i].mode, params[i].ty, "a{i}"))
+                }
+                g.line("struct {c_type(t)} \{ void *env; {c_type(ret)} (*call)({ps.join(", ")}); \};")
             }
             _ => {}
         }
@@ -1132,6 +1176,20 @@ fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
 }
 
 fn (g: mut Gen) function(f: FnDecl) {
+    g.bufs.push([])
+    g.function_body(f)
+    let body = g.bufs.pop() ?? []
+    let lifted = g.lifted.clone()
+    g.lifted = []
+    for piece in lifted {
+        g.emit(piece)
+    }
+    for piece in body {
+        g.emit(piece)
+    }
+}
+
+fn (g: mut Gen) function_body(f: FnDecl) {
     g.scopes.push({})
     let proto = g.prototype(f, true)
     if let receiver = f.receiver {
@@ -1633,6 +1691,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
         }
         Ident(name) => {
+            if g.info.fn_refs.has(e.id) {
+                return g.fn_ref(name)
+            }
             if let local = g.lookup(name) {
                 if local.is_ptr {
                     return "(*{local.c_name})"
@@ -1640,6 +1701,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 return local.c_name
             }
             return "lu_c_{name}"
+        }
+        Closure(closure) => {
+            return g.closure(e, closure, g.info.ty(e))
         }
         Unary(op, operand) => {
             if op == "-" {
@@ -1651,6 +1715,13 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return g.binary(op, left, right, line)
         }
         Call(callee, callee_span, type_args, args) => {
+            if let fn_ty = g.info.fn_calls.get(e.id) {
+                var value = ""
+                if let local = g.lookup(callee) {
+                    value = if local.is_ptr { "(*{local.c_name})" } else { local.c_name }
+                }
+                return g.value_call(fn_ty, value, args)
+            }
             return g.call(callee, args, line)
         }
         Field(base, field, field_span) => {
@@ -1697,6 +1768,25 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
 }
 
 fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, line: int) -> str {
+    if g.info.field_calls.has(e.id) {
+        var fn_ty = Ty.Bad
+        if let tn = type_name(g.info.ty(receiver)) {
+            fn_ty = g.info.field_type(tn, method) ?? Ty.Bad
+        }
+        let value = "({g.expr(receiver)}).f_{method}"
+        return g.value_call(fn_ty, value, args)
+    }
+    if method == "map" {
+        match g.info.ty(receiver) {
+            List(item) => {
+                let result = g.info.ty(e)
+                let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone() }, Operand{ is_mut: false, e: args[0].e.clone() }])
+                let body = g.list_loop(item, "map", result, seq.cs)
+                return wrap(seq.prelude, body)
+            }
+            _ => {}
+        }
+    }
     if g.info.module_calls.has(e.id) {
         let module = match receiver.kind {
             Ident(m) => m
@@ -1756,6 +1846,9 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
     }
     match recv_ty {
         List(item) => {
+            if method == "filter" || method == "find" || method == "any" || method == "all" {
+                return g.list_loop(item, method, recv_ty, cs)
+            }
             return match method {
                 "len" => "({r}).len"
                 "is_empty" => "(({r}).len == 0)"
@@ -1805,6 +1898,194 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
             return r
         }
     }
+}
+
+/// `xs.map(f)`, `filter`, `find`, `any` and `all`: a loop calling `f` on
+/// each item. `cs` holds the list and the function; `result` is the type of
+/// `map`'s result (or the list type).
+fn (g: mut Gen) list_loop(item: Ty, method: str, result: Ty, cs: []str) -> str {
+    let list = c_type(Ty.List(item.clone()))
+    var out_item = Ty.Bool
+    if method == "map" {
+        match result {
+            List(x) => {
+                out_item = x.clone()
+            }
+            _ => {}
+        }
+    }
+    let f_ty = Ty.Fn([FnParam{ mode: Mode.Read, ty: item.clone() }], out_item)
+    let l = g.fresh("t_l")
+    let f = g.fresh("t_f")
+    let i = g.fresh("t_i")
+    let r = g.fresh("t_r")
+    let head = "{list} {l} = {cs[0]}; {c_type(f_ty)} {f} = {cs[1]}; "
+    let each = "for (int64_t {i} = 0; {i} < {l}.len; {i}++)"
+    let call = "{f}.call({f}.env, {l}.ptr[{i}])"
+    let item_copy = clone_expr(item, "{l}.ptr[{i}]")
+    if method == "map" {
+        let out = c_type(result)
+        return "(\{ {head}{out} {r} = \{0\}; {each} \{ {out}_push(&{r}, {call}); \} {r}; \})"
+    }
+    if method == "filter" {
+        return "(\{ {head}{list} {r} = \{0\}; {each} \{ if ({call}) {list}_push(&{r}, {item_copy}); \} {r}; \})"
+    }
+    if method == "find" {
+        let opt = c_type(Ty.Optional(item.clone()))
+        return "(\{ {head}{opt} {r} = \{0\}; {each} \{ if ({call}) \{ {r} = ({opt})\{true, {item_copy}\}; break; \} \} {r}; \})"
+    }
+    if method == "any" {
+        return "(\{ {head}bool {r} = false; {each} \{ if ({call}) \{ {r} = true; break; \} \} {r}; \})"
+    }
+    return "(\{ {head}bool {r} = true; {each} \{ if (!{call}) \{ {r} = false; break; \} \} {r}; \})"
+}
+
+/// A call of a function value: the function first, then the arguments in
+/// order: `(\{ F t = f; t.call(t.env, args); \})`.
+fn (g: mut Gen) value_call(fn_ty: Ty, value: str, args: []Arg) -> str {
+    let t = g.fresh("t_fn")
+    let head = "{c_type(fn_ty)} {t} = {value}; "
+    var operands: []Operand = []
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    let seq = g.call_operands(operands)
+    var call_args = ["{t}.env"]
+    for c in seq.cs {
+        call_args.push(c)
+    }
+    return "(\{ {head}{seq.prelude}{t}.call({call_args.join(", ")}); \})"
+}
+
+/// A named function used as a value: `\{NULL, adapter\}`.
+fn (g: mut Gen) fn_ref(name: str) -> str {
+    var params: []ParamSig = []
+    var ret = Ty.Unit
+    if let sig = g.info.fns.get(name) {
+        params = sig.params
+        ret = sig.ret
+    }
+    let ty = sig_type(params, ret)
+    let thunk = "lu_ref_{name}"
+    if !g.fn_ref_thunks.has(name) {
+        g.fn_ref_thunks.set(name, true)
+        var ps = ["void *env"]
+        var call_args: []str = []
+        for i in 0..params.len() {
+            ps.push(c_param(params[i].mode, params[i].ty, "a{i}"))
+            call_args.push("a{i}")
+        }
+        let call = "lu_fn_{name}({call_args.join(", ")})"
+        let body = if c_has_value(ret) { "(void)env; return {call};" } else { "(void)env; {call};" }
+        g.lifted.push("static {c_type(ret)} {thunk}({ps.join(", ")}) \{ {body} \}\n")
+    }
+    return "(({c_type(ty)})\{NULL, {thunk}\})"
+}
+
+/// A closure literal: its function (and environment struct) are lifted
+/// before the enclosing function; the value points to its captures.
+/// `fn_ty` is the closure's function type.
+fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
+    let info = g.info.closures.get(e.id) ?? ClosureInfo{ ret: Ty.Unit }
+    let n = g.fresh("closure")
+    let env = "lu_env_{n}"
+    let fn_name = "lu_{n}"
+
+    // The environment: the capability frames it was created under, and
+    // pointers to the captured variables, or copies of them.
+    var fields: []str = []
+    for i in 0..info.captures.len() {
+        let star = if info.by_ref[i] { " *" } else { " " }
+        fields.push("{c_type(info.captures[i].ty)}{star}c{i};")
+    }
+    g.lifted.push("struct {env} \{ lu_caps *caps; {fields.join(" ")} \};\n")
+
+    // The function, generated with fresh state; nested closures land in `lifted` first.
+    g.bufs.push([])
+    let saved_indent = g.indent
+    let saved_scopes = g.scopes.clone()
+    let saved_ret = g.current_ret.clone()
+    let saved_try = g.try_stack.clone()
+    g.indent = 0
+    g.scopes = []
+    g.current_ret = info.ret.clone()
+    g.try_stack = []
+    var captured: map[str]CLocal = {}
+    for i in 0..info.captures.len() {
+        captured.set(info.captures[i].name, CLocal{ c_name: "env->c{i}", is_ptr: info.by_ref[i] })
+    }
+    g.scopes.push(captured)
+    g.scopes.push({})
+    var params = ["void *env_"]
+    for p in info.params {
+        let local = g.declare(p.name, p.mode == Mode.Mut)
+        params.push(c_param(p.mode, p.ty, local))
+    }
+    g.line("static {c_type(info.ret)} {fn_name}_body({params.join(", ")}) \{")
+    g.indent += 1
+    if info.captures.len() == 0 {
+        g.line("(void)env_;")
+    } else {
+        g.line("struct {env} *env = env_;")
+    }
+    g.stmts(closure.body.stmts)
+    if is_unit_result(info.ret) {
+        g.line("return {g.ok_unit()};")
+    }
+    g.indent -= 1
+    g.line("\}")
+    // The closure runs within the capabilities of where it was created,
+    // wherever it is called.
+    var wrapper_params = ["void *env_"]
+    var call_args = ["env_"]
+    for i in 0..info.params.len() {
+        wrapper_params.push(c_param(info.params[i].mode, info.params[i].ty, "a{i}"))
+        call_args.push("a{i}")
+    }
+    let call = "{fn_name}_body({call_args.join(", ")})"
+    let ret = c_type(info.ret)
+    let keep = if c_has_value(info.ret) { "{ret} t_r = " } else { "" }
+    let give = if c_has_value(info.ret) { "return t_r; " } else { "" }
+    g.line("static {ret} {fn_name}({wrapper_params.join(", ")}) \{ lu_caps *t_saved = lu_caps_top; lu_caps_enter(((struct {env} *)env_)->caps); {keep}{call}; lu_caps_top = t_saved; {give}\}")
+    let function = g.bufs.pop() ?? []
+    for piece in function {
+        g.lifted.push(piece)
+    }
+    g.indent = saved_indent
+    g.scopes = saved_scopes
+    g.current_ret = saved_ret
+    g.try_stack = saved_try
+
+    // The value.
+    let fn_c = c_type(fn_ty)
+    var names: []str = []
+    var ptrs: []bool = []
+    for cap in info.captures {
+        let local = g.lookup(cap.name) ?? CLocal{ c_name: "", is_ptr: false }
+        names.push(local.c_name)
+        ptrs.push(local.is_ptr)
+    }
+    if info.escaping {
+        // On the heap: copies of the captures.
+        let t = g.fresh("t_env")
+        var init = "struct {env} *{t} = lu_alloc(sizeof *{t}); {t}->caps = lu_caps_top; "
+        for i in 0..names.len() {
+            var value = ""
+            if info.by_ref[i] {
+                value = if ptrs[i] { names[i] } else { "&{names[i]}" }
+            } else {
+                let v = if ptrs[i] { "(*{names[i]})" } else { names[i] }
+                value = clone_expr(info.captures[i].ty, v)
+            }
+            init += "{t}->c{i} = {value}; "
+        }
+        return "(\{ {init}({fn_c})\{{t}, {fn_name}\}; \})"
+    }
+    var inits = ["lu_caps_top"]
+    for i in 0..names.len() {
+        inits.push(if ptrs[i] { names[i] } else { "&{names[i]}" })
+    }
+    return "(({fn_c})\{&(struct {env})\{{inits.join(", ")}\}, {fn_name}\})"
 }
 
 fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {

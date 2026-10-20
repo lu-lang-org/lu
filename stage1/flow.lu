@@ -61,6 +61,19 @@ fn overlaps(a: []str, b: []str) -> bool {
 /// A place borrowed with `mut` cannot be used by any other operand. With
 /// `two_phase`, the first operand (a receiver) may be read by the others.
 fn (c: mut Checker) check_exclusivity(operands: []Operand, two_phase: bool) {
+    // Closures that do not escape borrow what they use for the whole call:
+    // one that modifies a variable conflicts with any other closure using it.
+    for i in 0..operands.len() {
+        for j in i + 1..operands.len() {
+            var conflict = c.closure_conflict(operands[i].e, operands[j].e)
+            if conflict == "" {
+                conflict = c.closure_conflict(operands[j].e, operands[i].e)
+            }
+            if conflict != "" && is_closure_expr(operands[i].e) && is_closure_expr(operands[j].e) {
+                c.error("`{conflict}` is modified by one closure argument and also used by another", operands[j].e.span)
+            }
+        }
+    }
     for i in 0..operands.len() {
         let path = place_path(operands[i].e)
         if path.len() == 0 {
@@ -90,6 +103,33 @@ fn (c: mut Checker) check_exclusivity(operands: []Operand, two_phase: bool) {
             }
         }
     }
+}
+
+fn is_closure_expr(e: Expr) -> bool {
+    return match e.kind {
+        Closure(closure) => true
+        _ => false
+    }
+}
+
+/// The first variable (by name) that `x`, a closure that does not escape,
+/// modifies and `y` mentions; "" if none.
+fn (c: Checker) closure_conflict(x: Expr, y: Expr) -> str {
+    if let info = c.info.closures.get(x.id) {
+        if !info.escaping {
+            var names: []str = []
+            for n in info.mutated.keys() {
+                if mentions(y, n) {
+                    names.push(n)
+                }
+            }
+            let sorted = sort_strs(names)
+            if sorted.len() > 0 {
+                return sorted[0]
+            }
+        }
+    }
+    return ""
 }
 
 /// Whether `e` is a place that overlaps `path`.
@@ -163,6 +203,14 @@ fn (c: Checker) may_mutate(e: Expr, path: []str) -> bool {
         Match(scrutinee, arms) => mentions(e, path[0])
         Or(value, binding, handler) => mentions(e, path[0])
         TryCatch(body, binding, handler) => mentions(e, path[0])
+        // A closure that does not escape runs during the call, with its captures borrowed.
+        Closure(closure) => {
+            var mutates = false
+            if let info = c.info.closures.get(e.id) {
+                mutates = !info.escaping && info.mutated.has(path[0])
+            }
+            mutates
+        }
         _ => false
     }
 }

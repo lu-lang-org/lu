@@ -20,6 +20,16 @@ enum Ty {
     Map(key: Ty, value: Ty)
     /// `T!E`: a `T`, or an error `E` (`T!` when `E` is `Error`).
     Result(value: Ty, err: Ty)
+    /// A function value: `fn(int, mut []str) -> bool`.
+    Fn(params: []FnParam, ret: Ty)
+    /// A type still to be inferred (what the function passed to `map` returns).
+    Var(id: int)
+}
+
+/// A parameter of a function type.
+struct FnParam {
+    mode: Mode
+    ty: Ty
 }
 
 /// `T!`: a `T`, or an `Error`.
@@ -61,7 +71,27 @@ fn same(a: Ty, b: Ty) -> bool {
             Result(v, e) => same(value, v) && same(err, e)
             _ => false
         }
+        Fn(params, ret) => match b {
+            Fn(other, r) => same_params(params, other) && same(ret, r)
+            _ => false
+        }
+        Var(id) => match b {
+            Var(other) => id == other
+            _ => false
+        }
     }
+}
+
+fn same_params(a: []FnParam, b: []FnParam) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].mode != b[i].mode || !same(a[i].ty, b[i].ty) {
+            return false
+        }
+    }
+    return true
 }
 
 /// The variants without fields, numbered for `same`.
@@ -121,6 +151,59 @@ fn is_list(t: Ty) -> bool {
     }
 }
 
+fn is_fn(t: Ty) -> bool {
+    return match t {
+        Fn(params, ret) => true
+        _ => false
+    }
+}
+
+/// Whether the type has inference variables left.
+fn has_vars(t: Ty) -> bool {
+    return match t {
+        Var(id) => true
+        List(item) => has_vars(item)
+        Optional(inner) => has_vars(inner)
+        Map(key, value) => has_vars(key) || has_vars(value)
+        Result(value, err) => has_vars(value) || has_vars(err)
+        Fn(params, ret) => {
+            var any = has_vars(ret)
+            for p in params {
+                any = any || has_vars(p.ty)
+            }
+            any
+        }
+        _ => false
+    }
+}
+
+/// Whether the type contains `Bad` (an error was reported in it).
+fn has_bad(t: Ty) -> bool {
+    return match t {
+        Bad => true
+        List(item) => has_bad(item)
+        Optional(inner) => has_bad(inner)
+        Map(key, value) => has_bad(key) || has_bad(value)
+        Result(value, err) => has_bad(value) || has_bad(err)
+        Fn(params, ret) => {
+            var any = has_bad(ret)
+            for p in params {
+                any = any || has_bad(p.ty)
+            }
+            any
+        }
+        _ => false
+    }
+}
+
+fn mode_prefix(mode: Mode) -> str {
+    return match mode {
+        Read => ""
+        Mut => "mut "
+        Own => "own "
+    }
+}
+
 fn is_result(t: Ty) -> bool {
     return match t {
         Result(value, err) => true
@@ -169,6 +252,15 @@ fn show(t: Ty) -> str {
             let e = if is_error_type(err) { "" } else { show(err) }
             "{v}!{e}"
         }
+        Fn(params, ret) => {
+            var ps: []str = []
+            for p in params {
+                ps.push("{mode_prefix(p.mode)}{show(p.ty)}")
+            }
+            let r = if is_unit(ret) { "" } else { " -> {show(ret)}" }
+            "fn({ps.join(", ")}){r}"
+        }
+        Var(id) => "_"
     }
 }
 
@@ -189,6 +281,19 @@ fn fits(actual: Ty, expected: Ty) -> bool {
         }
         Result(a, e1) => match expected {
             Result(b, e2) => fits(a, b) && fits(e1, e2)
+            _ => false
+        }
+        // Parameters and results must match both ways.
+        Fn(p1, r1) => match expected {
+            Fn(p2, r2) => {
+                var ok = p1.len() == p2.len() && fits(r1, r2) && fits(r2, r1)
+                if ok {
+                    for i in 0..p1.len() {
+                        ok = ok && p1[i].mode == p2[i].mode && fits(p1[i].ty, p2[i].ty) && fits(p2[i].ty, p1[i].ty)
+                    }
+                }
+                ok
+            }
             _ => false
         }
         Map(k1, v1) => match expected {
@@ -213,7 +318,23 @@ fn type_key(t: Ty) -> str {
         Optional(inner) => "O{type_key(inner)}"
         Map(key, value) => "M{type_key(key)}{type_key(value)}"
         Result(value, err) => "R{type_key(value)}{type_key(err)}"
+        // `F`, the parameter count, a mode letter and key per parameter, the result.
+        Fn(params, ret) => {
+            var keys = ""
+            for p in params {
+                keys += mode_key(p.mode) + type_key(p.ty)
+            }
+            "F{params.len()}{keys}{type_key(ret)}"
+        }
         ErrorT => "e"
         _ => "v"
+    }
+}
+
+fn mode_key(mode: Mode) -> str {
+    return match mode {
+        Read => "r"
+        Mut => "m"
+        Own => "o"
     }
 }

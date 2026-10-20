@@ -2,8 +2,8 @@
 // messages as stage0's checker (`stage0/src/checker.rs`) for Lu0. It records
 // what the C backend needs in `Info`.
 //
-// Not here: generics, interfaces, closures and concurrency (stage1 compiles
-// Lu0), and the ownership checks of stage0's `ownership.rs`.
+// Not here yet: generics, interfaces and concurrency. Ownership is checked
+// afterwards, in `own.lu`.
 
 struct CheckResult {
     info: Info
@@ -44,6 +44,52 @@ struct Checker {
     imports: map[str]bool
     /// For each enclosing `try`: the errors its `?`s send to `catch`.
     try_errors: [][]TryError
+    /// Solutions of inference variables.
+    vars: map[int]Ty
+    next_var: int
+    /// Closures being checked, outermost first.
+    closures: []ClosureCtx
+    /// Closure literals passed directly to a function-typed parameter.
+    nonescaping: map[int]bool
+    /// Borrowed functions passed directly to a function-typed parameter.
+    fn_borrow_ok: map[int]bool
+}
+
+/// A closure being checked.
+struct ClosureCtx {
+    /// Scopes from this index on belong to the closure; older ones are captured.
+    scope_base: int
+    escaping: bool
+    captures: []Field
+    mutated: map[str]bool
+}
+
+/// A function-typed parameter: a borrow of a closure that may live on the
+/// caller's stack, so it must not be stored.
+fn is_borrowed_fn(local: Local) -> bool {
+    return match local.kind {
+        Param => local.mode == Mode.Read && is_fn(local.ty)
+        _ => false
+    }
+}
+
+/// Parameters that borrow a function: read-only, with a function type as
+/// declared. Only those receive closures that do not escape.
+fn fn_borrows(params: []ParamSig) -> []bool {
+    var out: []bool = []
+    for p in params {
+        out.push(p.mode == Mode.Read && is_fn(p.ty))
+    }
+    return out
+}
+
+/// The expected type with `?` and `!` layers removed.
+fn peel(t: Ty) -> Ty {
+    return match t {
+        Optional(inner) => peel(inner)
+        Result(value, err) => peel(value)
+        _ => t.clone()
+    }
 }
 
 /// An error that a `?` inside `try` sends to `catch`, and where.
@@ -556,8 +602,15 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             return Ty.Map(key_ty, c.resolve_type(value))
         }
         Fn(params, ret) => {
-            c.unsupported("function types", t.span)
-            return Ty.Bad
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: c.resolve_type(p.ty) })
+            }
+            var r = Ty.Unit
+            if let x = ret {
+                r = c.resolve_type(x)
+            }
+            return Ty.Fn(ps, r)
         }
         App(name, args) => {
             c.unsupported("`{name}[...]`", t.span)
@@ -622,6 +675,17 @@ fn (c: Checker) peek_type(t: TypeExpr) -> Ty {
             Ty.Result(value_ty, err_ty)
         }
         Map(key, value) => Ty.Map(c.peek_type(key), c.peek_type(value))
+        Fn(params, ret) => {
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: c.peek_type(p.ty) })
+            }
+            var r = Ty.Unit
+            if let x = ret {
+                r = c.peek_type(x)
+            }
+            Ty.Fn(ps, r)
+        }
         Named(name) => c.named(name)
         _ => Ty.Bad
     }
@@ -864,11 +928,34 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.check_stmt_expr(e, true)
         }
         Return(value, span) => {
-            let expected = c.ret.clone()
+            let expected = c.resolve_vars(c.ret)
+            if has_vars(expected) {
+                // A closure whose result comes from what it returns (`xs.map(fn(x) \{ ... \})`).
+                // An open result (`_`) gives no hint: `none` or `[]` need a written type.
+                let hint: ?Ty = match expected {
+                    Var(id) => none
+                    _ => expected.clone()
+                }
+                var ty = Ty.Unit
+                var at = span
+                if let v = value {
+                    ty = c.check_value(v, hint)
+                    at = v.span
+                }
+                if !c.unify_value(expected, ty) {
+                    let shown = c.resolve_vars(expected)
+                    c.error("expected `{show(shown)}`, found `{show(ty)}`", at)
+                }
+                return
+            }
             if let v = value {
                 if is_unit(expected) {
                     c.check_value(v, none)
-                    c.error("this function does not return a value", v.span)
+                    if c.closures.len() == 0 {
+                        c.error("this function does not return a value", v.span)
+                    } else {
+                        c.error_help("this closure does not return a value", v.span, "declare its result: `fn(...) -> T \{ ... \}`")
+                    }
                 } else {
                     c.check_against(v, expected)
                 }
@@ -1041,7 +1128,204 @@ fn (c: mut Checker) check_place_help(e: Expr, help: str) -> bool {
             return false
         }
     }
-    return c.check_place_root(e, help)
+    if !c.check_place_root(e, help) {
+        return false
+    }
+    if path.len() > 0 {
+        return c.note_capture_mutation(path[0], e.span)
+    }
+    return true
+}
+
+/// A closure modifying a variable it captures: only allowed when the
+/// closure does not escape (it borrows the variable then).
+fn (c: mut Checker) note_capture_mutation(name: str, span: Span) -> bool {
+    let index = c.binding_scope(name)
+    if index < 0 {
+        return true
+    }
+    var k = c.closures.len() - 1
+    for k >= 0 {
+        if c.closures[k].scope_base <= index {
+            break
+        }
+        if c.closures[k].escaping {
+            c.error_help("cannot modify `{name}` inside a closure that escapes", span, "a closure stored, returned or passed as `own` keeps its own copy of `{name}`; only one passed directly to a function-typed parameter (`f: fn(...)`) can modify it")
+            return false
+        }
+        c.closures[k].mutated.set(name, true)
+        k -= 1
+    }
+    return true
+}
+
+/// Looks up a variable for a use, recording it as a capture of every
+/// closure between the use and the variable's declaration.
+fn (c: mut Checker) use_local(name: str, span: Span) -> ?Local {
+    let index = c.binding_scope(name)
+    if index < 0 {
+        return none
+    }
+    let found = c.scopes[index].get(name)
+    if let local = found {
+        var borrowed_capture = false
+        var k = c.closures.len() - 1
+        for k >= 0 {
+            if c.closures[k].scope_base <= index {
+                break
+            }
+            borrowed_capture = borrowed_capture || (c.closures[k].escaping && is_borrowed_fn(local))
+            var known = false
+            for cap in c.closures[k].captures {
+                known = known || cap.name == name
+            }
+            if !known {
+                c.closures[k].captures.push(Field{ name: name, ty: local.ty.clone() })
+            }
+            k -= 1
+        }
+        if borrowed_capture {
+            c.error_help("the borrowed function `{name}` cannot be used by a closure that escapes", span, "take it as `own` to keep it: `{name}: own {show(local.ty)}`")
+        }
+    }
+    return found
+}
+
+// --------------------------------------------------------------- inference
+
+fn (c: mut Checker) fresh_var() -> Ty {
+    c.next_var += 1
+    return Ty.Var(c.next_var)
+}
+
+/// `t` with every solved inference variable replaced by its solution.
+fn (c: Checker) resolve_vars(t: Ty) -> Ty {
+    return match t {
+        Var(id) => {
+            if let solved = c.vars.get(id) {
+                c.resolve_vars(solved)
+            } else {
+                t.clone()
+            }
+        }
+        List(item) => Ty.List(c.resolve_vars(item))
+        Optional(inner) => Ty.Optional(c.resolve_vars(inner))
+        Result(value, err) => Ty.Result(c.resolve_vars(value), c.resolve_vars(err))
+        Map(key, value) => Ty.Map(c.resolve_vars(key), c.resolve_vars(value))
+        Fn(params, ret) => {
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: c.resolve_vars(p.ty) })
+            }
+            Ty.Fn(ps, c.resolve_vars(ret))
+        }
+        _ => t.clone()
+    }
+}
+
+/// Makes `a` and `b` equal by solving inference variables; false if they cannot be.
+fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
+    let x = c.resolve_vars(a)
+    let y = c.resolve_vars(b)
+    match x {
+        Var(i) => {
+            var same_var = false
+            match y {
+                Var(j) => {
+                    same_var = i == j
+                }
+                _ => {}
+            }
+            if !same_var {
+                c.vars.set(i, y.clone())
+            }
+            return true
+        }
+        _ => {}
+    }
+    match y {
+        Var(j) => {
+            c.vars.set(j, x.clone())
+            return true
+        }
+        _ => {}
+    }
+    if is_bad(x) || is_bad(y) {
+        return true
+    }
+    match x {
+        List(p) => {
+            match y {
+                List(q) => {
+                    return c.unify_types(p, q)
+                }
+                _ => {}
+            }
+        }
+        Optional(p) => {
+            match y {
+                Optional(q) => {
+                    return c.unify_types(p, q)
+                }
+                _ => {}
+            }
+        }
+        Result(p, e1) => {
+            match y {
+                Result(q, e2) => {
+                    return c.unify_types(p, q) && c.unify_types(e1, e2)
+                }
+                _ => {}
+            }
+        }
+        Map(k1, v1) => {
+            match y {
+                Map(k2, v2) => {
+                    return c.unify_types(k1, k2) && c.unify_types(v1, v2)
+                }
+                _ => {}
+            }
+        }
+        Fn(p1, r1) => {
+            match y {
+                Fn(p2, r2) => {
+                    if p1.len() != p2.len() {
+                        return false
+                    }
+                    for i in 0..p1.len() {
+                        if p1[i].mode != p2[i].mode || !c.unify_types(p1[i].ty, p2[i].ty) {
+                            return false
+                        }
+                    }
+                    return c.unify_types(r1, r2)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return same(x, y)
+}
+
+/// Unifies the type a value is used as with the value's type, allowing the
+/// same conversions as `check_value`: a `T` used as a `?X` or an `X!`.
+fn (c: mut Checker) unify_value(wanted: Ty, actual: Ty) -> bool {
+    if c.unify_types(wanted, actual) {
+        return true
+    }
+    let plain = !is_optional(actual) && !is_result(actual) && !is_never(actual) && !is_unit(actual)
+    if plain {
+        match c.resolve_vars(wanted) {
+            Optional(inner) => {
+                return c.unify_types(inner, actual)
+            }
+            Result(inner, err) => {
+                return c.unify_types(inner, actual)
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
 fn (c: mut Checker) check_place_root(e: Expr, help: str) -> bool {
@@ -1182,6 +1466,13 @@ fn needs_context(e: Expr) -> bool {
         List(items) => items.len() == 0
         Map(entries) => entries.len() == 0
         None => true
+        Closure(closure) => {
+            var untyped = closure.ret.is_none()
+            for p in closure.params {
+                untyped = untyped || p.ty.is_none()
+            }
+            untyped
+        }
         _ => false
     }
 }
@@ -1238,7 +1529,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             return c.check_try(e, true, expected)
         }
         Ident(name) => {
-            ty = c.check_ident(name, e.span)
+            ty = c.check_ident(e, name)
         }
         Unary(op, operand) => {
             ty = if op == "-" { Ty.Int } else { Ty.Bool }
@@ -1295,7 +1586,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             return c.check_match(e, true, expected)
         }
         Closure(closure) => {
-            c.unsupported("closures", e.span)
+            ty = c.check_closure(e, closure, expected)
         }
         Spawn(closure) => {
             c.unsupported("`spawn`", e.span)
@@ -1646,7 +1937,7 @@ fn (c: Checker) module_ref(receiver: Expr) -> ?str {
 
 fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Span, args: []Arg) -> Ty {
     if let sig = module_fn(module, name) {
-        c.check_args("`{module}.{name}`", span, sig.params, args)
+        c.check_args("`{module}.{name}`", span, sig.params, [], args)
         c.info.module_calls.set(e.id, true)
         return sig.ret
     }
@@ -1657,16 +1948,21 @@ fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Spa
     return Ty.Bad
 }
 
-fn (c: mut Checker) check_ident(name: str, span: Span) -> Ty {
-    if let local = c.lookup(name) {
+fn (c: mut Checker) check_ident(e: Expr, name: str) -> Ty {
+    let span = e.span
+    if let local = c.use_local(name, span) {
+        if is_borrowed_fn(local) && !c.fn_borrow_ok.has(e.id) {
+            c.error_help("`{name}` is a borrowed function: it can only be called or passed to a function parameter", span, "to keep it, take it as `own`: `{name}: own {show(local.ty)}`")
+        }
         return local.ty
     }
     if let t = c.info.consts.get(name) {
         return t
     }
-    if c.info.fns.has(name) {
-        c.unsupported("functions as values", span)
-        return Ty.Bad
+    // A named function used as a value.
+    if let sig = c.info.fns.get(name) {
+        c.info.fn_refs.set(e.id, true)
+        return sig_type(sig.params, sig.ret)
     }
     if is_builtin(name) {
         c.error("`{name}` is a function; call it with `{name}(...)`", span)
@@ -1682,6 +1978,120 @@ fn (c: mut Checker) check_ident(name: str, span: Span) -> Ty {
         c.error("`{name}` is not declared", span)
     }
     return Ty.Bad
+}
+
+/// The function type of a signature.
+fn sig_type(params: []ParamSig, ret: Ty) -> Ty {
+    var ps: []FnParam = []
+    for p in params {
+        ps.push(FnParam{ mode: p.mode, ty: p.ty.clone() })
+    }
+    return Ty.Fn(ps, ret.clone())
+}
+
+/// The parameters of a function value, named by position.
+fn value_params(params: []FnParam) -> []ParamSig {
+    var out: []ParamSig = []
+    for i in 0..params.len() {
+        out.push(ParamSig{ name: "{i + 1}", mode: params[i].mode, ty: params[i].ty.clone() })
+    }
+    return out
+}
+
+/// `fn(x: int, y) -> int \{ ... \}`. Parameter types and the result missing
+/// from the literal come from the expected function type.
+fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> Ty {
+    var mismatch = false
+    var has_expected = false
+    var want_params: []FnParam = []
+    var want_ret = Ty.Unit
+    if let x = expected {
+        match c.resolve_vars(peel(x)) {
+            Fn(params, ret) => {
+                has_expected = true
+                want_params = params.clone()
+                want_ret = ret.clone()
+            }
+            _ => {}
+        }
+    }
+    if has_expected && want_params.len() != closure.params.len() {
+        let wanted = c.resolve_vars(expected.clone() ?? Ty.Bad)
+        let n = closure.params.len()
+        let s = if n == 1 { "" } else { "s" }
+        c.error("this closure takes {n} parameter{s}, but `{show(wanted)}` takes {want_params.len()}", e.span)
+        has_expected = false
+        mismatch = true
+    }
+    var params: []ParamSig = []
+    var i = 0
+    for p in closure.params {
+        var mode = Mode.Read
+        var ty = Ty.Bad
+        if let t = p.ty {
+            mode = p.mode
+            ty = c.resolve_type(t)
+        } else if has_expected && !has_vars(want_params[i].ty) {
+            mode = want_params[i].mode
+            ty = want_params[i].ty.clone()
+        } else {
+            c.error_help("cannot infer the type of the parameter `{p.name}`", p.span, "write its type: `fn({p.name}: int)`")
+        }
+        params.push(ParamSig{ name: p.name, mode: mode, ty: ty })
+        i += 1
+    }
+    var ret = Ty.Unit
+    if let t = closure.ret {
+        ret = c.resolve_type(t)
+    } else if has_expected {
+        ret = want_ret.clone()
+    }
+    let escaping = !c.nonescaping.has(e.id)
+
+    // The body is a function of its own: `return`, `?`, `break` and `try`
+    // refer to it, not to the enclosing function.
+    let saved_ret = c.ret.clone()
+    let saved_loop = c.loop_depth
+    let saved_header = c.in_loop_header
+    let saved_try_errors = c.try_errors.clone()
+    c.ret = ret.clone()
+    c.loop_depth = 0
+    c.in_loop_header = false
+    c.try_errors = []
+    c.closures.push(ClosureCtx{ scope_base: c.scopes.len(), escaping: escaping })
+    c.scopes.push({})
+    for k in 0..params.len() {
+        c.declare_local(params[k].name, closure.params[k].span, Local{ ty: params[k].ty.clone(), kind: LocalKind.Param, mode: params[k].mode })
+    }
+    c.check_block(closure.body)
+    c.scopes.pop()
+    let ctx = c.closures.pop() ?? ClosureCtx{ scope_base: 0, escaping: escaping }
+    c.ret = saved_ret
+    c.loop_depth = saved_loop
+    c.in_loop_header = saved_header
+    c.try_errors = saved_try_errors
+
+    // A result left open by the context and never returned is nothing.
+    match c.resolve_vars(ret) {
+        Var(id) => {
+            c.unify_types(ret, Ty.Unit)
+        }
+        _ => {}
+    }
+    let final_ret = c.resolve_vars(ret)
+    if !is_unit(final_ret) && !is_unit_result(final_ret) && !has_bad(final_ret) && !has_vars(final_ret) && !c.block_diverges(closure.body) {
+        c.error_help("this closure may finish without returning a `{show(final_ret)}`", e.span, "add a `return` at the end")
+    }
+    let ty = sig_type(params, final_ret)
+    var by_ref: []bool = []
+    for cap in ctx.captures {
+        by_ref.push(c.binding_scope(cap.name) >= 0 && !ctx.escaping)
+    }
+    c.info.closures.set(e.id, ClosureInfo{ params: params, ret: final_ret, captures: ctx.captures, mutated: ctx.mutated, escaping: escaping, by_ref: by_ref })
+    if mismatch {
+        return Ty.Bad
+    }
+    return ty
 }
 
 fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty {
@@ -1755,7 +2165,7 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
         for f in fields {
             params.push(ParamSig{ name: f.name, mode: Mode.Own, ty: f.ty.clone() })
         }
-        c.check_args("{enum_name}.{variant}", span, params, args)
+        c.check_args("{enum_name}.{variant}", span, params, [], args)
     }
     c.info.variant_refs.set(e.id, VariantRef{ enum_name: enum_name, index: index })
     return Ty.Enum(enum_name)
@@ -1883,20 +2293,41 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
         return c.check_builtin(callee, callee_span, args)
     }
-    // A variable whose type is already an error: reported where it was declared.
+    // A variable holding a function value (or whose type is already an
+    // error, reported where it was declared).
     if let local = c.lookup(callee) {
-        if is_bad(local.ty) {
-            for a in args {
-                c.check_value(a.e, none)
+        if is_fn(local.ty) || is_bad(local.ty) {
+            c.use_local(callee, callee_span)
+            if type_args.len() > 0 {
+                c.error("`{callee}` is a function value, so it takes no type arguments", callee_span)
             }
-            return Ty.Bad
+            match local.ty {
+                Fn(params, ret) => {
+                    // Which function runs is only known at run time: it may keep
+                    // what it is given, so closures passed to it escape.
+                    c.check_args("`{callee}`", callee_span, value_params(params), [], args)
+                    var operands: []Operand = []
+                    for a in args {
+                        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+                    }
+                    c.check_exclusivity(operands, false)
+                    c.info.fn_calls.set(e.id, local.ty.clone())
+                    return ret.clone()
+                }
+                _ => {
+                    for a in args {
+                        c.check_value(a.e, none)
+                    }
+                    return Ty.Bad
+                }
+            }
         }
     }
     if let sig = c.info.fns.get(callee) {
         if type_args.len() > 0 {
             c.error_help("`{callee}` is not generic", callee_span, "call it as `{callee}(...)`")
         }
-        c.check_args("`{callee}`", callee_span, sig.params, args)
+        c.check_args("`{callee}`", callee_span, sig.params, fn_borrows(sig.params), args)
         var operands: []Operand = []
         for a in args {
             operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
@@ -1927,27 +2358,50 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         }
         return Ty.Bad
     }
-    // The list methods that take a function.
-    if is_list(recv_ty) && (method == "map" || method == "filter" || method == "find" || method == "any" || method == "all") {
-        c.unsupported("closures (`{method}` takes one)", span)
-        for a in args {
-            c.check_value(a.e, none)
-        }
-        return Ty.Bad
-    }
+    // `xs.map(f)`: the result type comes from `f`.
+    var mapped = false
     var found: ?MethodSig = none
-    if let tn = type_name(recv_ty) {
-        found = c.info.method(tn, method)
+    match recv_ty {
+        List(item) => {
+            if method == "map" {
+                mapped = true
+                let result = c.fresh_var()
+                let f = Ty.Fn([FnParam{ mode: Mode.Read, ty: item.clone() }], result.clone())
+                found = MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "f", mode: Mode.Read, ty: f }], ret: Ty.List(result) }
+            }
+        }
+        _ => {}
     }
+    if !mapped {
+        found = c.method_sig(recv_ty, method)
+    }
+    // `handler.on_event(e)`: a struct field holding a function value.
     if found.is_none() {
-        found = builtin_method(recv_ty, method)
+        if let tn = type_name(recv_ty) {
+            if let field_ty = c.info.field_type(tn, method) {
+                match field_ty {
+                    Fn(params, ret) => {
+                        c.check_args("`{show(recv_ty)}.{method}`", span, value_params(params), [], args)
+                        var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone() }]
+                        for a in args {
+                            operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+                        }
+                        c.check_exclusivity(operands, false)
+                        c.info.field_calls.set(e.id, true)
+                        return ret.clone()
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
     if let m = found {
         c.info.arg_modes.set(receiver.id, m.recv_mode)
         if m.recv_mode == Mode.Mut {
             c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")
         }
-        c.check_args("`{show(recv_ty)}.{method}`", span, m.params, args)
+        let borrows = if mapped { [true] } else { fn_borrows(m.params) }
+        c.check_args("`{show(recv_ty)}.{method}`", span, m.params, borrows, args)
         var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
         for a in args {
             operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
@@ -1955,6 +2409,18 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         // Two-phase borrow: the arguments are evaluated before the method
         // takes its receiver mutably, so they may read it.
         c.check_exclusivity(operands, true)
+        if mapped {
+            let ret = c.resolve_vars(m.ret)
+            if same(ret, Ty.List(Ty.Unit)) {
+                c.error("the function passed to `map` must return a value", span)
+                return Ty.Bad
+            }
+            if has_vars(ret) {
+                c.error_help("cannot infer what the function passed to `map` returns", span, "write its result type: `fn(x) -> int \{ ... \}`")
+                return Ty.Bad
+            }
+            return ret
+        }
         return m.ret
     }
     for a in args {
@@ -1981,7 +2447,8 @@ fn show_param(name: str) -> str {
 }
 
 /// Checks argument count, types and `mut` markers against `params`.
-fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, args: []Arg) {
+/// `borrows[i]` says whether parameter `i` borrows a function (see `fn_borrows`).
+fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borrows: []bool, args: []Arg) {
     if args.len() != params.len() {
         let s = if params.len() == 1 { "" } else { "s" }
         let verb = if args.len() == 1 { "was" } else { "were" }
@@ -2006,12 +2473,40 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, args
         }
         let mode = params[i].mode
         c.info.arg_modes.set(args[i].e.id, mode)
-        if mode == Mode.Mut {
+        let pty = c.resolve_vars(params[i].ty)
+        let is_closure = match args[i].e.kind {
+            Closure(closure) => true
+            _ => false
+        }
+        // A function passed directly to a function-typed parameter is only
+        // borrowed for the call.
+        if i < borrows.len() && borrows[i] {
+            if is_closure {
+                c.nonescaping.set(args[i].e.id, true)
+            } else {
+                match args[i].e.kind {
+                    Ident(name) => {
+                        c.fn_borrow_ok.set(args[i].e.id, true)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if has_vars(pty) {
+            // A parameter still unsolved: the argument's type solves it. A
+            // closure takes what is already known (its parameter types).
+            let hint: ?Ty = if is_closure { pty.clone() } else { none }
+            let t = c.check_value(args[i].e, hint)
+            if !c.unify_value(pty, t) {
+                let shown = c.resolve_vars(pty)
+                c.error("expected `{show(shown)}`, found `{show(t)}`", args[i].e.span)
+            }
+        } else if mode == Mode.Mut {
             // No conversion: a `mut` argument must already have the parameter's exact type.
             let t = c.check_value(args[i].e, none)
-            c.expect_type(t, params[i].ty, args[i].e.span)
+            c.expect_type(t, pty, args[i].e.span)
         } else {
-            c.check_against(args[i].e, params[i].ty)
+            c.check_against(args[i].e, pty)
         }
         if mode == Mode.Mut && !args[i].mut_mark {
             c.error_help("parameter {show_param(params[i].name)} of {callee} is `mut`", args[i].e.span, "mark the argument: `mut x`")

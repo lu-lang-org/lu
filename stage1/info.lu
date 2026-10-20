@@ -79,6 +79,28 @@ struct Info {
     local_types: map[int]Ty
     /// The type of `err` in each `try ... catch err`.
     catch_types: map[int]Ty
+    /// Closure literals.
+    closures: map[int]ClosureInfo
+    /// Names of top-level functions used as values.
+    fn_refs: map[int]bool
+    /// Calls `f(...)` of a local variable holding a function value, with its type.
+    fn_calls: map[int]Ty
+    /// Calls `s.f(...)` of a struct field holding a function value.
+    field_calls: map[int]bool
+}
+
+struct ClosureInfo {
+    params: []ParamSig
+    ret: Ty
+    /// Variables of enclosing functions the closure uses, in order of first use.
+    captures: []Field
+    /// Captured variables the closure modifies (only when it does not escape).
+    mutated: map[str]bool
+    /// An escaping closure copies its captures; one that does not escape borrows them.
+    escaping: bool
+    /// For each capture: whether the closure points to the variable (instead
+    /// of holding its own copy).
+    by_ref: []bool
 }
 
 /// The type of an expression before any conversion.
@@ -130,6 +152,7 @@ fn (i: Info) is_copy(t: Ty) -> bool {
         Unit => true
         Never => true
         Bad => true
+        Fn(params, ret) => true
         Struct(name) => {
             var copy_struct = false
             if let s = i.structs.get(name) {
@@ -199,6 +222,10 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
                 "push" => MethodSig{ recv_mode: Mode.Mut, params: [ParamSig{ name: "item", mode: Mode.Own, ty: item.clone() }], ret: Ty.Unit }
                 "pop" => MethodSig{ recv_mode: Mode.Mut, params: [], ret: Ty.Optional(item.clone()) }
                 "join" => if is_str(item) { read_method([param("separator", Ty.Str)], Ty.Str) } else { none }
+                "filter" => read_method([param("f", pred(item))], recv.clone())
+                "find" => read_method([param("f", pred(item))], Ty.Optional(item.clone()))
+                "any" => read_method([param("f", pred(item))], Ty.Bool)
+                "all" => read_method([param("f", pred(item))], Ty.Bool)
                 _ => none
             }
         }
@@ -248,4 +275,9 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
             return none
         }
     }
+}
+
+/// `fn(T) -> bool`, what `filter`, `find`, `any` and `all` take.
+fn pred(item: Ty) -> Ty {
+    return Ty.Fn([FnParam{ mode: Mode.Read, ty: item.clone() }], Ty.Bool)
 }

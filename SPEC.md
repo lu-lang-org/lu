@@ -1419,7 +1419,7 @@ The Lu compiler will be written in Lu. Because no Lu compiler existed, it is boo
 | Stage | Written in | Role |
 |---|---|---|
 | **stage0** (`luc0`) | Rust | The first compiler. It started with the **Lu0** subset and grows into the full language (see the strategy below). Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
-| **stage1** | Lu | The compiler written in Lu, compiled by stage0. Its lexer exists, written in Lu0. |
+| **stage1** | Lu | The compiler written in Lu0, compiled by stage0. It compiles Lu0 to C, so it compiles itself. |
 | **stage2** | Lu | stage1 compiling itself. When stage2's output equals stage1's, Lu is self-hosted and stage0 can be retired. |
 
 **Strategy: the language first, self-hosting last.** The whole language is built in stage0 first, so Lu becomes usable for agents early and every feature is written once. stage1 is completed at the end, when it can be written in full Lu (with generics, interfaces and closures), which is far easier than in Lu0. Go followed the same path: its compiler was written in C until Go 1.5.
@@ -1443,14 +1443,17 @@ stage0 compiles one module: a `.lu` file, or a directory whose `.lu` files form 
 
 ### Building stage1
 
-stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each phase is verified by **differential testing** against stage0: for every `.lu` file in the repository, both compilers must produce the same output. For the lexer, `luc0 lex` and `lu1 lex` print one line per token in the same format, and `cargo test` compares them (`stage0/tests/stage1.rs`).
+stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. It is written in Lu0, and it compiles Lu0: every feature stage1 uses, stage1 must compile, so a small language makes self-hosting reachable first. The rest of the language comes after (M12), on a compiler that already builds itself.
 
-| stage1 phase | Status |
-|---|---|
-| Lexer | Done |
-| Parser | Planned |
-| Type checker | Planned |
-| C backend | Planned |
+Each phase is verified by **differential testing** against stage0, and `cargo test` runs the comparisons (`stage0/tests/stage1.rs`):
+
+| stage1 phase | Compared with stage0 | Status |
+|---|---|---|
+| Lexer | `lu1 lex` and `luc0 lex` print the same tokens for every `.lu` file in the repository | Done |
+| Parser | `lu1 parse` and `luc0 parse` print the same syntax tree (or the same error) for every `.lu` file; the parser covers the whole language | Planned |
+| Type checker | `lu1 check` accepts the Lu0 programs `luc0` accepts, and rejects the Lu0 error cases with the same message | Planned |
+| C backend | the Lu0 programs in `stage0/tests/run`, built by `lu1`, print the same as when built by `luc0` | Planned |
+| Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Planned |
 
 ## 18. Implementation roadmap
 
@@ -1467,5 +1470,6 @@ stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. Each pha
 | M8 | Capabilities: `uses` checking and runtime enforcement | Done |
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Done |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
-| M11 | Native backend via LLVM IR; WebAssembly target | Planned |
-| M12 | Self-hosting: stage1 written in Lu compiles itself | Planned |
+| M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | In progress |
+| M12 | stage1 compiles the whole language; stage0 is retired | Planned |
+| M13 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

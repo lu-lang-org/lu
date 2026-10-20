@@ -1469,7 +1469,7 @@ stage1 grows to the whole language in slices, each verified like the phases abov
 
 | Slice | Adds to stage1 | Status |
 |---|---|---|
-| Ownership | moves, borrow modes, exclusivity and escapes (stage0's `ownership.rs`) | Planned |
+| Ownership | moves and borrows, with the same diagnostics and notes as stage0's `ownership.rs` (what closures and tasks capture comes with them) | Done |
 | Typed errors | `T!E`, and `try`/`catch` with typed errors | Planned |
 | Closures | function values and closures | Planned |
 | Generics | generic functions, structs and enums, expanded like stage0 | Planned |

@@ -4,6 +4,8 @@
 //! - Lexer: `lu1 lex` must print exactly the same tokens (or error) as
 //!   `luc0 lex` for every `.lu` file in the repository, including stage1's
 //!   own sources and the edge cases in `stage1/tests/lex`.
+//! - Parser: `lu1 parse` must print the same syntax tree (or error) as
+//!   `luc0 parse`, also for the cases in `stage1/tests/parse`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,7 +18,9 @@ fn repo() -> PathBuf {
 
 /// Builds stage1 into a fresh temporary directory and returns the binary.
 fn build_stage1() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lu1-test-{}", std::process::id()));
+    static BUILDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lu1-test-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("lu1");
     let output = Command::new(LUC0)
@@ -47,17 +51,32 @@ fn lu_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn lexers_agree() {
-    let lu1 = build_stage1();
     let mut files = Vec::new();
     lu_files(&repo().join("stage0").join("tests"), &mut files);
     lu_files(&repo().join("stage1"), &mut files);
+    compare("lex", "token", files);
+}
+
+#[test]
+fn parsers_agree() {
+    let mut files = Vec::new();
+    lu_files(&repo().join("stage0"), &mut files);
+    lu_files(&repo().join("stage1"), &mut files);
+    lu_files(&repo().join("examples"), &mut files);
+    compare("parse", "line", files);
+}
+
+/// Runs `luc0 <command>` and `lu1 <command>` on every file: their outputs
+/// must be the same. `unit` names a line of output in messages.
+fn compare(command: &str, unit: &str, mut files: Vec<PathBuf>) {
+    let lu1 = build_stage1();
     files.sort();
     assert!(files.len() > 50, "expected a large corpus, found {} files", files.len());
 
     let mut failures = Vec::new();
     for file in &files {
-        let expected = Command::new(LUC0).arg("lex").arg(file).output().unwrap();
-        let actual = Command::new(&lu1).arg("lex").arg(file).output().unwrap();
+        let expected = Command::new(LUC0).arg(command).arg(file).output().unwrap();
+        let actual = Command::new(&lu1).arg(command).arg(file).output().unwrap();
         if !actual.status.success() {
             failures.push(format!(
                 "{}: lu1 failed:\n{}",
@@ -75,7 +94,7 @@ fn lexers_agree() {
                 .position(|(a, b)| a != b)
                 .unwrap_or(expected.lines().count().min(actual.lines().count()));
             failures.push(format!(
-                "{}: first difference at token {first}\n  luc0: {}\n  lu1:  {}",
+                "{}: first difference at {unit} {first}\n  luc0: {}\n  lu1:  {}",
                 file.display(),
                 expected.lines().nth(first).unwrap_or("<end>"),
                 actual.lines().nth(first).unwrap_or("<end>"),

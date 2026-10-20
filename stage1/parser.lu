@@ -1,0 +1,1458 @@
+// Parser: turns tokens into a syntax tree, by recursive descent. It stops
+// at the first error, with the same message and span as stage0's parser
+// (`stage0/src/parser.rs`), which it follows function by function.
+
+struct ParseResult {
+    program: ?Program
+    error: ?Diagnostic
+}
+
+struct Parser {
+    tokens: []Token
+    pos: int
+    /// Where the last speculative type argument list started.
+    type_args_start: int
+    next_id: int
+    /// Set while parsing `if`/`for` headers, where `Name {` opens the body.
+    no_struct_lit: bool
+    /// `///` comments, by the offset of the token they document.
+    docs: map[int]str
+    /// Set by `fail` when parsing stops at an error.
+    diag: ?Diagnostic
+}
+
+/// Type arguments, `[T, U]`, and the span of the closing `]`.
+struct TypeArgs {
+    args: []TypeExpr
+    end: Span
+}
+
+/// Call arguments, `(a, mut b)`, and the span of the closing `)`.
+struct Args {
+    args: []Arg
+    end: Span
+}
+
+fn parse(src: str) -> ParseResult {
+    let lexed = lex(src)
+    if let d = lexed.error {
+        return ParseResult{ error: d }
+    }
+    var p = Parser{ docs: doc_comments(src, lexed.tokens), tokens: lexed.tokens }
+    let program = p.program() or err {
+        return ParseResult{ error: p.diag }
+    }
+    return ParseResult{ program: program }
+}
+
+/// The `///` comment lines right before each token (no other line between),
+/// by the token's offset, without the slashes.
+fn doc_comments(src: str, tokens: []Token) -> map[int]str {
+    var docs: map[int]str = {}
+    var prev_end = 0
+    for t in tokens {
+        if t.start < prev_end {
+            continue
+        }
+        var lines = src.slice(prev_end, t.start).split("\n")
+        lines.pop()
+        var doc: []str = []
+        var i = lines.len() - 1
+        for i >= 0 {
+            let line = lines[i].trim()
+            i -= 1
+            if line.starts_with("///") && !line.starts_with("////") {
+                var text = line.slice(3, line.len())
+                if text.starts_with(" ") {
+                    text = text.slice(1, text.len())
+                }
+                doc.push(trim_end(text))
+            } else if !line.starts_with("//") {
+                break
+            }
+        }
+        if doc.len() > 0 {
+            var ordered: []str = []
+            var k = doc.len() - 1
+            for k >= 0 {
+                ordered.push(doc[k])
+                k -= 1
+            }
+            docs.set(t.start, ordered.join("\n").trim())
+        }
+        prev_end = t.end
+    }
+    return docs
+}
+
+/// The text without ASCII whitespace at its end.
+fn trim_end(text: str) -> str {
+    var end = text.len()
+    for end > 0 && is_space(text.byte(end - 1)) {
+        end -= 1
+    }
+    return text.slice(0, end)
+}
+
+fn is_space(c: int) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn (p: Parser) peek() -> Kind {
+    return p.tokens[p.pos].kind
+}
+
+fn (p: Parser) peek_at(offset: int) -> Kind {
+    var i = p.pos + offset
+    if i > p.tokens.len() - 1 {
+        i = p.tokens.len() - 1
+    }
+    return p.tokens[i].kind
+}
+
+fn (p: Parser) span() -> Span {
+    return Span{ start: p.tokens[p.pos].start, end: p.tokens[p.pos].end }
+}
+
+/// Moves to the next token, and returns the span of the current one.
+fn (p: mut Parser) bump() -> Span {
+    let span = p.span()
+    if p.pos < p.tokens.len() - 1 {
+        p.pos += 1
+    }
+    return span
+}
+
+fn (p: Parser) at(k: Kind) -> bool {
+    return p.peek() == k
+}
+
+fn (p: mut Parser) eat(k: Kind) -> bool {
+    if p.at(k) {
+        p.bump()
+        return true
+    }
+    return false
+}
+
+fn (p: mut Parser) expect(k: Kind, context: str) -> Span! {
+    if p.at(k) {
+        return p.bump()
+    }
+    return p.expected("`{k.text()}` {context}")
+}
+
+/// The current token, as in "found ...".
+fn (p: Parser) describe() -> str {
+    return match p.peek() {
+        Ident => "identifier `{p.tokens[p.pos].text}`"
+        Int => "integer `{magnitude(p.tokens[p.pos].neg_value)}`"
+        Str => "string literal"
+        Semi => "end of statement"
+        Eof => "end of file"
+        _ => "`{p.peek().text()}`"
+    }
+}
+
+fn (p: mut Parser) fail(message: str, span: Span) -> Error {
+    p.diag = Diagnostic{ message: message, start: span.start, end: span.end }
+    return error(message)
+}
+
+fn (p: mut Parser) fail_help(message: str, span: Span, help: str) -> Error {
+    p.diag = Diagnostic{ message: message, help: help, start: span.start, end: span.end }
+    return error(message)
+}
+
+fn (p: mut Parser) expected(what: str) -> Error {
+    let message = "expected {what}, found {p.describe()}"
+    return p.fail(message, p.span())
+}
+
+fn (p: mut Parser) expected_help(what: str, help: str) -> Error {
+    let message = "expected {what}, found {p.describe()}"
+    return p.fail_help(message, p.span(), help)
+}
+
+fn (p: mut Parser) unsupported(what: str, span: Span) -> Error {
+    return p.fail_help("{what} is not supported in Lu0 yet", span, "see the Lu0 slice table in SPEC.md §17")
+}
+
+fn (p: mut Parser) unsupported_help(what: str, span: Span, help: str) -> Error {
+    return p.fail_help("{what} is not supported in Lu0 yet", span, help)
+}
+
+fn (p: mut Parser) ident(what: str) -> Binding! {
+    if p.at(Kind.Ident) {
+        let name = p.tokens[p.pos].text
+        let span = p.bump()
+        return Binding{ name: name, span: span }
+    }
+    return p.expected(what)
+}
+
+/// Whether the current token is an identifier starting with a lowercase
+/// letter or `_`.
+fn (p: Parser) at_lower_ident() -> bool {
+    if !p.at(Kind.Ident) || p.tokens[p.pos].text == "" {
+        return false
+    }
+    let c = p.tokens[p.pos].text.byte(0)
+    return (c >= 97 && c <= 122) || c == 95
+}
+
+fn (p: Parser) at_type_name() -> bool {
+    if !p.at(Kind.Ident) || p.tokens[p.pos].text == "" {
+        return false
+    }
+    let c = p.tokens[p.pos].text.byte(0)
+    return c >= 65 && c <= 90
+}
+
+/// The text of the current string literal when it is one plain piece.
+fn (p: Parser) plain_string() -> ?str {
+    if !p.at(Kind.Str) || p.tokens[p.pos].parts.len() != 1 {
+        return none
+    }
+    return match p.tokens[p.pos].parts[0] {
+        Text(text) => text
+        Code(code, offset) => none
+    }
+}
+
+fn (p: mut Parser) skip_semis() {
+    for p.eat(Kind.Semi) {
+    }
+}
+
+fn (p: mut Parser) skip_separators() {
+    for p.eat(Kind.Semi) || p.eat(Kind.Comma) {
+    }
+}
+
+fn (p: mut Parser) node(kind: own ExprKind, span: Span) -> Expr {
+    let id = p.next_id
+    p.next_id += 1
+    return Expr{ id: id, kind: kind, span: span }
+}
+
+/// The span of the token before the current one.
+fn (p: Parser) previous() -> Span {
+    let i = if p.pos > 0 { p.pos - 1 } else { 0 }
+    return Span{ start: p.tokens[i].start, end: p.tokens[i].end }
+}
+
+// -------------------------------------------------------------------- items
+
+fn (p: mut Parser) program() -> Program! {
+    var items: []Item = []
+    for {
+        p.skip_semis()
+        if p.at(Kind.Eof) {
+            break
+        }
+        items.push(p.item()?)
+    }
+    return Program{ items: items }
+}
+
+/// The doc comment of the current token.
+fn (p: Parser) doc() -> ?str {
+    return p.docs.get(p.tokens[p.pos].start)
+}
+
+fn (p: mut Parser) item() -> Item! {
+    var doc = p.doc()
+    // Lu0 compiles a single module, so `pub` is accepted and ignored.
+    p.eat(Kind.Pub)
+    if doc.is_none() {
+        doc = p.doc()
+    }
+    let k = p.peek()
+    if k == Kind.Fn {
+        var f = p.fn_decl()?
+        f.doc = doc
+        return Item.Fn(f)
+    }
+    if k == Kind.Struct || k == Kind.Copy {
+        var s = p.struct_decl()?
+        s.doc = doc
+        return Item.Struct(s)
+    }
+    if k == Kind.Const {
+        return Item.Const(p.const_decl()?)
+    }
+    if k == Kind.Enum {
+        return Item.Enum(p.enum_decl()?)
+    }
+    if k == Kind.Interface {
+        return Item.Interface(p.interface_decl()?)
+    }
+    if k == Kind.Import {
+        let start = p.bump()
+        if p.at(Kind.Str) {
+            if let path = p.plain_string() {
+                let end = p.bump()
+                p.end_of_statement()?
+                return Item.Import(path, join(start, end))
+            }
+            return p.fail("an import path cannot use interpolation", p.span())
+        }
+        return p.expected("a module path such as `\"std/fs\"`")
+    }
+    if k == Kind.Type {
+        return p.unsupported("`type` aliases", p.span())
+    }
+    if k == Kind.Test {
+        return p.unsupported("`test fn`", p.span())
+    }
+    return p.expected("`fn`, `struct`, `enum`, `interface` or `const`")
+}
+
+/// `uses net("host"), fs.read("dir"), exit`: what a function may touch.
+fn (p: mut Parser) uses_clause() -> ?[]Capability! {
+    if !p.eat(Kind.Uses) {
+        return none
+    }
+    var caps: []Capability = []
+    for {
+        let first = p.ident("a capability, such as `net(\"host\")`")?
+        var kind = first.name
+        var span = first.span
+        if p.eat(Kind.Dot) {
+            let sub = p.ident("a capability, such as `fs.read(\"dir\")`")?
+            kind = "{kind}.{sub.name}"
+            span = join(span, sub.span)
+        }
+        var arg: ?str = none
+        if p.eat(Kind.LParen) {
+            if !p.at(Kind.Str) {
+                return p.expected("a string, such as `\"*.example.org\"`")
+            }
+            if let text = p.plain_string() {
+                arg = text
+            } else if p.tokens[p.pos].parts.len() == 0 {
+                arg = ""
+            } else {
+                return p.fail("a capability takes a plain string, without interpolation", p.span())
+            }
+            p.bump()
+            span = join(span, p.expect(Kind.RParen, "to close the capability")?)
+        }
+        caps.push(Capability{ kind: kind, arg: arg, span: span })
+        if !p.eat(Kind.Comma) {
+            break
+        }
+    }
+    return caps
+}
+
+fn (p: mut Parser) fn_decl() -> FnDecl! {
+    p.expect(Kind.Fn, "to start a function")?
+    var receiver: ?Param = none
+    if p.eat(Kind.LParen) {
+        receiver = p.param()?
+        p.expect(Kind.RParen, "to close the receiver")?
+    }
+    let what = if receiver.is_some() { "method name" } else { "function name" }
+    let name = p.ident(what)?
+    let type_params = p.type_params()?
+    p.expect(Kind.LParen, "after the function name")?
+    var params: []Param = []
+    for !p.at(Kind.RParen) {
+        params.push(p.param()?)
+        if !p.eat(Kind.Comma) {
+            break
+        }
+    }
+    p.expect(Kind.RParen, "to close the parameter list")?
+    let ret = p.ret_type()?
+    let caps = p.uses_clause()?
+    let body = p.block()?
+    return FnDecl{ name: name.name, name_span: name.span, caps: caps, type_params: type_params, receiver: receiver, params: params, ret: ret, body: body }
+}
+
+/// An optional `-> T`, where `-> !` means "nothing, may fail" and `-> !E`
+/// "nothing, may fail with an `E`".
+fn (p: mut Parser) ret_type() -> ?TypeExpr! {
+    if !p.eat(Kind.Arrow) {
+        return none
+    }
+    if p.at(Kind.Bang) {
+        var span = p.bump()
+        let err = p.error_type()?
+        if let e = err {
+            span = join(span, e.span)
+        }
+        return TypeExpr{ kind: TypeKind.Result(none, err), span: span }
+    }
+    return p.type_expr()?
+}
+
+/// The `E` right after the `!` of `T!E`, if any.
+fn (p: mut Parser) error_type() -> ?TypeExpr! {
+    if p.at(Kind.Ident) {
+        return p.base_type()?
+    }
+    return none
+}
+
+fn (p: mut Parser) mode() -> Mode {
+    if p.eat(Kind.Mut) {
+        return Mode.Mut
+    }
+    if p.eat(Kind.Own) {
+        return Mode.Own
+    }
+    return Mode.Read
+}
+
+/// `fn(x: int, y) -> int { ... }`
+fn (p: mut Parser) closure() -> Expr! {
+    let start = p.expect(Kind.Fn, "")?
+    p.expect(Kind.LParen, "after `fn` in a closure")?
+    var params: []ClosureParam = []
+    for !p.at(Kind.RParen) {
+        let name = p.ident("parameter name")?
+        var mode = Mode.Read
+        var ty: ?TypeExpr = none
+        var span = name.span
+        if p.eat(Kind.Colon) {
+            mode = p.mode()
+            let t = p.type_expr()?
+            span = join(span, t.span)
+            ty = t
+        }
+        params.push(ClosureParam{ name: name.name, mode: mode, ty: ty, span: span })
+        if !p.eat(Kind.Comma) {
+            break
+        }
+    }
+    p.expect(Kind.RParen, "to close the parameter list")?
+    let ret = p.ret_type()?
+    let body = p.block()?
+    let span = join(start, body.span)
+    return p.node(ExprKind.Closure(Closure{ params: params, ret: ret, body: body }), span)
+}
+
+fn (p: mut Parser) param() -> Param! {
+    let doc = p.doc()
+    let name = p.ident("parameter name")?
+    p.expect(Kind.Colon, "after the parameter name")?
+    let mode = p.mode()
+    let ty = p.type_expr()?
+    let span = join(name.span, ty.span)
+    return Param{ name: name.name, doc: doc, mode: mode, ty: ty, span: span }
+}
+
+fn (p: mut Parser) struct_decl() -> StructDecl! {
+    let is_copy = p.eat(Kind.Copy)
+    p.expect(Kind.Struct, "after `copy`")?
+    let name = p.ident("struct name")?
+    let type_params = p.type_params()?
+    p.expect(Kind.LBrace, "to open the struct body")?
+    var fields: []FieldDecl = []
+    for {
+        p.skip_separators()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        var doc = p.doc()
+        p.eat(Kind.Pub)
+        if doc.is_none() {
+            doc = p.doc()
+        }
+        let field = p.ident("field name")?
+        p.expect(Kind.Colon, "after the field name")?
+        let ty = p.type_expr()?
+        let span = join(field.span, ty.span)
+        fields.push(FieldDecl{ name: field.name, doc: doc, ty: ty, span: span })
+        if !p.at(Kind.Semi) && !p.at(Kind.Comma) && !p.at(Kind.RBrace) {
+            return p.expected("`,` or a new line after the field")
+        }
+    }
+    p.expect(Kind.RBrace, "to close the struct body")?
+    return StructDecl{ name: name.name, name_span: name.span, type_params: type_params, is_copy: is_copy, fields: fields }
+}
+
+fn (p: mut Parser) enum_decl() -> EnumDecl! {
+    p.expect(Kind.Enum, "")?
+    let name = p.ident("enum name")?
+    let type_params = p.type_params()?
+    p.expect(Kind.LBrace, "to open the enum body")?
+    var variants: []VariantDecl = []
+    for {
+        p.skip_separators()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        let variant = p.ident("variant name")?
+        var fields: []FieldDecl = []
+        var span = variant.span
+        if p.eat(Kind.LParen) {
+            for !p.at(Kind.RParen) {
+                let field = p.ident("variant field name")?
+                if !p.at(Kind.Colon) {
+                    return p.expected_help("`:` after the variant field name", "variant fields are named: `Circle(radius: int)`")
+                }
+                p.bump()
+                let ty = p.type_expr()?
+                let field_span = join(field.span, ty.span)
+                fields.push(FieldDecl{ name: field.name, ty: ty, span: field_span })
+                if !p.eat(Kind.Comma) {
+                    break
+                }
+            }
+            span = join(variant.span, p.expect(Kind.RParen, "to close the variant fields")?)
+        }
+        variants.push(VariantDecl{ name: variant.name, span: span, fields: fields })
+        if !p.at(Kind.Semi) && !p.at(Kind.Comma) && !p.at(Kind.RBrace) {
+            return p.expected("`,` or a new line after the variant")
+        }
+    }
+    p.expect(Kind.RBrace, "to close the enum body")?
+    return EnumDecl{ name: name.name, name_span: name.span, type_params: type_params, variants: variants }
+}
+
+fn (p: mut Parser) interface_decl() -> InterfaceDecl! {
+    p.expect(Kind.Interface, "")?
+    let name = p.ident("interface name")?
+    let type_params = p.type_params()?
+    p.expect(Kind.LBrace, "to open the interface body")?
+    var methods: []InterfaceMethod = []
+    for {
+        p.skip_semis()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        let start = p.expect(Kind.Fn, "to declare an interface method")?
+        var mode = Mode.Read
+        if p.eat(Kind.Mut) {
+            mode = Mode.Mut
+        } else if p.at(Kind.Own) {
+            return p.unsupported("`own` receivers in interfaces", p.span())
+        }
+        let method = p.ident("method name")?
+        p.expect(Kind.LParen, "after the method name")?
+        var params: []Param = []
+        for !p.at(Kind.RParen) {
+            params.push(p.param()?)
+            if !p.eat(Kind.Comma) {
+                break
+            }
+        }
+        p.expect(Kind.RParen, "to close the parameter list")?
+        let ret = p.ret_type()?
+        methods.push(InterfaceMethod{ name: method.name, span: join(start, method.span), mode: mode, params: params, ret: ret })
+        if !p.at(Kind.Semi) && !p.at(Kind.RBrace) {
+            return p.expected("a new line after the interface method")
+        }
+    }
+    p.expect(Kind.RBrace, "to close the interface body")?
+    return InterfaceDecl{ name: name.name, name_span: name.span, type_params: type_params, methods: methods }
+}
+
+fn (p: mut Parser) const_decl() -> ConstDecl! {
+    p.expect(Kind.Const, "")?
+    let name = p.ident("constant name")?
+    var ty: ?TypeExpr = none
+    if p.eat(Kind.Colon) {
+        ty = p.type_expr()?
+    }
+    p.expect(Kind.Assign, "after the constant name")?
+    let value = p.expr()?
+    p.end_of_statement()?
+    return ConstDecl{ name: name.name, name_span: name.span, ty: ty, value: value }
+}
+
+/// A type, optionally fallible: `T!` applies to the whole type (`[]str!` is
+/// a fallible list).
+fn (p: mut Parser) type_expr() -> TypeExpr! {
+    let base = p.base_type()?
+    if p.at(Kind.Bang) {
+        var end = p.bump()
+        let err = p.error_type()?
+        if let e = err {
+            end = e.span
+        }
+        let span = join(base.span, end)
+        return TypeExpr{ kind: TypeKind.Result(base, err), span: span }
+    }
+    return base
+}
+
+fn (p: mut Parser) base_type() -> TypeExpr! {
+    let k = p.peek()
+    if k == Kind.Ident && p.tokens[p.pos].text == "map" && p.peek_at(1) == Kind.LBracket {
+        let start = p.bump()
+        p.bump()
+        let key = p.base_type()?
+        p.expect(Kind.RBracket, "after the map key type")?
+        let value = p.base_type()?
+        let span = join(start, value.span)
+        return TypeExpr{ kind: TypeKind.Map(key, value), span: span }
+    }
+    if k == Kind.Ident {
+        let name = p.ident("a type")?
+        if p.at(Kind.LBracket) {
+            let ta = p.type_args()?
+            return TypeExpr{ kind: TypeKind.App(name.name, ta.args), span: join(name.span, ta.end) }
+        }
+        return TypeExpr{ kind: TypeKind.Named(name.name), span: name.span }
+    }
+    if k == Kind.LBracket {
+        let start = p.bump()
+        if !p.at(Kind.RBracket) {
+            return p.unsupported_help("fixed-size arrays", p.span(), "use a list: `[]T`")
+        }
+        p.bump()
+        let inner = p.base_type()?
+        let span = join(start, inner.span)
+        return TypeExpr{ kind: TypeKind.List(inner), span: span }
+    }
+    if k == Kind.Question {
+        let start = p.bump()
+        let inner = p.base_type()?
+        let span = join(start, inner.span)
+        return TypeExpr{ kind: TypeKind.Optional(inner), span: span }
+    }
+    if k == Kind.QuestionQuestion {
+        return p.fail_help("nested optional types are not supported", p.span(), "use a single `?T`")
+    }
+    if k == Kind.LParen {
+        return p.unsupported("tuple types", p.span())
+    }
+    if k == Kind.Fn {
+        let start = p.bump()
+        p.expect(Kind.LParen, "after `fn` in a function type")?
+        var params: []ParamType = []
+        for !p.at(Kind.RParen) {
+            let mode = p.mode()
+            params.push(ParamType{ mode: mode, ty: p.type_expr()? })
+            if !p.eat(Kind.Comma) {
+                break
+            }
+        }
+        var end = p.expect(Kind.RParen, "to close the parameter types")?
+        let ret = p.ret_type()?
+        if let r = ret {
+            end = r.span
+        }
+        return TypeExpr{ kind: TypeKind.Fn(params, ret), span: join(start, end) }
+    }
+    if k == Kind.Chan {
+        let start = p.bump()
+        let ta = p.type_args()?
+        return TypeExpr{ kind: TypeKind.App("chan", ta.args), span: join(start, ta.end) }
+    }
+    return p.expected("a type")
+}
+
+// --------------------------------------------------------------- statements
+
+fn (p: mut Parser) block() -> Block! {
+    let start = p.expect(Kind.LBrace, "to open a block")?
+    let saved = p.no_struct_lit
+    p.no_struct_lit = false
+    var stmts: []Stmt = []
+    for {
+        p.skip_semis()
+        if p.at(Kind.RBrace) || p.at(Kind.Eof) {
+            break
+        }
+        stmts.push(p.stmt()?)
+    }
+    let end = p.expect(Kind.RBrace, "to close the block")?
+    p.no_struct_lit = saved
+    return Block{ stmts: stmts, span: join(start, end) }
+}
+
+/// A statement ends with a terminator or right before the closing `}`.
+fn (p: mut Parser) end_of_statement() -> ! {
+    if p.eat(Kind.Semi) || p.at(Kind.RBrace) || p.at(Kind.Eof) {
+        return
+    }
+    return p.expected("a new line or `;` after the statement")
+}
+
+fn (p: mut Parser) stmt() -> Stmt! {
+    let k = p.peek()
+    var s: ?Stmt = none
+    if k == Kind.Let || k == Kind.Var {
+        s = p.let_stmt()?
+    } else if k == Kind.Return || k == Kind.Break || k == Kind.Continue {
+        s = p.jump_stmt()?
+    } else if k == Kind.For {
+        return p.for_stmt()
+    } else if k == Kind.If {
+        // `if` statements end at their closing brace.
+        return Stmt.Expr(p.if_expr()?)
+    } else if k == Kind.Match {
+        // Like `if`, a `match` statement ends at its closing brace.
+        return Stmt.Expr(p.match_expr()?)
+    } else if k == Kind.Try {
+        return Stmt.Expr(p.try_catch()?)
+    } else if k == Kind.Defer {
+        return p.unsupported("`defer`", p.span())
+    } else if k == Kind.Scope {
+        // Like `if`, these statements end at their closing brace.
+        let start = p.bump()
+        let body = p.block()?
+        let span = join(start, body.span)
+        return Stmt.Expr(p.node(ExprKind.Scope(body), span))
+    } else if k == Kind.Select {
+        return Stmt.Expr(p.select_expr()?)
+    } else if k == Kind.Unsafe {
+        return p.unsupported("`unsafe`", p.span())
+    } else {
+        s = p.expr_or_assign()?
+    }
+    p.end_of_statement()?
+    if let stmt = s {
+        return stmt
+    }
+    return error("unreachable")
+}
+
+/// `return [value]`, `break` or `continue`, without the terminator.
+fn (p: mut Parser) jump_stmt() -> Stmt! {
+    let k = p.peek()
+    let span = p.bump()
+    if k == Kind.Return {
+        if p.at(Kind.Semi) || p.at(Kind.RBrace) || p.at(Kind.Comma) {
+            return Stmt.Return(none, span)
+        }
+        let value = p.expr()?
+        let whole = join(span, value.span)
+        return Stmt.Return(value, whole)
+    }
+    if k == Kind.Break {
+        return Stmt.Break(span)
+    }
+    return Stmt.Continue(span)
+}
+
+fn (p: mut Parser) let_stmt() -> Stmt! {
+    let mutable = p.peek() == Kind.Var
+    p.bump()
+    if p.at(Kind.LParen) {
+        return p.unsupported("tuple destructuring", p.span())
+    }
+    let name = p.ident("variable name")?
+    var ty: ?TypeExpr = none
+    if p.eat(Kind.Colon) {
+        ty = p.type_expr()?
+    }
+    p.expect(Kind.Assign, "to initialize the variable")?
+    let value = p.expr()?
+    return Stmt.Let(name.name, name.span, mutable, ty, value)
+}
+
+fn assign_op(k: Kind) -> str {
+    return match k {
+        Assign => "="
+        PlusAssign => "+="
+        MinusAssign => "-="
+        StarAssign => "*="
+        SlashAssign => "/="
+        PercentAssign => "%="
+        _ => ""
+    }
+}
+
+fn (p: mut Parser) expr_or_assign() -> Stmt! {
+    let target = p.expr()?
+    if p.at(Kind.ChanArrow) {
+        p.bump()
+        let value = p.expr()?
+        let span = join(target.span, value.span)
+        return Stmt.Expr(p.node(ExprKind.Send(target, value), span))
+    }
+    let op = assign_op(p.peek())
+    if op == "" {
+        return Stmt.Expr(target)
+    }
+    p.bump()
+    let value = p.expr()?
+    return Stmt.Assign(target, op, value)
+}
+
+fn (p: mut Parser) for_stmt() -> Stmt! {
+    p.expect(Kind.For, "")?
+    var kind = ForKind.Infinite
+    if p.at(Kind.LBrace) {
+        kind = ForKind.Infinite
+    } else if p.at(Kind.Ident) && p.peek_at(1) == Kind.In {
+        let name = p.ident("loop variable")?
+        p.bump()
+        let owned = p.eat(Kind.Own)
+        let saved = p.no_struct_lit
+        p.no_struct_lit = true
+        let first = p.expr()?
+        if !owned && p.eat(Kind.DotDot) {
+            let end = p.expr()?
+            kind = ForKind.Range(name.name, name.span, first, end)
+        } else {
+            kind = ForKind.Each(name.name, name.span, owned, first)
+        }
+        p.no_struct_lit = saved
+    } else if p.at(Kind.Mut) {
+        return p.unsupported("`for mut` loops", p.span())
+    } else {
+        let saved = p.no_struct_lit
+        p.no_struct_lit = true
+        let cond = p.expr()?
+        p.no_struct_lit = saved
+        kind = ForKind.Cond(cond)
+    }
+    let body = p.block()?
+    return Stmt.For(kind, body)
+}
+
+// -------------------------------------------------------------- expressions
+
+fn (p: mut Parser) expr() -> Expr! {
+    var value = p.binary(0)?
+    // `or` binds loosest: `read() or 0 + 1` is `read() or (0 + 1)`.
+    for p.at(Kind.Or) {
+        p.bump()
+        let is_handler = !p.no_struct_lit && p.at_lower_ident() && p.peek_at(1) == Kind.LBrace
+        if is_handler {
+            let binding = p.ident("error name")?
+            let block = p.block()?
+            let span = join(value.span, block.span)
+            value = p.node(ExprKind.Or(value, binding, OrHandler.Block(block)), span)
+        } else {
+            let fallback = p.binary(0)?
+            let span = join(value.span, fallback.span)
+            value = p.node(ExprKind.Or(value, none, OrHandler.Value(fallback)), span)
+        }
+    }
+    return value
+}
+
+/// The precedence of a binary operator; 0 for other tokens.
+fn precedence(k: Kind) -> int {
+    return match k {
+        OrOr => 1
+        AndAnd => 2
+        EqEq => 3
+        NotEq => 3
+        Lt => 3
+        LtEq => 3
+        Gt => 3
+        GtEq => 3
+        QuestionQuestion => 4
+        Plus => 5
+        Minus => 5
+        Star => 6
+        Slash => 6
+        Percent => 6
+        _ => 0
+    }
+}
+
+fn (p: mut Parser) binary(min_prec: int) -> Expr! {
+    var left = p.unary()?
+    for {
+        let k = p.peek()
+        let prec = precedence(k)
+        if prec == 0 || prec < min_prec {
+            break
+        }
+        p.bump()
+        let right = p.binary(prec + 1)?
+        let span = join(left.span, right.span)
+        left = p.node(ExprKind.Binary(k.text(), left, right), span)
+    }
+    return left
+}
+
+fn (p: mut Parser) unary() -> Expr! {
+    let k = p.peek()
+    if k == Kind.ChanArrow {
+        let start = p.bump()
+        let operand = p.unary()?
+        let span = join(start, operand.span)
+        return p.node(ExprKind.Recv(operand), span)
+    }
+    if k != Kind.Minus && k != Kind.Bang {
+        return p.postfix()
+    }
+    let start = p.bump()
+    // `-<literal>` is a negative literal, so the minimum `int` can be written.
+    if k == Kind.Minus && p.at(Kind.Int) && p.peek_at(1) != Kind.Dot {
+        let value = p.tokens[p.pos].neg_value
+        let end = p.bump()
+        return p.node(ExprKind.Int(value), join(start, end))
+    }
+    let operand = p.unary()?
+    let span = join(start, operand.span)
+    let op = if k == Kind.Minus { "-" } else { "!" }
+    return p.node(ExprKind.Unary(op, operand), span)
+}
+
+fn (p: mut Parser) postfix() -> Expr! {
+    var e = p.primary()?
+    for {
+        let k = p.peek()
+        if k == Kind.Dot {
+            p.bump()
+            let field = p.ident("field or method name after `.`")?
+            if p.at(Kind.LParen) {
+                let a = p.args()?
+                let span = join(e.span, a.end)
+                e = p.node(ExprKind.MethodCall(e, field.name, field.span, a.args), span)
+                continue
+            }
+            let span = join(e.span, field.span)
+            e = p.node(ExprKind.Field(e, field.name, field.span), span)
+        } else if k == Kind.LParen {
+            return p.unsupported("calling an expression", p.span())
+        } else if k == Kind.LBracket {
+            p.bump()
+            let saved = p.no_struct_lit
+            p.no_struct_lit = false
+            let index = p.expr()?
+            p.no_struct_lit = saved
+            if p.at(Kind.DotDot) {
+                return p.unsupported_help("slicing with `[a..b]`", p.span(), "for strings, use `s.slice(a, b)`")
+            }
+            let end = p.expect(Kind.RBracket, "to close the index")?
+            let span = join(e.span, end)
+            e = p.node(ExprKind.Index(e, index), span)
+        } else if k == Kind.Question {
+            let end = p.bump()
+            let span = join(e.span, end)
+            e = p.node(ExprKind.Propagate(e), span)
+        } else {
+            break
+        }
+    }
+    return e
+}
+
+fn (p: mut Parser) primary() -> Expr! {
+    let span = p.span()
+    let k = p.peek()
+    if k == Kind.Int {
+        let neg = p.tokens[p.pos].neg_value
+        p.bump()
+        if neg == MIN_INT {
+            return p.fail("integer literal is too large for `int`", span)
+        }
+        return p.node(ExprKind.Int(-neg), span)
+    }
+    if k == Kind.True || k == Kind.False {
+        p.bump()
+        return p.node(ExprKind.Bool(k == Kind.True), span)
+    }
+    if k == Kind.Str {
+        let parts = p.tokens[p.pos].parts.clone()
+        p.bump()
+        return p.string(parts, span)
+    }
+    if k == Kind.Ident {
+        let name = p.tokens[p.pos].text
+        let is_type_name = p.at_type_name()
+        p.bump()
+        if p.at(Kind.LParen) {
+            return p.call(name, span, [])
+        }
+        if p.at(Kind.LBracket) {
+            // `f[int](x)`, `Stack[int]{}` or `Tree[int].Leaf`; anything else is indexing.
+            if let ta = p.speculative_type_args() {
+                if p.at(Kind.LParen) {
+                    return p.call(name, span, ta.args)
+                }
+                if is_type_name && !p.no_struct_lit && p.at(Kind.LBrace) {
+                    return p.struct_lit(name, span, ta.args)
+                }
+                if is_type_name && p.at(Kind.Dot) {
+                    return p.node(ExprKind.TypePath(name, ta.args), join(span, ta.end))
+                }
+                p.pos = p.type_args_start
+            }
+        }
+        if is_type_name && !p.no_struct_lit && p.at(Kind.LBrace) {
+            return p.struct_lit(name, span, [])
+        }
+        return p.node(ExprKind.Ident(name), span)
+    }
+    if k == Kind.LParen {
+        p.bump()
+        let saved = p.no_struct_lit
+        p.no_struct_lit = false
+        let inner = p.expr()?
+        p.no_struct_lit = saved
+        if p.at(Kind.Comma) {
+            return p.unsupported("tuples", p.span())
+        }
+        p.expect(Kind.RParen, "to close the parenthesis")?
+        return inner
+    }
+    if k == Kind.If {
+        return p.if_expr()
+    }
+    if k == Kind.None {
+        p.bump()
+        return p.node(ExprKind.None, span)
+    }
+    if k == Kind.Match {
+        return p.match_expr()
+    }
+    if k == Kind.Try {
+        return p.try_catch()
+    }
+    if k == Kind.LBrace {
+        return p.map_lit()
+    }
+    if k == Kind.Fn {
+        return p.closure()
+    }
+    if k == Kind.LBracket {
+        return p.list_lit()
+    }
+    if k == Kind.Spawn {
+        return p.spawn_expr()
+    }
+    if k == Kind.Chan {
+        p.bump()
+        let ta = p.type_args()?
+        if ta.args.len() != 1 {
+            return p.fail("`chan` takes one type: `chan[T]()`", span)
+        }
+        p.expect(Kind.LParen, "after the channel type: `chan[T]()` or `chan[T](capacity)`")?
+        var cap: ?Expr = none
+        if !p.at(Kind.RParen) {
+            cap = p.expr()?
+        }
+        let end = p.expect(Kind.RParen, "to close the channel capacity")?
+        var items = ta.args
+        if let item = items.pop() {
+            return p.node(ExprKind.ChanNew(item, cap), join(span, end))
+        }
+    }
+    return p.expected("an expression")
+}
+
+fn (p: mut Parser) call(callee: str, callee_span: Span, type_args: own []TypeExpr) -> Expr! {
+    let a = p.args()?
+    return p.node(ExprKind.Call(callee, callee_span, type_args, a.args), join(callee_span, a.end))
+}
+
+/// `[T, U: Bound]` after a declaration name, if present.
+fn (p: mut Parser) type_params() -> []TypeParam! {
+    var params: []TypeParam = []
+    if !p.eat(Kind.LBracket) {
+        return params
+    }
+    for {
+        let name = p.ident("a type parameter name")?
+        var bounds: []TypeExpr = []
+        if p.eat(Kind.Colon) {
+            for {
+                bounds.push(p.base_type()?)
+                if !p.eat(Kind.Plus) {
+                    break
+                }
+            }
+        }
+        params.push(TypeParam{ name: name.name, bounds: bounds, span: name.span })
+        if !p.eat(Kind.Comma) || p.at(Kind.RBracket) {
+            break
+        }
+    }
+    p.expect(Kind.RBracket, "to close the type parameters")?
+    return params
+}
+
+/// `[T, U]` after a generic type name.
+fn (p: mut Parser) type_args() -> TypeArgs! {
+    p.expect(Kind.LBracket, "")?
+    var args: []TypeExpr = []
+    for {
+        args.push(p.type_expr()?)
+        if !p.eat(Kind.Comma) || p.at(Kind.RBracket) {
+            break
+        }
+    }
+    let end = p.expect(Kind.RBracket, "to close the type arguments")?
+    return TypeArgs{ args: args, end: end }
+}
+
+/// Tries to read `[types]` at the cursor. On failure the cursor is
+/// restored; on success `type_args_start` remembers where it started, so
+/// the caller can still back off.
+fn (p: mut Parser) speculative_type_args() -> ?TypeArgs {
+    let start = p.pos
+    p.type_args_start = start
+    let ta = p.type_args() or err {
+        p.pos = start
+        return none
+    }
+    for t in ta.args {
+        if !looks_like_type(t) {
+            p.pos = start
+            return none
+        }
+    }
+    return ta
+}
+
+/// Parses `(arg, mut arg, ...)`.
+fn (p: mut Parser) args() -> Args! {
+    p.expect(Kind.LParen, "")?
+    let saved = p.no_struct_lit
+    p.no_struct_lit = false
+    var args: []Arg = []
+    for !p.at(Kind.RParen) {
+        let mut_mark = p.eat(Kind.Mut)
+        let e = p.expr()?
+        args.push(Arg{ mut_mark: mut_mark, e: e })
+        if !p.eat(Kind.Comma) {
+            break
+        }
+    }
+    let end = p.expect(Kind.RParen, "to close the argument list")?
+    p.no_struct_lit = saved
+    return Args{ args: args, end: end }
+}
+
+/// `{key: value, ...}`; `{}` is the empty map.
+fn (p: mut Parser) map_lit() -> Expr! {
+    let start = p.expect(Kind.LBrace, "")?
+    let saved = p.no_struct_lit
+    p.no_struct_lit = false
+    var entries: []MapEntry = []
+    for {
+        p.skip_separators()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        let key = p.expr()?
+        p.expect(Kind.Colon, "between a map key and its value")?
+        let value = p.expr()?
+        entries.push(MapEntry{ key: key, value: value })
+        if !p.at(Kind.Semi) && !p.at(Kind.Comma) && !p.at(Kind.RBrace) {
+            return p.expected("`,` or `\}` after the map entry")
+        }
+    }
+    let end = p.expect(Kind.RBrace, "to close the map")?
+    p.no_struct_lit = saved
+    return p.node(ExprKind.Map(entries), join(start, end))
+}
+
+fn (p: mut Parser) try_catch() -> Expr! {
+    let start = p.expect(Kind.Try, "")?
+    let body = p.block()?
+    p.expect(Kind.Catch, "after the `try` block")?
+    let binding = p.ident("a name for the error after `catch`")?
+    let handler = p.block()?
+    let span = join(start, handler.span)
+    return p.node(ExprKind.TryCatch(body, binding, handler), span)
+}
+
+fn (p: mut Parser) list_lit() -> Expr! {
+    let start = p.expect(Kind.LBracket, "")?
+    let saved = p.no_struct_lit
+    p.no_struct_lit = false
+    var items: []Expr = []
+    for !p.at(Kind.RBracket) {
+        items.push(p.expr()?)
+        if !p.eat(Kind.Comma) {
+            break
+        }
+    }
+    let end = p.expect(Kind.RBracket, "to close the list")?
+    p.no_struct_lit = saved
+    return p.node(ExprKind.List(items), join(start, end))
+}
+
+/// `spawn { ... }` or `spawn f(x)`, which is `spawn { return f(x) }`.
+fn (p: mut Parser) spawn_expr() -> Expr! {
+    let start = p.expect(Kind.Spawn, "")?
+    var body = Block{ stmts: [], span: start }
+    if p.at(Kind.LBrace) {
+        body = p.block()?
+    } else {
+        let call = p.postfix()?
+        let is_call = match call.kind {
+            Call(callee, callee_span, type_args, args) => true
+            MethodCall(receiver, method, method_span, args) => true
+            _ => false
+        }
+        if !is_call {
+            return p.fail_help("`spawn` takes a block or a call", call.span, "write `spawn \{ ... \}` or `spawn f(x)`")
+        }
+        let span = call.span
+        body = Block{ stmts: [Stmt.Return(call, span)], span: span }
+    }
+    let span = join(start, body.span)
+    return p.node(ExprKind.Spawn(Closure{ params: [], ret: none, body: body }), span)
+}
+
+/// `select { msg = <-a => ..., b <- v => ..., after(ms) => ... }`
+fn (p: mut Parser) select_expr() -> Expr! {
+    let start = p.expect(Kind.Select, "")?
+    p.expect(Kind.LBrace, "to open the select cases")?
+    var arms: []SelectArm = []
+    for {
+        p.skip_separators()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        let case_start = p.span()
+        var kind: ?SelectKind = none
+        if p.at(Kind.Ident) && p.peek_at(1) == Kind.Assign {
+            let binding = p.ident("variable name")?
+            p.bump()
+            p.expect(Kind.ChanArrow, "to receive: `name = <-channel`")?
+            kind = SelectKind.Recv(binding, p.expr()?)
+        } else if p.at(Kind.ChanArrow) {
+            p.bump()
+            kind = SelectKind.Recv(none, p.expr()?)
+        } else if p.at(Kind.Ident) && p.tokens[p.pos].text == "after" && p.peek_at(1) == Kind.LParen {
+            p.bump()
+            p.bump()
+            let ms = p.expr()?
+            p.expect(Kind.RParen, "to close `after(milliseconds)`")?
+            kind = SelectKind.After(ms)
+        } else {
+            let channel = p.expr()?
+            p.expect(Kind.ChanArrow, "in a select case: `msg = <-ch`, `ch <- value` or `after(ms)`")?
+            kind = SelectKind.Send(channel, p.expr()?)
+        }
+        p.expect(Kind.FatArrow, "after the select case")?
+        let body = p.arm_body()?
+        let span = join(case_start, p.previous())
+        if let k = kind {
+            arms.push(SelectArm{ kind: k, body: body, span: span })
+        }
+        if !p.at(Kind.Semi) && !p.at(Kind.Comma) && !p.at(Kind.RBrace) {
+            return p.expected("a new line or `,` after the select case")
+        }
+    }
+    let end = p.expect(Kind.RBrace, "to close the select")?
+    return p.node(ExprKind.Select(arms), join(start, end))
+}
+
+/// The body of a `match` arm or a `select` case.
+fn (p: mut Parser) arm_body() -> ArmBody! {
+    if p.at(Kind.LBrace) {
+        return ArmBody.Block(p.block()?)
+    }
+    if p.at(Kind.Return) || p.at(Kind.Break) || p.at(Kind.Continue) {
+        let span = p.span()
+        let jump = p.jump_stmt()?
+        return ArmBody.Block(Block{ stmts: [jump], span: span })
+    }
+    return ArmBody.Expr(p.expr()?)
+}
+
+fn (p: mut Parser) match_expr() -> Expr! {
+    let start = p.expect(Kind.Match, "")?
+    let saved = p.no_struct_lit
+    p.no_struct_lit = true
+    let scrutinee = p.expr()?
+    p.no_struct_lit = false
+    p.expect(Kind.LBrace, "to open the match arms")?
+    var arms: []Arm = []
+    for {
+        p.skip_separators()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        let pattern = p.pattern()?
+        p.expect(Kind.FatArrow, "after the pattern")?
+        let body = p.arm_body()?
+        arms.push(Arm{ pattern: pattern, body: body })
+        if !p.at(Kind.Semi) && !p.at(Kind.Comma) && !p.at(Kind.RBrace) {
+            return p.expected("a new line or `,` after the match arm")
+        }
+    }
+    let end = p.expect(Kind.RBrace, "to close the match")?
+    p.no_struct_lit = saved
+    return p.node(ExprKind.Match(scrutinee, arms), join(start, end))
+}
+
+fn (p: mut Parser) pattern() -> Pattern! {
+    let start = p.span()
+    let k = p.peek()
+    var kind = PatternKind.Wildcard
+    if k == Kind.Ident && p.tokens[p.pos].text == "_" {
+        p.bump()
+    } else if k == Kind.Ident {
+        let name = p.tokens[p.pos].text
+        p.bump()
+        if p.at(Kind.Dot) {
+            return p.fail_help("patterns use the variant name alone", start, "write the variant without `{name}.`")
+        }
+        var bindings: []Binding = []
+        let has_bindings = p.eat(Kind.LParen)
+        if has_bindings {
+            for !p.at(Kind.RParen) {
+                if !p.at(Kind.Ident) {
+                    return p.unsupported_help("nested patterns", p.span(), "bind the field to a name and `match` on it")
+                }
+                bindings.push(p.ident("binding name")?)
+                if !p.eat(Kind.Comma) {
+                    break
+                }
+            }
+            p.expect(Kind.RParen, "to close the pattern")?
+        }
+        kind = PatternKind.Variant(name, has_bindings, bindings)
+    } else if k == Kind.Int {
+        let neg = p.tokens[p.pos].neg_value
+        p.bump()
+        if neg == MIN_INT {
+            return p.fail("integer literal is too large for `int`", start)
+        }
+        kind = PatternKind.Int(-neg)
+    } else if k == Kind.Minus {
+        p.bump()
+        if !p.at(Kind.Int) {
+            return p.expected("an integer after `-` in a pattern")
+        }
+        let neg = p.tokens[p.pos].neg_value
+        p.bump()
+        kind = PatternKind.Int(neg)
+    } else if k == Kind.True || k == Kind.False {
+        p.bump()
+        kind = PatternKind.Bool(k == Kind.True)
+    } else if k == Kind.Str {
+        let text = p.plain_string()
+        p.bump()
+        if let t = text {
+            kind = PatternKind.Str(t)
+        } else {
+            return p.fail("string patterns cannot use interpolation", start)
+        }
+    } else {
+        return p.expected("a pattern (a variant, a literal or `_`)")
+    }
+    return Pattern{ kind: kind, span: join(start, p.previous()) }
+}
+
+fn (p: mut Parser) struct_lit(name: str, name_span: Span, type_args: own []TypeExpr) -> Expr! {
+    p.expect(Kind.LBrace, "")?
+    var fields: []FieldInit = []
+    for {
+        p.skip_separators()
+        if p.at(Kind.RBrace) {
+            break
+        }
+        let field = p.ident("field name")?
+        p.expect(Kind.Colon, "after the field name")?
+        let value = p.expr()?
+        let span = join(field.span, value.span)
+        fields.push(FieldInit{ name: field.name, value: value, span: span })
+        if !p.at(Kind.Semi) && !p.at(Kind.Comma) && !p.at(Kind.RBrace) {
+            return p.expected("`,` or `\}` after the field value")
+        }
+    }
+    let end = p.expect(Kind.RBrace, "to close the struct literal")?
+    return p.node(ExprKind.StructLit(name, type_args, fields), join(name_span, end))
+}
+
+fn (p: mut Parser) if_expr() -> Expr! {
+    let start = p.expect(Kind.If, "")?
+    var binding: ?Binding = none
+    if p.eat(Kind.Let) {
+        binding = p.ident("a name after `if let`")?
+        p.expect(Kind.Assign, "after the `if let` name")?
+    }
+    let saved = p.no_struct_lit
+    p.no_struct_lit = true
+    let cond = p.expr()?
+    p.no_struct_lit = saved
+    let then = p.block()?
+    var end = then.span
+    var otherwise: ?Else = none
+    if p.eat(Kind.Else) {
+        if p.at(Kind.If) {
+            let nested = p.if_expr()?
+            end = nested.span
+            otherwise = Else.If(nested)
+        } else {
+            let block = p.block()?
+            end = block.span
+            otherwise = Else.Block(block)
+        }
+    }
+    return p.node(ExprKind.If(binding, cond, then, otherwise), join(start, end))
+}
+
+/// Builds a string literal, parsing each interpolated `{expr}`.
+fn (p: mut Parser) string(parts: own []StrPart, span: Span) -> Expr! {
+    var segments: []StrSegment = []
+    for part in parts {
+        match part {
+            Text(text) => {
+                segments.push(StrSegment.Text(text))
+            }
+            Code(code, offset) => {
+                let lexed = lex_at(code, offset)
+                if let d = lexed.error {
+                    let message = d.message
+                    p.diag = d
+                    return error(message)
+                }
+                var sub = Parser{ tokens: lexed.tokens, next_id: p.next_id }
+                let e = sub.expr() or err {
+                    p.diag = sub.diag
+                    return err
+                }
+                sub.skip_semis()
+                if !sub.at(Kind.Eof) {
+                    let failure = sub.expected("`\}` to close the interpolation")
+                    p.diag = sub.diag
+                    return failure
+                }
+                p.next_id = sub.next_id
+                segments.push(StrSegment.Code(e))
+            }
+        }
+    }
+    return p.node(ExprKind.Str(segments), span)
+}
+
+/// Whether a parsed type argument looks like a type rather than an index:
+/// built-in type names and capitalised names do (`int`, `T`, `Pair[A, B]`,
+/// `[]str`); other lowercase names do not (`i` in `items[i].x`).
+fn looks_like_type(t: TypeExpr) -> bool {
+    return match t.kind {
+        Named(name) => is_type_name(name)
+        App(name, args) => {
+            var all = is_type_name(name)
+            for a in args {
+                all = all && looks_like_type(a)
+            }
+            all
+        }
+        List(inner) => looks_like_type(inner)
+        Optional(inner) => looks_like_type(inner)
+        Result(value, err) => {
+            var ok = true
+            if let v = value {
+                ok = looks_like_type(v)
+            }
+            if let e = err {
+                ok = ok && looks_like_type(e)
+            }
+            ok
+        }
+        Map(key, value) => looks_like_type(key) && looks_like_type(value)
+        Fn(params, ret) => true
+    }
+}
+
+fn is_type_name(name: str) -> bool {
+    if name == "int" || name == "bool" || name == "str" {
+        return true
+    }
+    return name != "" && name.byte(0) >= 65 && name.byte(0) <= 90
+}

@@ -1,0 +1,295 @@
+// The syntax tree, the same as stage0's (`stage0/src/ast.rs`), so that the
+// dumps of both parsers can be compared.
+
+/// A range of byte offsets in the source.
+copy struct Span {
+    start: int
+    end: int
+}
+
+/// The smallest span that covers both.
+fn join(a: Span, b: Span) -> Span {
+    let start = if a.start < b.start { a.start } else { b.start }
+    let end = if a.end > b.end { a.end } else { b.end }
+    return Span{ start: start, end: end }
+}
+
+/// A name and where it is written.
+copy struct Binding {
+    name: str
+    span: Span
+}
+
+enum Mode {
+    Read
+    Mut
+    Own
+}
+
+struct Program {
+    items: []Item
+}
+
+enum Item {
+    Fn(f: FnDecl)
+    Struct(s: StructDecl)
+    Enum(e: EnumDecl)
+    Interface(i: InterfaceDecl)
+    Const(c: ConstDecl)
+    Import(path: str, span: Span)
+}
+
+/// One capability of a `uses` clause: `net("*.example.org")`, `exit`...
+struct Capability {
+    kind: str
+    arg: ?str
+    span: Span
+}
+
+struct FnDecl {
+    name: str
+    name_span: Span
+    doc: ?str
+    /// The `uses` clause, if any.
+    caps: ?[]Capability
+    type_params: []TypeParam
+    receiver: ?Param
+    params: []Param
+    ret: ?TypeExpr
+    body: Block
+}
+
+struct TypeParam {
+    name: str
+    bounds: []TypeExpr
+    span: Span
+}
+
+struct Param {
+    name: str
+    doc: ?str
+    mode: Mode
+    ty: TypeExpr
+    span: Span
+}
+
+struct StructDecl {
+    name: str
+    name_span: Span
+    doc: ?str
+    type_params: []TypeParam
+    is_copy: bool
+    fields: []FieldDecl
+}
+
+struct FieldDecl {
+    name: str
+    doc: ?str
+    ty: TypeExpr
+    span: Span
+}
+
+struct EnumDecl {
+    name: str
+    name_span: Span
+    type_params: []TypeParam
+    variants: []VariantDecl
+}
+
+struct VariantDecl {
+    name: str
+    span: Span
+    fields: []FieldDecl
+}
+
+struct InterfaceDecl {
+    name: str
+    name_span: Span
+    type_params: []TypeParam
+    methods: []InterfaceMethod
+}
+
+struct InterfaceMethod {
+    name: str
+    span: Span
+    mode: Mode
+    params: []Param
+    ret: ?TypeExpr
+}
+
+struct ConstDecl {
+    name: str
+    name_span: Span
+    ty: ?TypeExpr
+    value: Expr
+}
+
+struct TypeExpr {
+    kind: TypeKind
+    span: Span
+}
+
+enum TypeKind {
+    /// `int`, `str`, `User`...
+    Named(name: str)
+    /// A generic type with arguments: `Stack[int]`.
+    App(name: str, args: []TypeExpr)
+    List(inner: TypeExpr)
+    Optional(inner: TypeExpr)
+    Map(key: TypeExpr, value: TypeExpr)
+    /// `T!E`: the value type (none for `!E` alone) and the error type
+    /// (none for the general `Error`).
+    Result(value: ?TypeExpr, err: ?TypeExpr)
+    Fn(params: []ParamType, ret: ?TypeExpr)
+}
+
+/// A parameter of a function type: `mut []str`.
+struct ParamType {
+    mode: Mode
+    ty: TypeExpr
+}
+
+struct Block {
+    stmts: []Stmt
+    span: Span
+}
+
+enum Stmt {
+    Let(name: str, name_span: Span, mutable: bool, ty: ?TypeExpr, value: Expr)
+    /// `op` is `=`, `+=`, `-=`, `*=`, `/=` or `%=`.
+    Assign(target: Expr, op: str, value: Expr)
+    Expr(e: Expr)
+    Return(value: ?Expr, span: Span)
+    Break(span: Span)
+    Continue(span: Span)
+    For(kind: ForKind, body: Block)
+}
+
+enum ForKind {
+    Infinite
+    Cond(cond: Expr)
+    Range(name: str, name_span: Span, start: Expr, end: Expr)
+    Each(name: str, name_span: Span, owned: bool, iter: Expr)
+}
+
+struct Expr {
+    id: int
+    kind: ExprKind
+    span: Span
+}
+
+enum StrSegment {
+    Text(text: str)
+    Code(e: Expr)
+}
+
+struct MapEntry {
+    key: Expr
+    value: Expr
+}
+
+/// An argument: `mut x` sets `mut_mark`.
+struct Arg {
+    mut_mark: bool
+    e: Expr
+}
+
+struct FieldInit {
+    name: str
+    value: Expr
+    span: Span
+}
+
+enum OrHandler {
+    Value(e: Expr)
+    Block(b: Block)
+}
+
+enum Else {
+    Block(b: Block)
+    If(e: Expr)
+}
+
+struct Closure {
+    params: []ClosureParam
+    ret: ?TypeExpr
+    body: Block
+}
+
+struct ClosureParam {
+    name: str
+    mode: Mode
+    ty: ?TypeExpr
+    span: Span
+}
+
+struct Arm {
+    pattern: Pattern
+    body: ArmBody
+}
+
+enum ArmBody {
+    Expr(e: Expr)
+    Block(b: Block)
+}
+
+struct Pattern {
+    kind: PatternKind
+    span: Span
+}
+
+enum PatternKind {
+    Wildcard
+    Int(value: int)
+    Str(text: str)
+    Bool(value: bool)
+    /// `Name` (`has_bindings` false) or `Name(a, _, c)`.
+    Variant(name: str, has_bindings: bool, bindings: []Binding)
+}
+
+struct SelectArm {
+    kind: SelectKind
+    body: ArmBody
+    span: Span
+}
+
+enum SelectKind {
+    Recv(binding: ?Binding, channel: Expr)
+    Send(channel: Expr, value: Expr)
+    After(ms: Expr)
+}
+
+enum ExprKind {
+    Int(value: int)
+    Bool(value: bool)
+    Str(segments: []StrSegment)
+    None
+    List(items: []Expr)
+    Map(entries: []MapEntry)
+    /// `fallible?`
+    Propagate(inner: Expr)
+    /// `fallible or fallback` and `fallible or err { ... }`
+    Or(value: Expr, binding: ?Binding, handler: OrHandler)
+    TryCatch(body: Block, binding: Binding, handler: Block)
+    Ident(name: str)
+    Index(base: Expr, index: Expr)
+    /// `op` is `-` or `!`.
+    Unary(op: str, operand: Expr)
+    Binary(op: str, left: Expr, right: Expr)
+    Call(callee: str, callee_span: Span, type_args: []TypeExpr, args: []Arg)
+    Field(base: Expr, name: str, name_span: Span)
+    MethodCall(receiver: Expr, method: str, method_span: Span, args: []Arg)
+    Match(scrutinee: Expr, arms: []Arm)
+    StructLit(name: str, type_args: []TypeExpr, fields: []FieldInit)
+    /// A generic type used as the base of a variant: `Tree[int]` in `Tree[int].Leaf`.
+    TypePath(name: str, args: []TypeExpr)
+    If(binding: ?Binding, cond: Expr, then: Block, otherwise: ?Else)
+    Closure(c: Closure)
+    /// `spawn { ... }`, and `spawn f(x)` as `spawn { return f(x) }`.
+    Spawn(c: Closure)
+    ChanNew(item: TypeExpr, cap: ?Expr)
+    Send(channel: Expr, value: Expr)
+    Recv(channel: Expr)
+    Select(arms: []SelectArm)
+    Scope(body: Block)
+}

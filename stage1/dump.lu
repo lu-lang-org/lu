@@ -1,0 +1,583 @@
+// A text form of the syntax tree, the same as `luc0 parse` prints
+// (`stage0/src/dump.rs`), so the two parsers can be compared: one node per
+// line, indented two spaces per level, with its span as `@start-end`.
+
+struct Dump {
+    lines: []str
+    depth: int
+}
+
+fn dump_program(program: Program) -> str {
+    var d = Dump{}
+    for item in program.items {
+        d.item(item)
+    }
+    if d.lines.len() == 0 {
+        return ""
+    }
+    return d.lines.join("\n") + "\n"
+}
+
+fn at(span: Span) -> str {
+    return "@{span.start}-{span.end}"
+}
+
+fn quoted(text: str) -> str {
+    return "\"" + escape(text) + "\""
+}
+
+fn mode_name(m: Mode) -> str {
+    return match m {
+        Read => "read"
+        Mut => "mut"
+        Own => "own"
+    }
+}
+
+fn (d: mut Dump) line(text: str) {
+    d.lines.push("  ".repeat(d.depth) + text)
+}
+
+fn (d: mut Dump) open(text: str) {
+    d.line(text)
+    d.depth += 1
+}
+
+fn (d: mut Dump) close() {
+    d.depth -= 1
+}
+
+fn (d: mut Dump) doc(doc: ?str) {
+    if let text = doc {
+        d.line("doc {quoted(text)}")
+    }
+}
+
+fn (d: mut Dump) item(item: Item) {
+    match item {
+        Fn(f) => {
+            d.open("fn {f.name} {at(f.name_span)}")
+            d.doc(f.doc)
+            if let caps = f.caps {
+                d.open("uses")
+                for c in caps {
+                    if let a = c.arg {
+                        d.line("cap {c.kind} {quoted(a)} {at(c.span)}")
+                    } else {
+                        d.line("cap {c.kind} {at(c.span)}")
+                    }
+                }
+                d.close()
+            }
+            d.type_params(f.type_params)
+            if let r = f.receiver {
+                d.open("receiver")
+                d.param(r)
+                d.close()
+            }
+            for p in f.params {
+                d.param(p)
+            }
+            if let r = f.ret {
+                d.open("ret")
+                d.ty(r)
+                d.close()
+            }
+            d.block(f.body)
+            d.close()
+        }
+        Struct(s) => {
+            let copy_mark = if s.is_copy { " copy" } else { "" }
+            d.open("struct {s.name}{copy_mark} {at(s.name_span)}")
+            d.doc(s.doc)
+            d.type_params(s.type_params)
+            for f in s.fields {
+                d.field(f)
+            }
+            d.close()
+        }
+        Enum(e) => {
+            d.open("enum {e.name} {at(e.name_span)}")
+            d.type_params(e.type_params)
+            for v in e.variants {
+                d.open("variant {v.name} {at(v.span)}")
+                for f in v.fields {
+                    d.field(f)
+                }
+                d.close()
+            }
+            d.close()
+        }
+        Interface(i) => {
+            d.open("interface {i.name} {at(i.name_span)}")
+            d.type_params(i.type_params)
+            for m in i.methods {
+                d.open("method {m.name} {mode_name(m.mode)} {at(m.span)}")
+                for p in m.params {
+                    d.param(p)
+                }
+                if let r = m.ret {
+                    d.open("ret")
+                    d.ty(r)
+                    d.close()
+                }
+                d.close()
+            }
+            d.close()
+        }
+        Const(c) => {
+            d.open("const {c.name} {at(c.name_span)}")
+            if let t = c.ty {
+                d.ty(t)
+            }
+            d.expr(c.value)
+            d.close()
+        }
+        Import(path, span) => {
+            d.line("import {quoted(path)} {at(span)}")
+        }
+    }
+}
+
+fn (d: mut Dump) field(f: FieldDecl) {
+    d.open("field {f.name} {at(f.span)}")
+    d.doc(f.doc)
+    d.ty(f.ty)
+    d.close()
+}
+
+fn (d: mut Dump) type_params(params: []TypeParam) {
+    for p in params {
+        d.open("tparam {p.name} {at(p.span)}")
+        for b in p.bounds {
+            d.ty(b)
+        }
+        d.close()
+    }
+}
+
+fn (d: mut Dump) param(p: Param) {
+    d.open("param {p.name} {mode_name(p.mode)} {at(p.span)}")
+    d.doc(p.doc)
+    d.ty(p.ty)
+    d.close()
+}
+
+fn (d: mut Dump) ty(t: TypeExpr) {
+    let span = at(t.span)
+    match t.kind {
+        Named(name) => {
+            d.line("type {name} {span}")
+        }
+        App(name, args) => {
+            d.open("app {name} {span}")
+            for a in args {
+                d.ty(a)
+            }
+            d.close()
+        }
+        List(inner) => {
+            d.open("list {span}")
+            d.ty(inner)
+            d.close()
+        }
+        Optional(inner) => {
+            d.open("optional {span}")
+            d.ty(inner)
+            d.close()
+        }
+        Map(key, value) => {
+            d.open("map {span}")
+            d.ty(key)
+            d.ty(value)
+            d.close()
+        }
+        Result(value, err) => {
+            d.open("result {span}")
+            if let v = value {
+                d.ty(v)
+            }
+            if let e = err {
+                d.open("error")
+                d.ty(e)
+                d.close()
+            }
+            d.close()
+        }
+        Fn(params, ret) => {
+            d.open("fntype {span}")
+            for p in params {
+                d.open("ptype {mode_name(p.mode)}")
+                d.ty(p.ty)
+                d.close()
+            }
+            if let r = ret {
+                d.open("ret")
+                d.ty(r)
+                d.close()
+            }
+            d.close()
+        }
+    }
+}
+
+fn (d: mut Dump) block(b: Block) {
+    d.open("block {at(b.span)}")
+    for s in b.stmts {
+        d.stmt(s)
+    }
+    d.close()
+}
+
+fn (d: mut Dump) stmt(s: Stmt) {
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            let keyword = if mutable { "var" } else { "let" }
+            d.open("{keyword} {name} {at(name_span)}")
+            if let t = ty {
+                d.ty(t)
+            }
+            d.expr(value)
+            d.close()
+        }
+        Assign(target, op, value) => {
+            d.open("assign {op}")
+            d.expr(target)
+            d.expr(value)
+            d.close()
+        }
+        Expr(e) => {
+            d.expr(e)
+        }
+        Return(value, span) => {
+            d.open("return {at(span)}")
+            if let v = value {
+                d.expr(v)
+            }
+            d.close()
+        }
+        Break(span) => {
+            d.line("break {at(span)}")
+        }
+        Continue(span) => {
+            d.line("continue {at(span)}")
+        }
+        For(kind, body) => {
+            d.open("for")
+            match kind {
+                Infinite => {
+                    d.line("forever")
+                }
+                Cond(cond) => {
+                    d.open("while")
+                    d.expr(cond)
+                    d.close()
+                }
+                Range(name, name_span, start, end) => {
+                    d.open("range {name} {at(name_span)}")
+                    d.expr(start)
+                    d.expr(end)
+                    d.close()
+                }
+                Each(name, name_span, owned, iter) => {
+                    let own_mark = if owned { " own" } else { "" }
+                    d.open("each {name}{own_mark} {at(name_span)}")
+                    d.expr(iter)
+                    d.close()
+                }
+            }
+            d.block(body)
+            d.close()
+        }
+    }
+}
+
+fn (d: mut Dump) arm_body(body: ArmBody) {
+    match body {
+        Expr(e) => {
+            d.expr(e)
+        }
+        Block(b) => {
+            d.block(b)
+        }
+    }
+}
+
+fn (d: mut Dump) binding(b: Binding) {
+    d.line("binding {b.name} {at(b.span)}")
+}
+
+fn (d: mut Dump) args(args: []Arg) {
+    for a in args {
+        d.open(if a.mut_mark { "arg mut" } else { "arg" })
+        d.expr(a.e)
+        d.close()
+    }
+}
+
+fn (d: mut Dump) expr(e: Expr) {
+    let span = at(e.span)
+    match e.kind {
+        Int(value) => {
+            d.line("int {value} {span}")
+        }
+        Bool(value) => {
+            d.line("bool {value} {span}")
+        }
+        Str(segments) => {
+            d.open("str {span}")
+            for s in segments {
+                match s {
+                    Text(text) => {
+                        d.line("text {quoted(text)}")
+                    }
+                    Code(x) => {
+                        d.expr(x)
+                    }
+                }
+            }
+            d.close()
+        }
+        None => {
+            d.line("none {span}")
+        }
+        List(items) => {
+            d.open("list {span}")
+            for x in items {
+                d.expr(x)
+            }
+            d.close()
+        }
+        Map(entries) => {
+            d.open("map {span}")
+            for entry in entries {
+                d.open("entry")
+                d.expr(entry.key)
+                d.expr(entry.value)
+                d.close()
+            }
+            d.close()
+        }
+        Propagate(inner) => {
+            d.open("propagate {span}")
+            d.expr(inner)
+            d.close()
+        }
+        Or(value, binding, handler) => {
+            d.open("or {span}")
+            d.expr(value)
+            if let b = binding {
+                d.binding(b)
+            }
+            match handler {
+                Value(x) => {
+                    d.expr(x)
+                }
+                Block(b) => {
+                    d.block(b)
+                }
+            }
+            d.close()
+        }
+        TryCatch(body, binding, handler) => {
+            d.open("try {span}")
+            d.block(body)
+            d.binding(binding)
+            d.block(handler)
+            d.close()
+        }
+        Ident(name) => {
+            d.line("ident {name} {span}")
+        }
+        Index(base, index) => {
+            d.open("index {span}")
+            d.expr(base)
+            d.expr(index)
+            d.close()
+        }
+        Unary(op, operand) => {
+            d.open("unary {op} {span}")
+            d.expr(operand)
+            d.close()
+        }
+        Binary(op, left, right) => {
+            d.open("binary {op} {span}")
+            d.expr(left)
+            d.expr(right)
+            d.close()
+        }
+        Call(callee, callee_span, type_args, args) => {
+            d.open("call {callee} {at(callee_span)} {span}")
+            for t in type_args {
+                d.ty(t)
+            }
+            d.args(args)
+            d.close()
+        }
+        Field(base, name, name_span) => {
+            d.open("field {name} {at(name_span)} {span}")
+            d.expr(base)
+            d.close()
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            d.open("method {method} {at(method_span)} {span}")
+            d.expr(receiver)
+            d.args(args)
+            d.close()
+        }
+        Match(scrutinee, arms) => {
+            d.open("match {span}")
+            d.expr(scrutinee)
+            for arm in arms {
+                d.open("arm")
+                d.pattern(arm.pattern)
+                d.arm_body(arm.body)
+                d.close()
+            }
+            d.close()
+        }
+        StructLit(name, type_args, fields) => {
+            d.open("struct {name} {span}")
+            for t in type_args {
+                d.ty(t)
+            }
+            for f in fields {
+                d.open("init {f.name} {at(f.span)}")
+                d.expr(f.value)
+                d.close()
+            }
+            d.close()
+        }
+        TypePath(name, args) => {
+            d.open("typepath {name} {span}")
+            for t in args {
+                d.ty(t)
+            }
+            d.close()
+        }
+        If(binding, cond, then, otherwise) => {
+            d.open("if {span}")
+            if let b = binding {
+                d.binding(b)
+            }
+            d.expr(cond)
+            d.block(then)
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        d.block(b)
+                    }
+                    If(x) => {
+                        d.expr(x)
+                    }
+                }
+            }
+            d.close()
+        }
+        Closure(c) => {
+            d.open("closure {span}")
+            for p in c.params {
+                d.open("cparam {p.name} {mode_name(p.mode)} {at(p.span)}")
+                if let t = p.ty {
+                    d.ty(t)
+                }
+                d.close()
+            }
+            if let r = c.ret {
+                d.open("ret")
+                d.ty(r)
+                d.close()
+            }
+            d.block(c.body)
+            d.close()
+        }
+        Spawn(c) => {
+            d.open("spawn {span}")
+            d.block(c.body)
+            d.close()
+        }
+        ChanNew(item, cap) => {
+            d.open("chan {span}")
+            d.ty(item)
+            if let c = cap {
+                d.expr(c)
+            }
+            d.close()
+        }
+        Send(channel, value) => {
+            d.open("send {span}")
+            d.expr(channel)
+            d.expr(value)
+            d.close()
+        }
+        Recv(channel) => {
+            d.open("recv {span}")
+            d.expr(channel)
+            d.close()
+        }
+        Select(arms) => {
+            d.open("select {span}")
+            for arm in arms {
+                d.open("case {at(arm.span)}")
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        d.open("receive")
+                        if let b = binding {
+                            d.binding(b)
+                        }
+                        d.expr(channel)
+                        d.close()
+                    }
+                    Send(channel, value) => {
+                        d.open("send")
+                        d.expr(channel)
+                        d.expr(value)
+                        d.close()
+                    }
+                    After(ms) => {
+                        d.open("after")
+                        d.expr(ms)
+                        d.close()
+                    }
+                }
+                d.arm_body(arm.body)
+                d.close()
+            }
+            d.close()
+        }
+        Scope(body) => {
+            d.open("scope {span}")
+            d.block(body)
+            d.close()
+        }
+    }
+}
+
+fn (d: mut Dump) pattern(p: Pattern) {
+    let span = at(p.span)
+    match p.kind {
+        Wildcard => {
+            d.line("pattern _ {span}")
+        }
+        Int(value) => {
+            d.line("pattern int {value} {span}")
+        }
+        Str(text) => {
+            d.line("pattern str {quoted(text)} {span}")
+        }
+        Bool(value) => {
+            d.line("pattern bool {value} {span}")
+        }
+        Variant(name, has_bindings, bindings) => {
+            if has_bindings {
+                d.open("pattern variant {name}() {span}")
+                for b in bindings {
+                    d.binding(b)
+                }
+                d.close()
+            } else {
+                d.line("pattern variant {name} {span}")
+            }
+        }
+    }
+}

@@ -1,0 +1,10 @@
+fn main() {
+    select {
+        msg = <-a => print(msg)
+        <-b => {}
+        c <- 1 => return
+        after(10) => break
+    }
+    let x = <-<-ch
+    ch <- v
+}

@@ -4,7 +4,7 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>   print the tokens of a file"
+const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>     print the tokens of a file\n  lu1 parse <file.lu>   print the syntax tree of a file"
 
 fn main() -> ! {
     let args = os.args()
@@ -18,6 +18,15 @@ fn main() -> ! {
         "lex" => {
             let src = fs.read_file(path)?
             print_tokens(lex(src))
+        }
+        "parse" => {
+            let src = fs.read_file(path)?
+            let result = parse(src)
+            if let d = result.error {
+                print("error {d.start} {d.end} {d.message}")
+            } else if let program = result.program {
+                io.write(dump_program(program))
+            }
         }
         _ => {
             io.eprint("error: unknown command `{command}`\n\n{USAGE}")

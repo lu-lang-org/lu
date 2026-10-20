@@ -1420,7 +1420,7 @@ The Lu compiler will be written in Lu. Because no Lu compiler existed, it is boo
 |---|---|---|
 | **stage0** (`luc0`) | Rust | The first compiler. It started with the **Lu0** subset and grows into the full language (see the strategy below). Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
 | **stage1** | Lu | The compiler written in Lu0, compiled by stage0. It compiles Lu0 to C, so it compiles itself. |
-| **stage2** | Lu | stage1 compiling itself. When stage2's output equals stage1's, Lu is self-hosted and stage0 can be retired. |
+| **stage2** | Lu | stage1 compiling itself. Its output equals stage1's, so Lu is self-hosted for Lu0; stage0 is retired once stage1 compiles the whole language (M12). |
 
 **Strategy: the language first, self-hosting last.** The whole language is built in stage0 first, so Lu becomes usable for agents early and every feature is written once. stage1 is completed at the end, when it can be written in full Lu (with generics, interfaces and closures), which is far easier than in Lu0. Go followed the same path: its compiler was written in C until Go 1.5.
 
@@ -1452,8 +1452,16 @@ Each phase is verified by **differential testing** against stage0, and `cargo te
 | Lexer | `lu1 lex` and `luc0 lex` print the same tokens for every `.lu` file in the repository | Done |
 | Parser | `lu1 parse` and `luc0 parse` print the same syntax tree (or the same error) for every `.lu` file; the parser covers the whole language | Done |
 | Type checker | `lu1 check` accepts the Lu0 programs `luc0` accepts, and rejects the Lu0 error cases with the same message (the ownership checks come with M12) | Done |
-| C backend | the Lu0 programs in `stage0/tests/run`, built by `lu1`, print the same as when built by `luc0` | Planned |
-| Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Planned |
+| C backend | `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for byte, for the Lu0 programs in `stage0/tests/run` and for stage1 | Done |
+| Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Done |
+
+Lu0 has no way to run another program, so `lu1` writes C and `cc` builds it, with the runtime header of stage0:
+
+```
+luc0 build stage1 -o lu1
+lu1 emit-c stage1 stage0/runtime/lu_rt.h > lu2.c
+cc -std=gnu11 -O2 -pthread lu2.c -o lu2       # stage1, built by itself
+```
 
 ## 18. Implementation roadmap
 
@@ -1470,6 +1478,6 @@ Each phase is verified by **differential testing** against stage0, and `cargo te
 | M8 | Capabilities: `uses` checking and runtime enforcement | Done |
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Done |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
-| M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | In progress |
+| M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
 | M12 | stage1 compiles the whole language; stage0 is retired | Planned |
 | M13 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

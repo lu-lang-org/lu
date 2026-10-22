@@ -1,0 +1,781 @@
+// Generic expansion (monomorphisation), the same as stage0's (`stage0/src/
+// mono.rs`).
+//
+// After the checker has validated a program with its generic declarations
+// (their bodies checked once, with type parameters abstract), this pass
+// produces an equivalent program without generics: every instantiation that
+// is used (`max[int]`, `Stack[str]`...) becomes a concrete copy of its
+// declaration, named with a mangled name (`max__i`, `Stack__s`) that user
+// code cannot write, since identifiers containing `__` are reserved. Uses are
+// rewritten to those names. The expanded program then goes through the
+// checker again and on to code generation, which never see generics.
+//
+// The type arguments of each use come from the checker (`Info.inst_args`);
+// inside a generic body they mention its type parameters, which are replaced
+// by the arguments of the instantiation being expanded.
+
+/// More instantiations than this, or type arguments nested deeper or bigger
+/// than these, mean runaway recursion such as `f[T]` calling `f[[]T]`.
+const MAX_INSTANTIATIONS = 10000
+const MAX_TYPE_DEPTH = 32
+const MAX_TYPE_SIZE = 256
+
+/// Decisions of the generic program that its expansion keeps, by the id of
+/// the same expression in the expansion: how each expression is converted
+/// (a `T` that becomes the error type `E` of a `T!E` still succeeds), and the
+/// error type each `catch` receives.
+struct Hints {
+    /// The kind of each conversion: `Some`, `Ok`, `Err` or `OkSome`.
+    coercions: map[int]str
+    catch_types: map[int]Ty
+}
+
+fn coercion_kind(c: Coercion) -> str {
+    return match c {
+        Some(target) => "Some"
+        Ok(target) => "Ok"
+        Err(target) => "Err"
+        OkSome(target) => "OkSome"
+    }
+}
+
+fn make_coercion(kind: str, target: Ty) -> Coercion {
+    return match kind {
+        "Ok" => Coercion.Ok(target.clone())
+        "Err" => Coercion.Err(target.clone())
+        "OkSome" => Coercion.OkSome(target.clone())
+        _ => Coercion.Some(target.clone())
+    }
+}
+
+/// An instantiation to expand: a function, a type, or a method of a generic
+/// type for one instantiation.
+struct Request {
+    /// `fn`, `type` or `method`.
+    kind: str
+    name: str
+    args: []Ty
+    method: str
+}
+
+struct Expanded {
+    program: Program
+    hints: Hints
+    /// The message when the expansion runs away, else "".
+    error: str
+}
+
+struct Mono {
+    info: Info
+    generic_fns: map[str]FnDecl
+    generic_structs: map[str]StructDecl
+    generic_enums: map[str]EnumDecl
+    /// Methods of generic types, by type name.
+    generic_methods: map[str][]FnDecl
+    requested: map[str]bool
+    queue: []Request
+    /// The next request of `queue` to expand.
+    next: int
+    items: []Item
+    next_id: int
+    /// Set when the expansion runs away; reported at the end.
+    runaway: str
+    hints: Hints
+}
+
+fn expand(program: Program, info: own Info) -> Expanded {
+    var m = Mono{ info: info }
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.receiver.is_none() && f.type_params.len() > 0 {
+                    m.generic_fns.set(f.name, f.clone())
+                }
+            }
+            Struct(s) => {
+                if s.type_params.len() > 0 {
+                    m.generic_structs.set(s.name, s.clone())
+                }
+            }
+            Enum(e) => {
+                if e.type_params.len() > 0 {
+                    m.generic_enums.set(e.name, e.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if let recv = f.receiver {
+                    match recv.ty.kind {
+                        App(name, args) => {
+                            var methods = m.generic_methods.get(name) ?? []
+                            methods.push(f.clone())
+                            m.generic_methods.set(name, methods)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Everything that is not generic is kept, with its uses rewritten.
+    let env: map[str]Ty = {}
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                var generic = f.type_params.len() > 0
+                if let recv = f.receiver {
+                    match recv.ty.kind {
+                        App(name, args) => {
+                            generic = true
+                        }
+                        _ => {}
+                    }
+                }
+                if !generic {
+                    let kept = m.fn_decl(f, env, f.name, none)
+                    m.items.push(Item.Fn(kept))
+                }
+            }
+            Struct(s) => {
+                if s.type_params.len() == 0 {
+                    let kept = m.struct_decl(s, env, s.name)
+                    m.items.push(Item.Struct(kept))
+                }
+            }
+            Enum(e) => {
+                if e.type_params.len() == 0 {
+                    let kept = m.enum_decl(e, env, e.name)
+                    m.items.push(Item.Enum(kept))
+                }
+            }
+            Const(decl) => {
+                var ty: ?TypeExpr = none
+                if let t = decl.ty {
+                    ty = m.type_expr(t, env)
+                }
+                let value = m.expr(decl.value, env)
+                m.items.push(Item.Const(ConstDecl{ name: decl.name, name_span: decl.name_span, ty: ty, value: value }))
+            }
+            Import(path, span) => {
+                m.items.push(Item.Import(path, span))
+            }
+            Interface(i) => {}
+        }
+    }
+
+    var count = 0
+    for m.next < m.queue.len() {
+        count += 1
+        if count > MAX_INSTANTIATIONS {
+            return Expanded{ program: Program{}, error: "error: more than {MAX_INSTANTIATIONS} generic instantiations; a generic function probably calls itself with ever larger types" }
+        }
+        let request = m.queue[m.next].clone()
+        m.next += 1
+        m.instantiate(request)
+        if m.runaway != "" {
+            break
+        }
+    }
+    if m.runaway != "" {
+        return Expanded{ program: Program{}, error: m.runaway }
+    }
+    return Expanded{ program: Program{ items: m.items }, hints: m.hints }
+}
+
+/// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
+fn type_size(t: Ty) -> int {
+    return 1 + match t {
+        List(item) => type_size(item)
+        Optional(inner) => type_size(inner)
+        Result(value, err) => type_size(value) + type_size(err)
+        Map(key, value) => type_size(key) + type_size(value)
+        Struct(name, args) => sizes(args)
+        Enum(name, args) => sizes(args)
+        Iface(name, args) => sizes(args)
+        Fn(params, ret) => {
+            var n = type_size(ret)
+            for p in params {
+                n += type_size(p.ty)
+            }
+            n
+        }
+        _ => 0
+    }
+}
+
+fn sizes(types: []Ty) -> int {
+    var n = 0
+    for t in types {
+        n += type_size(t)
+    }
+    return n
+}
+
+/// How deeply a type nests: `int` is 1, `[][]int` is 3.
+fn type_depth(t: Ty) -> int {
+    return 1 + match t {
+        List(item) => type_depth(item)
+        Optional(inner) => type_depth(inner)
+        Result(value, err) => max_int(type_depth(value), type_depth(err))
+        Map(key, value) => max_int(type_depth(key), type_depth(value))
+        Struct(name, args) => depths(args)
+        Enum(name, args) => depths(args)
+        Iface(name, args) => depths(args)
+        Fn(params, ret) => {
+            var d = 0
+            for p in params {
+                d = max_int(d, type_depth(p.ty))
+            }
+            max_int(d, type_depth(ret))
+        }
+        _ => 0
+    }
+}
+
+fn depths(types: []Ty) -> int {
+    var d = 0
+    for t in types {
+        d = max_int(d, type_depth(t))
+    }
+    return d
+}
+
+fn max_int(a: int, b: int) -> int {
+    return if a > b { a } else { b }
+}
+
+/// A short code for a concrete type, used in mangled names. Every code is
+/// self-delimiting, so concatenating them stays unambiguous.
+fn type_code(t: Ty) -> str {
+    return match t {
+        Int => "i"
+        Bool => "b"
+        Str => "s"
+        Unit => "v"
+        ErrorT => "e"
+        List(item) => "L{type_code(item)}"
+        Optional(inner) => "O{type_code(inner)}"
+        Result(value, err) => "R{type_code(value)}{type_code(err)}"
+        Map(key, value) => "M{type_code(key)}{type_code(value)}"
+        Struct(name, args) => named_code(name, args)
+        Enum(name, args) => named_code(name, args)
+        Iface(name, args) => named_code(name, args)
+        // `F`, the parameter count, a mode letter and code per parameter, the result.
+        Fn(params, ret) => {
+            var codes = ""
+            for p in params {
+                codes += mode_key(p.mode) + type_code(p.ty)
+            }
+            "F{params.len()}{codes}{type_code(ret)}"
+        }
+        _ => "?"
+    }
+}
+
+fn named_code(name: str, args: []Ty) -> str {
+    let full = if args.len() == 0 { name } else { mangle_name(name, args) }
+    return "T{full.len()}{full}"
+}
+
+/// The name of an instantiation: `max__i` for `max[int]`.
+fn mangle_name(name: str, args: []Ty) -> str {
+    var codes = ""
+    for a in args {
+        codes += type_code(a)
+    }
+    return "{name}__{codes}"
+}
+
+fn (m: mut Mono) fresh_id() -> int {
+    let id = m.next_id
+    m.next_id += 1
+    return id
+}
+
+/// The name to use for a generic declaration with these arguments,
+/// requesting its expansion the first time.
+fn (m: mut Mono) request(name: str, args: []Ty, is_fn: bool) -> str {
+    if m.too_large(name, args) {
+        return "{name}__runaway"
+    }
+    let mangled = mangle_name(name, args)
+    if !m.requested.has(mangled) {
+        m.requested.set(mangled, true)
+        let kind = if is_fn { "fn" } else { "type" }
+        m.queue.push(Request{ kind: kind, name: name, args: args.clone() })
+    }
+    return mangled
+}
+
+fn (m: mut Mono) instantiate(r: Request) {
+    if r.kind == "fn" {
+        if let f = m.generic_fns.get(r.name) {
+            let env = param_map(type_param_names(f.type_params), r.args)
+            let item = m.fn_decl(f, env, mangle_name(r.name, r.args), none)
+            m.items.push(Item.Fn(item))
+        }
+        return
+    }
+    if r.kind == "type" {
+        let mangled = mangle_name(r.name, r.args)
+        if let s = m.generic_structs.get(r.name) {
+            let env = param_map(type_param_names(s.type_params), r.args)
+            let item = m.struct_decl(s, env, mangled)
+            m.items.push(Item.Struct(item))
+        } else if let e = m.generic_enums.get(r.name) {
+            let env = param_map(type_param_names(e.type_params), r.args)
+            let item = m.enum_decl(e, env, mangled)
+            m.items.push(Item.Enum(item))
+        }
+        return
+    }
+    // Methods are expanded only when called, so a method returning a larger
+    // type (`W[W[T]]`) does not expand forever.
+    let mangled = m.request(r.name, r.args, false)
+    for f in m.generic_methods.get(r.name) ?? [] {
+        if f.name != r.method {
+            continue
+        }
+        if let receiver = f.receiver {
+            var names: []str = []
+            match receiver.ty.kind {
+                App(n, recv_args) => {
+                    for a in recv_args {
+                        match a.kind {
+                            Named(p) => {
+                                names.push(p)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let env = param_map(names, r.args)
+            let recv_ty = TypeExpr{ kind: TypeKind.Named(mangled), span: receiver.ty.span }
+            let item = m.fn_decl(f, env, f.name, recv_ty)
+            m.items.push(Item.Fn(item))
+        }
+        return
+    }
+}
+
+/// Requests the method of a generic type that a call on `receiver` uses.
+fn (m: mut Mono) request_method(receiver: Expr, method: str, env: map[str]Ty) {
+    let t = subst(m.info.ty(receiver), env)
+    m.request_method_of(t, method)
+}
+
+/// Whether type arguments grew past the limits; if so, records the error.
+fn (m: mut Mono) too_large(name: str, args: []Ty) -> bool {
+    let too_deep = depths(args) > MAX_TYPE_DEPTH
+    let too_big = sizes(args) > MAX_TYPE_SIZE
+    if (too_deep || too_big) && m.runaway == "" {
+        m.runaway = "error: the type arguments of `{name}` grow too large (deeper than {MAX_TYPE_DEPTH} levels or bigger than {MAX_TYPE_SIZE} parts); a generic function probably calls itself with ever larger types"
+    }
+    return too_deep || too_big
+}
+
+fn (m: mut Mono) request_method_of(t: Ty, method: str) {
+    let name = type_name(t) ?? ""
+    if name == "" {
+        return
+    }
+    let args = type_args(t)
+    var is_generic_method = false
+    for f in m.generic_methods.get(name) ?? [] {
+        is_generic_method = is_generic_method || f.name == method
+    }
+    if args.len() == 0 || !is_generic_method || m.too_large(name, args) {
+        return
+    }
+    let key = "{mangle_name(name, args)}.{method}"
+    if !m.requested.has(key) {
+        m.requested.set(key, true)
+        m.queue.push(Request{ kind: "method", name: name, args: args, method: method })
+    }
+}
+
+// ------------------------------------------------------------------- types
+
+/// The concrete type a type expression denotes in `env`.
+fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
+    return match t.kind {
+        Named(name) => {
+            if name == "int" {
+                Ty.Int
+            } else if name == "bool" {
+                Ty.Bool
+            } else if name == "str" {
+                Ty.Str
+            } else if name == "Error" {
+                Ty.ErrorT
+            } else if let bound = env.get(name) {
+                bound
+            } else if m.info.enums.has(name) {
+                Ty.Enum(name, [])
+            } else {
+                Ty.Struct(name, [])
+            }
+        }
+        App(name, args) => {
+            var arg_types: []Ty = []
+            for a in args {
+                arg_types.push(m.ty_of(a, env))
+            }
+            if m.info.enums.has(name) { Ty.Enum(name, arg_types) } else { Ty.Struct(name, arg_types) }
+        }
+        List(inner) => Ty.List(m.ty_of(inner, env))
+        Optional(inner) => Ty.Optional(m.ty_of(inner, env))
+        Result(value, err) => {
+            var v = Ty.Unit
+            if let x = value {
+                v = m.ty_of(x, env)
+            }
+            var e = Ty.ErrorT
+            if let x = err {
+                e = m.ty_of(x, env)
+            }
+            Ty.Result(v, e)
+        }
+        Map(key, value) => Ty.Map(m.ty_of(key, env), m.ty_of(value, env))
+        Fn(params, ret) => {
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: m.ty_of(p.ty, env) })
+            }
+            var r = Ty.Unit
+            if let x = ret {
+                r = m.ty_of(x, env)
+            }
+            Ty.Fn(ps, r)
+        }
+    }
+}
+
+/// A type expression for a concrete type, requesting the instantiations it names.
+fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
+    let kind = match t {
+        Int => TypeKind.Named("int")
+        Bool => TypeKind.Named("bool")
+        Str => TypeKind.Named("str")
+        ErrorT => TypeKind.Named("Error")
+        Struct(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
+        Enum(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
+        List(item) => TypeKind.List(m.type_expr_of(item, span))
+        Optional(inner) => TypeKind.Optional(m.type_expr_of(inner, span))
+        Result(value, err) => {
+            let v: ?TypeExpr = if is_unit(value) { none } else { m.type_expr_of(value, span) }
+            let e: ?TypeExpr = if is_error_type(err) { none } else { m.type_expr_of(err, span) }
+            TypeKind.Result(v, e)
+        }
+        Map(key, value) => TypeKind.Map(m.type_expr_of(key, span), m.type_expr_of(value, span))
+        Fn(params, ret) => {
+            var ps: []ParamType = []
+            for p in params {
+                ps.push(ParamType{ mode: p.mode, ty: m.type_expr_of(p.ty, span) })
+            }
+            let r: ?TypeExpr = if is_unit(ret) { none } else { m.type_expr_of(ret, span) }
+            TypeKind.Fn(ps, r)
+        }
+        _ => TypeKind.Named("?")
+    }
+    return TypeExpr{ kind: kind, span: span }
+}
+
+fn (m: mut Mono) type_expr(t: TypeExpr, env: map[str]Ty) -> TypeExpr {
+    let concrete = m.ty_of(t, env)
+    return m.type_expr_of(concrete, t.span)
+}
+
+/// Concrete type arguments of a use, from the checker, in `env`.
+fn (m: Mono) args_of(id: int, env: map[str]Ty) -> []Ty {
+    return subst_list(m.info.inst_args.get(id) ?? [], env)
+}
+
+// ------------------------------------------------------------ declarations
+
+fn (m: mut Mono) fn_decl(f: FnDecl, env: map[str]Ty, name: str, recv_ty: ?TypeExpr) -> FnDecl {
+    var receiver: ?Param = none
+    if let r = f.receiver {
+        var ty = r.ty.clone()
+        if let t = recv_ty {
+            ty = t.clone()
+        } else {
+            ty = m.type_expr(r.ty, env)
+        }
+        receiver = Param{ name: r.name, mode: r.mode, ty: ty, span: r.span }
+    }
+    var params: []Param = []
+    for p in f.params {
+        params.push(Param{ name: p.name, doc: p.doc, mode: p.mode, ty: m.type_expr(p.ty, env), span: p.span })
+    }
+    var ret: ?TypeExpr = none
+    if let t = f.ret {
+        ret = m.type_expr(t, env)
+    }
+    let body = m.block(f.body, env)
+    return FnDecl{ name: name, name_span: f.name_span, doc: f.doc, caps: f.caps.clone(), receiver: receiver, params: params, ret: ret, body: body }
+}
+
+fn (m: mut Mono) fields(fields: []FieldDecl, env: map[str]Ty) -> []FieldDecl {
+    var out: []FieldDecl = []
+    for f in fields {
+        out.push(FieldDecl{ name: f.name, doc: f.doc, ty: m.type_expr(f.ty, env), span: f.span })
+    }
+    return out
+}
+
+fn (m: mut Mono) struct_decl(s: StructDecl, env: map[str]Ty, name: str) -> StructDecl {
+    return StructDecl{ name: name, name_span: s.name_span, doc: s.doc, is_copy: s.is_copy, fields: m.fields(s.fields, env) }
+}
+
+fn (m: mut Mono) enum_decl(e: EnumDecl, env: map[str]Ty, name: str) -> EnumDecl {
+    var variants: []VariantDecl = []
+    for v in e.variants {
+        variants.push(VariantDecl{ name: v.name, span: v.span, fields: m.fields(v.fields, env) })
+    }
+    return EnumDecl{ name: name, name_span: e.name_span, variants: variants }
+}
+
+// -------------------------------------------------------------- statements
+
+fn (m: mut Mono) block(b: Block, env: map[str]Ty) -> Block {
+    var stmts: []Stmt = []
+    for s in b.stmts {
+        stmts.push(m.stmt(s, env))
+    }
+    return Block{ stmts: stmts, span: b.span }
+}
+
+fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
+    return match s {
+        Let(name, name_span, mutable, ty, value) => {
+            var t: ?TypeExpr = none
+            if let x = ty {
+                t = m.type_expr(x, env)
+            }
+            Stmt.Let(name, name_span, mutable, t, m.expr(value, env))
+        }
+        Assign(target, op, value) => {
+            let t = m.expr(target, env)
+            Stmt.Assign(t, op, m.expr(value, env))
+        }
+        Expr(e) => Stmt.Expr(m.expr(e, env))
+        Return(value, span) => {
+            var v: ?Expr = none
+            if let x = value {
+                v = m.expr(x, env)
+            }
+            Stmt.Return(v, span)
+        }
+        Break(span) => Stmt.Break(span)
+        Continue(span) => Stmt.Continue(span)
+        For(kind, body) => {
+            let k = match kind {
+                Infinite => ForKind.Infinite
+                Cond(cond) => ForKind.Cond(m.expr(cond, env))
+                Range(name, name_span, start, end) => {
+                    let a = m.expr(start, env)
+                    ForKind.Range(name, name_span, a, m.expr(end, env))
+                }
+                Each(name, name_span, owned, iter) => ForKind.Each(name, name_span, owned, m.expr(iter, env))
+            }
+            Stmt.For(k, m.block(body, env))
+        }
+    }
+}
+
+// ------------------------------------------------------------- expressions
+
+fn (m: mut Mono) args(args: []Arg, env: map[str]Ty) -> []Arg {
+    var out: []Arg = []
+    for a in args {
+        out.push(Arg{ mut_mark: a.mut_mark, e: m.expr(a.e, env) })
+    }
+    return out
+}
+
+/// The base of `Enum.Variant`: the enum's concrete name when it is generic.
+fn (m: mut Mono) variant_base(e: Expr, base: Expr, env: map[str]Ty) -> Expr {
+    let name = match base.kind {
+        Ident(n) => n
+        TypePath(n, args) => n
+        _ => ""
+    }
+    var concrete = name
+    if m.generic_enums.has(name) {
+        concrete = m.request(name, m.args_of(e.id, env), false)
+    }
+    return Expr{ id: m.fresh_id(), kind: ExprKind.Ident(concrete), span: base.span }
+}
+
+fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
+    let is_variant = m.info.variant_refs.has(e.id)
+    let kind = match e.kind {
+        Int(v) => ExprKind.Int(v)
+        Bool(b) => ExprKind.Bool(b)
+        None => ExprKind.None
+        Ident(n) => ExprKind.Ident(n)
+        TypePath(n, args) => ExprKind.TypePath(n, args.clone())
+        Str(segments) => {
+            var out: []StrSegment = []
+            for s in segments {
+                match s {
+                    Text(t) => {
+                        out.push(StrSegment.Text(t))
+                    }
+                    Code(x) => {
+                        out.push(StrSegment.Code(m.expr(x, env)))
+                    }
+                }
+            }
+            ExprKind.Str(out)
+        }
+        List(items) => {
+            var out: []Expr = []
+            for x in items {
+                out.push(m.expr(x, env))
+            }
+            ExprKind.List(out)
+        }
+        Map(entries) => {
+            var out: []MapEntry = []
+            for entry in entries {
+                let k = m.expr(entry.key, env)
+                out.push(MapEntry{ key: k, value: m.expr(entry.value, env) })
+            }
+            ExprKind.Map(out)
+        }
+        Index(base, index) => {
+            let b = m.expr(base, env)
+            ExprKind.Index(b, m.expr(index, env))
+        }
+        Unary(op, operand) => ExprKind.Unary(op, m.expr(operand, env))
+        Binary(op, left, right) => {
+            let l = m.expr(left, env)
+            ExprKind.Binary(op, l, m.expr(right, env))
+        }
+        Call(callee, callee_span, type_args, args) => {
+            let generic = m.generic_fns.has(callee) && !m.info.fn_calls.has(e.id)
+            var callee_name = callee
+            if generic {
+                callee_name = m.request(callee, m.args_of(e.id, env), true)
+            }
+            var targs: []TypeExpr = []
+            if !generic {
+                for t in type_args {
+                    targs.push(m.type_expr(t, env))
+                }
+            }
+            ExprKind.Call(callee_name, callee_span, targs, m.args(args, env))
+        }
+        Field(base, field, span) => {
+            if is_variant {
+                ExprKind.Field(m.variant_base(e, base, env), field, span)
+            } else {
+                ExprKind.Field(m.expr(base, env), field, span)
+            }
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            if !is_variant && !m.info.module_calls.has(e.id) {
+                m.request_method(receiver, method, env)
+            }
+            let r = if is_variant { m.variant_base(e, receiver, env) } else { m.expr(receiver, env) }
+            ExprKind.MethodCall(r, method, method_span, m.args(args, env))
+        }
+        StructLit(name, type_args, fields) => {
+            var concrete = name
+            if m.generic_structs.has(name) {
+                concrete = m.request(name, m.args_of(e.id, env), false)
+            }
+            var out: []FieldInit = []
+            for f in fields {
+                out.push(FieldInit{ name: f.name, value: m.expr(f.value, env), span: f.span })
+            }
+            ExprKind.StructLit(concrete, [], out)
+        }
+        If(binding, cond, then, otherwise) => {
+            let c = m.expr(cond, env)
+            let t = m.block(then, env)
+            var o: ?Else = none
+            if let other = otherwise {
+                o = match other {
+                    Block(b) => Else.Block(m.block(b, env))
+                    If(x) => Else.If(m.expr(x, env))
+                }
+            }
+            ExprKind.If(binding, c, t, o)
+        }
+        Match(scrutinee, arms) => {
+            let s = m.expr(scrutinee, env)
+            var out: []Arm = []
+            for arm in arms {
+                let body = match arm.body {
+                    Expr(x) => ArmBody.Expr(m.expr(x, env))
+                    Block(b) => ArmBody.Block(m.block(b, env))
+                }
+                out.push(Arm{ pattern: arm.pattern.clone(), body: body })
+            }
+            ExprKind.Match(s, out)
+        }
+        Propagate(inner) => {
+            // The error may be converted to `Error` with its `message()`.
+            match subst(m.info.ty(inner), env) {
+                Result(value, err) => {
+                    m.request_method_of(err, "message")
+                }
+                _ => {}
+            }
+            ExprKind.Propagate(m.expr(inner, env))
+        }
+        Or(value, binding, handler) => {
+            let v = m.expr(value, env)
+            let h = match handler {
+                Value(x) => OrHandler.Value(m.expr(x, env))
+                Block(b) => OrHandler.Block(m.block(b, env))
+            }
+            ExprKind.Or(v, binding, h)
+        }
+        TryCatch(body, binding, handler) => {
+            let b = m.block(body, env)
+            ExprKind.TryCatch(b, binding, m.block(handler, env))
+        }
+        Closure(closure) => {
+            var params: []ClosureParam = []
+            for p in closure.params {
+                var t: ?TypeExpr = none
+                if let x = p.ty {
+                    t = m.type_expr(x, env)
+                }
+                params.push(ClosureParam{ name: p.name, mode: p.mode, ty: t, span: p.span })
+            }
+            var escapes = true
+            if let info = m.info.closures.get(e.id) {
+                escapes = info.escaping
+            }
+            var ret: ?TypeExpr = none
+            if let x = closure.ret {
+                ret = m.type_expr(x, env)
+            }
+            ExprKind.Closure(Closure{ params: params, escapes: escapes, ret: ret, body: m.block(closure.body, env) })
+        }
+        _ => e.kind.clone()
+    }
+    let id = m.fresh_id()
+    if let c = m.info.coercions.get(e.id) {
+        m.hints.coercions.set(id, coercion_kind(c))
+    }
+    if let t = m.info.catch_types.get(e.id) {
+        let concrete = subst(t, env)
+        m.request_method_of(concrete, "message")
+        m.hints.catch_types.set(id, concrete)
+    }
+    return Expr{ id: id, kind: kind, span: e.span }
+}

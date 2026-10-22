@@ -175,6 +175,8 @@ struct Owner {
     iterating: []PartOf
     /// Scopes below this index belong to the functions around a closure.
     barrier: int
+    /// Type parameters whose bounds make them copy types (`Eq`, `Ordered`, `Hash`).
+    copy_params: map[str]bool
 }
 
 fn check_ownership(program: Program, info: own Info) -> []Diagnostic {
@@ -347,28 +349,42 @@ fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span,
 
 fn (o: mut Owner) function(f: FnDecl) {
     var params: []ParamSig = []
+    var type_params: []TypeParamInfo = []
     if let receiver = f.receiver {
         let type_name = match receiver.ty.kind {
             Named(n) => n
+            App(n, args) => n
             _ => ""
         }
         if let m = o.info.method(type_name, f.name) {
             params = m.params
+            type_params = m.type_params
         } else {
             return
         }
     } else if let sig = o.info.fns.get(f.name) {
         params = sig.params
+        type_params = sig.type_params
+    }
+    // Type parameters whose bounds make them copy types.
+    o.copy_params = {}
+    for p in type_params {
+        for b in p.bounds {
+            match b {
+                Iface(name, args) => {
+                    if name == "Eq" || name == "Ordered" || name == "Hash" {
+                        o.copy_params.set(p.name, true)
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     o.state = live_state()
     o.scopes = [{}]
     o.barrier = 0
     if let receiver = f.receiver {
-        let type_name = match receiver.ty.kind {
-            Named(n) => n
-            _ => ""
-        }
-        let ty = if o.info.is_enum(type_name) { Ty.Enum(type_name) } else { Ty.Struct(type_name) }
+        let ty = o.info.receiver_types.get(receiver.span.start) ?? Ty.Bad
         o.declare(receiver.name, receiver.span.start, ty, param_access(receiver.mode))
     }
     for i in 0..f.params.len() {
@@ -377,6 +393,24 @@ fn (o: mut Owner) function(f: FnDecl) {
         }
     }
     o.block(f.body)
+}
+
+/// Copy types are duplicated instead of moved (see `Info.is_copy`); a type
+/// parameter is one only if its bounds make it one.
+fn (o: Owner) is_copy(t: Ty) -> bool {
+    return match t {
+        Param(p) => o.copy_params.has(p)
+        Optional(inner) => o.is_copy(inner)
+        Result(value, err) => o.is_copy(value) && o.is_copy(err)
+        Struct(name, args) => {
+            var copy_all = o.info.is_copy(t)
+            for a in args {
+                copy_all = copy_all && o.is_copy(a)
+            }
+            copy_all
+        }
+        _ => o.info.is_copy(t)
+    }
 }
 
 // ------------------------------------------------------------ statements
@@ -941,7 +975,7 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
         i -= 1
     }
     o.check_not_moved(key, root, path, e.span)
-    if !consume || o.info.is_copy(o.info.ty(e)) {
+    if !consume || o.is_copy(o.info.ty(e)) {
         return
     }
     let binding = o.bindings.get(key) ?? OwnBinding{ ty: Ty.Bad, access: Access.Owned, depth: 0 }

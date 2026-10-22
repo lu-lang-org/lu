@@ -13,8 +13,13 @@ enum Ty {
     /// After an error was reported: it fits everything, so each mistake is
     /// reported once.
     Bad
-    Struct(name: str)
-    Enum(name: str)
+    /// A struct or enum, with the type arguments of a generic one.
+    Struct(name: str, args: []Ty)
+    Enum(name: str, args: []Ty)
+    /// A bound: `Eq`, `Ordered`, `Hash` or `Clone`.
+    Iface(name: str, args: []Ty)
+    /// A type parameter, inside its generic declaration.
+    Param(name: str)
     List(item: Ty)
     Optional(inner: Ty)
     Map(key: Ty, value: Ty)
@@ -47,12 +52,20 @@ fn same(a: Ty, b: Ty) -> bool {
         Never => is_kind(b, 5)
         ErrorT => is_kind(b, 6)
         Bad => is_kind(b, 7)
-        Struct(name) => match b {
-            Struct(other) => name == other
+        Struct(name, args) => match b {
+            Struct(other, b_args) => name == other && same_list(args, b_args)
             _ => false
         }
-        Enum(name) => match b {
-            Enum(other) => name == other
+        Enum(name, args) => match b {
+            Enum(other, b_args) => name == other && same_list(args, b_args)
+            _ => false
+        }
+        Iface(name, args) => match b {
+            Iface(other, b_args) => name == other && same_list(args, b_args)
+            _ => false
+        }
+        Param(name) => match b {
+            Param(other) => name == other
             _ => false
         }
         List(item) => match b {
@@ -80,6 +93,18 @@ fn same(a: Ty, b: Ty) -> bool {
             _ => false
         }
     }
+}
+
+fn same_list(a: []Ty, b: []Ty) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !same(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
 }
 
 fn same_params(a: []FnParam, b: []FnParam) -> bool {
@@ -166,6 +191,9 @@ fn has_vars(t: Ty) -> bool {
         Optional(inner) => has_vars(inner)
         Map(key, value) => has_vars(key) || has_vars(value)
         Result(value, err) => has_vars(value) || has_vars(err)
+        Struct(name, args) => any_ty(args, has_vars)
+        Enum(name, args) => any_ty(args, has_vars)
+        Iface(name, args) => any_ty(args, has_vars)
         Fn(params, ret) => {
             var any = has_vars(ret)
             for p in params {
@@ -185,6 +213,9 @@ fn has_bad(t: Ty) -> bool {
         Optional(inner) => has_bad(inner)
         Map(key, value) => has_bad(key) || has_bad(value)
         Result(value, err) => has_bad(value) || has_bad(err)
+        Struct(name, args) => any_ty(args, has_bad)
+        Enum(name, args) => any_ty(args, has_bad)
+        Iface(name, args) => any_ty(args, has_bad)
         Fn(params, ret) => {
             var any = has_bad(ret)
             for p in params {
@@ -194,6 +225,56 @@ fn has_bad(t: Ty) -> bool {
         }
         _ => false
     }
+}
+
+fn any_ty(types: []Ty, f: fn(Ty) -> bool) -> bool {
+    for t in types {
+        if f(t) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Replaces type parameters by their arguments.
+fn subst(t: Ty, env: map[str]Ty) -> Ty {
+    return match t {
+        Param(name) => env.get(name) ?? t.clone()
+        Struct(name, args) => Ty.Struct(name, subst_list(args, env))
+        Enum(name, args) => Ty.Enum(name, subst_list(args, env))
+        Iface(name, args) => Ty.Iface(name, subst_list(args, env))
+        List(item) => Ty.List(subst(item, env))
+        Optional(inner) => Ty.Optional(subst(inner, env))
+        Result(value, err) => Ty.Result(subst(value, env), subst(err, env))
+        Map(key, value) => Ty.Map(subst(key, env), subst(value, env))
+        Fn(params, ret) => {
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: subst(p.ty, env) })
+            }
+            Ty.Fn(ps, subst(ret, env))
+        }
+        _ => t.clone()
+    }
+}
+
+fn subst_list(types: []Ty, env: map[str]Ty) -> []Ty {
+    var out: []Ty = []
+    for t in types {
+        out.push(subst(t, env))
+    }
+    return out
+}
+
+/// A map from the parameters of a generic declaration to its arguments.
+fn param_map(params: []str, args: []Ty) -> map[str]Ty {
+    var env: map[str]Ty = {}
+    for i in 0..params.len() {
+        if i < args.len() {
+            env.set(params[i], args[i].clone())
+        }
+    }
+    return env
 }
 
 fn mode_prefix(mode: Mode) -> str {
@@ -226,10 +307,45 @@ fn has_value(t: Ty) -> bool {
 /// The name of a struct or enum type.
 fn type_name(t: Ty) -> ?str {
     return match t {
-        Struct(name) => name
-        Enum(name) => name
+        Struct(name, args) => name
+        Enum(name, args) => name
         _ => none
     }
+}
+
+/// The type arguments of a struct, enum or bound.
+fn type_args(t: Ty) -> []Ty {
+    return match t {
+        Struct(name, args) => args.clone()
+        Enum(name, args) => args.clone()
+        Iface(name, args) => args.clone()
+        _ => []
+    }
+}
+
+fn is_struct(t: Ty) -> bool {
+    return match t {
+        Struct(name, args) => true
+        _ => false
+    }
+}
+
+fn is_enum_ty(t: Ty) -> bool {
+    return match t {
+        Enum(name, args) => true
+        _ => false
+    }
+}
+
+fn show_named(name: str, args: []Ty) -> str {
+    if args.len() == 0 {
+        return name
+    }
+    var shown: []str = []
+    for a in args {
+        shown.push(show(a))
+    }
+    return "{name}[{shown.join(", ")}]"
 }
 
 /// How a type is written, as in error messages.
@@ -242,8 +358,10 @@ fn show(t: Ty) -> str {
         Never => "never"
         ErrorT => "Error"
         Bad => "<error>"
-        Struct(name) => name
-        Enum(name) => name
+        Struct(name, args) => show_named(name, args)
+        Enum(name, args) => show_named(name, args)
+        Iface(name, args) => show_named(name, args)
+        Param(name) => name
         List(item) => "[]{show(item)}"
         Optional(inner) => "?{show(inner)}"
         Map(key, value) => "map[{show(key)}]{show(value)}"
@@ -300,8 +418,32 @@ fn fits(actual: Ty, expected: Ty) -> bool {
             Map(k2, v2) => fits(k1, k2) && fits(v1, v2)
             _ => false
         }
+        Struct(n1, a1) => match expected {
+            Struct(n2, a2) => n1 == n2 && fits_list(a1, a2)
+            _ => false
+        }
+        Enum(n1, a1) => match expected {
+            Enum(n2, a2) => n1 == n2 && fits_list(a1, a2)
+            _ => false
+        }
+        Iface(n1, a1) => match expected {
+            Iface(n2, a2) => n1 == n2 && fits_list(a1, a2)
+            _ => false
+        }
         _ => same(actual, expected)
     }
+}
+
+fn fits_list(a: []Ty, b: []Ty) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !fits(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
 }
 
 /// A unique name for a type, used to name its C helpers: `i`, `s`,
@@ -312,8 +454,9 @@ fn type_key(t: Ty) -> str {
         Int => "i"
         Bool => "b"
         Str => "s"
-        Struct(name) => "T{name.len()}{name}"
-        Enum(name) => "T{name.len()}{name}"
+        Struct(name, args) => "T{name.len()}{name}"
+        Enum(name, args) => "T{name.len()}{name}"
+        Iface(name, args) => "T{name.len()}{name}"
         List(item) => "L{type_key(item)}"
         Optional(inner) => "O{type_key(inner)}"
         Map(key, value) => "M{type_key(key)}{type_key(value)}"

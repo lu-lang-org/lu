@@ -53,6 +53,12 @@ struct Checker {
     nonescaping: map[int]bool
     /// Borrowed functions passed directly to a function-typed parameter.
     fn_borrow_ok: map[int]bool
+    /// Type parameters in scope (of the declaration being checked) and their bounds.
+    type_params: []TypeParamInfo
+    /// Allows compiler-generated names containing `__` (expanded programs).
+    allow_reserved: bool
+    /// In an expanded program: what the generic program decided.
+    hints: Hints
 }
 
 /// A closure being checked.
@@ -103,7 +109,23 @@ fn is_builtin(name: str) -> bool {
 }
 
 fn check(program: Program) -> CheckResult {
-    var c = Checker{ ret: Ty.Unit }
+    let result = check_with(program, false, Hints{})
+    // Ownership is checked once the program is well typed (SPEC §6).
+    if result.diags.len() == 0 {
+        let moves = check_ownership(program, result.info.clone())
+        return CheckResult{ info: result.info, diags: moves }
+    }
+    return result
+}
+
+/// Checks a program produced by the generic expansion (`mono.lu`), whose
+/// names may contain `__`.
+fn check_expanded(program: Program, hints: own Hints) -> CheckResult {
+    return check_with(program, true, hints)
+}
+
+fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> CheckResult {
+    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints }
     c.collect(program)
     // Constants first, so functions can use constants declared after them.
     for item in program.items {
@@ -121,11 +143,6 @@ fn check(program: Program) -> CheckResult {
             }
             _ => {}
         }
-    }
-    // Ownership is checked once the program is well typed (SPEC §6).
-    if c.diags.len() == 0 {
-        let moves = check_ownership(program, c.info.clone())
-        return CheckResult{ info: c.info, diags: moves }
     }
     return CheckResult{ info: c.info, diags: sort_diags(c.diags) }
 }
@@ -181,7 +198,7 @@ fn (c: mut Checker) unsupported(what: str, span: Span) {
 fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
     if is_builtin(name) {
         c.error("`{name}` is a built-in function and cannot be redefined", span)
-    } else if name.contains("__") {
+    } else if !c.allow_reserved && name.contains("__") {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
     } else if name == "Error" || name == "Json" || name == "Task" || name == "Mutex" || name == "Shared" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
@@ -195,16 +212,11 @@ fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
 }
 
 fn (c: mut Checker) reserved(name: str, span: Span) {
-    if name.contains("__") {
+    if !c.allow_reserved && name.contains("__") {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
     }
 }
 
-fn (c: mut Checker) no_type_params(params: []TypeParam, what: str) {
-    if params.len() > 0 {
-        c.unsupported("generic {what}", params[0].span)
-    }
-}
 
 fn (c: mut Checker) collect(program: Program) {
     var names: map[str]Span = {}
@@ -213,11 +225,11 @@ fn (c: mut Checker) collect(program: Program) {
         match item {
             Struct(s) => {
                 c.declare(mut names, s.name, s.name_span)
-                c.info.structs.set(s.name, StructInfo{ is_copy: s.is_copy })
+                c.info.structs.set(s.name, StructInfo{ params: type_param_names(s.type_params), is_copy: s.is_copy })
             }
             Enum(e) => {
                 c.declare(mut names, e.name, e.name_span)
-                c.info.enums.set(e.name, EnumInfo{})
+                c.info.enums.set(e.name, EnumInfo{ params: type_param_names(e.type_params) })
             }
             Interface(i) => {
                 c.unsupported("`interface`", i.name_span)
@@ -272,6 +284,9 @@ fn (c: mut Checker) collect(program: Program) {
             Fn(f) => {
                 if f.name == "main" && f.receiver.is_none() {
                     found_main = true
+                    if f.type_params.len() > 0 {
+                        c.error("`main` cannot have type parameters", f.type_params[0].span)
+                    }
                     var main_fallible = false
                     if let r = f.ret {
                         main_fallible = same(c.peek_type(r), fallible(Ty.Unit))
@@ -310,14 +325,23 @@ fn (c: mut Checker) resolve_fields(decls: []FieldDecl, what: str) -> []Field {
     return fields
 }
 
+fn type_param_names(params: []TypeParam) -> []str {
+    var names: []str = []
+    for p in params {
+        names.push(p.name)
+    }
+    return names
+}
+
 fn (c: mut Checker) collect_struct(s: StructDecl) {
-    c.no_type_params(s.type_params, "structs")
+    let saved = c.enter_type_params(s.type_params, false)
     let fields = c.resolve_fields(s.fields, "field")
-    c.info.structs.set(s.name, StructInfo{ fields: fields, is_copy: s.is_copy })
+    c.type_params = saved
+    c.info.structs.set(s.name, StructInfo{ params: type_param_names(s.type_params), fields: fields, is_copy: s.is_copy })
 }
 
 fn (c: mut Checker) collect_enum(e: EnumDecl) {
-    c.no_type_params(e.type_params, "enums")
+    let saved = c.enter_type_params(e.type_params, false)
     var variants: []VariantInfo = []
     for v in e.variants {
         var duplicate = false
@@ -338,10 +362,32 @@ fn (c: mut Checker) collect_enum(e: EnumDecl) {
         }
         variants.push(VariantInfo{ name: v.name, fields: fields, boxed: boxed })
     }
+    c.type_params = saved
     if variants.len() == 0 {
         c.error("enum `{e.name}` has no variants", e.name_span)
     }
-    c.info.enums.set(e.name, EnumInfo{ variants: variants })
+    c.info.enums.set(e.name, EnumInfo{ params: type_param_names(e.type_params), variants: variants })
+}
+
+/// The type parameters a method gets from its receiver: `T` in `(s: Stack[T])`.
+fn (c: Checker) receiver_type_params(receiver: Param) -> []TypeParam {
+    var out: []TypeParam = []
+    match receiver.ty.kind {
+        App(name, args) => {
+            for a in args {
+                match a.kind {
+                    Named(n) => {
+                        if !is_builtin_type(n) && c.decl_params(n).is_none() {
+                            out.push(TypeParam{ name: n, bounds: [], span: a.span })
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
 }
 
 fn (c: mut Checker) collect_method(f: FnDecl) {
@@ -349,7 +395,19 @@ fn (c: mut Checker) collect_method(f: FnDecl) {
         if f.type_params.len() > 0 {
             c.error_help("methods cannot declare their own type parameters yet", f.type_params[0].span, "use a function instead, or the type parameters of the receiver")
         }
+        let recv_params = c.receiver_type_params(receiver)
+        let saved = c.enter_type_params(recv_params, false)
         let recv_ty = c.resolve_type(receiver.ty)
+        if (is_struct(recv_ty) || is_enum_ty(recv_ty)) && type_args(recv_ty).len() != recv_params.len() {
+            c.error_help("the receiver of a method must use type parameters", receiver.ty.span, "write it like `(s: Stack[T])`; methods for one instantiation, like `Stack[int]`, are not supported")
+        }
+        c.collect_method_in_scope(f, receiver, recv_ty, recv_params)
+        c.type_params = saved
+    }
+}
+
+fn (c: mut Checker) collect_method_in_scope(f: FnDecl, receiver: Param, recv_ty: Ty, recv_params: []TypeParam) {
+    if true {
         if let type_name = type_name(recv_ty) {
             c.reserved(f.name, f.name_span)
             if f.name == "clone" {
@@ -367,7 +425,11 @@ fn (c: mut Checker) collect_method(f: FnDecl) {
                 c.error("method `{f.name}` is declared more than once for `{type_name}`", f.name_span)
                 return
             }
-            c.info.methods.set(key, MethodSig{ recv_mode: receiver.mode, params: sig.params, ret: sig.ret })
+            var tps: []TypeParamInfo = []
+            for p in recv_params {
+                tps.push(TypeParamInfo{ name: p.name, bounds: [] })
+            }
+            c.info.methods.set(key, MethodSig{ recv_mode: receiver.mode, type_params: tps, params: sig.params, ret: sig.ret })
         } else if !is_bad(recv_ty) {
             c.error("methods can only be declared on structs and enums", receiver.ty.span)
         }
@@ -375,7 +437,11 @@ fn (c: mut Checker) collect_method(f: FnDecl) {
 }
 
 fn (c: mut Checker) fn_sig(f: FnDecl) -> FnSig {
-    c.no_type_params(f.type_params, "functions")
+    let generic = f.type_params.len() > 0
+    var saved: []TypeParamInfo = []
+    if generic {
+        saved = c.enter_type_params(f.type_params, true)
+    }
     var params: []ParamSig = []
     var seen: map[str]bool = {}
     for p in f.params {
@@ -390,7 +456,190 @@ fn (c: mut Checker) fn_sig(f: FnDecl) -> FnSig {
     if let r = f.ret {
         ret = c.resolve_type(r)
     }
-    return FnSig{ params: params, ret: ret }
+    var type_params: []TypeParamInfo = []
+    if generic {
+        type_params = c.type_params.clone()
+        c.type_params = saved
+    }
+    return FnSig{ type_params: type_params, params: params, ret: ret }
+}
+
+fn is_builtin_type(name: str) -> bool {
+    for n in ["int", "bool", "str", "Error", "Json", "map", "chan", "Task", "Mutex", "Shared", "Atomic"] {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+/// The built-in bounds, which are not interfaces.
+fn is_builtin_bound(name: str) -> bool {
+    return name == "Eq" || name == "Ordered" || name == "Hash" || name == "Clone"
+}
+
+/// The type parameters of a struct or enum, or none if `name` is neither.
+fn (c: Checker) decl_params(name: str) -> ?[]str {
+    if let s = c.info.structs.get(name) {
+        return s.params
+    }
+    if let e = c.info.enums.get(name) {
+        return e.params
+    }
+    return none
+}
+
+fn (c: Checker) named_type(name: str, args: own []Ty) -> Ty {
+    if c.info.enums.has(name) {
+        return Ty.Enum(name, args)
+    }
+    return Ty.Struct(name, args)
+}
+
+fn (c: Checker) is_type_param(name: str) -> bool {
+    for p in c.type_params {
+        if p.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn (c: Checker) param_bounds(name: str) -> []Ty {
+    for p in c.type_params {
+        if p.name == name {
+            return p.bounds.clone()
+        }
+    }
+    return []
+}
+
+/// Whether `t` meets a built-in bound (see the table in SPEC §7, "Generics").
+fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
+    if is_bad(t) || bound == "Clone" {
+        return true
+    }
+    return match t {
+        Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        Bool => bound == "Eq"
+        Str => bound == "Eq" || bound == "Hash"
+        Enum(name, args) => bound == "Eq" && c.info.is_plain(name)
+        Param(p) => {
+            if bound == "Eq" {
+                c.param_has(p, ["Eq", "Ordered", "Hash"])
+            } else if bound == "Ordered" {
+                c.param_has(p, ["Ordered"])
+            } else if bound == "Hash" {
+                c.param_has(p, ["Hash"])
+            } else {
+                false
+            }
+        }
+        _ => false
+    }
+}
+
+fn (c: Checker) param_has(name: str, accepted: []str) -> bool {
+    for b in c.param_bounds(name) {
+        match b {
+            Iface(n, args) => {
+                for a in accepted {
+                    if a == n {
+                        return true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Whether `t` meets a bound: none if it does, else the reason (maybe "").
+fn (c: Checker) meets(t: Ty, bound: Ty) -> ?str {
+    match bound {
+        Iface(name, args) => {
+            if is_builtin_bound(name) {
+                return if c.satisfies(t, name) { none } else { "" }
+            }
+            return none
+        }
+        _ => {
+            return none
+        }
+    }
+}
+
+/// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`).
+fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
+    var name = ""
+    match bound.kind {
+        Named(n) => {
+            name = n
+        }
+        App(n, args) => {
+            name = n
+        }
+        _ => {}
+    }
+    if name != "" {
+        if is_builtin_bound(name) {
+            return Ty.Iface(name, [])
+        }
+        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) {
+            c.error_help("unknown bound `{name}`", bound.span, "a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`")
+            return Ty.Bad
+        }
+    }
+    let t = c.resolve_type(bound)
+    if has_bad(t) {
+        return Ty.Bad
+    }
+    c.error_help("`{show(t)}` is not an interface, so it cannot be a bound", bound.span, "a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`")
+    return Ty.Bad
+}
+
+/// Validates the type parameters of a declaration and puts them in scope.
+/// Returns the previous scope, to restore with `c.type_params = saved`.
+fn (c: mut Checker) enter_type_params(params: []TypeParam, bounds_allowed: bool) -> []TypeParamInfo {
+    var declared: []TypeParamInfo = []
+    for p in params {
+        var duplicate = false
+        for s in declared {
+            duplicate = duplicate || s.name == p.name
+        }
+        if duplicate {
+            c.error("type parameter `{p.name}` is declared more than once", p.span)
+            continue
+        }
+        if is_builtin_type(p.name) || c.decl_params(p.name).is_some() {
+            c.error("type parameter `{p.name}` has the name of an existing type", p.span)
+        }
+        if !c.allow_reserved && p.name.contains("__") {
+            c.error("`{p.name}`: identifiers containing `__` are reserved for the compiler", p.span)
+        }
+        if p.bounds.len() > 0 && !bounds_allowed {
+            c.error_help("bounds are only allowed on the type parameters of functions", p.span, "write `{p.name}` here, and the bound on the functions that need it")
+        }
+        declared.push(TypeParamInfo{ name: p.name, bounds: [] })
+    }
+    // Bounds are resolved with every parameter in scope.
+    let saved = c.type_params.clone()
+    c.type_params = declared
+    if bounds_allowed {
+        for p in params {
+            var bounds: []Ty = []
+            for b in p.bounds {
+                bounds.push(c.resolve_bound(b))
+            }
+            for k in 0..c.type_params.len() {
+                if c.type_params[k].name == p.name {
+                    c.type_params[k].bounds = bounds.clone()
+                }
+            }
+        }
+    }
+    return saved
 }
 
 fn (c: mut Checker) check_copy_structs(program: Program) {
@@ -414,20 +663,74 @@ fn (c: mut Checker) check_copy_structs(program: Program) {
     }
 }
 
-/// User types stored inline in a value of `t`.
-fn value_deps(t: Ty) -> []str {
+/// User types stored inline in a value of `t`. A generic struct also stores
+/// inline the arguments of the parameters it keeps by value (`Box[S]` holds
+/// an `S`). Enums are not followed into their arguments: an enum field that
+/// leads back to the enum is boxed after expansion.
+fn (c: Checker) value_deps(t: Ty) -> []str {
     return match t {
-        Struct(name) => [name]
-        Enum(name) => [name]
-        Optional(inner) => value_deps(inner)
+        Struct(name, args) => {
+            var deps = [name]
+            var visiting: map[str]bool = {}
+            for i in c.by_value_params(name, mut visiting) {
+                if i < args.len() {
+                    for d in own c.value_deps(args[i]) {
+                        deps.push(d)
+                    }
+                }
+            }
+            deps
+        }
+        Enum(name, args) => [name]
+        Optional(inner) => c.value_deps(inner)
         Result(value, err) => {
-            var deps = value_deps(value)
-            for d in own value_deps(err) {
+            var deps = c.value_deps(value)
+            for d in own c.value_deps(err) {
                 deps.push(d)
             }
             deps
         }
         _ => []
+    }
+}
+
+/// The positions of the type parameters a generic struct stores by value.
+fn (c: Checker) by_value_params(name: str, visiting: mut map[str]bool) -> []int {
+    var positions: []int = []
+    if let s = c.info.structs.get(name) {
+        if visiting.has(name) {
+            return []
+        }
+        visiting.set(name, true)
+        for i in 0..s.params.len() {
+            var held = false
+            for f in s.fields {
+                held = held || c.holds_param(f.ty, s.params[i], mut visiting)
+            }
+            if held {
+                positions.push(i)
+            }
+        }
+        visiting.remove(name)
+    }
+    return positions
+}
+
+fn (c: Checker) holds_param(t: Ty, param: str, visiting: mut map[str]bool) -> bool {
+    return match t {
+        Param(p) => p == param
+        Optional(inner) => c.holds_param(inner, param, mut visiting)
+        Result(value, err) => c.holds_param(value, param, mut visiting) || c.holds_param(err, param, mut visiting)
+        Struct(name, args) => {
+            var held = false
+            for i in c.by_value_params(name, mut visiting) {
+                if i < args.len() {
+                    held = held || c.holds_param(args[i], param, mut visiting)
+                }
+            }
+            held
+        }
+        _ => false
     }
 }
 
@@ -444,7 +747,7 @@ fn (c: Checker) reaches(from: str, to: str) -> bool {
         var targets: []str = []
         if let s = c.info.structs.get(name) {
             for f in s.fields {
-                for t in value_deps(f.ty) {
+                for t in c.value_deps(f.ty) {
                     targets.push(t)
                 }
             }
@@ -452,7 +755,7 @@ fn (c: Checker) reaches(from: str, to: str) -> bool {
         if let e = c.info.enums.get(name) {
             for v in e.variants {
                 for f in v.fields {
-                    for t in value_deps(f.ty) {
+                    for t in c.value_deps(f.ty) {
                         targets.push(t)
                     }
                 }
@@ -473,7 +776,7 @@ fn (c: Checker) unboxed_edges(name: str) -> []str {
     var out: []str = []
     if let s = c.info.structs.get(name) {
         for f in s.fields {
-            for t in value_deps(f.ty) {
+            for t in c.value_deps(f.ty) {
                 out.push(t)
             }
         }
@@ -482,7 +785,7 @@ fn (c: Checker) unboxed_edges(name: str) -> []str {
         for v in e.variants {
             for i in 0..v.fields.len() {
                 if !v.boxed[i] {
-                    for t in value_deps(v.fields[i].ty) {
+                    for t in c.value_deps(v.fields[i].ty) {
                         out.push(t)
                     }
                 }
@@ -515,7 +818,7 @@ fn (c: mut Checker) order_types(program: Program) {
                 var boxed: []bool = []
                 for f in v.fields {
                     var b = false
-                    for t in value_deps(f.ty) {
+                    for t in c.value_deps(f.ty) {
                         if t == n.name || c.reaches(t, n.name) {
                             b = true
                         }
@@ -524,7 +827,7 @@ fn (c: mut Checker) order_types(program: Program) {
                 }
                 variants.push(VariantInfo{ name: v.name, fields: v.fields.clone(), boxed: boxed })
             }
-            c.info.enums.set(n.name, EnumInfo{ variants: variants })
+            c.info.enums.set(n.name, EnumInfo{ params: e.params.clone(), variants: variants })
         }
     }
     var marks: map[str]int = {}
@@ -588,7 +891,7 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 c.error("a fallible type cannot be fallible again", t.span)
             } else if is_result(err_ty) {
                 c.error_help("`{show(err_ty)}` cannot be an error type", err_span, "use a struct or an enum for errors")
-            } else if same(value_ty, err_ty) && !is_bad(value_ty) {
+            } else if same(value_ty, err_ty) && !is_bad(value_ty) && !c.allow_reserved {
                 // `return x` could not tell success from failure.
                 c.error_help("`{show(Ty.Result(value_ty.clone(), err_ty.clone()))}` uses the same type for the value and the error", t.span, "wrap one of them in a struct, or use an enum for the error")
             }
@@ -596,7 +899,7 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
         }
         Map(key, value) => {
             let key_ty = c.resolve_type(key)
-            if !is_int(key_ty) && !is_str(key_ty) && !is_bad(key_ty) {
+            if !c.satisfies(key_ty, "Hash") {
                 c.error("map keys must be `int` or `str`, found `{show(key_ty)}`", key.span)
             }
             return Ty.Map(key_ty, c.resolve_type(value))
@@ -613,7 +916,31 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             return Ty.Fn(ps, r)
         }
         App(name, args) => {
-            c.unsupported("`{name}[...]`", t.span)
+            if name == "Mutex" || name == "Shared" || name == "Atomic" || name == "chan" || name == "Task" {
+                c.unsupported("`{name}`", t.span)
+                return Ty.Bad
+            }
+            var arg_types: []Ty = []
+            for a in args {
+                arg_types.push(c.resolve_type(a))
+            }
+            if let params = c.decl_params(name) {
+                if params.len() == 0 {
+                    c.error_help("`{name}` is not generic", t.span, "write `{name}` without type arguments")
+                    return Ty.Bad
+                }
+                if params.len() != arg_types.len() {
+                    let s = if params.len() == 1 { "" } else { "s" }
+                    c.error("`{name}` takes {params.len()} type argument{s}, but {arg_types.len()} were given", t.span)
+                    return Ty.Bad
+                }
+                return c.named_type(name, arg_types)
+            }
+            if is_builtin_type(name) || c.is_type_param(name) {
+                c.error("`{name}` does not take type arguments", t.span)
+                return Ty.Bad
+            }
+            c.error("unknown type `{name}`", t.span)
             return Ty.Bad
         }
         Named(name) => {
@@ -637,11 +964,19 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 c.error_help("type `{name}` is not supported in Lu0 yet", t.span, "Lu0 supports `int`, `bool`, `str`, lists, optionals, maps, structs and enums")
                 return Ty.Bad
             }
-            if c.info.enums.has(name) {
-                return Ty.Enum(name)
+            if c.is_type_param(name) {
+                return Ty.Param(name)
             }
-            if c.info.structs.has(name) {
-                return Ty.Struct(name)
+            if let params = c.decl_params(name) {
+                if params.len() > 0 {
+                    var blanks: []str = []
+                    for p in params {
+                        blanks.push("T")
+                    }
+                    c.error_help("`{name}` is generic and needs type arguments", t.span, "write `{name}[{blanks.join(", ")}]` with the types you need")
+                    return Ty.Bad
+                }
+                return c.named_type(name, [])
             }
             c.error("unknown type `{name}`", t.span)
             return Ty.Bad
@@ -686,8 +1021,18 @@ fn (c: Checker) peek_type(t: TypeExpr) -> Ty {
             }
             Ty.Fn(ps, r)
         }
+        App(name, args) => {
+            var arg_types: []Ty = []
+            for a in args {
+                arg_types.push(c.peek_type(a))
+            }
+            var ok = false
+            if let params = c.decl_params(name) {
+                ok = params.len() == arg_types.len()
+            }
+            if ok { c.named_type(name, arg_types) } else { Ty.Bad }
+        }
         Named(name) => c.named(name)
-        _ => Ty.Bad
     }
 }
 
@@ -704,11 +1049,13 @@ fn (c: Checker) named(name: str) -> Ty {
     if name == "str" {
         return Ty.Str
     }
-    if c.info.enums.has(name) {
-        return Ty.Enum(name)
+    if c.is_type_param(name) {
+        return Ty.Param(name)
     }
-    if c.info.structs.has(name) {
-        return Ty.Struct(name)
+    if let params = c.decl_params(name) {
+        if params.len() == 0 {
+            return c.named_type(name, [])
+        }
     }
     return Ty.Bad
 }
@@ -723,13 +1070,14 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
         List(item) => true
         Optional(inner) => true
         Map(key, value) => true
-        Struct(name) => {
+        Struct(name, args) => {
             var result = true
             if !visiting.has(name) {
                 visiting.set(name, true)
                 if let s = c.info.structs.get(name) {
+                    let env = param_map(s.params, args)
                     for f in s.fields {
-                        if !c.has_zero(f.ty, mut visiting) {
+                        if !c.has_zero(subst(f.ty, env), mut visiting) {
                             result = false
                         }
                     }
@@ -787,6 +1135,10 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
     var what = "function"
     if let receiver = f.receiver {
         what = "method"
+        c.type_params = []
+        for p in c.receiver_type_params(receiver) {
+            c.type_params.push(TypeParamInfo{ name: p.name, bounds: [] })
+        }
         let recv_ty = c.peek_type(receiver.ty)
         let tn = type_name(recv_ty) ?? ""
         if let m = c.info.method(tn, f.name) {
@@ -796,11 +1148,13 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
             return
         }
         c.scopes.push({})
-        c.add_local(receiver.name, Local{ ty: recv_ty, kind: LocalKind.Param, mode: receiver.mode })
+        c.add_local(receiver.name, Local{ ty: recv_ty.clone(), kind: LocalKind.Param, mode: receiver.mode })
+        c.info.receiver_types.set(receiver.span.start, recv_ty)
     } else {
         if let sig = c.info.fns.get(f.name) {
             params = sig.params
             ret = sig.ret
+            c.type_params = sig.type_params
         }
         c.scopes.push({})
     }
@@ -814,6 +1168,7 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
     if !is_unit(ret) && !is_unit_result(ret) && !is_bad(ret) && !c.block_diverges(f.body) {
         c.error_help("{what} `{f.name}` may finish without returning a `{show(ret)}`", f.name_span, "add a `return` at the end")
     }
+    c.type_params = []
 }
 
 /// Adds a local to the innermost scope, without the checks of `declare_local`.
@@ -1184,7 +1539,7 @@ fn (c: mut Checker) use_local(name: str, span: Span) -> ?Local {
             }
             k -= 1
         }
-        if borrowed_capture {
+        if borrowed_capture && !c.allow_reserved {
             c.error_help("the borrowed function `{name}` cannot be used by a closure that escapes", span, "take it as `own` to keep it: `{name}: own {show(local.ty)}`")
         }
     }
@@ -1212,6 +1567,9 @@ fn (c: Checker) resolve_vars(t: Ty) -> Ty {
         Optional(inner) => Ty.Optional(c.resolve_vars(inner))
         Result(value, err) => Ty.Result(c.resolve_vars(value), c.resolve_vars(err))
         Map(key, value) => Ty.Map(c.resolve_vars(key), c.resolve_vars(value))
+        Struct(name, args) => Ty.Struct(name, c.resolve_list(args))
+        Enum(name, args) => Ty.Enum(name, c.resolve_list(args))
+        Iface(name, args) => Ty.Iface(name, c.resolve_list(args))
         Fn(params, ret) => {
             var ps: []FnParam = []
             for p in params {
@@ -1221,6 +1579,149 @@ fn (c: Checker) resolve_vars(t: Ty) -> Ty {
         }
         _ => t.clone()
     }
+}
+
+fn (c: Checker) resolve_list(types: []Ty) -> []Ty {
+    var out: []Ty = []
+    for t in types {
+        out.push(c.resolve_vars(t))
+    }
+    return out
+}
+
+fn (c: mut Checker) unify_lists(a: []Ty, b: []Ty) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !c.unify_types(a[i], b[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The type arguments for a use of a generic declaration: the explicit
+/// ones, or a fresh inference variable per parameter. None on a count error.
+fn (c: mut Checker) start_inst(what: str, params: []str, explicit: []TypeExpr, span: Span) -> ?map[str]Ty {
+    if explicit.len() == 0 {
+        var vars: []Ty = []
+        for p in params {
+            vars.push(c.fresh_var())
+        }
+        return param_map(params, vars)
+    }
+    var args: []Ty = []
+    for t in explicit {
+        args.push(c.resolve_type(t))
+    }
+    if args.len() != params.len() {
+        let s = if params.len() == 1 { "" } else { "s" }
+        c.error("{what} takes {params.len()} type argument{s}, but {args.len()} were given", span)
+        return none
+    }
+    return param_map(params, args)
+}
+
+/// Every type a value may end up as in a context: the context itself, and
+/// what its `?` and `!` layers hold, the success before the error.
+fn layers(expected: ?Ty) -> []Ty {
+    var out: []Ty = []
+    if let t = expected {
+        walk_layers(t, mut out)
+    }
+    return out
+}
+
+fn walk_layers(t: Ty, out: mut []Ty) {
+    out.push(t.clone())
+    match t {
+        Optional(inner) => {
+            walk_layers(inner, mut out)
+        }
+        Result(value, err) => {
+            walk_layers(value, mut out)
+            walk_layers(err, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Solves inference variables in `t` from the expected type, directly or
+/// through its `?` and `!` layers.
+fn (c: mut Checker) unify_expected(t: Ty, expected: ?Ty) {
+    if expected.is_none() {
+        return
+    }
+    if !has_vars(c.resolve_vars(t)) {
+        return
+    }
+    // The first layer of the context that fits.
+    for layer in layers(expected) {
+        let saved = c.vars.clone()
+        if c.unify_types(t, layer) {
+            return
+        }
+        c.vars = saved
+    }
+}
+
+/// Solves the type arguments of a use, checks their bounds, and records them.
+/// With `quiet`, an unsolved parameter is not reported (the context already has an error).
+fn (c: mut Checker) finish_inst(id: int, what: str, params: []TypeParamInfo, mapping: map[str]Ty, span: Span, quiet: bool) -> []Ty {
+    var args: []Ty = []
+    for p in params {
+        let t = c.resolve_vars(mapping.get(p.name) ?? Ty.Bad)
+        if has_vars(t) {
+            if !quiet {
+                let plain = what.slice(1, what.len() - 1)
+                c.error_help("cannot infer the type parameter `{p.name}` of {what}", span, "write the type arguments: `{plain}[{param_names(params).join(", ")}]`")
+            }
+            args.push(Ty.Bad)
+            continue
+        }
+        // Types that cannot stand for a type parameter.
+        if is_unit(t) || is_never(t) {
+            if !quiet {
+                c.error("this expression has no value, so it cannot be the type `{p.name}`", span)
+            }
+            args.push(Ty.Bad)
+            continue
+        }
+        if is_result(t) {
+            if !quiet {
+                c.error_help("a fallible value (`T!`) cannot be the type `{p.name}`", span, "handle the error first, with `?` or `or`")
+            }
+            args.push(Ty.Bad)
+            continue
+        }
+        args.push(t)
+    }
+    // Bounds may mention the other parameters: check them with every argument known.
+    let solved = param_map(param_names(params), args)
+    for i in 0..params.len() {
+        for b in params[i].bounds {
+            let bound = subst(b, solved)
+            if let reason = c.meets(args[i], bound) {
+                var message = "`{show(args[i])}` does not satisfy the bound `{show(bound)}` of `{params[i].name}` in {what}"
+                if reason != "" {
+                    message = "{message}: {reason}"
+                }
+                c.error(message, span)
+            }
+        }
+    }
+    c.info.inst_args.set(id, args.clone())
+    return args
+}
+
+/// The parameters of a generic struct or enum, without bounds.
+fn plain_params(names: []str) -> []TypeParamInfo {
+    var out: []TypeParamInfo = []
+    for n in names {
+        out.push(TypeParamInfo{ name: n, bounds: [] })
+    }
+    return out
 }
 
 /// Makes `a` and `b` equal by solving inference variables; false if they cannot be.
@@ -1282,6 +1783,30 @@ fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
             match y {
                 Map(k2, v2) => {
                     return c.unify_types(k1, k2) && c.unify_types(v1, v2)
+                }
+                _ => {}
+            }
+        }
+        Struct(n1, a1) => {
+            match y {
+                Struct(n2, a2) => {
+                    return n1 == n2 && c.unify_lists(a1, a2)
+                }
+                _ => {}
+            }
+        }
+        Enum(n1, a1) => {
+            match y {
+                Enum(n2, a2) => {
+                    return n1 == n2 && c.unify_lists(a1, a2)
+                }
+                _ => {}
+            }
+        }
+        Iface(n1, a1) => {
+            match y {
+                Iface(n2, a2) => {
+                    return n1 == n2 && c.unify_lists(a1, a2)
                 }
                 _ => {}
             }
@@ -1393,6 +1918,7 @@ fn (c: mut Checker) place_error(span: Span, help: str) {
 fn (c: Checker) is_variant_ref(base: Expr) -> bool {
     return match base.kind {
         Ident(name) => c.lookup(name).is_none() && c.info.enums.has(name)
+        TypePath(name, args) => c.info.enums.has(name)
         _ => false
     }
 }
@@ -1423,6 +1949,13 @@ fn (c: mut Checker) check_against(e: Expr, expected: Ty) -> Ty {
 fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
     let ty = c.check_expr(e, expected.clone())
     if let target = expected {
+        // In an expansion, the conversion the generic program chose.
+        if let kind = c.hints.coercions.get(e.id) {
+            if !is_bad(ty) {
+                c.info.coercions.set(e.id, make_coercion(kind, target))
+                return target.clone()
+            }
+        }
         if is_bad(ty) || is_never(ty) || is_unit(ty) || fits(ty, target) {
             return ty
         }
@@ -1461,8 +1994,21 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
 }
 
 /// Expressions typed by their context: `[]`, `{}` and `none`.
-fn needs_context(e: Expr) -> bool {
+fn (c: Checker) needs_context(e: Expr) -> bool {
     return match e.kind {
+        // A unit variant of a generic enum (`Maybe.Nothing`); with arguments, those type it.
+        Field(base, name, name_span) => match base.kind {
+            Ident(n) => {
+                var generic = false
+                if c.lookup(n).is_none() {
+                    if let info = c.info.enums.get(n) {
+                        generic = info.params.len() > 0
+                    }
+                }
+                generic
+            }
+            _ => false
+        }
         List(items) => items.len() == 0
         Map(entries) => entries.len() == 0
         None => true
@@ -1539,14 +2085,14 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             ty = c.check_binary(op, left, right)
         }
         Call(callee, callee_span, type_args, args) => {
-            ty = c.check_call(e, callee, callee_span, type_args, args)
+            ty = c.check_call(e, callee, callee_span, type_args, args, expected)
         }
         TypePath(name, args) => {
-            c.unsupported("`{name}[...]`", e.span)
+            c.error_help("`{name}[...]` is a type, not a value", e.span, "build a value with `{name}[...].Variant` or `{name}[...]\{ ... \}`")
         }
         Field(base, field, field_span) => {
             if c.is_variant_ref(base) {
-                ty = c.check_variant(e, base, field, field_span, false, [])
+                ty = c.check_variant(e, base, field, field_span, false, [], expected)
             } else {
                 ty = c.check_field(base, field, field_span)
             }
@@ -1571,13 +2117,13 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             if let module = c.module_ref(receiver) {
                 ty = c.check_module_call(e, module, method, method_span, args)
             } else if c.is_variant_ref(receiver) {
-                ty = c.check_variant(e, receiver, method, method_span, true, args)
+                ty = c.check_variant(e, receiver, method, method_span, true, args, expected)
             } else {
                 ty = c.check_method_call(e, receiver, method, method_span, args)
             }
         }
         StructLit(name, type_args, fields) => {
-            ty = c.check_struct_lit(name, type_args, fields, e.span)
+            ty = c.check_struct_lit(e, name, type_args, fields, expected)
         }
         If(binding, cond, then, otherwise) => {
             return c.check_if(e, true, expected)
@@ -1660,7 +2206,7 @@ fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
     // The item type comes from the first item that does not need a context.
     var source = 0
     for i in 0..items.len() {
-        if !needs_context(items[i]) {
+        if !c.needs_context(items[i]) {
             source = i
             break
         }
@@ -1771,7 +2317,7 @@ fn (c: mut Checker) check_error_conversion(from: Ty, to: Ty, span: Span) {
 fn (c: Checker) method_sig(t: Ty, method: str) -> ?MethodSig {
     if let name = type_name(t) {
         if let m = c.info.method(name, method) {
-            return m
+            return instantiate_method(m, t)
         }
     }
     return builtin_method(t, method)
@@ -1891,7 +2437,9 @@ fn (c: mut Checker) check_try(e: Expr, want_value: bool, expected: ?Ty) -> Ty {
                     first = err.ty.clone()
                 }
             }
-            if let f = first {
+            if let hinted = c.hints.catch_types.get(e.id) {
+                catch_ty = hinted
+            } else if let f = first {
                 if all_same {
                     catch_ty = f
                 }
@@ -1951,7 +2499,7 @@ fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Spa
 fn (c: mut Checker) check_ident(e: Expr, name: str) -> Ty {
     let span = e.span
     if let local = c.use_local(name, span) {
-        if is_borrowed_fn(local) && !c.fn_borrow_ok.has(e.id) {
+        if is_borrowed_fn(local) && !c.allow_reserved && !c.fn_borrow_ok.has(e.id) {
             c.error_help("`{name}` is a borrowed function: it can only be called or passed to a function parameter", span, "to keep it, take it as `own`: `{name}: own {show(local.ty)}`")
         }
         return local.ty
@@ -1961,8 +2509,12 @@ fn (c: mut Checker) check_ident(e: Expr, name: str) -> Ty {
     }
     // A named function used as a value.
     if let sig = c.info.fns.get(name) {
-        c.info.fn_refs.set(e.id, true)
-        return sig_type(sig.params, sig.ret)
+        if sig.type_params.len() == 0 {
+            c.info.fn_refs.set(e.id, true)
+            return sig_type(sig.params, sig.ret)
+        }
+        c.error_help("`{name}` is generic, so it cannot be used as a value", span, "wrap it in a closure that calls it with the types you need: `fn(x: int) -> int \{ return {name}(x) \}`")
+        return Ty.Bad
     }
     if is_builtin(name) {
         c.error("`{name}` is a function; call it with `{name}(...)`", span)
@@ -2046,7 +2598,7 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> T
     } else if has_expected {
         ret = want_ret.clone()
     }
-    let escaping = !c.nonescaping.has(e.id)
+    let escaping = closure.escapes ?? !c.nonescaping.has(e.id)
 
     // The body is a function of its own: `return`, `?`, `break` and `try`
     // refer to it, not to the enclosing function.
@@ -2097,8 +2649,8 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> T
 fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty {
     let base_ty = c.check_value(base, none)
     match base_ty {
-        Struct(name) => {
-            if let t = c.info.field_type(name, field) {
+        Struct(name, args) => {
+            if let t = c.info.field_of(base_ty, field) {
                 return t
             }
             if c.info.methods.has("{name}.{field}") {
@@ -2111,7 +2663,7 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
         Bad => {
             return Ty.Bad
         }
-        Enum(name) => {
+        Enum(name, args) => {
             c.error_help("enum `{name}` has no fields", field_span, "use `match` to read the fields of a variant")
             return Ty.Bad
         }
@@ -2127,21 +2679,81 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
 }
 
 /// `Enum.Variant` (`has_args` false) or `Enum.Variant(args)`.
-fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span, has_args: bool, args: []Arg) -> Ty {
-    let enum_name = match base.kind {
-        Ident(name) => name
-        _ => ""
+fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span, has_args: bool, args: []Arg, expected: ?Ty) -> Ty {
+    var enum_name = ""
+    var explicit: []TypeExpr = []
+    match base.kind {
+        Ident(name) => {
+            enum_name = name
+        }
+        TypePath(name, type_args) => {
+            enum_name = name
+            explicit = type_args.clone()
+        }
+        _ => {}
     }
-    var index = -1
-    var fields: []Field = []
-    if let info = c.info.enums.get(enum_name) {
-        for i in 0..info.variants.len() {
-            if info.variants[i].name == variant {
-                index = i
-                fields = info.variants[i].fields.clone()
+    var info = c.info.enums.get(enum_name) ?? EnumInfo{}
+    if info.params.len() == 0 && explicit.len() > 0 {
+        c.error_help("`{enum_name}` is not generic", base.span, "write `{enum_name}.{variant}`")
+    }
+    // A generic enum: the variant's field types use fresh variables (or the
+    // explicit arguments), solved by the arguments and the expected type.
+    let generic = info.params.len() > 0
+    var env: map[str]Ty = {}
+    if generic {
+        let started = c.start_inst("`{enum_name}`", info.params, explicit, base.span)
+        if started.is_none() {
+            return Ty.Bad
+        }
+        env = started ?? {}
+        for layer in layers(expected) {
+            var matched = false
+            match layer {
+                Enum(name, expected_args) => {
+                    if name == enum_name {
+                        matched = true
+                        for i in 0..info.params.len() {
+                            if i < expected_args.len() {
+                                c.unify_types(env.get(info.params[i]) ?? Ty.Bad, expected_args[i])
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if matched {
+                break
             }
         }
+        var variants: []VariantInfo = []
+        for v in info.variants {
+            var fields: []Field = []
+            for f in v.fields {
+                fields.push(Field{ name: f.name, ty: subst(f.ty, env) })
+            }
+            variants.push(VariantInfo{ name: v.name, fields: fields, boxed: v.boxed.clone() })
+        }
+        info.variants = variants
     }
+    let before = c.diags.len()
+    let result = c.check_variant_with(e, enum_name, info, variant, span, has_args, args)
+    if !generic {
+        return result
+    }
+    if is_bad(result) {
+        return Ty.Bad
+    }
+    var expected_bad = false
+    if let x = expected {
+        expected_bad = is_bad(x)
+    }
+    let quiet = expected_bad || c.diags.len() > before
+    let inst = c.finish_inst(e.id, "`{enum_name}`", plain_params(info.params), env, span, quiet)
+    return Ty.Enum(enum_name, inst)
+}
+
+fn (c: mut Checker) check_variant_with(e: Expr, enum_name: str, info: EnumInfo, variant: str, span: Span, has_args: bool, args: []Arg) -> Ty {
+    let index = info.variant_index(variant)
     if index < 0 {
         for a in args {
             c.check_value(a.e, none)
@@ -2149,6 +2761,7 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
         c.error("enum `{enum_name}` has no variant `{variant}`", span)
         return Ty.Bad
     }
+    let fields = info.variants[index].fields.clone()
     if !has_args && fields.len() > 0 {
         var names: []str = []
         for f in fields {
@@ -2168,22 +2781,32 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
         c.check_args("{enum_name}.{variant}", span, params, [], args)
     }
     c.info.variant_refs.set(e.id, VariantRef{ enum_name: enum_name, index: index })
-    return Ty.Enum(enum_name)
+    return Ty.Enum(enum_name, [])
+}
+
+/// A type that types the other side of `==`: an optional, or a generic enum.
+fn typed_by(t: Ty) -> ?Ty {
+    let typing = match t {
+        Optional(inner) => true
+        Enum(name, args) => args.len() > 0
+        _ => false
+    }
+    return if typing { t.clone() } else { none }
 }
 
 fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
     if op == "??" {
         return c.check_coalesce(left, right)
     }
-    // One side can type the other: `o == none`.
+    // One side can type the other: `o == none`, `f == Flag.A`, `Flag.A == f`.
     var l = Ty.Bad
     var r = Ty.Bad
-    if needs_context(left) && !needs_context(right) {
+    if c.needs_context(left) && !c.needs_context(right) {
         r = c.check_value(right, none)
-        l = c.check_value(left, if is_optional(r) { r.clone() } else { none })
+        l = c.check_value(left, typed_by(r))
     } else {
         l = c.check_value(left, none)
-        r = c.check_value(right, if is_optional(l) { l.clone() } else { none })
+        r = c.check_value(right, typed_by(l))
     }
     let span = join(left.span, right.span)
     let arithmetic = op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
@@ -2219,9 +2842,14 @@ fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
             Int => {}
             Bool => {}
             Str => {}
-            Enum(name) => {
+            Enum(name, args) => {
                 if !c.info.is_plain(name) {
                     c.error_help("values of enum `{name}` cannot be compared with `{op}`", span, "only enums without fields support `==`; use `match` instead")
+                }
+            }
+            Param(p) => {
+                if !c.satisfies(l, "Eq") {
+                    c.error_help("values of type `{p}` cannot be compared with `{op}`", span, "add a bound to the type parameter: `{p}: Eq`")
                 }
             }
             Optional(inner) => {
@@ -2234,7 +2862,20 @@ fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
         return Ty.Bool
     }
     if op == "<" || op == "<=" || op == ">" || op == ">=" {
-        if !is_int(l) || !is_int(r) {
+        var param = ""
+        match l {
+            Param(p) => {
+                if same(l, r) {
+                    param = p
+                }
+            }
+            _ => {}
+        }
+        if param != "" {
+            if !c.satisfies(l, "Ordered") {
+                c.error_help("values of type `{param}` cannot be ordered with `{op}`", span, "add a bound to the type parameter: `{param}: Ordered`")
+            }
+        } else if !is_int(l) || !is_int(r) {
             c.error(mismatch, span)
         }
         return Ty.Bool
@@ -2278,7 +2919,7 @@ fn (c: mut Checker) check_coalesce(left: Expr, right: Expr) -> Ty {
     }
 }
 
-fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_args: []TypeExpr, args: []Arg) -> Ty {
+fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_args: []TypeExpr, args: []Arg, expected: ?Ty) -> Ty {
     let json = callee == "to_json" || callee == "from_json" || callee == "json_schema" || callee == "json"
     if json && !c.info.fns.has(callee) && c.lookup(callee).is_none() {
         c.unsupported("the JSON built-ins", callee_span)
@@ -2324,16 +2965,56 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
     }
     if let sig = c.info.fns.get(callee) {
-        if type_args.len() > 0 {
-            c.error_help("`{callee}` is not generic", callee_span, "call it as `{callee}(...)`")
-        }
-        c.check_args("`{callee}`", callee_span, sig.params, fn_borrows(sig.params), args)
+        let what = "`{callee}`"
         var operands: []Operand = []
         for a in args {
             operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
         }
+        if sig.type_params.len() == 0 {
+            if type_args.len() > 0 {
+                c.error_help("`{callee}` is not generic", callee_span, "call it as `{callee}(...)`")
+            }
+            c.check_args(what, callee_span, sig.params, fn_borrows(sig.params), args)
+            c.check_exclusivity(operands, false)
+            return sig.ret
+        }
+        // A generic function: solve its type arguments from the arguments,
+        // then from the expected type.
+        let names = param_names(sig.type_params)
+        let started = c.start_inst(what, names, type_args, callee_span)
+        if started.is_none() {
+            for a in args {
+                c.check_value(a.e, none)
+            }
+            return Ty.Bad
+        }
+        let env = started ?? {}
+        var params: []ParamSig = []
+        for p in sig.params {
+            params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
+        }
+        let ret = subst(sig.ret, env)
+        // A constructed result type (`Stack[T]`, `[]T`) is solved from the
+        // expected type first; a bare `T` waits for the arguments.
+        let bare = match sig.ret {
+            Param(n) => true
+            _ => false
+        }
+        if !bare {
+            c.unify_expected(ret, expected)
+        }
+        let before = c.diags.len()
+        // Whether a parameter borrows a function depends on its declared type.
+        c.check_args(what, callee_span, params, fn_borrows(sig.params), args)
+        c.unify_expected(ret, expected)
+        var expected_bad = false
+        if let x = expected {
+            expected_bad = is_bad(x)
+        }
+        let quiet = expected_bad || c.diags.len() > before
+        let inst = c.finish_inst(e.id, what, sig.type_params, env, callee_span, quiet)
         c.check_exclusivity(operands, false)
-        return sig.ret
+        return subst(sig.ret, param_map(names, inst))
     }
     for a in args {
         c.check_value(a.e, none)
@@ -2378,7 +3059,7 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     // `handler.on_event(e)`: a struct field holding a function value.
     if found.is_none() {
         if let tn = type_name(recv_ty) {
-            if let field_ty = c.info.field_type(tn, method) {
+            if let field_ty = c.info.field_of(recv_ty, method) {
                 match field_ty {
                     Fn(params, ret) => {
                         c.check_args("`{show(recv_ty)}.{method}`", span, value_params(params), [], args)
@@ -2400,7 +3081,15 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         if m.recv_mode == Mode.Mut {
             c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")
         }
-        let borrows = if mapped { [true] } else { fn_borrows(m.params) }
+        // Which parameters borrow a function comes from the method as declared,
+        // before the receiver's type arguments are substituted.
+        var declared = m.params.clone()
+        if let tn = type_name(recv_ty) {
+            if let d = c.info.method(tn, method) {
+                declared = d.params
+            }
+        }
+        let borrows = if mapped { [true] } else { fn_borrows(declared) }
         c.check_args("`{show(recv_ty)}.{method}`", span, m.params, borrows, args)
         var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
         for a in args {
@@ -2430,8 +3119,17 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     if let tn = type_name(recv_ty) {
         is_field = c.info.field_type(tn, method).is_some()
     }
+    var param = ""
+    match recv_ty {
+        Param(p) => {
+            param = p
+        }
+        _ => {}
+    }
     if is_field {
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "`{method}` is a field; read it with `.{method}` without parentheses")
+    } else if param != "" {
+        c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "the bounds of `{param}` do not declare `{method}`; add an interface that has it: `{param}: SomeInterface`")
     } else {
         c.error("type `{show(recv_ty)}` has no method `{method}`", span)
     }
@@ -2457,12 +3155,12 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
     // Arguments typed by their context (`[]`, `none`...) go last.
     var order: []int = []
     for i in 0..args.len() {
-        if !needs_context(args[i].e) {
+        if !c.needs_context(args[i].e) {
             order.push(i)
         }
     }
     for i in 0..args.len() {
-        if needs_context(args[i].e) {
+        if c.needs_context(args[i].e) {
             order.push(i)
         }
     }
@@ -2550,7 +3248,8 @@ fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
     return ret
 }
 
-fn (c: mut Checker) check_struct_lit(name: str, type_args: []TypeExpr, fields: []FieldInit, span: Span) -> Ty {
+fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, fields: []FieldInit, expected: ?Ty) -> Ty {
+    let span = e.span
     if !c.info.structs.has(name) {
         for f in fields {
             c.check_value(f.value, none)
@@ -2562,26 +3261,81 @@ fn (c: mut Checker) check_struct_lit(name: str, type_args: []TypeExpr, fields: [
         }
         return Ty.Bad
     }
-    if type_args.len() > 0 {
+    var info = c.info.structs.get(name) ?? StructInfo{}
+    if info.params.len() == 0 && type_args.len() > 0 {
         c.error_help("`{name}` is not generic", span, "write `{name}\{ ... \}`")
     }
+    // A generic struct: field types use fresh variables (or the explicit
+    // arguments), solved first by the expected type, then by the fields.
+    let what = "`{name}`"
+    let generic = info.params.len() > 0
+    var env: map[str]Ty = {}
+    if generic {
+        let started = c.start_inst(what, info.params, type_args, span)
+        if started.is_none() {
+            return Ty.Bad
+        }
+        env = started ?? {}
+        for layer in layers(expected) {
+            var matched = false
+            match layer {
+                Struct(expected_name, expected_args) => {
+                    if expected_name == name {
+                        matched = true
+                        for i in 0..info.params.len() {
+                            if i < expected_args.len() {
+                                c.unify_types(env.get(info.params[i]) ?? Ty.Bad, expected_args[i])
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if matched {
+                break
+            }
+        }
+        var substituted: []Field = []
+        for f in info.fields {
+            substituted.push(Field{ name: f.name, ty: subst(f.ty, env) })
+        }
+        info.fields = substituted
+    }
+    let before = c.diags.len()
     var seen: map[str]bool = {}
     var ordered: []int = []
     for i in 0..fields.len() {
-        if !needs_context(fields[i].value) {
+        if !c.needs_context(fields[i].value) {
             ordered.push(i)
         }
     }
     for i in 0..fields.len() {
-        if needs_context(fields[i].value) {
+        if c.needs_context(fields[i].value) {
             ordered.push(i)
         }
     }
     for i in ordered {
         let field_name = fields[i].name
-        let expected = c.info.field_type(name, field_name)
-        if let t = expected {
-            c.check_against(fields[i].value, t)
+        var expected_field: ?Ty = none
+        for f in info.fields {
+            if f.name == field_name && expected_field.is_none() {
+                expected_field = c.resolve_vars(f.ty)
+            }
+        }
+        if let pty = expected_field {
+            if has_vars(pty) {
+                let t = c.check_value(fields[i].value, none)
+                if !c.unify_value(pty, t) {
+                    let shown = c.resolve_vars(pty)
+                    c.error("expected `{show(shown)}`, found `{show(t)}`", fields[i].value.span)
+                }
+                if seen.has(field_name) {
+                    c.error("field `{field_name}` is set more than once", fields[i].span)
+                }
+                seen.set(field_name, true)
+                continue
+            }
+            c.check_against(fields[i].value, pty)
         } else {
             c.check_value(fields[i].value, none)
         }
@@ -2590,19 +3344,27 @@ fn (c: mut Checker) check_struct_lit(name: str, type_args: []TypeExpr, fields: [
             continue
         }
         seen.set(field_name, true)
-        if expected.is_none() {
+        if expected_field.is_none() {
             c.error("struct `{name}` has no field `{field_name}`", fields[i].span)
         }
     }
-    if let s = c.info.structs.get(name) {
-        for field in s.fields {
-            var visiting: map[str]bool = {}
-            if !seen.has(field.name) && !c.has_zero(field.ty, mut visiting) {
-                c.error("field `{field.name}` must be set: type `{show(field.ty)}` has no zero value", span)
-            }
+    var args: []Ty = []
+    if generic {
+        var expected_bad = false
+        if let x = expected {
+            expected_bad = is_bad(x)
+        }
+        let quiet = expected_bad || c.diags.len() > before
+        args = c.finish_inst(e.id, what, plain_params(info.params), env, span, quiet)
+    }
+    for field in info.fields {
+        let t = c.resolve_vars(field.ty)
+        var visiting: map[str]bool = {}
+        if !seen.has(field.name) && !has_vars(t) && !c.has_zero(t, mut visiting) {
+            c.error("field `{field.name}` must be set: type `{show(t)}` has no zero value", span)
         }
     }
-    return Ty.Struct(name)
+    return Ty.Struct(name, args)
 }
 
 /// Checks the condition of an `if`; returns the type bound by `if let`.
@@ -2706,11 +3468,19 @@ fn (c: mut Checker) check_match(e: Expr, want_value: bool, expected: ?Ty) -> Ty 
             var variants: []VariantInfo = []
             var is_enum = false
             match scrut_ty {
-                Enum(name) => {
+                // For a generic enum, the variant field types are those of this instantiation.
+                Enum(name, args) => {
                     enum_name = name
                     is_enum = true
                     if let info = c.info.enums.get(name) {
-                        variants = info.variants
+                        let env = param_map(info.params, args)
+                        for v in info.variants {
+                            var fields: []Field = []
+                            for f in v.fields {
+                                fields.push(Field{ name: f.name, ty: subst(f.ty, env) })
+                            }
+                            variants.push(VariantInfo{ name: v.name, fields: fields, boxed: v.boxed.clone() })
+                        }
                     }
                 }
                 _ => {}

@@ -27,11 +27,7 @@ fn main() -> ! {
                 os.exit(1)
             }
             if let program = parsed.program {
-                let result = check(program)
-                if result.diags.len() > 0 {
-                    report(map, result.diags, true)
-                    os.exit(1)
-                }
+                compile(map, program)
             }
         }
         "emit-c" => {
@@ -47,12 +43,8 @@ fn main() -> ! {
                 os.exit(1)
             }
             if let program = parsed.program {
-                let result = check(program)
-                if result.diags.len() > 0 {
-                    report(map, result.diags, true)
-                    os.exit(1)
-                }
-                io.write(generate_c(program, result.info, map, runtime))
+                let checked = compile(map, program)
+                io.write(generate_c(checked.program, checked.info, map, runtime))
             }
         }
         "parse" => {
@@ -107,6 +99,33 @@ fn magnitude(neg: int) -> str {
         return "9223372036854775808"
     }
     return "{-neg}"
+}
+
+struct Checked {
+    program: Program
+    info: Info
+}
+
+/// Checks a program like luc0: as written, then its generic expansion,
+/// which is checked again. Reports the errors and exits if there are any.
+fn compile(map: SourceMap, program: Program) -> Checked {
+    let result = check(program)
+    if result.diags.len() > 0 {
+        report(map, result.diags, true)
+        os.exit(1)
+    }
+    let expanded = expand(program, result.info)
+    if expanded.error != "" {
+        io.eprint(expanded.error)
+        os.exit(1)
+    }
+    let again = check_expanded(expanded.program, expanded.hints)
+    if again.diags.len() > 0 {
+        io.eprint("internal error: the expansion of generics produced invalid code (this is a luc0 bug)")
+        report(map, again.diags, true)
+        os.exit(1)
+    }
+    return Checked{ program: expanded.program, info: again.info }
 }
 
 /// Prints diagnostics like luc0: the message, where it is, and a hint.

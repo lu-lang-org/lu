@@ -104,8 +104,8 @@ fn c_type(t: Ty) -> str {
         Int => "int64_t"
         Bool => "bool"
         Str => "lu_str"
-        Struct(name) => "Lu_{name}"
-        Enum(name) => "Lu_{name}"
+        Struct(name, args) => "Lu_{name}"
+        Enum(name, args) => "Lu_{name}"
         List(item) => "lu_{type_key(t)}"
         Optional(inner) => "lu_{type_key(t)}"
         Map(key, value) => "lu_{type_key(t)}"
@@ -124,8 +124,8 @@ fn c_has_value(t: Ty) -> bool {
 /// Whether `clone()` on this type needs a generated function.
 fn needs_clone_fn(t: Ty) -> bool {
     return match t {
-        Struct(name) => true
-        Enum(name) => true
+        Struct(name, args) => true
+        Enum(name, args) => true
         List(item) => true
         Optional(inner) => true
         Map(key, value) => true
@@ -435,8 +435,8 @@ fn vnode_key(n: VNode) -> str {
 /// The definitions a value of type `t` needs to be complete.
 fn value_nodes(t: Ty) -> []VNode {
     return match t {
-        Struct(name) => [VNode{ user: true, name: name }]
-        Enum(name) => [VNode{ user: true, name: name }]
+        Struct(name, args) => [VNode{ user: true, name: name }]
+        Enum(name, args) => [VNode{ user: true, name: name }]
         Optional(inner) => [VNode{ wrapper: t.clone() }]
         Result(value, err) => [VNode{ wrapper: t.clone() }]
         // Lists and maps are defined first and hold only pointers.
@@ -542,9 +542,9 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
             } else if name == "str" {
                 Ty.Str
             } else if g.info.is_enum(name) {
-                Ty.Enum(name)
+                Ty.Enum(name, [])
             } else {
-                Ty.Struct(name)
+                Ty.Struct(name, [])
             }
         }
         _ => Ty.Bad
@@ -641,7 +641,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
 
     var clone_types: []Ty = []
     for name in order {
-        clone_types.push(if g.info.is_enum(name) { Ty.Enum(name) } else { Ty.Struct(name) })
+        clone_types.push(if g.info.is_enum(name) { Ty.Enum(name, []) } else { Ty.Struct(name, []) })
     }
     for t in composites {
         clone_types.push(t.clone())
@@ -908,7 +908,7 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
         g.line("static {c} lu_clone_{type_key(t)}({c} v) \{")
         g.line("    {c} r = v;")
         match t {
-            Struct(name) => {
+            Struct(name, args) => {
                 if let s = g.info.structs.get(name) {
                     for f in s.fields {
                         if needs_clone_fn(f.ty) {
@@ -917,7 +917,7 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
                     }
                 }
             }
-            Enum(name) => {
+            Enum(name, args) => {
                 if let e = g.info.enums.get(name) {
                     for v in e.variants {
                         var any = false

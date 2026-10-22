@@ -212,6 +212,9 @@ enum Else {
 
 struct Closure {
     params: []ClosureParam
+    /// Whether the closure escapes, decided when checking the generic code
+    /// it was expanded from (none in the program as written).
+    escapes: ?bool
     ret: ?TypeExpr
     body: Block
 }

@@ -1471,11 +1471,11 @@ stage1 grows to the whole language in slices, each verified like the phases abov
 |---|---|---|
 | Ownership | moves and borrows, with the same diagnostics and notes as stage0's `ownership.rs` (what closures and tasks capture comes with them) | Done |
 | Typed errors | `T!E`, and `try`/`catch` with typed errors (interfaces as errors come with interfaces) | Done |
-| Closures | function values and closures, and the list methods that take one (what tasks capture comes with concurrency) | Done |
+| Closures | function values and closures, and the list methods that take one (what tasks capture comes with concurrency, below) | Done |
 | Generics | generic functions, structs and enums with the built-in bounds, expanded like stage0 (`stage1/mono.lu`) | Done |
 | Interfaces | interfaces as bounds and as values, and as error types (`T!I`), expanded and dispatched through method tables like stage0 | Done |
-| Concurrency | `spawn`, channels, `select`, `scope`, `Mutex`, `Shared`, `Atomic` | Planned |
-| The rest of the language | `uses`, the JSON built-ins, `ai.tool`, and the standard modules written in Lu (`std/http`, `std/ai`, `std/ui`) | Planned |
+| Concurrency | `spawn`, channels, `select`, `scope`, `Mutex`, `Shared`, `Atomic`, and `std/time`; what tasks capture, with the diagnostics of stage0's checker and ownership checker | Done |
+| The rest of the language | `uses`, the JSON built-ins, `ai.tool`, and the standard modules written in Lu (`std/http`, `std/ai`, `std/ui`), embedded in stage1 (`stage1/stdlib.lu`, generated), and `lu1 caps` | Done |
 | JavaScript | the browser backend | Planned |
 | Retirement | `lu`, built from stage1, replaces luc0: the runtimes and standard modules are embedded, and every test passes with it | Planned |
 

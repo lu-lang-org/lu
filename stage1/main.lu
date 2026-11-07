@@ -4,11 +4,11 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>     print the tokens of a file\n  lu1 parse <file.lu>   print the syntax tree of a file\n  lu1 check <module>    check a Lu0 program for errors\n  lu1 caps <module>     list what the functions with `uses` and the tools may do\n  lu1 emit-c <module> <lu_rt.h>\n                        print the C of a Lu0 program, with the runtime\n\nA module is a `.lu` file or a directory of `.lu` files."
+const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>     print the tokens of a file\n  lu1 parse <file.lu>   print the syntax tree of a file\n  lu1 check <module>    check a program for errors\n  lu1 caps <module>     list what the functions with `uses` and the tools may do\n  lu1 emit-c <module> <lu_rt.h> [<lu_rt.js>]\n                        print the C of a program, with the runtime (and\n                        the browser part, which needs the JavaScript runtime)\n  lu1 emit-js <module> <lu_rt.js>\n                        print the JavaScript of the browser part of a program\n\nA module is a `.lu` file or a directory of `.lu` files."
 
 fn main() -> ! {
     let args = os.args()
-    if args.len() < 2 || args.len() > 3 {
+    if args.len() < 2 || args.len() > 4 {
         io.eprint(USAGE)
         os.exit(2)
     }
@@ -21,9 +21,24 @@ fn main() -> ! {
         }
         "check" => {
             let f = front(path)?
-            compile(f)
+            let checked = compile(f)
+            check_sides(checked)
         }
         "emit-c" => {
+            if args.len() < 3 || args.len() > 4 {
+                io.eprint(USAGE)
+                os.exit(2)
+            }
+            let runtime = fs.read_file(args[2])?
+            var js_runtime = ""
+            if args.len() == 4 {
+                js_runtime = fs.read_file(args[3])?
+            }
+            let f = front(path)?
+            let checked = compile(f)
+            io.write(native_c(checked, runtime, js_runtime))
+        }
+        "emit-js" => {
             if args.len() != 3 {
                 io.eprint(USAGE)
                 os.exit(2)
@@ -31,7 +46,7 @@ fn main() -> ! {
             let runtime = fs.read_file(args[2])?
             let f = front(path)?
             let checked = compile(f)
-            io.write(generate_c(checked.program, checked.info, checked.map, runtime))
+            io.write(browser_js(checked, runtime))
         }
         "caps" => {
             let f = front(path)?
@@ -215,16 +230,92 @@ fn compile(f: own Front) -> Checked {
         report(map, again.diags, true)
         os.exit(1)
     }
-    // What the native side cannot do (the program has a `main`: one with only
-    // a `browser` is not compiled by stage1).
-    if again.info.fns.has("main") || again.info.fns.has("main__guard") {
-        let problems = native_problems(expanded.program, again.info.clone())
-        if problems.len() > 0 {
-            report(map, problems, true)
-            os.exit(1)
+    return Checked{ map: map, program: expanded.program, info: again.info }
+}
+
+/// What `luc0 check` does after checking: what each side cannot do. A
+/// program with a `main` is checked as native code (and its browser part, if
+/// any, as JavaScript); one with only `browser` as JavaScript.
+fn check_sides(c: Checked) {
+    if c.info.fns.has("main") {
+        native_checks(c)
+        if c.info.fns.has("browser") {
+            browser_js(c, "")
+        }
+    } else {
+        browser_js(c, "")
+    }
+}
+
+/// What the native side cannot do. Reports the errors and exits if there are any.
+fn native_checks(c: Checked) {
+    let problems = native_problems(c.program, c.info.clone())
+    if problems.len() > 0 {
+        report(c.map, problems, true)
+        os.exit(1)
+    }
+}
+
+/// The native side as C, with the browser part inside for `http.script()`.
+/// `runtime` is the text of `lu_rt.h` and `js_runtime` that of `lu_rt.js`.
+fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
+    if !c.info.fns.has("main") && !c.info.fns.has("main__guard") {
+        io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `luc0 build --js`")
+        os.exit(1)
+    }
+    native_checks(c)
+    var script = ""
+    if c.info.fns.has("browser") {
+        script = browser_js(c, js_runtime)
+    }
+    return generate_c(c.program, c.info.clone(), c.map, runtime, script)
+}
+
+/// The entry of a side: `name`, or `name__guard` when it has a `uses` clause.
+fn entry_fn(info: Info, name: str) -> ?str {
+    if info.fns.has("{name}__guard") {
+        return "{name}__guard"
+    }
+    if info.fns.has(name) {
+        return name
+    }
+    return none
+}
+
+/// The browser part of a program as JavaScript: from `browser`, or from
+/// `main` when there is none. Reports what the browser cannot do and exits if
+/// there is any.
+fn browser_js(c: Checked, runtime: str) -> str {
+    let entry = entry_fn(c.info, "browser") ?? entry_fn(c.info, "main") ?? "main"
+    let r = reach(c.program, c.info, entry, js_overrides())
+    let result = generate_js(c.program, c.info, c.map, r, entry, runtime)
+    if result.errors.len() == 0 {
+        return result.code
+    }
+    var seen: map[str]bool = {}
+    var diags: []Diagnostic = []
+    let help = if entry.starts_with("browser") { "this runs in the browser: `fn browser()` leads here" } else { "the program has no `fn browser()`, so all of it runs in JavaScript" }
+    for e in result.errors {
+        var span = Span{ start: e.start, end: e.end }
+        var message = e.message
+        if let what = e.what {
+            let site = r.user_site(e.key, span, what, c.program.std_from)
+            span = site.span
+            message = "`{site.what}` is not available in the browser"
+        }
+        let id = "{span.start}:{message}"
+        if !seen.has(id) {
+            seen.set(id, true)
+            var hint: ?str = none
+            if e.what.is_some() {
+                hint = help
+            }
+            diags.push(Diagnostic{ message: message, help: hint, start: span.start, end: span.end })
         }
     }
-    return Checked{ map: map, program: expanded.program, info: again.info }
+    report(c.map, diags, true)
+    os.exit(1)
+    return ""
 }
 
 /// Prints diagnostics like luc0: the message, where it is, and a hint.

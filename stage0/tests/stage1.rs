@@ -6,12 +6,16 @@
 //!   own sources and the edge cases in `stage1/tests/lex`.
 //! - Parser: `lu1 parse` must print the same syntax tree (or error) as
 //!   `luc0 parse`, also for the cases in `stage1/tests/parse`.
-//! - Checker: `lu1 check` accepts the Lu0 programs of `stage0/tests/run`
-//!   and stage1 itself, and rejects the Lu0 cases of `stage0/tests/errors`
-//!   (type and ownership errors) with the same diagnostics as luc0: message,
-//!   location, help and note (lu1 prints no source snippets).
+//! - Checker: `lu1 check` accepts the programs of `stage0/tests/run` and
+//!   `tests/js`, the pages and stage1 itself, and rejects the cases of
+//!   `stage0/tests/errors` with the same diagnostics as luc0: message,
+//!   location, help and note (lu1 prints no source snippets). It skips nothing.
 //! - C backend: `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for
-//!   byte, for those programs and for stage1.
+//!   byte, for those programs and for stage1 (with the browser part of the
+//!   programs that have one).
+//! - JavaScript backend: `lu1 emit-js` writes the same JavaScript as
+//!   `luc0 emit-js`, byte for byte, for every program luc0 compiles to
+//!   JavaScript, and rejects the others with the same diagnostics.
 //! - Capabilities: `lu1 caps` prints what `luc0 caps` prints.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
 //!   the same C.
@@ -75,30 +79,34 @@ fn parsers_agree() {
     compare("parse", "line", files);
 }
 
+/// The programs lu1 must accept: valid Lu, with and without a browser part.
+fn valid_programs() -> Vec<PathBuf> {
+    let tests = repo().join("stage0").join("tests");
+    let mut programs = Vec::new();
+    lu_files(&tests.join("run"), &mut programs);
+    lu_files(&tests.join("js"), &mut programs);
+    lu_files(&tests.join("dom"), &mut programs);
+    programs.push(tests.join("fullstack").join("app.lu"));
+    lu_files(&repo().join("examples"), &mut programs);
+    programs.sort();
+    programs.push(repo().join("stage1"));
+    programs
+}
+
 #[test]
 fn checkers_agree() {
     let lu1 = build_stage1();
     let run = |path: &Path| Command::new(&lu1).arg("check").arg(path).output().unwrap();
-    let unsupported = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).contains("stage1 does not compile");
     let mut failures = Vec::new();
     let mut checked = 0;
-    let mut skipped = Vec::new();
 
-    // Valid programs: accepted, unless they use more than Lu0.
-    let mut valid = Vec::new();
-    lu_files(&repo().join("stage0").join("tests").join("run"), &mut valid);
-    lu_files(&repo().join("stage0").join("tests").join("js"), &mut valid);
-    valid.sort();
-    let mut programs: Vec<PathBuf> = valid;
-    programs.push(repo().join("stage1"));
-    for program in &programs {
+    // Valid programs: accepted.
+    for program in &valid_programs() {
         let out = run(program);
         if out.status.success() {
             checked += 1;
-        } else if !unsupported(&out) {
-            failures.push(format!("{}: lu1 rejects it:\n{}", program.display(), String::from_utf8_lossy(&out.stderr)));
         } else {
-            skipped.push(program.clone());
+            failures.push(format!("{}: lu1 rejects it:\n{}", program.display(), String::from_utf8_lossy(&out.stderr)));
         }
     }
     let valid_checked = checked;
@@ -108,17 +116,17 @@ fn checkers_agree() {
     lu_files(&repo().join("stage0").join("tests").join("errors"), &mut errors);
     errors.sort();
     let mut moves = 0;
+    let mut browser = 0;
     for file in &errors {
         let src = std::fs::read_to_string(file).unwrap();
         let Some(expected) = src.lines().next().and_then(|l| l.strip_prefix("// error: ")) else { continue };
         let out = run(file);
-        if unsupported(&out) {
-            skipped.push(file.clone());
-            continue;
-        }
         checked += 1;
         if expected.starts_with("use of ") || expected.starts_with("cannot move ") {
             moves += 1;
+        }
+        if expected.contains("in the browser") || expected.contains("in JavaScript") {
+            browser += 1;
         }
         let stderr = String::from_utf8_lossy(&out.stderr);
         let reference = Command::new(LUC0).arg("check").arg(file).output().unwrap();
@@ -128,14 +136,10 @@ fn checkers_agree() {
         }
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
-    // Only the browser part of a program (the JavaScript backend) is left out.
-    let names: Vec<String> = skipped.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-    eprintln!("checkers_agree: {valid_checked} valid programs, {} error cases checked; {} skipped: {}", checked - valid_checked, skipped.len(), names.join(", "));
-    let browser_only = ["browser_entry.lu", "native_const.lu", "browser_big_int.lu", "browser_fs.lu", "browser_serve.lu"];
-    let unexpected: Vec<&String> = names.iter().filter(|n| !browser_only.contains(&n.as_str())).collect();
-    assert!(unexpected.is_empty(), "lu1 skips programs that do not need the browser: {unexpected:?}");
-    assert!(valid_checked > 25 && checked > valid_checked + 50, "too few Lu0 cases: {valid_checked} valid, {checked} in all");
+    eprintln!("checkers_agree: {valid_checked} valid programs, {} error cases checked, none skipped", checked - valid_checked);
+    assert!(valid_checked > 25 && checked > valid_checked + 50, "too few cases: {valid_checked} valid, {checked} in all");
     assert!(moves >= 15, "too few ownership cases: {moves}");
+    assert!(browser >= 3, "too few browser cases: {browser}");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
@@ -156,49 +160,115 @@ fn diagnostics(stderr: &str) -> String {
     out
 }
 
-/// `lu1 emit-c` with the runtime header.
+/// `lu1 emit-c` with the runtimes (the JavaScript one is for the browser part).
 fn emit_c(compiler: &Path, module: &Path) -> std::process::Output {
-    let runtime = repo().join("stage0").join("runtime").join("lu_rt.h");
-    Command::new(compiler).arg("emit-c").arg(module).arg(runtime).output().unwrap()
+    let runtime = repo().join("stage0").join("runtime");
+    Command::new(compiler).arg("emit-c").arg(module).arg(runtime.join("lu_rt.h")).arg(runtime.join("lu_rt.js")).output().unwrap()
+}
+
+/// `lu1 emit-js` with the runtime.
+fn emit_js(compiler: &Path, module: &Path) -> std::process::Output {
+    let runtime = repo().join("stage0").join("runtime").join("lu_rt.js");
+    Command::new(compiler).arg("emit-js").arg(module).arg(runtime).output().unwrap()
+}
+
+/// The first line where two outputs differ, for messages.
+fn first_difference(expected: &[u8], actual: &[u8]) -> String {
+    let (e, a) = (String::from_utf8_lossy(expected), String::from_utf8_lossy(actual));
+    let first = e.lines().zip(a.lines()).position(|(x, y)| x != y).unwrap_or(e.lines().count().min(a.lines().count()));
+    format!("line {}\n  luc0: {}\n  lu1:  {}", first + 1, e.lines().nth(first).unwrap_or("<end>"), a.lines().nth(first).unwrap_or("<end>"))
 }
 
 #[test]
 fn backends_agree() {
     let lu1 = build_stage1();
-    let mut programs = Vec::new();
-    lu_files(&repo().join("stage0").join("tests").join("run"), &mut programs);
-    programs.sort();
-    programs.push(repo().join("stage1"));
+    let programs = valid_programs();
     let mut failures = Vec::new();
     let mut compared = 0;
-    let mut skipped = 0;
+    let mut with_browser = 0;
+    let mut rejected = 0;
     for program in &programs {
-        let check = Command::new(&lu1).arg("check").arg(program).output().unwrap();
-        if !check.status.success() {
-            skipped += 1;
-            continue; // the browser part of a program (see `checkers_agree`)
-        }
-        compared += 1;
         let expected = Command::new(LUC0).arg("emit-c").arg(program).output().unwrap();
         let actual = emit_c(&lu1, program);
+        if !expected.status.success() {
+            // Both refuse it, for the same reason.
+            rejected += 1;
+            let (want, got) = (String::from_utf8_lossy(&expected.stderr), String::from_utf8_lossy(&actual.stderr));
+            if actual.status.success() || diagnostics(&want) != diagnostics(&got) {
+                failures.push(format!("{}: luc0 refuses it:\n{want}\nlu1:\n{got}", program.display()));
+            }
+            continue;
+        }
+        compared += 1;
+        if std::fs::read_to_string(program).is_ok_and(|src| src.contains("fn browser(")) {
+            with_browser += 1;
+        }
         if !actual.status.success() || expected.stdout != actual.stdout {
-            let (e, a) = (String::from_utf8_lossy(&expected.stdout), String::from_utf8_lossy(&actual.stdout));
-            let first = e.lines().zip(a.lines()).position(|(x, y)| x != y).unwrap_or(e.lines().count().min(a.lines().count()));
             failures.push(format!(
-                "{}: the C differs at line {}\n  luc0: {}\n  lu1:  {}\n{}",
+                "{}: the C differs at {}\n{}",
                 program.display(),
-                first + 1,
-                e.lines().nth(first).unwrap_or("<end>"),
-                a.lines().nth(first).unwrap_or("<end>"),
+                first_difference(&expected.stdout, &actual.stdout),
                 String::from_utf8_lossy(&actual.stderr)
             ));
         }
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
-    eprintln!("backends_agree: {compared} programs compared, {skipped} skipped");
-    assert_eq!(skipped, 0, "lu1 skips programs of tests/run");
-    assert!(compared > 25, "too few Lu0 programs: {compared}");
-    assert!(failures.is_empty(), "{} of {compared} programs differ:\n{}", failures.len(), failures.join("\n"));
+    eprintln!("backends_agree: {compared} programs compared ({with_browser} with a browser part), {rejected} refused by both");
+    assert!(compared > 25, "too few programs: {compared}");
+    assert!(with_browser >= 2, "too few programs with a browser part: {with_browser}");
+    assert!(rejected >= 1, "no program without `main` was refused");
+    assert!(failures.is_empty(), "{} of {} programs differ:\n{}", failures.len(), programs.len(), failures.join("\n"));
+}
+
+/// The JavaScript of every program luc0 compiles to JavaScript, byte for
+/// byte; and the same diagnostics for the ones it refuses.
+#[test]
+fn js_backends_agree() {
+    let lu1 = build_stage1();
+    let tests = repo().join("stage0").join("tests");
+    let mut programs = valid_programs();
+    lu_files(&tests.join("errors"), &mut programs);
+    for entry in std::fs::read_dir(tests.join("modules")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            programs.push(path);
+        }
+    }
+    programs.sort();
+    programs.dedup();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    let mut rejected = 0;
+    let mut browser_errors = 0;
+    for program in &programs {
+        let expected = Command::new(LUC0).arg("emit-js").arg(program).output().unwrap();
+        let actual = emit_js(&lu1, program);
+        if expected.status.success() {
+            compared += 1;
+            if !actual.status.success() || expected.stdout != actual.stdout {
+                failures.push(format!(
+                    "{}: the JavaScript differs at {}\n{}",
+                    program.display(),
+                    first_difference(&expected.stdout, &actual.stdout),
+                    String::from_utf8_lossy(&actual.stderr)
+                ));
+            }
+        } else {
+            rejected += 1;
+            let (want, got) = (String::from_utf8_lossy(&expected.stderr), String::from_utf8_lossy(&actual.stderr));
+            if want.contains("in the browser") || want.contains("in JavaScript") {
+                browser_errors += 1;
+            }
+            if actual.status.success() || diagnostics(&want) != diagnostics(&got) {
+                failures.push(format!("{}: luc0 refuses it:\n{want}\nlu1:\n{got}", program.display()));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    eprintln!("js_backends_agree: {compared} programs compared, {rejected} refused by both ({browser_errors} for the browser)");
+    assert!(compared > 60, "too few programs: {compared}");
+    assert!(browser_errors >= 3, "too few browser errors: {browser_errors}");
+    assert!(failures.is_empty(), "{} of {} programs differ:\n{}", failures.len(), programs.len(), failures.join("\n"));
 }
 
 /// Builds the C that `compiler` emits for stage1 into a new compiler.

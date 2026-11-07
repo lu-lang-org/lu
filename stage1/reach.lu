@@ -106,10 +106,11 @@ fn (r: Reach) call_into(key: str, std_from: int) -> ?Site {
     return none
 }
 
-/// The functions reachable from `entry`.
-fn reach(program: Program, info: Info, entry: str) -> Reach {
-    let full = reach_walk(program, info, entry, true)
-    let fixed = reach_walk(program, info, entry, false)
+/// The functions reachable from `entry`. The `opaque` ones are reached, but
+/// what they call is not followed.
+fn reach(program: Program, info: Info, entry: str, opaque: []str) -> Reach {
+    let full = reach_walk(program, info, entry, opaque, true)
+    let fixed = reach_walk(program, info, entry, opaque, false)
     var dynamic_only: map[str]bool = {}
     for key in full.order {
         if !fixed.set.has(key) {
@@ -120,7 +121,7 @@ fn reach(program: Program, info: Info, entry: str) -> Reach {
 }
 
 /// The functions reachable from `entry`, through method tables too when `dynamic`.
-fn reach_walk(program: Program, info: Info, entry: str, dynamic: bool) -> Reach {
+fn reach_walk(program: Program, info: Info, entry: str, opaque: []str, dynamic: bool) -> Reach {
     var bodies: map[str]FnDecl = {}
     for item in program.items {
         match item {
@@ -140,6 +141,9 @@ fn reach_walk(program: Program, info: Info, entry: str, dynamic: bool) -> Reach 
     for next < r.order.len() {
         let key = r.order[next]
         next += 1
+        if contains_name(opaque, key) {
+            continue
+        }
         if let f = bodies.get(key) {
             w.refs = []
             w.block(f.body)
@@ -218,14 +222,13 @@ fn (w: mut RefWalker) refs_of(e: Expr) {
 }
 
 /// What the native side cannot do: `ui.render` only works in the browser,
-/// and `http.script` needs a `fn browser()`, which stage1 does not compile,
-/// so a program that gets here has none.
+/// and `http.script` needs a `fn browser()`.
 fn native_problems(program: Program, info: Info) -> []Diagnostic {
     var entry = "main"
     if info.fns.has("main__guard") {
         entry = "main__guard"
     }
-    let r = reach(program, info, entry)
+    let r = reach(program, info, entry, [])
     var diags: []Diagnostic = []
     if let site = r.call_into("ui__render", program.std_from) {
         diags.push(Diagnostic{ message: "`{site.what}` only works in the browser", help: "call it from `fn browser()`, which runs in the browser", start: site.span.start, end: site.span.end })

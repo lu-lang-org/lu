@@ -221,10 +221,6 @@ fn (c: mut Checker) error_help(message: str, span: Span, help: str) {
     c.diags.push(Diagnostic{ message: message, help: help, start: span.start, end: span.end })
 }
 
-fn (c: mut Checker) unsupported(what: str, span: Span) {
-    c.error_help("stage1 does not compile {what} yet", span, "stage1 compiles Lu0 (SPEC.md §17); build this program with luc0")
-}
-
 // ---------------------------------------------------------- declarations
 
 fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
@@ -294,9 +290,6 @@ fn (c: mut Checker) collect(program: Program) {
                 c.collect_enum(e)
             }
             Fn(f) => {
-                if f.name == "browser" && f.receiver.is_none() {
-                    c.unsupported("the browser part of a program (`fn browser()`)", f.name_span)
-                }
                 if f.receiver.is_some() {
                     c.collect_method(f)
                 } else {
@@ -328,29 +321,38 @@ fn (c: mut Checker) collect(program: Program) {
     c.check_copy_structs(program)
     c.order_types(program)
 
-    var found_main = false
-    for item in program.items {
-        match item {
-            Fn(f) => {
-                if f.name == "main" && f.receiver.is_none() {
-                    found_main = true
-                    if f.type_params.len() > 0 {
-                        c.error("`main` cannot have type parameters", f.type_params[0].span)
+    // The entry points: `main`, and `browser` for the part that runs in the browser.
+    var entries = 0
+    for entry in ["main", "browser"] {
+        var entry_fn: ?FnDecl = none
+        for item in program.items {
+            match item {
+                Fn(f) => {
+                    if f.name == entry && f.receiver.is_none() && entry_fn.is_none() {
+                        entry_fn = f.clone()
                     }
-                    var main_fallible = false
-                    if let r = f.ret {
-                        main_fallible = same(c.peek_type(r), fallible(Ty.Unit))
-                    }
-                    if f.params.len() > 0 || (f.ret.is_some() && !main_fallible) {
-                        c.error_help("`main` must take no parameters and return nothing or `!`", f.name_span, "write `fn main()` or `fn main() -> !`")
-                    }
-                    c.info.main_fallible = main_fallible
                 }
+                _ => {}
             }
-            _ => {}
+        }
+        if let f = entry_fn {
+            entries += 1
+            if f.type_params.len() > 0 {
+                c.error("`{entry}` cannot have type parameters", f.type_params[0].span)
+            }
+            var fallible_entry = false
+            if let r = f.ret {
+                fallible_entry = same(c.peek_type(r), fallible(Ty.Unit))
+            }
+            if f.params.len() > 0 || (f.ret.is_some() && !fallible_entry) {
+                c.error_help("`{entry}` must take no parameters and return nothing or `!`", f.name_span, "write `fn {entry}()` or `fn {entry}() -> !`")
+            }
+            if entry == "main" {
+                c.info.main_fallible = fallible_entry
+            }
         }
     }
-    if !found_main {
+    if entries == 0 {
         c.error_help("the program has no `main` function", Span{ start: 0, end: 0 }, "add `fn main() \{ \}` (or `fn browser() \{ \}` for a program that only runs in the browser)")
     }
 }

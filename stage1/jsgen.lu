@@ -1,0 +1,2827 @@
+// JavaScript backend: the browser side of a program, the same JavaScript as
+// stage0's (`stage0/src/jsgen.rs`), byte for byte, so the two can be
+// compared. It follows stage0 function by function: the temporaries are
+// numbered in the same order, and the helpers are emitted in the same order.
+//
+// The output is one script: the runtime (`lu_rt.js`) followed by the program,
+// in a function. Only the functions reachable from the entry are generated
+// (see `reach.lu`). Lu evaluates left to right; JavaScript does too, so an
+// expression maps to one JavaScript expression, with statements before it for
+// what needs them (`?`, `or`, `if` and `match` as values...). When an operand
+// needs statements, the operands before it are first stored in temporaries.
+//
+// Tasks are generators. A function that may wait (it receives from a
+// channel, sleeps, calls a function value, or calls a function that may wait)
+// is a generator, called with `yield*`; the others are plain functions.
+// Function values are always generators. Which functions wait is found by
+// generating everything once, then again.
+//
+// A `mut` parameter is a box `{v}`: the caller passes the box of its own
+// `mut` parameter, or a new box with its value that it reads back after the
+// call. Copy structs are never changed in place, so copies can be shared.
+
+/// A local variable in JavaScript: its name, and whether it is the box of a
+/// `mut` parameter (its value is then `name.v`).
+copy struct JsLocal {
+    js: str
+    boxed: bool
+}
+
+fn (l: JsLocal) value() -> str {
+    if l.boxed {
+        return "{l.js}.v"
+    }
+    return l.js
+}
+
+/// An enclosing `try`: `?` stores the error and leaves its labeled block.
+struct JsTry {
+    label: str
+    err: str
+    ty: Ty
+}
+
+/// A step of a place: a field (`name`; `copy` when its struct is a copy
+/// struct, changed by copying it) or a list item (`name` is its index, a
+/// stable expression, and `site` is for panics).
+struct JsStep {
+    is_index: bool
+    name: str
+    copy_struct: bool
+    site: str
+}
+
+/// A place: a variable, then fields and list items.
+struct JsPlace {
+    root: str
+    steps: []JsStep
+}
+
+struct JsWrite {
+    place: JsPlace
+    value: str
+}
+
+struct JsOperands {
+    values: []str
+    writes: []JsWrite
+}
+
+/// Something a function the browser runs cannot do there.
+struct JsUnsupported {
+    key: str
+    start: int
+    end: int
+    /// The operation (`fs.read_file`), when the browser does not have it.
+    what: ?str
+    /// Otherwise, the whole message.
+    message: str
+}
+
+struct JsSummary {
+    yields: bool
+    callees: []str
+}
+
+struct JsVtable {
+    iface: str
+    source: Ty
+}
+
+struct JsResult {
+    code: str
+    errors: []JsUnsupported
+}
+
+struct JsGen {
+    info: Info
+    /// The output, in pieces; `begin` starts a new buffer on top.
+    bufs: [][]str
+    indent: int
+    scopes: []map[str]JsLocal
+    counter: int
+    /// For each file: where its lines start, its global offset and its path.
+    line_starts: [][]int
+    bases: []int
+    paths: []str
+    current_ret: Ty
+    try_stack: []JsTry
+    /// The task lists of the enclosing `scope` blocks (outside closures).
+    task_scopes: []str
+    /// The functions that may wait; there are none in the first pass.
+    has_waits: bool
+    waits: map[str]bool
+    /// The function being generated: whether it yields itself, and what it calls.
+    key: str
+    yields: bool
+    callees: []str
+    summary: map[str]JsSummary
+    errors: []JsUnsupported
+    /// Helpers to generate at the end, by name.
+    clones: map[str]Ty
+    json: map[str]Ty
+    vtables: map[str]JsVtable
+    wrappers: map[str]bool
+    /// The constants used, generated at the end.
+    consts: map[str]bool
+    /// Functions reached only through interface values (see `reach`).
+    dynamic_only: map[str]bool
+    mutable_cache: map[str]bool
+}
+
+fn js_new(info: own Info, map: SourceMap, has_waits: bool, waits: map[str]bool) -> JsGen {
+    var g = JsGen{ info: info, bufs: [[]], current_ret: Ty.Unit, has_waits: has_waits, waits: waits.clone() }
+    for file in map.files {
+        var starts = [0]
+        for i in 0..file.src.len() {
+            if file.src.byte(i) == 10 {
+                starts.push(i + 1)
+            }
+        }
+        g.line_starts.push(starts)
+        g.bases.push(file.base)
+        g.paths.push(file.path)
+    }
+    return g
+}
+
+/// The browser part of a program as JavaScript. `runtime` is the text of
+/// `lu_rt.js`. The errors are what the browser cannot do.
+fn generate_js(program: Program, info: Info, map: SourceMap, r: Reach, entry: str, runtime: str) -> JsResult {
+    var bodies: map[str]FnDecl = {}
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                bodies.set(reach_fn_key(f), f.clone())
+            }
+            _ => {}
+        }
+    }
+    var fns: []FnDecl = []
+    for key in r.order {
+        if let f = bodies.get(key) {
+            fns.push(f)
+        }
+    }
+
+    // First: which functions wait by themselves, and which they call.
+    var first = js_new(info.clone(), map, false, {})
+    for f in fns {
+        first.function(f)
+    }
+    var waits: map[str]bool = {}
+    var changed = true
+    for changed {
+        changed = false
+        for key in first.summary.keys() {
+            if waits.has(key) {
+                continue
+            }
+            if let s = first.summary.get(key) {
+                var waiting = s.yields
+                for c in s.callees {
+                    if waits.has(c) {
+                        waiting = true
+                    }
+                }
+                if waiting {
+                    waits.set(key, true)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    var g = js_new(info.clone(), map, true, waits)
+    g.dynamic_only = r.dynamic_only.clone()
+    g.line("// Generated by luc0, the Lu bootstrap compiler. Do not edit.")
+    g.line("(function () \{")
+    g.line("\"use strict\";")
+    g.emit(runtime)
+    g.line("")
+    for name in sort_strs(info.enums.keys()) {
+        if let e = info.enums.get(name) {
+            if info.is_plain(name) {
+                continue
+            }
+            for i in 0..e.variants.len() {
+                if e.variants[i].fields.len() == 0 {
+                    g.line("const {js_variant_const(name, e.variants[i].name)} = \{ $t: {i} \};")
+                }
+            }
+        }
+    }
+    g.line("")
+    for f in fns {
+        g.function(f)
+    }
+    g.helpers()
+    // The constants the program uses.
+    for item in program.items {
+        match item {
+            Const(c) => {
+                if g.consts.has(c.name) {
+                    var value = ""
+                    match c.value.kind {
+                        Int(v) => {
+                            value = g.int_literal(v, c.value.span)
+                        }
+                        Bool(b) => {
+                            value = "{b}"
+                        }
+                        Str(segments) => {
+                            var text = ""
+                            for s in segments {
+                                match s {
+                                    Text(t) => {
+                                        text += t
+                                    }
+                                    Code(x) => {}
+                                }
+                            }
+                            value = js_string(text)
+                        }
+                        _ => {}
+                    }
+                    g.line("const k_{c.name} = {value};")
+                }
+            }
+            _ => {}
+        }
+    }
+    let entry_call = g.direct_call(entry, "f_{entry}", [])
+    var fallible_entry = false
+    if let sig = info.fns.get(entry) {
+        fallible_entry = is_result(sig.ret)
+    }
+    g.line("$main(function* () \{ return {entry_call}; \}, {fallible_entry});")
+    g.line("\})();")
+    return JsResult{ code: g.bufs[0].join(""), errors: g.errors.clone() }
+}
+
+// ------------------------------------------------------------------ naming
+
+fn js_mangle(type_name: str, member: str) -> str {
+    return "{type_name.len()}{type_name}_{member}"
+}
+
+fn js_method_name(type_name: str, method: str) -> str {
+    return "m_{js_mangle(type_name, method)}"
+}
+
+fn js_variant_const(enum_name: str, variant: str) -> str {
+    return "e_{js_mangle(enum_name, variant)}"
+}
+
+fn js_vtable_name(iface: str, source: Ty) -> str {
+    return "vt_{iface.len()}{iface}_{type_key(source)}"
+}
+
+/// The JavaScript name of a function or method, by its key (`f`, `T.m`).
+fn js_fn_name(key: str) -> str {
+    if let dot = key.find(".") {
+        return js_method_name(key.slice(0, dot), key.slice(dot + 1, key.len()))
+    }
+    return "f_{key}"
+}
+
+/// A JavaScript string literal.
+fn js_string(s: str) -> str {
+    var pieces: []str = ["\""]
+    var run = 0
+    var i = 0
+    for i < s.len() {
+        let b = s.byte(i)
+        var replacement = ""
+        var width = 1
+        if b == 34 {
+            replacement = "\\\""
+        } else if b == 92 {
+            replacement = "\\\\"
+        } else if b == 10 {
+            replacement = "\\n"
+        } else if b == 13 {
+            replacement = "\\r"
+        } else if b == 9 {
+            replacement = "\\t"
+        } else if b < 32 || b == 127 {
+            replacement = "\\u00" + hex_digit(b / 16) + hex_digit(b % 16)
+        } else if b == 226 && i + 2 < s.len() && s.byte(i + 1) == 128 && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            replacement = if s.byte(i + 2) == 168 { "\\u2028" } else { "\\u2029" }
+            width = 3
+        }
+        if replacement != "" {
+            if i > run {
+                pieces.push(s.slice(run, i))
+            }
+            pieces.push(replacement)
+            run = i + width
+        }
+        i += width
+    }
+    if run < s.len() {
+        pieces.push(s.slice(run, s.len()))
+    }
+    pieces.push("\"")
+    return pieces.join("")
+}
+
+fn js_all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the text is only letters, digits and underscores.
+fn js_all_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if !ok {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether a JavaScript expression may be evaluated later with the same
+/// result: literals, temporaries and top-level names.
+fn js_is_stable(js: str) -> bool {
+    if js == "true" || js == "false" || js == "null" || js == "undefined" || js == "$OK" {
+        return true
+    }
+    if js.parse_int().is_some() {
+        return true
+    }
+    if js.starts_with("\"") && js.len() >= 2 && js.ends_with("\"") {
+        // One literal: the only unescaped quote is the last character.
+        let inner = js.slice(1, js.len() - 1)
+        var escaped = false
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                return false
+            }
+        }
+        return !escaped
+    }
+    let name = if js.ends_with(".v") { js.slice(0, js.len() - 2) } else { js }
+    let temp = name.len() > 1 && name.starts_with("t") && js_all_digits(name.slice(1, name.len()))
+    let global = (js.starts_with("k_") || js.starts_with("f_") || js.starts_with("g_") || js.starts_with("e_")) && js_all_name(js)
+    return (temp && name.len() == js.len()) || (temp && js.ends_with(".v")) || global
+}
+
+fn js_is_map(t: Ty) -> bool {
+    return match t {
+        Map(key, value) => true
+        _ => false
+    }
+}
+
+/// Whether a value of this type exists at run time.
+fn js_has_value(t: Ty) -> bool {
+    return has_value(t) && !is_bad(t)
+}
+
+// ------------------------------------------------------------------ output
+
+fn (g: mut JsGen) emit(text: str) {
+    let top = g.bufs.len() - 1
+    g.bufs[top].push(text)
+}
+
+fn (g: mut JsGen) line(text: str) {
+    g.emit("    ".repeat(g.indent) + text + "\n")
+}
+
+/// Starts generating into a separate buffer; `end` gives what was generated.
+fn (g: mut JsGen) begin() {
+    g.bufs.push([])
+}
+
+fn (g: mut JsGen) end() -> str {
+    let pieces = g.bufs.pop() ?? []
+    return pieces.join("")
+}
+
+fn (g: mut JsGen) fresh(prefix: str) -> str {
+    g.counter += 1
+    return "{prefix}{g.counter}"
+}
+
+/// Stores a value in a new temporary, unless it is stable.
+fn (g: mut JsGen) temp(value: str) -> str {
+    if js_is_stable(value) {
+        return value
+    }
+    let t = g.fresh("t")
+    g.line("const {t} = {value};")
+    return t
+}
+
+/// The source location of an offset, as a JavaScript string: "file:line".
+fn (g: JsGen) site(offset: int) -> str {
+    var index = 0
+    for i in 0..g.bases.len() {
+        if g.bases[i] <= offset {
+            index = i
+        }
+    }
+    let local = offset - g.bases[index]
+    // The number of line starts at or before `local`.
+    var lo = 0
+    var hi = g.line_starts[index].len()
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if g.line_starts[index][mid] <= local {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return js_string("{g.paths[index]}:{lo}")
+}
+
+fn (g: mut JsGen) declare(name: str, boxed: bool) -> str {
+    let js = g.fresh("l_{name}_")
+    let last = g.scopes.len() - 1
+    g.scopes[last].set(name, JsLocal{ js: js, boxed: boxed })
+    return js
+}
+
+fn (g: JsGen) lookup(name: str) -> ?JsLocal {
+    var i = g.scopes.len() - 1
+    for i >= 0 {
+        if let local = g.scopes[i].get(name) {
+            return local
+        }
+        i -= 1
+    }
+    return none
+}
+
+fn (g: mut JsGen) unsupported(span: Span, what: str) {
+    g.errors.push(JsUnsupported{ key: g.key, start: span.start, end: span.end, what: what })
+}
+
+fn (g: mut JsGen) int_literal(v: int, span: Span) -> str {
+    if v > 9007199254740991 || v < -9007199254740991 {
+        g.errors.push(JsUnsupported{ key: g.key, start: span.start, end: span.end, message: "this integer does not fit in JavaScript, where `int` holds at most 2^53 - 1" })
+    }
+    return "{v}"
+}
+
+fn (g: JsGen) resolve(t: TypeExpr) -> Ty {
+    return match t.kind {
+        List(inner) => Ty.List(g.resolve(inner))
+        Optional(inner) => Ty.Optional(g.resolve(inner))
+        Result(value, err) => {
+            var value_ty = Ty.Unit
+            if let v = value {
+                value_ty = g.resolve(v)
+            }
+            var err_ty = Ty.ErrorT
+            if let e = err {
+                err_ty = g.resolve(e)
+            }
+            Ty.Result(value_ty, err_ty)
+        }
+        Map(key, value) => Ty.Map(g.resolve(key), g.resolve(value))
+        Fn(params, ret) => {
+            var ps: []FnParam = []
+            for p in params {
+                ps.push(FnParam{ mode: p.mode, ty: g.resolve(p.ty) })
+            }
+            var r = Ty.Unit
+            if let x = ret {
+                r = g.resolve(x)
+            }
+            Ty.Fn(ps, r)
+        }
+        App(name, args) => {
+            let kind = handle_from_name(name) ?? HandleKind.Chan
+            Ty.Handle(kind, g.resolve(args[0]))
+        }
+        Named(name) => {
+            if name == "Error" {
+                Ty.ErrorT
+            } else if name == "int" {
+                Ty.Int
+            } else if name == "bool" {
+                Ty.Bool
+            } else if name == "str" {
+                Ty.Str
+            } else if name == "Json" {
+                Ty.Json
+            } else if name == "Task" {
+                Ty.Handle(HandleKind.Task, Ty.Unit)
+            } else if g.info.is_enum(name) {
+                Ty.Enum(name, [])
+            } else if g.info.interfaces.has(name) {
+                Ty.Iface(name, [])
+            } else {
+                Ty.Struct(name, [])
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------- representation
+
+/// `?T` holds `T` itself, or `{v}` when `T` can be `null` too.
+fn js_boxed(inner: Ty) -> bool {
+    return is_optional(inner)
+}
+
+fn js_some(inner: Ty, js: str) -> str {
+    if js_boxed(inner) {
+        return "(\{ v: {js} \})"
+    }
+    return js
+}
+
+fn js_unwrap(inner: Ty, js: str) -> str {
+    if js_boxed(inner) {
+        return "{js}.v"
+    }
+    return js
+}
+
+/// Whether a value of this type can be changed in place, so that a copy
+/// must be a new object.
+fn (g: mut JsGen) mutable(t: Ty) -> bool {
+    let key = type_key(t)
+    if let m = g.mutable_cache.get(key) {
+        return m
+    }
+    var visiting: []Ty = []
+    let m = g.mutable_in(t, mut visiting)
+    g.mutable_cache.set(key, m)
+    return m
+}
+
+/// Whether a mutable type can be reached from `t`. A type already being
+/// visited adds nothing; only complete answers are cached.
+fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
+    if let m = g.mutable_cache.get(type_key(t)) {
+        return m
+    }
+    for v in visiting {
+        if same(v, t) {
+            return false
+        }
+    }
+    visiting.push(t.clone())
+    var m = false
+    match t {
+        List(item) => {
+            m = true
+        }
+        Map(key, value) => {
+            m = true
+        }
+        Iface(name, args) => {
+            m = true
+        }
+        Struct(name, args) => {
+            if let s = g.info.structs.get(name) {
+                m = !s.is_copy
+            }
+        }
+        Enum(name, args) => {
+            if let e = g.info.enums.get(name) {
+                for v in e.variants {
+                    for f in v.fields {
+                        if !m && g.mutable_in(f.ty, mut visiting) {
+                            m = true
+                        }
+                    }
+                }
+            }
+        }
+        Optional(inner) => {
+            m = g.mutable_in(inner, mut visiting)
+        }
+        Result(value, err) => {
+            m = g.mutable_in(value, mut visiting) || g.mutable_in(err, mut visiting)
+        }
+        _ => {}
+    }
+    visiting.pop()
+    return m
+}
+
+fn (g: mut JsGen) clone_of(t: Ty, js: str) -> str {
+    if !g.mutable(t) {
+        return js
+    }
+    let key = type_key(t)
+    g.clones.set(key, t.clone())
+    return "c_{key}({js})"
+}
+
+/// The value a field has when a struct literal leaves it out.
+fn (g: JsGen) zero(t: Ty) -> str {
+    return match t {
+        Int => "0"
+        Bool => "false"
+        Str => "\"\""
+        Json => "\"\""
+        List(item) => "[]"
+        Map(key, value) => "new Map()"
+        Optional(inner) => "null"
+        ErrorT => "$error(\"\")"
+        Struct(name, args) => {
+            var fields: []str = []
+            if let s = g.info.structs.get(name) {
+                for f in s.fields {
+                    fields.push("{f.name}: {g.zero(f.ty)}")
+                }
+            }
+            "(\{ {fields.join(", ")} \})"
+        }
+        _ => "undefined"
+    }
+}
+
+// ---------------------------------------------------------- functions
+
+fn (g: JsGen) waits_for(key: str) -> bool {
+    return g.has_waits && g.waits.has(key)
+}
+
+/// A call of a function or method, by its key.
+fn (g: mut JsGen) direct_call(key: str, name: str, args: []str) -> str {
+    g.callees.push(key)
+    let call = "{name}({args.join(", ")})"
+    if g.waits_for(key) {
+        g.yields = true
+        return "(yield* {call})"
+    }
+    return call
+}
+
+/// A call that always goes through a generator.
+fn (g: mut JsGen) yield_call(call: str) -> str {
+    g.yields = true
+    return "(yield* {call})"
+}
+
+/// Standard functions written in Lu for native code, which the runtime
+/// provides in JavaScript: their bodies are neither compiled nor followed.
+fn js_overrides() -> []str {
+    return ["http__connect_ws", "http__events", "ui__render"]
+}
+
+fn (g: mut JsGen) function(f: FnDecl) {
+    let key = reach_fn_key(f)
+    g.key = key
+    g.yields = false
+    g.callees = []
+    g.scopes = [{}]
+    g.try_stack = []
+    g.task_scopes = []
+    var names: []str = []
+    var modes: []Mode = []
+    var ret = Ty.Unit
+    if let receiver = f.receiver {
+        let recv_ty = g.resolve(receiver.ty)
+        let tn = type_name(recv_ty) ?? ""
+        names.push(receiver.name)
+        modes.push(receiver.mode)
+        if let m = g.info.method(tn, f.name) {
+            for p in m.params {
+                names.push(p.name)
+                modes.push(p.mode)
+            }
+            ret = m.ret
+        }
+    } else if let sig = g.info.fns.get(f.name) {
+        for p in sig.params {
+            names.push(p.name)
+            modes.push(p.mode)
+        }
+        ret = sig.ret
+    }
+    g.current_ret = ret
+    var params: []str = []
+    for i in 0..names.len() {
+        params.push(g.declare(names[i], modes[i] == Mode.Mut))
+    }
+
+    g.begin()
+    g.indent = 1
+    if contains_name(js_overrides(), key) {
+        g.override_body(key, params)
+    } else {
+        g.stmts(f.body.stmts)
+        if is_unit_result(g.current_ret) {
+            g.line("return $OK;")
+        }
+    }
+    g.indent = 0
+    let body = g.end()
+    if !g.has_waits {
+        g.summary.set(key, JsSummary{ yields: g.yields, callees: g.callees.clone() })
+        g.callees = []
+    }
+    let star = if g.waits_for(key) { "*" } else { "" }
+    g.line("function{star} {js_fn_name(key)}({params.join(", ")}) \{")
+    g.emit(body)
+    g.line("\}")
+    g.line("")
+}
+
+/// The runtime's version of a standard function.
+fn (g: mut JsGen) override_body(key: str, params: []str) {
+    var body = ""
+    if key == "http__connect_ws" {
+        body = "return yield* $ws_connect({params[0]});"
+    } else if key == "http__events" {
+        body = "return yield* $events({params[0]});"
+    } else {
+        body = "$ui_render({params[0]}, {params[1]}, null);"
+    }
+    if body.contains("yield") {
+        g.yields = true
+    }
+    g.line(body)
+}
+
+/// A named function used as a value: always a generator.
+fn (g: mut JsGen) fn_value(name: str) -> str {
+    if g.waits_for(name) {
+        return "f_{name}"
+    }
+    g.wrappers.set(name, true)
+    return "g_{name}"
+}
+
+// --------------------------------------------------------- statements
+
+fn (g: mut JsGen) block(b: Block) {
+    g.scopes.push({})
+    g.indent += 1
+    g.stmts(b.stmts)
+    g.indent -= 1
+    g.scopes.pop()
+}
+
+fn (g: mut JsGen) stmts(stmts: []Stmt) {
+    for s in stmts {
+        g.stmt(s)
+    }
+}
+
+/// An expression evaluated for its effects.
+fn (g: mut JsGen) effect(js: str) {
+    if js_is_stable(js) || (js.starts_with("l_") && js_all_name(js)) {
+        return
+    }
+    if js.starts_with("\{") || js.starts_with("function") {
+        g.line("void ({js});")
+    } else {
+        g.line("{js};")
+    }
+}
+
+fn (g: mut JsGen) stmt(s: Stmt) {
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            let js = g.expr(value)
+            var t = Ty.Bad
+            if let annotation = ty {
+                t = g.resolve(annotation)
+            } else {
+                t = g.info.final_ty(value)
+            }
+            if name == "_" || !js_has_value(t) {
+                g.effect(js)
+            } else {
+                let l = g.declare(name, false)
+                let kw = if mutable { "let" } else { "const" }
+                g.line("{kw} {l} = {js};")
+            }
+        }
+        Assign(target, op, value) => {
+            g.assign(target, op, value)
+        }
+        Expr(e) => {
+            g.discard(e)
+        }
+        Return(value, span) => {
+            if let v = value {
+                let js = g.expr(v)
+                if js_has_value(g.info.final_ty(v)) {
+                    g.line("return {js};")
+                } else {
+                    g.effect(js)
+                    g.ret_unit()
+                }
+            } else {
+                g.ret_unit()
+            }
+        }
+        Break(span) => {
+            g.line("break;")
+        }
+        Continue(span) => {
+            g.line("continue;")
+        }
+        For(kind, body) => {
+            g.for_stmt(kind, body)
+        }
+    }
+}
+
+fn (g: mut JsGen) ret_unit() {
+    if is_unit_result(g.current_ret) {
+        g.line("return $OK;")
+    } else {
+        g.line("return;")
+    }
+}
+
+fn (g: mut JsGen) assign(target: Expr, op: str, value: Expr) {
+    let site = g.site(value.span.start)
+    var v = g.expr(value)
+    // The value first, then the place.
+    g.begin()
+    let place = g.place(target)
+    let buf = g.end()
+    if buf != "" {
+        v = g.temp(v)
+        g.emit(buf)
+    }
+    let target_ty = g.info.ty(target)
+    var new = v
+    if op != "=" {
+        let current = g.read_place(place)
+        if op == "+=" && is_str(target_ty) {
+            new = "({current} + {v})"
+        } else if op == "+=" {
+            new = "$add({current}, {v}, {site})"
+        } else if op == "-=" {
+            new = "$sub({current}, {v}, {site})"
+        } else if op == "*=" {
+            new = "$mul({current}, {v}, {site})"
+        } else if op == "/=" {
+            new = "$div({current}, {v}, {site})"
+        } else {
+            new = "$rem({current}, {v}, {site})"
+        }
+    }
+    g.write_place(place, new)
+}
+
+/// A place, with its indexes evaluated (in order) into stable expressions.
+fn (g: mut JsGen) place(e: Expr) -> JsPlace {
+    match e.kind {
+        Ident(name) => {
+            if !g.info.fn_refs.has(e.id) {
+                if let local = g.lookup(name) {
+                    return JsPlace{ root: local.value() }
+                }
+                return JsPlace{ root: "k_{name}" }
+            }
+        }
+        Field(base, field, field_span) => {
+            if !g.info.variant_refs.has(e.id) {
+                var is_copy = false
+                match g.info.ty(base) {
+                    Struct(name, args) => {
+                        if let s = g.info.structs.get(name) {
+                            is_copy = s.is_copy
+                        }
+                    }
+                    _ => {}
+                }
+                var p = g.place(base)
+                p.steps.push(JsStep{ name: field, copy_struct: is_copy })
+                return p
+            }
+        }
+        Index(base, index) => {
+            var p = g.place(base)
+            let i0 = g.expr(index)
+            let i = g.temp(i0)
+            let site = g.site(e.span.start)
+            p.steps.push(JsStep{ is_index: true, name: i, site: site })
+            return p
+        }
+        _ => {}
+    }
+    let v = g.expr(e)
+    return JsPlace{ root: g.temp(v) }
+}
+
+fn js_read_steps(root: str, steps: []JsStep, n: int) -> str {
+    var js = root
+    for i in 0..n {
+        if steps[i].is_index {
+            js = "$at({js}, {steps[i].name}, {steps[i].site})"
+        } else {
+            js = "{js}.{steps[i].name}"
+        }
+    }
+    return js
+}
+
+fn (g: JsGen) read_place(p: JsPlace) -> str {
+    return js_read_steps(p.root, p.steps, p.steps.len())
+}
+
+/// Stores a value in a place. A copy struct gets a new object with the
+/// field changed, stored in its own place.
+fn (g: mut JsGen) write_place(p: JsPlace, value: str) {
+    var v = value
+    var n = p.steps.len()
+    for n > 0 {
+        let base = js_read_steps(p.root, p.steps, n - 1)
+        let step = p.steps[n - 1].clone()
+        if step.is_index {
+            g.line("$set_at({base}, {step.name}, {v}, {step.site});")
+            return
+        }
+        if step.copy_struct {
+            v = "(\{ ...{base}, {step.name}: {v} \})"
+            n -= 1
+        } else {
+            g.line("{base}.{step.name} = {v};")
+            return
+        }
+    }
+    g.line("{p.root} = {v};")
+}
+
+/// Emits an expression whose value is not used.
+fn (g: mut JsGen) discard(e: Expr) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            g.if_chain(e, "")
+        }
+        Or(value, binding, handler) => {
+            g.or_lines(e, "")
+        }
+        TryCatch(body, binding, handler) => {
+            g.try_lines(e, "")
+        }
+        Match(scrutinee, arms) => {
+            g.match_chain(e, "")
+        }
+        _ => {
+            let js = g.expr(e)
+            g.effect(js)
+        }
+    }
+}
+
+fn (g: mut JsGen) for_stmt(kind: ForKind, body: Block) {
+    match kind {
+        Infinite => {
+            g.line("for (;;) \{")
+            g.block(body)
+            g.line("\}")
+        }
+        Cond(cond) => {
+            g.begin()
+            g.indent += 1
+            let c = g.expr(cond)
+            g.indent -= 1
+            let buf = g.end()
+            if buf == "" {
+                g.line("while ({c}) \{")
+            } else {
+                g.line("for (;;) \{")
+                g.emit(buf)
+                g.line("    if (!{c}) break;")
+            }
+            g.block(body)
+            g.line("\}")
+        }
+        Range(name, name_span, start, end) => {
+            let ends = g.operands([start.clone(), end.clone()])
+            let first = g.temp(ends[0])
+            let last = g.temp(ends[1])
+            g.scopes.push({})
+            let i = g.declare(name, false)
+            g.line("for (let {i} = {first}; {i} < {last}; {i}++) \{")
+            g.block(body)
+            g.line("\}")
+            g.scopes.pop()
+        }
+        Each(name, name_span, owned, iter) => {
+            if is_any_handle(g.info.ty(iter)) {
+                let c0 = g.expr(iter)
+                let c = g.temp(c0)
+                let t = g.fresh("t")
+                g.line("for (;;) \{")
+                g.yields = true
+                g.line("    const {t} = yield* $recv({c});")
+                g.line("    if ({t} === $CLOSED) break;")
+                g.scopes.push({})
+                let x = g.declare(name, false)
+                g.line("    const {x} = {t};")
+                g.block(body)
+                g.scopes.pop()
+                g.line("\}")
+                return
+            }
+            let l0 = g.expr(iter)
+            let list = g.temp(l0)
+            let i = g.fresh("t")
+            g.line("for (let {i} = 0; {i} < {list}.length; {i}++) \{")
+            g.scopes.push({})
+            let x = g.declare(name, false)
+            g.line("    const {x} = {list}[{i}];")
+            g.block(body)
+            g.scopes.pop()
+            g.line("\}")
+        }
+    }
+}
+
+// -------------------------------------------------------- expressions
+
+/// Generates operands in order. When one needs statements, the ones
+/// before it are first stored in temporaries.
+fn (g: mut JsGen) operands(exprs: []Expr) -> []str {
+    var values: []str = []
+    for e in exprs {
+        g.begin()
+        let v = g.expr(e)
+        let buf = g.end()
+        if buf != "" {
+            g.freeze(mut values)
+            g.emit(buf)
+        }
+        values.push(v)
+    }
+    return values
+}
+
+fn (g: mut JsGen) freeze(values: mut []str) {
+    for i in 0..values.len() {
+        if !js_is_stable(values[i]) {
+            let t = g.fresh("t")
+            g.line("const {t} = {values[i]};")
+            values[i] = t
+        }
+    }
+}
+
+/// Call operands. A `mut` one is passed as a box; the returned writes store
+/// the boxes back into their places after the call.
+fn (g: mut JsGen) call_operands(operands: []Operand) -> JsOperands {
+    var values: []str = []
+    var writes: []JsWrite = []
+    for o in operands {
+        if o.is_mut {
+            var done = false
+            match o.e.kind {
+                Ident(name) => {
+                    if let local = g.lookup(name) {
+                        if local.boxed {
+                            values.push(local.js)
+                            done = true
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if done {
+                continue
+            }
+            g.freeze(mut values)
+            let place = g.place(o.e)
+            let b = g.fresh("t")
+            let read = g.read_place(place)
+            g.line("const {b} = \{ v: {read} \};")
+            values.push(b)
+            writes.push(JsWrite{ place: place, value: "{b}.v" })
+        } else {
+            g.begin()
+            let v = g.expr(o.e)
+            let buf = g.end()
+            if buf != "" {
+                g.freeze(mut values)
+                g.emit(buf)
+            }
+            values.push(v)
+        }
+    }
+    return JsOperands{ values: values, writes: writes }
+}
+
+fn js_arg_operands(args: []Arg) -> []Operand {
+    var operands: []Operand = []
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    return operands
+}
+
+/// A call whose `mut` arguments are written back right after it.
+fn (g: mut JsGen) after_call(call: str, writes: []JsWrite, ret: Ty) -> str {
+    if writes.len() == 0 {
+        return call
+    }
+    var result = "undefined"
+    if js_has_value(ret) {
+        let t = g.fresh("t")
+        g.line("const {t} = {call};")
+        result = t
+    } else {
+        g.effect(call)
+    }
+    for w in writes {
+        g.write_place(w.place, w.value)
+    }
+    return result
+}
+
+fn (g: mut JsGen) expr(e: Expr) -> str {
+    let js = g.raw_expr(e)
+    if let coercion = g.info.coercions.get(e.id) {
+        match coercion {
+            Some(opt) => {
+                match opt {
+                    Optional(inner) => {
+                        return js_some(inner, js)
+                    }
+                    _ => {}
+                }
+                return js
+            }
+            Ok(result) => {
+                return "$ok({js})"
+            }
+            Err(result) => {
+                return "$fail({js})"
+            }
+            OkSome(result) => {
+                match result {
+                    Result(opt, err) => {
+                        match opt {
+                            Optional(inner) => {
+                                return "$ok({js_some(inner, js)})"
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                return js
+            }
+            _ => {}
+        }
+        let iface = coercion_iface(coercion) ?? Ty.Bad
+        var name = ""
+        match iface {
+            Iface(n, args) => {
+                name = n
+            }
+            _ => {}
+        }
+        let source = g.info.ty(e)
+        let vt = js_vtable_name(name, source)
+        g.vtables.set(vt, JsVtable{ iface: name, source: source.clone() })
+        let boxed = "(\{ d: {js}, vt: {vt} \})"
+        return match coercion {
+            DynOk(t) => "$ok({boxed})"
+            DynErr(t) => "$fail({boxed})"
+            _ => boxed
+        }
+    }
+    return js
+}
+
+fn (g: mut JsGen) raw_expr(e: Expr) -> str {
+    match e.kind {
+        Int(v) => {
+            return g.int_literal(v, e.span)
+        }
+        Bool(b) => {
+            return "{b}"
+        }
+        Str(segments) => {
+            return g.string(segments)
+        }
+        None => {
+            return "null"
+        }
+        Map(entries) => {
+            var operands: []Expr = []
+            for entry in entries {
+                operands.push(entry.key.clone())
+                operands.push(entry.value.clone())
+            }
+            let values = g.operands(operands)
+            var pairs: []str = []
+            var i = 0
+            for i < values.len() {
+                pairs.push("[{values[i]}, {values[i + 1]}]")
+                i += 2
+            }
+            if pairs.len() == 0 {
+                return "new Map()"
+            }
+            return "new Map([{pairs.join(", ")}])"
+        }
+        Propagate(inner) => {
+            return g.propagate(inner)
+        }
+        Or(value, binding, handler) => {
+            return g.valued(e, 2)
+        }
+        TryCatch(body, binding, handler) => {
+            return g.valued(e, 3)
+        }
+        List(items) => {
+            let values = g.operands(items)
+            return "[{values.join(", ")}]"
+        }
+        Ident(name) => {
+            if g.info.fn_refs.has(e.id) {
+                return g.fn_value(name)
+            }
+            if let local = g.lookup(name) {
+                return local.value()
+            }
+            g.consts.set(name, true)
+            return "k_{name}"
+        }
+        Closure(c) => {
+            return g.closure(e, c)
+        }
+        Spawn(c) => {
+            let task_ty = g.info.ty(e)
+            var result = Ty.Unit
+            match task_ty {
+                Handle(kind, inner) => {
+                    result = inner.clone()
+                }
+                _ => {}
+            }
+            let body = g.closure(e, c)
+            var sc = "null"
+            if g.task_scopes.len() > 0 {
+                sc = g.task_scopes[g.task_scopes.len() - 1]
+            }
+            return "$spawn({body}, {sc})"
+        }
+        ChanNew(item, cap) => {
+            var cap_js = "0"
+            if let x = cap {
+                cap_js = g.expr(x)
+            }
+            return "$chan({cap_js}, {g.site(e.span.start)})"
+        }
+        Send(channel, value) => {
+            let v = g.operands([channel.clone(), value.clone()])
+            let call = g.yield_call("$send({v[0]}, {v[1]}, {g.site(e.span.start)})")
+            g.effect(call)
+            return "undefined"
+        }
+        Recv(channel) => {
+            var item = Ty.Bad
+            match g.info.ty(channel) {
+                Handle(kind, inner) => {
+                    item = inner.clone()
+                }
+                _ => {}
+            }
+            let c = g.expr(channel)
+            let r = g.yield_call("$recv({c})")
+            let t = g.temp(r)
+            return "({t} === $CLOSED ? null : {js_some(item, t)})"
+        }
+        Scope(body) => {
+            let sc = g.fresh("t")
+            g.line("const {sc} = [];")
+            g.task_scopes.push(sc)
+            g.line("\{")
+            g.block(body)
+            g.line("\}")
+            g.task_scopes.pop()
+            let wait = g.yield_call("$scope_wait({sc})")
+            g.effect(wait)
+            return "undefined"
+        }
+        Select(arms) => {
+            g.select_arms(arms, g.site(e.span.start))
+            return "undefined"
+        }
+        Unary(op, operand) => {
+            if op == "-" {
+                return "$neg({g.expr(operand)})"
+            }
+            return "(!{g.expr(operand)})"
+        }
+        Binary(op, left, right) => {
+            return g.binary(op, left, right, g.site(e.span.start))
+        }
+        Call(callee, callee_span, type_args, args) => {
+            if let fn_ty = g.info.fn_calls.get(e.id) {
+                var f = ""
+                if let local = g.lookup(callee) {
+                    f = local.value()
+                }
+                return g.value_call(f, fn_ty, args)
+            }
+            if g.info.json_calls.has(e.id) {
+                return g.json_call(e, args)
+            }
+            if callee == "ai__caps_push" {
+                let v = g.operands([args[0].e.clone(), args[1].e.clone()])
+                return "$caps_push({v[0]}, {v[1]})"
+            }
+            if callee == "ai__caps_pop" {
+                return "$caps_pop()"
+            }
+            if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !g.info.fns.has(callee) {
+                let v = g.expr(args[0].e)
+                if callee == "Mutex" {
+                    return "new $Mutex({v})"
+                }
+                return "(\{ v: {v} \})"
+            }
+            return g.call(e, callee, args, g.site(e.span.start))
+        }
+        Field(base, field, field_span) => {
+            if let r = g.info.variant_refs.get(e.id) {
+                if let en = g.info.enums.get(r.enum_name) {
+                    if g.info.is_plain(r.enum_name) {
+                        return "{r.index}"
+                    }
+                    return js_variant_const(r.enum_name, en.variants[r.index].name)
+                }
+            }
+            let b = g.expr(base)
+            return "{b}.{field}"
+        }
+        Index(base, index) => {
+            let v = g.operands([base.clone(), index.clone()])
+            return "$at({v[0]}, {v[1]}, {g.site(e.span.start)})"
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            return g.method_call(e, receiver, method, args, g.site(e.span.start))
+        }
+        StructLit(name, type_args, fields) => {
+            var exprs: []Expr = []
+            for f in fields {
+                exprs.push(f.value.clone())
+            }
+            var vs = g.operands(exprs)
+            var declared: []Field = []
+            if let s = g.info.structs.get(name) {
+                declared = s.fields
+            }
+            // The object lists the fields in their declared order; values
+            // written in another order are evaluated first, in theirs.
+            var wanted: []str = []
+            for d in declared {
+                for f in fields {
+                    if f.name == d.name {
+                        wanted.push(d.name)
+                        break
+                    }
+                }
+            }
+            var in_order = wanted.len() == fields.len()
+            if in_order {
+                for i in 0..fields.len() {
+                    if fields[i].name != wanted[i] {
+                        in_order = false
+                    }
+                }
+            }
+            if !in_order {
+                g.freeze(mut vs)
+            }
+            var all: []str = []
+            for d in declared {
+                var value = ""
+                var found = false
+                for i in 0..fields.len() {
+                    if fields[i].name == d.name {
+                        value = vs[i]
+                        found = true
+                    }
+                }
+                if !found {
+                    value = g.zero(d.ty)
+                }
+                all.push("{d.name}: {value}")
+            }
+            if all.len() == 0 {
+                return "(\{\})"
+            }
+            return "(\{ {all.join(", ")} \})"
+        }
+        If(binding, cond, then, otherwise) => {
+            return g.valued(e, 0)
+        }
+        Match(scrutinee, arms) => {
+            return g.valued(e, 1)
+        }
+        _ => {
+            return "undefined"
+        }
+    }
+}
+
+/// An `if`, `match`, `or` or `try` as a value: its branches store it in a
+/// temporary. `kind` is 0 for `if`, 1 for `match`, 2 for `or`, 3 for `try`.
+fn (g: mut JsGen) valued(e: Expr, kind: int) -> str {
+    let ty = g.info.ty(e)
+    if js_has_value(ty) {
+        let t = g.fresh("t")
+        g.line("let {t};")
+        g.run_valued(e, kind, t)
+        return t
+    }
+    g.run_valued(e, kind, "")
+    return "undefined"
+}
+
+fn (g: mut JsGen) run_valued(e: Expr, kind: int, tmp: str) {
+    if kind == 0 {
+        g.if_chain(e, tmp)
+    } else if kind == 1 {
+        g.match_chain(e, tmp)
+    } else if kind == 2 {
+        g.or_lines(e, tmp)
+    } else {
+        g.try_lines(e, tmp)
+    }
+}
+
+fn (g: mut JsGen) value_call(f0: str, fn_ty: Ty, args: []Arg) -> str {
+    let f = g.temp(f0)
+    let ops = g.call_operands(js_arg_operands(args))
+    let call = g.yield_call("{f}({ops.values.join(", ")})")
+    var ret = Ty.Unit
+    match fn_ty {
+        Fn(params, r) => {
+            ret = r.clone()
+        }
+        _ => {}
+    }
+    return g.after_call(call, ops.writes, ret)
+}
+
+fn (g: mut JsGen) call(e: Expr, callee: str, args: []Arg, site: str) -> str {
+    if callee == "print" {
+        let v = g.expr(args[0].e)
+        let s = g.as_str(args[0].e, v)
+        return "$print({s})"
+    }
+    if callee == "panic" {
+        let v = g.expr(args[0].e)
+        return "$panic({v}, {site})"
+    }
+    if callee == "error" {
+        return "$error({g.expr(args[0].e)})"
+    }
+    if callee == "chr" {
+        return "$chr({g.expr(args[0].e)}, {site})"
+    }
+    let ops = g.call_operands(js_arg_operands(args))
+    let call = g.direct_call(callee, "f_{callee}", ops.values)
+    let ret = g.info.ty(e)
+    return g.after_call(call, ops.writes, ret)
+}
+
+fn (g: JsGen) as_str(e: Expr, js: str) -> str {
+    let t = g.info.ty(e)
+    if is_int(t) || is_bool(t) {
+        return "String({js})"
+    }
+    return js
+}
+
+fn (g: mut JsGen) string(segments: []StrSegment) -> str {
+    if segments.len() == 0 {
+        return js_string("")
+    }
+    if segments.len() == 1 {
+        match segments[0] {
+            Text(t) => {
+                return js_string(t)
+            }
+            _ => {}
+        }
+    }
+    var exprs: []Expr = []
+    for s in segments {
+        match s {
+            Code(x) => {
+                exprs.push(x.clone())
+            }
+            Text(t) => {}
+        }
+    }
+    let values = g.operands(exprs)
+    var next = 0
+    var parts: []str = []
+    for s in segments {
+        match s {
+            Text(t) => {
+                parts.push(js_string(t))
+            }
+            Code(x) => {
+                parts.push(g.as_str(exprs[next], values[next]))
+                next += 1
+            }
+        }
+    }
+    // Every part is a string (`as_str`), so `+` concatenates.
+    return "({parts.join(" + ")})"
+}
+
+fn (g: mut JsGen) binary(op: str, l: Expr, r: Expr, site: str) -> str {
+    if op == "&&" || op == "||" {
+        // The right operand is evaluated only when needed.
+        let lv = g.expr(l)
+        g.begin()
+        g.indent += 1
+        let rv = g.expr(r)
+        g.indent -= 1
+        let buf = g.end()
+        if buf == "" {
+            return "({lv} {op} {rv})"
+        }
+        let t = g.fresh("t")
+        g.line("let {t} = {lv};")
+        let negate = if op == "&&" { "" } else { "!" }
+        g.line("if ({negate}{t}) \{")
+        g.emit(buf)
+        g.line("    {t} = {rv};")
+        g.line("\}")
+        return t
+    }
+    if op == "??" {
+        let opt_ty = g.info.ty(l)
+        var inner = Ty.Bad
+        match opt_ty {
+            Optional(i) => {
+                inner = i.clone()
+            }
+            _ => {}
+        }
+        let lv = g.expr(l)
+        let t = g.temp(lv)
+        // When the right side is the same optional, so is the result.
+        let present = if same(g.info.final_ty(r), opt_ty) { t } else { js_unwrap(inner, t) }
+        g.begin()
+        g.indent += 1
+        let rv = g.expr(r)
+        g.indent -= 1
+        let buf = g.end()
+        if !js_has_value(g.info.final_ty(r)) {
+            // `opt ?? panic(...)`
+            g.line("if ({t} === null) \{")
+            g.emit(buf)
+            g.indent += 1
+            g.effect(rv)
+            g.indent -= 1
+            g.line("\}")
+            return present
+        }
+        if buf == "" {
+            return "({t} !== null ? {present} : {rv})"
+        }
+        let res = g.fresh("t")
+        g.line("let {res};")
+        g.line("if ({t} !== null) \{")
+        g.line("    {res} = {present};")
+        g.line("\} else \{")
+        g.emit(buf)
+        g.line("    {res} = {rv};")
+        g.line("\}")
+        return res
+    }
+    let operand_ty = g.info.ty(l)
+    let v = g.operands([l.clone(), r.clone()])
+    let a = v[0]
+    let b = v[1]
+    if op == "+" && is_str(operand_ty) {
+        return "({a} + {b})"
+    } else if op == "+" {
+        return "$add({a}, {b}, {site})"
+    } else if op == "-" {
+        return "$sub({a}, {b}, {site})"
+    } else if op == "*" {
+        return "$mul({a}, {b}, {site})"
+    } else if op == "/" {
+        return "$div({a}, {b}, {site})"
+    } else if op == "%" {
+        return "$rem({a}, {b}, {site})"
+    } else if op == "==" {
+        return "({a} === {b})"
+    } else if op == "!=" {
+        return "({a} !== {b})"
+    } else if (op == "<" || op == "<=" || op == ">" || op == ">=") && is_str(operand_ty) {
+        return "($scmp({a}, {b}) {op} 0)"
+    }
+    return "({a} {op} {b})"
+}
+
+// ------------------------------------------------------------ closures
+
+/// A closure literal: a generator function. Captured copies are made
+/// where it is created; borrowed captures use the variables themselves.
+fn (g: mut JsGen) closure(e: Expr, c: Closure) -> str {
+    let info = g.info.closures.get(e.id) ?? ClosureInfo{ ret: Ty.Unit }
+    var captured: map[str]JsLocal = {}
+    for i in 0..info.captures.len() {
+        let name = info.captures[i].name
+        let outer = g.lookup(name) ?? JsLocal{ js: "", boxed: false }
+        if info.by_ref[i] {
+            captured.set(name, outer)
+        } else {
+            let v = outer.value()
+            let value = if info.task { v } else { g.clone_of(info.captures[i].ty, v) }
+            let duplicate = g.fresh("t")
+            g.line("const {duplicate} = {value};")
+            captured.set(name, JsLocal{ js: duplicate, boxed: false })
+        }
+    }
+
+    g.begin()
+    let saved_indent = g.indent
+    let saved_scopes = g.scopes.clone()
+    let saved_ret = g.current_ret.clone()
+    let saved_try = g.try_stack.clone()
+    let saved_task_scopes = g.task_scopes.clone()
+    let saved_yields = g.yields
+    let saved_callees = g.callees.clone()
+    g.scopes = []
+    g.scopes.push(captured)
+    g.scopes.push({})
+    g.current_ret = info.ret.clone()
+    g.try_stack = []
+    g.task_scopes = []
+    g.callees = []
+    var params: []str = []
+    for p in info.params {
+        params.push(g.declare(p.name, p.mode == Mode.Mut))
+    }
+    g.indent = saved_indent + 1
+    g.stmts(c.body.stmts)
+    if is_unit_result(info.ret) {
+        g.line("return $OK;")
+    }
+    let body = g.end()
+    g.indent = saved_indent
+    g.scopes = saved_scopes
+    g.current_ret = saved_ret
+    g.try_stack = saved_try
+    g.task_scopes = saved_task_scopes
+    g.yields = saved_yields
+    g.callees = saved_callees
+    let pad = "    ".repeat(saved_indent)
+    return "$closure(function* ({params.join(", ")}) \{\n{body}{pad}\})"
+}
+
+// ------------------------------------------------------------- methods
+
+fn (g: mut JsGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, site: str) -> str {
+    if g.info.field_calls.has(e.id) {
+        var fn_ty = Ty.Bad
+        if let tn = type_name(g.info.ty(receiver)) {
+            fn_ty = g.info.field_type(tn, method) ?? Ty.Bad
+        }
+        let r = g.expr(receiver)
+        return g.value_call("{r}.{method}", fn_ty, args)
+    }
+    let recv_ty = g.info.ty(receiver)
+    if method == "with" && (is_handle(recv_ty, HandleKind.Mutex) || is_handle(recv_ty, HandleKind.Shared)) {
+        let v = g.operands([receiver.clone(), args[0].e.clone()])
+        let m = g.temp(v[0])
+        let f = g.temp(v[1])
+        if is_handle(recv_ty, HandleKind.Shared) {
+            return g.yield_call("{f}({m}.v)")
+        }
+        let lock = g.yield_call("$lock({m}, {site})")
+        g.effect(lock)
+        let call = g.yield_call("{f}({m})")
+        let result = g.info.ty(e)
+        var r = "undefined"
+        if js_has_value(result) {
+            r = g.temp(call)
+        } else {
+            g.effect(call)
+        }
+        g.line("$unlock({m});")
+        return r
+    }
+    if method == "map" && is_list(recv_ty) {
+        let v = g.operands([receiver.clone(), args[0].e.clone()])
+        return g.yield_call("$lmap({v[0]}, {v[1]})")
+    }
+    if method != "clone" {
+        match recv_ty {
+            Iface(iface, targs) => {
+                return g.dynamic_call(iface, receiver, method, args)
+            }
+            _ => {}
+        }
+    }
+    if g.info.module_calls.has(e.id) {
+        var module = ""
+        match receiver.kind {
+            Ident(m) => {
+                module = m
+            }
+            _ => {}
+        }
+        var refs: []Expr = []
+        for a in args {
+            refs.push(a.e.clone())
+        }
+        let values = g.operands(refs)
+        return g.module_call(e, module, method, values, site)
+    }
+    if let r = g.info.variant_refs.get(e.id) {
+        var refs: []Expr = []
+        for a in args {
+            refs.push(a.e.clone())
+        }
+        let values = g.operands(refs)
+        var fields = ["$t: {r.index}"]
+        if let en = g.info.enums.get(r.enum_name) {
+            let variant = en.variants[r.index].clone()
+            for i in 0..variant.fields.len() {
+                if i < values.len() {
+                    fields.push("{variant.fields[i].name}: {values[i]}")
+                }
+            }
+        }
+        return "(\{ {fields.join(", ")} \})"
+    }
+    if let name = g.info.lu_module_calls.get(e.id) {
+        let ops = g.call_operands(js_arg_operands(args))
+        let call = g.direct_call(name, "f_{name}", ops.values)
+        let ret = g.info.ty(e)
+        return g.after_call(call, ops.writes, ret)
+    }
+    var user: ?MethodSig = none
+    if let tn = type_name(recv_ty) {
+        user = g.info.method(tn, method)
+    }
+    if let sig = user {
+        let tn = type_name(recv_ty) ?? ""
+        var operands: []Operand = [Operand{ is_mut: sig.recv_mode == Mode.Mut, e: receiver.clone() }]
+        for a in args {
+            operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+        }
+        let ops = g.call_operands(operands)
+        let call = g.direct_call("{tn}.{method}", js_method_name(tn, method), ops.values)
+        return g.after_call(call, ops.writes, sig.ret)
+    }
+    // Built-in methods: lists and maps change in place, so a `mut`
+    // receiver is passed as it is.
+    var refs: []Expr = [receiver.clone()]
+    for a in args {
+        refs.push(a.e.clone())
+    }
+    let values = g.operands(refs)
+    return g.builtin_method(recv_ty, method, values, site)
+}
+
+/// A call through an interface value: its method table's entry, which
+/// takes the interface value (so a `mut` method can change what it holds).
+fn (g: mut JsGen) dynamic_call(iface: str, receiver: Expr, method: str, args: []Arg) -> str {
+    var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone() }]
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    let ops = g.call_operands(operands)
+    let o = g.temp(ops.values[0])
+    var call_args = [o]
+    for i in 1..ops.values.len() {
+        call_args.push(ops.values[i])
+    }
+    let call = g.yield_call("{o}.vt.{method}({call_args.join(", ")})")
+    var ret = Ty.Unit
+    if let i = g.info.interfaces.get(iface) {
+        if let m = i.method(method) {
+            ret = m.ret
+        }
+    }
+    return g.after_call(call, ops.writes, ret)
+}
+
+/// The methods of handles; `v[0]` is the handle.
+fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []str, site: str) -> str {
+    let r = v[0]
+    if kind == HandleKind.Chan {
+        return "$close({r}, {site})"
+    }
+    if kind == HandleKind.Task {
+        return g.yield_call("$wait({r})")
+    }
+    if kind == HandleKind.Mutex && method == "get" {
+        let m = g.temp(r)
+        let lock = g.yield_call("$lock({m}, {site})")
+        g.effect(lock)
+        let duplicate = g.clone_of(inner, "{m}.v")
+        let t = g.fresh("t")
+        g.line("const {t} = {duplicate};")
+        g.line("$unlock({m});")
+        return t
+    }
+    if kind == HandleKind.Mutex {
+        let m = g.temp(r)
+        let value = g.temp(v[1])
+        let lock = g.yield_call("$lock({m}, {site})")
+        g.effect(lock)
+        g.line("{m}.v = {value};")
+        g.line("$unlock({m});")
+        return "undefined"
+    }
+    if kind == HandleKind.Shared {
+        return g.clone_of(inner, "{r}.v")
+    }
+    if method == "get" {
+        return "{r}.v"
+    }
+    if method == "set" {
+        return "({r}.v = {v[1]})"
+    }
+    return "$atomic_add({r}, {v[1]}, {site})"
+}
+
+fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) -> str {
+    let r = v[0]
+    if method != "clone" {
+        match recv_ty {
+            Handle(kind, inner) => {
+                return g.handle_method(kind, inner, method, v, site)
+            }
+            _ => {}
+        }
+    }
+    if method == "clone" {
+        return g.clone_of(recv_ty, r)
+    }
+    match recv_ty {
+        List(item) => {
+            if method == "len" {
+                return "{r}.length"
+            }
+            if method == "is_empty" {
+                return "({r}.length === 0)"
+            }
+            if method == "push" {
+                return "{r}.push({v[1]})"
+            }
+            if method == "pop" {
+                let l = g.temp(r)
+                return "({l}.length > 0 ? {js_some(item, "{l}.pop()")} : null)"
+            }
+            if method == "join" {
+                return "{r}.join({v[1]})"
+            }
+            if method == "filter" {
+                var duplicate = "(x) => x"
+                if g.mutable(item) {
+                    let key = type_key(item)
+                    g.clones.set(key, item.clone())
+                    duplicate = "c_{key}"
+                }
+                return g.yield_call("$lfilter({r}, {v[1]}, {duplicate})")
+            }
+            if method == "find" {
+                let l = g.temp(r)
+                let found = g.yield_call("$lfind({l}, {v[1]})")
+                let i = g.temp(found)
+                let duplicate = g.clone_of(item, "{l}[{i}]")
+                return "({i} < 0 ? null : {js_some(item, duplicate)})"
+            }
+            if method == "any" {
+                return g.yield_call("$lany({r}, {v[1]})")
+            }
+            if method == "all" {
+                return g.yield_call("$lall({r}, {v[1]})")
+            }
+        }
+        Str => {
+            if method == "len" {
+                return "$len({r})"
+            }
+            if method == "is_empty" {
+                return "({r}.length === 0)"
+            }
+            if method == "byte" {
+                return "$byte({r}, {v[1]}, {site})"
+            }
+            if method == "slice" {
+                return "$slice({r}, {v[1]}, {v[2]}, {site})"
+            }
+            if method == "contains" {
+                return "{r}.includes({v[1]})"
+            }
+            if method == "starts_with" {
+                return "{r}.startsWith({v[1]})"
+            }
+            if method == "ends_with" {
+                return "{r}.endsWith({v[1]})"
+            }
+            if method == "find" {
+                return "$find({r}, {v[1]})"
+            }
+            if method == "split" {
+                return "$split({r}, {v[1]}, {site})"
+            }
+            if method == "trim" {
+                return "$trim({r})"
+            }
+            if method == "repeat" {
+                return "$repeat({r}, {v[1]}, {site})"
+            }
+            if method == "parse_int" {
+                return "$parse_int({r})"
+            }
+        }
+        Optional(inner) => {
+            if method == "is_some" {
+                return "({r} !== null)"
+            }
+            if method == "is_none" {
+                return "({r} === null)"
+            }
+        }
+        ErrorT => {
+            return "{r}.message"
+        }
+        Json => {
+            return r
+        }
+        Map(key, value) => {
+            if method == "len" {
+                return "{r}.size"
+            }
+            if method == "is_empty" {
+                return "({r}.size === 0)"
+            }
+            if method == "get" {
+                let m = g.temp(r)
+                let got = g.temp("{m}.get({v[1]})")
+                let duplicate = g.clone_of(value, got)
+                return "({got} === undefined ? null : {js_some(value, duplicate)})"
+            }
+            if method == "has" {
+                return "{r}.has({v[1]})"
+            }
+            if method == "keys" {
+                return "$keys({r})"
+            }
+            if method == "values" {
+                if g.mutable(value) {
+                    let duplicate = g.clone_of(value, "x")
+                    return "Array.from({r}.values(), (x) => {duplicate})"
+                }
+                return "Array.from({r}.values())"
+            }
+            if method == "set" {
+                g.line("{r}.set({v[1]}, {v[2]});")
+                return "undefined"
+            }
+            if method == "remove" {
+                let m = g.temp(r)
+                let key_js = g.temp(v[1])
+                let got = g.fresh("t")
+                g.line("const {got} = {m}.get({key_js});")
+                g.line("if ({got} !== undefined) {m}.delete({key_js});")
+                return "({got} === undefined ? null : {js_some(value, got)})"
+            }
+        }
+        _ => {}
+    }
+    return "undefined"
+}
+
+/// Calls into the standard modules the runtime provides.
+fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: str) -> str {
+    let key = "{module}.{name}"
+    if key == "http.get" {
+        return g.yield_call("$http(\"GET\", {v[0]}, {v[1]}, null)")
+    }
+    if key == "http.post" {
+        return g.yield_call("$http(\"POST\", {v[0]}, {v[1]}, {v[2]})")
+    }
+    if key == "time.sleep" {
+        let call = g.yield_call("$sleep({v[0]})")
+        g.effect(call)
+        return "undefined"
+    }
+    if key == "time.now_ms" {
+        return "$now()"
+    }
+    if key == "os.args" {
+        return "$args()"
+    }
+    if key == "os.env" {
+        return "$env({v[0]})"
+    }
+    if key == "os.exit" {
+        return "$exit({v[0]})"
+    }
+    if key == "io.read_line" {
+        return "$read_line()"
+    }
+    if key == "io.write" {
+        return "$write({v[0]})"
+    }
+    if key == "io.eprint" {
+        return "$eprint({v[0]})"
+    }
+    if key == "sys.lower" {
+        return "$lower({v[0]})"
+    }
+    // JavaScript strings are always valid text.
+    if key == "sys.utf8_valid" {
+        return "true"
+    }
+    if key == "sys.percent_decode" {
+        return "$percent_decode({v[0]})"
+    }
+    if key == "sys.ws_send" {
+        return "$ws_send({v[0]}, {v[1]})"
+    }
+    if key == "sys.ws_recv" {
+        return g.yield_call("$ws_recv({v[0]})")
+    }
+    if key == "sys.ws_close" || key == "sys.close" || key == "sys.shutdown" {
+        return "$sock_close({v[0]})"
+    }
+    if g.dynamic_only.has(g.key) {
+        // Reached only through an interface value, which the browser may
+        // never have: a panic if it does.
+        let message = js_string("`{key}` is not available in the browser")
+        return "$panic({message}, {g.site(e.span.start)})"
+    }
+    g.unsupported(e.span, key)
+    return "undefined"
+}
+
+// ------------------------------------------------- control expressions
+
+fn (g: mut JsGen) if_chain(e: Expr, tmp: str) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            let c = g.expr(cond)
+            g.scopes.push({})
+            if let b = binding {
+                var inner = Ty.Bad
+                match g.info.ty(cond) {
+                    Optional(i) => {
+                        inner = i.clone()
+                    }
+                    _ => {}
+                }
+                let t = g.temp(c)
+                g.line("if ({t} !== null) \{")
+                if b.name != "_" {
+                    let l = g.declare(b.name, false)
+                    g.line("    const {l} = {js_unwrap(inner, t)};")
+                }
+            } else {
+                g.line("if ({c}) \{")
+            }
+            g.value_block(then, tmp)
+            g.scopes.pop()
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        g.line("\} else \{")
+                        g.value_block(b, tmp)
+                        g.line("\}")
+                    }
+                    If(x) => {
+                        g.line("\} else \{")
+                        g.indent += 1
+                        g.if_chain(x, tmp)
+                        g.indent -= 1
+                        g.line("\}")
+                    }
+                }
+            } else {
+                g.line("\}")
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A block whose last expression, if any, is stored in `tmp` (when it is
+/// not empty).
+fn (g: mut JsGen) value_block(b: Block, tmp: str) {
+    g.scopes.push({})
+    g.indent += 1
+    if b.stmts.len() > 0 {
+        let last = b.stmts.len() - 1
+        for i in 0..last {
+            g.stmt(b.stmts[i])
+        }
+        var done = false
+        if tmp != "" {
+            match b.stmts[last] {
+                Expr(x) => {
+                    g.assign_value(x, tmp)
+                    done = true
+                }
+                _ => {}
+            }
+        }
+        if !done {
+            g.stmt(b.stmts[last])
+        }
+    }
+    g.indent -= 1
+    g.scopes.pop()
+}
+
+fn (g: mut JsGen) assign_value(e: Expr, tmp: str) {
+    if js_has_value(g.info.final_ty(e)) {
+        let v = g.expr(e)
+        g.line("{tmp} = {v};")
+    } else {
+        g.discard(e)
+    }
+}
+
+fn (g: mut JsGen) match_chain(e: Expr, tmp: str) {
+    match e.kind {
+        Match(scrutinee, arms) => {
+            let scrut_ty = g.info.ty(scrutinee)
+            let s0 = g.expr(scrutinee)
+            let s = g.temp(s0)
+            var plain = true
+            let enum_name = type_name(scrut_ty) ?? ""
+            match scrut_ty {
+                Enum(name, args) => {
+                    plain = g.info.is_plain(name)
+                }
+                _ => {}
+            }
+            var ends_with_wildcard = false
+            for i in 0..arms.len() {
+                var cond = ""
+                var has_cond = true
+                match arms[i].pattern.kind {
+                    Wildcard => {
+                        has_cond = false
+                    }
+                    Int(v) => {
+                        cond = "{s} === {v}"
+                    }
+                    Bool(b) => {
+                        cond = "{s} === {b}"
+                    }
+                    Str(text) => {
+                        cond = "{s} === {js_string(text)}"
+                    }
+                    Variant(name, has_bindings, bindings) => {
+                        var index = 0
+                        if let en = g.info.enums.get(enum_name) {
+                            index = en.variant_index(name)
+                        }
+                        if plain {
+                            cond = "{s} === {index}"
+                        } else {
+                            cond = "{s}.$t === {index}"
+                        }
+                    }
+                }
+                var opener = ""
+                if has_cond && i == 0 {
+                    opener = "if ({cond}) \{"
+                } else if has_cond {
+                    opener = "\} else if ({cond}) \{"
+                } else if i == 0 {
+                    opener = "\{"
+                } else {
+                    opener = "\} else \{"
+                }
+                ends_with_wildcard = !has_cond
+                g.line(opener)
+                g.scopes.push({})
+                match arms[i].pattern.kind {
+                    Variant(name, has_bindings, bindings) => {
+                        if has_bindings {
+                            var fields: []Field = []
+                            if let en = g.info.enums.get(enum_name) {
+                                let index = en.variant_index(name)
+                                if index >= 0 {
+                                    fields = en.variants[index].fields.clone()
+                                }
+                            }
+                            for j in 0..bindings.len() {
+                                if j < fields.len() && bindings[j].name != "_" {
+                                    let l = g.declare(bindings[j].name, false)
+                                    g.line("    const {l} = {s}.{fields[j].name};")
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                match arms[i].body {
+                    Expr(x) => {
+                        g.indent += 1
+                        if tmp != "" {
+                            g.assign_value(x, tmp)
+                        } else {
+                            g.discard(x)
+                        }
+                        g.indent -= 1
+                    }
+                    Block(b) => {
+                        g.value_block(b, tmp)
+                    }
+                }
+                g.scopes.pop()
+                if ends_with_wildcard {
+                    break
+                }
+            }
+            if ends_with_wildcard {
+                g.line("\}")
+            } else {
+                let site = g.site(e.span.start)
+                g.line("\} else \{")
+                g.line("    $panic(\"unreachable match\", {site});")
+                g.line("\}")
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (g: mut JsGen) select_arms(arms: []SelectArm, site: str) {
+    var cases: []str = []
+    var timeout = "-1"
+    var after_body: ?ArmBody = none
+    var chosen: []SelectArm = []
+    var items: []Ty = []
+    for arm in arms {
+        match arm.kind {
+            Recv(binding, channel) => {
+                var item = Ty.Bad
+                match g.info.ty(channel) {
+                    Handle(kind, inner) => {
+                        item = inner.clone()
+                    }
+                    _ => {}
+                }
+                let c0 = g.expr(channel)
+                let c = g.temp(c0)
+                cases.push("\{ send: false, ch: {c}, v: undefined \}")
+                chosen.push(arm.clone())
+                items.push(item)
+            }
+            Send(channel, value) => {
+                let c0 = g.expr(channel)
+                let c = g.temp(c0)
+                let v0 = g.expr(value)
+                let v = g.temp(v0)
+                cases.push("\{ send: true, ch: {c}, v: {v} \}")
+                chosen.push(arm.clone())
+                items.push(Ty.Bad)
+            }
+            After(ms) => {
+                let t0 = g.expr(ms)
+                let t = g.temp(t0)
+                timeout = "({t} < 0 ? 0 : {t})"
+                after_body = arm.body.clone()
+            }
+        }
+    }
+    let n = cases.len()
+    let r = g.fresh("t")
+    g.yields = true
+    g.line("const {r} = yield* $select([{cases.join(", ")}], {timeout}, {site});")
+    // An `if` chain: `break` in a body leaves the enclosing loop.
+    for i in 0..chosen.len() {
+        let head = if i == 0 { "" } else { "else " }
+        g.line("{head}if ({r}.i === {i}) \{")
+        g.scopes.push({})
+        match chosen[i].kind {
+            Recv(binding, channel) => {
+                if let b = binding {
+                    if b.name != "_" {
+                        let x = g.declare(b.name, false)
+                        g.line("    const {x} = {r}.v === $CLOSED ? null : {js_some(items[i], "{r}.v")};")
+                    }
+                }
+            }
+            _ => {}
+        }
+        g.arm_body(chosen[i].body)
+        g.scopes.pop()
+        g.line("\}")
+    }
+    if let body = after_body {
+        let head = if n == 0 { "" } else { "else " }
+        g.line("{head}if ({r}.i === {n}) \{")
+        g.arm_body(body)
+        g.line("\}")
+    }
+}
+
+fn (g: mut JsGen) arm_body(body: ArmBody) {
+    match body {
+        Expr(x) => {
+            g.indent += 1
+            g.discard(x)
+            g.indent -= 1
+        }
+        Block(b) => {
+            g.block(b)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- errors
+
+/// Hands an error of type `from` to the enclosing `catch`, or returns it:
+/// `whole` is the failed result itself, when it can be returned as it is
+/// (empty when it cannot).
+fn (g: mut JsGen) fail_with(err: str, from: Ty, whole: str) {
+    var to = Ty.ErrorT
+    if g.try_stack.len() > 0 {
+        to = g.try_stack[g.try_stack.len() - 1].ty.clone()
+    } else {
+        match g.current_ret {
+            Result(value, e) => {
+                to = e.clone()
+            }
+            _ => {}
+        }
+    }
+    var converted = err
+    if !same(from, to) {
+        let message = g.error_message(from, err)
+        converted = "$error({message})"
+    }
+    if g.try_stack.len() > 0 {
+        let t = g.try_stack.len() - 1
+        g.line("{g.try_stack[t].err} = {converted};")
+        g.line("break {g.try_stack[t].label};")
+    } else if whole != "" && same(from, to) {
+        g.line("return {whole};")
+    } else {
+        g.line("return $fail({converted});")
+    }
+}
+
+/// The message of a typed error, from its `message()` method.
+fn (g: mut JsGen) error_message(t: Ty, js: str) -> str {
+    if is_error_type(t) {
+        return "{js}.message"
+    }
+    if is_iface(t) {
+        return g.yield_call("{js}.vt.message({js})")
+    }
+    let tn = type_name(t) ?? ""
+    return g.direct_call("{tn}.message", js_method_name(tn, "message"), [js])
+}
+
+fn (g: mut JsGen) propagate(inner: Expr) -> str {
+    let result_ty = g.info.final_ty(inner)
+    var value = Ty.Bad
+    var err_ty = Ty.ErrorT
+    match result_ty {
+        Result(v, e) => {
+            value = v.clone()
+            err_ty = e.clone()
+        }
+        _ => {}
+    }
+    let v = g.expr(inner)
+    let r = g.temp(v)
+    g.line("if (!{r}.ok) \{")
+    g.indent += 1
+    g.fail_with("{r}.e", err_ty, r)
+    g.indent -= 1
+    g.line("\}")
+    if js_has_value(value) {
+        return "{r}.v"
+    }
+    return "undefined"
+}
+
+fn (g: mut JsGen) or_lines(e: Expr, tmp: str) {
+    match e.kind {
+        Or(value, binding, handler) => {
+            let result_ty = g.info.final_ty(value)
+            var inner = Ty.Bad
+            match result_ty {
+                Result(v, err) => {
+                    inner = v.clone()
+                }
+                _ => {}
+            }
+            let v = g.expr(value)
+            let r = g.temp(v)
+            g.line("if ({r}.ok) \{")
+            if tmp != "" && js_has_value(inner) {
+                g.line("    {tmp} = {r}.v;")
+            }
+            g.line("\} else \{")
+            g.scopes.push({})
+            match handler {
+                Value(fallback) => {
+                    g.indent += 1
+                    if tmp != "" {
+                        g.assign_value(fallback, tmp)
+                    } else {
+                        g.discard(fallback)
+                    }
+                    g.indent -= 1
+                }
+                Block(block) => {
+                    if let b = binding {
+                        if b.name != "_" {
+                            let l = g.declare(b.name, false)
+                            g.line("    const {l} = {r}.e;")
+                        }
+                    }
+                    g.value_block(block, tmp)
+                }
+            }
+            g.scopes.pop()
+            g.line("\}")
+        }
+        _ => {}
+    }
+}
+
+/// The body runs in a labeled block: `?` stores the error and leaves it.
+fn (g: mut JsGen) try_lines(e: Expr, tmp: str) {
+    match e.kind {
+        TryCatch(body, binding, handler) => {
+            let label = g.fresh("c")
+            let err = g.fresh("t")
+            let err_ty = g.info.catch_types.get(e.id) ?? Ty.ErrorT
+            g.line("let {err};")
+            g.line("{label}: \{")
+            g.try_stack.push(JsTry{ label: label, err: err, ty: err_ty.clone() })
+            g.value_block(body, tmp)
+            g.try_stack.pop()
+            g.line("\}")
+            g.line("if ({err} !== undefined) \{")
+            g.scopes.push({})
+            if binding.name != "_" {
+                let l = g.declare(binding.name, false)
+                g.line("    const {l} = {err};")
+            }
+            g.value_block(handler, tmp)
+            g.scopes.pop()
+            g.line("\}")
+        }
+        _ => {}
+    }
+}
+
+// ------------------------------------------------------------------ json
+
+fn (g: mut JsGen) json_call(e: Expr, args: []Arg) -> str {
+    let call = g.info.json_calls.get(e.id) ?? JsonCall{ op: JsonOp.Encode, ty: Ty.Bad }
+    let op = call.op
+    let ty = call.ty.clone()
+    var arg = ""
+    if args.len() > 0 {
+        arg = g.expr(args[0].e)
+    }
+    var visiting: []str = []
+    if op == JsonOp.Encode {
+        return g.json_enc(ty, arg)
+    }
+    if op == JsonOp.Decode {
+        let dec = g.json_decoder(ty)
+        return "$jdecode({arg}, {dec})"
+    }
+    if op == JsonOp.Schema {
+        return js_string(json_schema(g.info, ty, mut visiting))
+    }
+    if op == JsonOp.Parse {
+        return "$jparse({arg})"
+    }
+    if op == JsonOp.OutputSchema {
+        if is_str(ty) {
+            return "null"
+        }
+        return js_string(json_schema(g.info, ty, mut visiting))
+    }
+    if op == JsonOp.Output && is_str(ty) {
+        return "$ok({arg})"
+    }
+    if op == JsonOp.Output {
+        let dec = g.json_decoder(ty)
+        return "$jdecode($json_unfence({arg}), {dec})"
+    }
+    return "undefined"
+}
+
+fn (g: mut JsGen) json_enc(t: Ty, v: str) -> str {
+    if is_int(t) {
+        return "String({v})"
+    }
+    if is_bool(t) {
+        return "({v} ? \"true\" : \"false\")"
+    }
+    if is_str(t) {
+        return "$jenc_s({v})"
+    }
+    if is_json(t) {
+        return v
+    }
+    let key = type_key(t)
+    g.json.set(key, t.clone())
+    return "je_{key}({v})"
+}
+
+fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
+    if is_int(t) {
+        return "{p}.int()"
+    }
+    if is_bool(t) {
+        return "{p}.bool()"
+    }
+    if is_str(t) {
+        return "{p}.str()"
+    }
+    if is_json(t) {
+        return "{p}.raw()"
+    }
+    let key = type_key(t)
+    g.json.set(key, t.clone())
+    return "jd_{key}({p})"
+}
+
+/// A decoder function for a type: `(p) => value`, undefined on failure.
+fn (g: mut JsGen) json_decoder(t: Ty) -> str {
+    if is_int(t) || is_bool(t) || is_str(t) || is_json(t) {
+        return "(p) => {g.json_dec(t, "p")}"
+    }
+    let key = type_key(t)
+    g.json.set(key, t.clone())
+    return "jd_{key}"
+}
+
+// --------------------------------------------------------------- helpers
+
+/// The names in `table` that are not in `done`, in order.
+fn js_pending(table: []str, done: map[str]bool) -> []str {
+    var out: []str = []
+    for k in sort_strs(table) {
+        if !done.has(k) {
+            out.push(k)
+        }
+    }
+    return out
+}
+
+/// The clone functions, JSON codecs, method tables and function-value
+/// wrappers the program used (which may use more of them).
+fn (g: mut JsGen) helpers() {
+    var done_clones: map[str]bool = {}
+    var done_json: map[str]bool = {}
+    var done_vtables: map[str]bool = {}
+    var progress = true
+    for progress {
+        progress = false
+        for key in js_pending(g.clones.keys(), done_clones) {
+            done_clones.set(key, true)
+            if let t = g.clones.get(key) {
+                g.clone_fn(key, t)
+            }
+            progress = true
+        }
+        for key in js_pending(g.json.keys(), done_json) {
+            done_json.set(key, true)
+            if let t = g.json.get(key) {
+                g.json_fns(key, t)
+            }
+            progress = true
+        }
+        for name in js_pending(g.vtables.keys(), done_vtables) {
+            done_vtables.set(name, true)
+            if let v = g.vtables.get(name) {
+                g.vtable(name, v.iface, v.source)
+            }
+            progress = true
+        }
+    }
+    for name in sort_strs(g.wrappers.keys()) {
+        g.line("function* g_{name}(...a) \{ return f_{name}(...a); \}")
+    }
+    g.line("")
+}
+
+fn (g: mut JsGen) clone_fn(key: str, t: Ty) {
+    var body = "return v;"
+    match t {
+        List(item) => {
+            if g.mutable(item) {
+                body = "return v.map((x) => {g.clone_of(item, "x")});"
+            } else {
+                body = "return v.slice();"
+            }
+        }
+        Map(k, value) => {
+            if g.mutable(value) {
+                body = "const r = new Map(); for (const [k, x] of v) r.set(k, {g.clone_of(value, "x")}); return r;"
+            } else {
+                body = "return new Map(v);"
+            }
+        }
+        Struct(name, args) => {
+            var fields: []str = []
+            if let s = g.info.structs.get(name) {
+                for f in s.fields {
+                    fields.push("{f.name}: {g.clone_of(f.ty, "v.{f.name}")}")
+                }
+            }
+            body = "return \{ {fields.join(", ")} \};"
+        }
+        Enum(name, args) => {
+            var out = ""
+            if let en = g.info.enums.get(name) {
+                for i in 0..en.variants.len() {
+                    var any = false
+                    for f in en.variants[i].fields {
+                        if !any && g.mutable(f.ty) {
+                            any = true
+                        }
+                    }
+                    if !any {
+                        continue
+                    }
+                    var fields = ["$t: {i}"]
+                    for f in en.variants[i].fields {
+                        fields.push("{f.name}: {g.clone_of(f.ty, "v.{f.name}")}")
+                    }
+                    out += "if (v.$t === {i}) return \{ {fields.join(", ")} \}; "
+                }
+            }
+            body = out + "return v;"
+        }
+        Optional(inner) => {
+            let duplicate = g.clone_of(inner, js_unwrap(inner, "v"))
+            body = "return v === null ? null : {js_some(inner, duplicate)};"
+        }
+        Result(value, err) => {
+            let cv = g.clone_of(value, "v.v")
+            let ce = g.clone_of(err, "v.e")
+            body = "return v.ok ? \{ ok: true, v: {cv} \} : \{ ok: false, e: {ce} \};"
+        }
+        Iface(name, args) => {
+            body = "return \{ d: v.vt.clone(v.d), vt: v.vt \};"
+        }
+        _ => {}
+    }
+    g.line("function c_{key}(v) \{ {body} \}")
+}
+
+fn (g: mut JsGen) vtable(name: str, iface: str, source: Ty) {
+    let tn = type_name(source) ?? ""
+    var entries: []str = []
+    if let i = g.info.interfaces.get(iface) {
+        for m in i.methods {
+            var params: []str = []
+            for k in 0..m.sig.params.len() {
+                params.push("a{k}")
+            }
+            let key = "{tn}.{m.name}"
+            let target = js_method_name(tn, m.name)
+            let waits = g.waits_for(key)
+            var ps = ["o"]
+            for p in params {
+                ps.push(p)
+            }
+            var body = ""
+            if m.sig.recv_mode == Mode.Mut {
+                body = "const b = \{ v: o.d \}; const r = {js_vtable_call(target, "b", params, waits)}; o.d = b.v; return r;"
+            } else {
+                body = "return {js_vtable_call(target, "o.d", params, waits)};"
+            }
+            entries.push("    {m.name}: function* ({ps.join(", ")}) \{ {body} \},")
+        }
+    }
+    let duplicate = g.clone_of(source, "d")
+    entries.push("    clone: (d) => {duplicate},")
+    g.line("const {name} = \{")
+    for entry in entries {
+        g.line(entry)
+    }
+    g.line("\};")
+}
+
+fn js_vtable_call(target: str, recv: str, params: []str, waits: bool) -> str {
+    var args = [recv]
+    for p in params {
+        args.push(p)
+    }
+    let call = "{target}({args.join(", ")})"
+    if waits {
+        return "(yield* {call})"
+    }
+    return call
+}
+
+fn (g: mut JsGen) json_fns(key: str, t: Ty) {
+    var enc = ""
+    var dec = ""
+    match t {
+        List(item) => {
+            let e = g.json_enc(item, "x")
+            let d = g.json_dec(item, "p")
+            enc = "return \"[\" + v.map((x) => {e}).join(\",\") + \"]\";"
+            dec = "if (!p.expect(\"[\", \"expected a list\")) return undefined; const r = []; if (!p.eat(\"]\")) for (;;) \{ const x = {d}; if (x === undefined) \{ p.wrap(\"a list item\", \"\"); return undefined; \} r.push(x); if (p.eat(\"]\")) break; if (!p.expect(\",\", \"expected `,` or `]`\")) return undefined; \} return r;"
+        }
+        Optional(inner) => {
+            let e = g.json_enc(inner, js_unwrap(inner, "v"))
+            let d = g.json_dec(inner, "p")
+            enc = "return v === null ? \"null\" : {e};"
+            dec = "if (p.null()) return null; const x = {d}; return x === undefined ? undefined : {js_some(inner, "x")};"
+        }
+        Map(k, value) => {
+            let e = g.json_enc(value, "x")
+            let d = g.json_dec(value, "p")
+            enc = "const parts = []; for (const [k, x] of v) parts.push($jenc_s(k) + \":\" + {e}); return \"\{\" + parts.join(\",\") + \"\}\";"
+            dec = "if (!p.expect(\"\{\", \"expected an object\")) return undefined; const r = new Map(); if (!p.eat(\"\}\")) for (;;) \{ const k = p.str(); if (k === undefined || !p.expect(\":\", \"expected `:`\")) return undefined; const x = {d}; if (x === undefined) \{ p.wrap(\"key\", k); return undefined; \} r.set(k, x); if (p.eat(\"\}\")) break; if (!p.expect(\",\", \"expected `,` or `\}`\")) return undefined; \} return r;"
+        }
+        Enum(name, args) => {
+            var variants: []VariantInfo = []
+            if let en = g.info.enums.get(name) {
+                variants = en.variants
+            }
+            var names: []str = []
+            var all: []str = []
+            for v in variants {
+                names.push(js_string(js_string(v.name)))
+                all.push("`{v.name}`")
+            }
+            dec = "const s = p.str(); if (s === undefined) return undefined;"
+            for i in 0..variants.len() {
+                dec += " if (s === {js_string(variants[i].name)}) return {i};"
+            }
+            dec += " p.fail({js_string("expected one of {all.join(", ")}")}); return undefined;"
+            enc = "return [{names.join(", ")}][v];"
+        }
+        Struct(name, args) => {
+            var fields: []Field = []
+            if let s = g.info.structs.get(name) {
+                fields = s.fields
+            }
+            enc = "const parts = [];"
+            var zeros: []str = []
+            var falses: []str = []
+            for f in fields {
+                zeros.push("{f.name}: {g.zero(f.ty)}")
+                falses.push("false")
+            }
+            dec = "const r = \{ {zeros.join(", ")} \}; const seen = [{falses.join(", ")}]; if (!p.expect(\"\{\", \"expected an object\")) return undefined; if (!p.eat(\"\}\")) for (;;) \{ const k = p.str(); if (k === undefined || !p.expect(\":\", \"expected `:`\")) return undefined;"
+            var missing = ""
+            for i in 0..fields.len() {
+                let field = fields[i].name
+                let fty = fields[i].ty.clone()
+                let json_name = json_key(field)
+                let quoted_key = js_string(json_name)
+                let quoted = js_string("{json_text(json_name)}:")
+                let put = "parts.push({quoted} + {g.json_enc(fty, "v.{field}")});"
+                if is_optional(fty) {
+                    enc += " if (v.{field} !== null) {put}"
+                } else {
+                    enc += " {put}"
+                }
+                let d = g.json_dec(fty, "p")
+                let head = if i == 0 { "" } else { "else " }
+                dec += " {head}if (k === {quoted_key}) \{ const x = {d}; if (x === undefined) \{ p.wrap(\"field\", {quoted_key}); return undefined; \} r.{field} = x; seen[{i}] = true; \}"
+                if !(is_optional(fty) || is_list(fty) || js_is_map(fty)) {
+                    missing += " if (!seen[{i}]) \{ p.fail({js_string("missing field `{json_name}`")}); return undefined; \}"
+                }
+            }
+            enc += " return \"\{\" + parts.join(\",\") + \"\}\";"
+            let tail = if fields.len() == 0 { "" } else { "else " }
+            dec += " {tail}if (!p.skip()) return undefined; if (p.eat(\"\}\")) break; if (!p.expect(\",\", \"expected `,` or `\}`\")) return undefined; \}{missing} return r;"
+        }
+        _ => {}
+    }
+    g.line("function je_{key}(v) \{ {enc} \}")
+    g.line("function jd_{key}(p) \{ {dec} \}")
+}

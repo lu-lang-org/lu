@@ -330,6 +330,37 @@ fn is_struct(t: Ty) -> bool {
     }
 }
 
+fn is_param(t: Ty) -> bool {
+    return match t {
+        Param(name) => true
+        _ => false
+    }
+}
+
+/// An interface value type: an interface that is not a built-in bound.
+fn is_user_iface(t: Ty) -> bool {
+    return match t {
+        Iface(name, args) => !is_builtin_bound(name)
+        _ => false
+    }
+}
+
+fn is_iface(t: Ty) -> bool {
+    return match t {
+        Iface(name, args) => true
+        _ => false
+    }
+}
+
+/// `I` for `?I` and `I!`, else the type itself.
+fn peel_wrapper(t: Ty) -> Ty {
+    return match t {
+        Optional(inner) => inner.clone()
+        Result(value, err) => value.clone()
+        _ => t.clone()
+    }
+}
+
 fn is_enum_ty(t: Ty) -> bool {
     return match t {
         Enum(name, args) => true

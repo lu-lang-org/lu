@@ -25,7 +25,8 @@ const MAX_TYPE_SIZE = 256
 /// (a `T` that becomes the error type `E` of a `T!E` still succeeds), and the
 /// error type each `catch` receives.
 struct Hints {
-    /// The kind of each conversion: `Some`, `Ok`, `Err` or `OkSome`.
+    /// The kind of each conversion: `Some`, `Ok`, `Err`, `OkSome`, `Dyn`,
+    /// `DynSome`, `DynOk` or `DynErr`.
     coercions: map[int]str
     catch_types: map[int]Ty
 }
@@ -36,6 +37,10 @@ fn coercion_kind(c: Coercion) -> str {
         Ok(target) => "Ok"
         Err(target) => "Err"
         OkSome(target) => "OkSome"
+        Dyn(target) => "Dyn"
+        DynSome(target) => "DynSome"
+        DynOk(target) => "DynOk"
+        DynErr(target) => "DynErr"
     }
 }
 
@@ -44,6 +49,10 @@ fn make_coercion(kind: str, target: Ty) -> Coercion {
         "Ok" => Coercion.Ok(target.clone())
         "Err" => Coercion.Err(target.clone())
         "OkSome" => Coercion.OkSome(target.clone())
+        "Dyn" => Coercion.Dyn(target.clone())
+        "DynSome" => Coercion.DynSome(target.clone())
+        "DynOk" => Coercion.DynOk(target.clone())
+        "DynErr" => Coercion.DynErr(target.clone())
         _ => Coercion.Some(target.clone())
     }
 }
@@ -70,6 +79,7 @@ struct Mono {
     generic_fns: map[str]FnDecl
     generic_structs: map[str]StructDecl
     generic_enums: map[str]EnumDecl
+    generic_ifaces: map[str]InterfaceDecl
     /// Methods of generic types, by type name.
     generic_methods: map[str][]FnDecl
     requested: map[str]bool
@@ -100,6 +110,11 @@ fn expand(program: Program, info: own Info) -> Expanded {
             Enum(e) => {
                 if e.type_params.len() > 0 {
                     m.generic_enums.set(e.name, e.clone())
+                }
+            }
+            Interface(i) => {
+                if i.type_params.len() > 0 {
+                    m.generic_ifaces.set(i.name, i.clone())
                 }
             }
             _ => {}
@@ -165,7 +180,12 @@ fn expand(program: Program, info: own Info) -> Expanded {
             Import(path, span) => {
                 m.items.push(Item.Import(path, span))
             }
-            Interface(i) => {}
+            Interface(i) => {
+                if i.type_params.len() == 0 {
+                    let kept = m.interface_decl(i, env, i.name)
+                    m.items.push(Item.Interface(kept))
+                }
+            }
         }
     }
 
@@ -324,7 +344,11 @@ fn (m: mut Mono) instantiate(r: Request) {
     }
     if r.kind == "type" {
         let mangled = mangle_name(r.name, r.args)
-        if let s = m.generic_structs.get(r.name) {
+        if let i = m.generic_ifaces.get(r.name) {
+            let env = param_map(type_param_names(i.type_params), r.args)
+            let item = m.interface_decl(i, env, mangled)
+            m.items.push(Item.Interface(item))
+        } else if let s = m.generic_structs.get(r.name) {
             let env = param_map(type_param_names(s.type_params), r.args)
             let item = m.struct_decl(s, env, mangled)
             m.items.push(Item.Struct(item))
@@ -420,6 +444,8 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
                 bound
             } else if m.info.enums.has(name) {
                 Ty.Enum(name, [])
+            } else if m.info.interfaces.has(name) {
+                Ty.Iface(name, [])
             } else {
                 Ty.Struct(name, [])
             }
@@ -429,7 +455,13 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
             for a in args {
                 arg_types.push(m.ty_of(a, env))
             }
-            if m.info.enums.has(name) { Ty.Enum(name, arg_types) } else { Ty.Struct(name, arg_types) }
+            if m.info.enums.has(name) {
+                Ty.Enum(name, arg_types)
+            } else if m.info.interfaces.has(name) {
+                Ty.Iface(name, arg_types)
+            } else {
+                Ty.Struct(name, arg_types)
+            }
         }
         List(inner) => Ty.List(m.ty_of(inner, env))
         Optional(inner) => Ty.Optional(m.ty_of(inner, env))
@@ -468,6 +500,7 @@ fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
         ErrorT => TypeKind.Named("Error")
         Struct(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         Enum(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
+        Iface(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         List(item) => TypeKind.List(m.type_expr_of(item, span))
         Optional(inner) => TypeKind.Optional(m.type_expr_of(inner, span))
         Result(value, err) => {
@@ -530,6 +563,22 @@ fn (m: mut Mono) fields(fields: []FieldDecl, env: map[str]Ty) -> []FieldDecl {
         out.push(FieldDecl{ name: f.name, doc: f.doc, ty: m.type_expr(f.ty, env), span: f.span })
     }
     return out
+}
+
+fn (m: mut Mono) interface_decl(i: InterfaceDecl, env: map[str]Ty, name: str) -> InterfaceDecl {
+    var methods: []InterfaceMethod = []
+    for im in i.methods {
+        var params: []Param = []
+        for p in im.params {
+            params.push(Param{ name: p.name, doc: p.doc, mode: p.mode, ty: m.type_expr(p.ty, env), span: p.span })
+        }
+        var ret: ?TypeExpr = none
+        if let t = im.ret {
+            ret = m.type_expr(t, env)
+        }
+        methods.push(InterfaceMethod{ name: im.name, span: im.span, mode: im.mode, params: params, ret: ret })
+    }
+    return InterfaceDecl{ name: name, name_span: i.name_span, methods: methods }
 }
 
 fn (m: mut Mono) struct_decl(s: StructDecl, env: map[str]Ty, name: str) -> StructDecl {
@@ -618,6 +667,26 @@ fn (m: mut Mono) variant_base(e: Expr, base: Expr, env: map[str]Ty) -> Expr {
 
 fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
     let is_variant = m.info.variant_refs.has(e.id)
+    // A value used as an interface value needs every method of the interface.
+    if let c = m.info.coercions.get(e.id) {
+        if let iface = coercion_iface(c) {
+            match iface {
+                Iface(name, args) => {
+                    let source = subst(m.info.ty(e), env)
+                    var wanted: []str = []
+                    if let info = m.info.interfaces.get(name) {
+                        for im in info.methods {
+                            wanted.push(im.name)
+                        }
+                    }
+                    for method in wanted {
+                        m.request_method_of(source, method)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let kind = match e.kind {
         Int(v) => ExprKind.Int(v)
         Bool(b) => ExprKind.Bool(b)

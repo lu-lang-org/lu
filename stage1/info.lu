@@ -52,6 +52,28 @@ struct EnumInfo {
     variants: []VariantInfo
 }
 
+/// A method an interface requires. Its signature mentions the interface's
+/// type parameters.
+struct IfaceMethod {
+    name: str
+    sig: MethodSig
+}
+
+struct InterfaceInfo {
+    params: []str
+    methods: []IfaceMethod
+}
+
+/// A method of an interface by name.
+fn (i: InterfaceInfo) method(name: str) -> ?MethodSig {
+    for m in i.methods {
+        if m.name == name {
+            return m.sig.clone()
+        }
+    }
+    return none
+}
+
 /// A variant by name: its position and info.
 fn (e: EnumInfo) variant_index(name: str) -> int {
     for i in 0..e.variants.len() {
@@ -84,6 +106,40 @@ fn instantiate_method(m: own MethodSig, recv_ty: Ty) -> MethodSig {
     return MethodSig{ recv_mode: m.recv_mode, params: params, ret: subst(m.ret, env) }
 }
 
+/// A method signature with type parameters replaced.
+fn instantiate_sig(m: MethodSig, env: map[str]Ty) -> MethodSig {
+    var params: []ParamSig = []
+    for p in m.params {
+        params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
+    }
+    return MethodSig{ recv_mode: m.recv_mode, params: params, ret: subst(m.ret, env) }
+}
+
+/// Whether two method signatures match, as an interface requires: same
+/// receiver mode, parameter modes and types, and result (names may differ).
+fn same_sig(a: MethodSig, b: MethodSig) -> bool {
+    if a.recv_mode != b.recv_mode || !same(a.ret, b.ret) || a.params.len() != b.params.len() {
+        return false
+    }
+    for i in 0..a.params.len() {
+        if a.params[i].mode != b.params[i].mode || !same(a.params[i].ty, b.params[i].ty) {
+            return false
+        }
+    }
+    return true
+}
+
+/// `fn [mut ]name(a: T, mut b: U) -> R`, for error messages.
+fn show_sig(name: str, m: MethodSig) -> str {
+    let recv = if m.recv_mode == Mode.Mut { "mut " } else { "" }
+    var ps: []str = []
+    for p in m.params {
+        ps.push("{p.name}: {mode_prefix(p.mode)}{show(p.ty)}")
+    }
+    let ret = if is_unit(m.ret) { "" } else { " -> {show(m.ret)}" }
+    return "fn {recv}{name}({ps.join(", ")}){ret}"
+}
+
 /// How the context converts a value (the target type is the converted one).
 enum Coercion {
     /// A `T` used as a `?T`.
@@ -94,6 +150,14 @@ enum Coercion {
     Err(target: Ty)
     /// A `T` used as a `?T!`: success with a present value.
     OkSome(target: Ty)
+    /// A struct or enum used as an interface value (the target interface type).
+    Dyn(target: Ty)
+    /// A struct or enum used as a `?I`: a present interface value.
+    DynSome(target: Ty)
+    /// A struct or enum used as an `I!`: a successful interface value.
+    DynOk(target: Ty)
+    /// A struct or enum used as the error of a `T!I`: a failure holding an interface value.
+    DynErr(target: Ty)
 }
 
 /// `Enum.Variant`: the enum and the variant's position.
@@ -107,6 +171,7 @@ struct Info {
     coercions: map[int]Coercion
     structs: map[str]StructInfo
     enums: map[str]EnumInfo
+    interfaces: map[str]InterfaceInfo
     /// Structs and enums, each after the types it contains by value.
     type_order: []str
     fns: map[str]FnSig
@@ -171,6 +236,30 @@ fn coercion_target(c: Coercion) -> Ty {
         Ok(target) => target.clone()
         Err(target) => target.clone()
         OkSome(target) => target.clone()
+        Dyn(target) => target.clone()
+        DynSome(target) => target.clone()
+        DynOk(target) => target.clone()
+        DynErr(target) => target.clone()
+    }
+}
+
+/// The interface type a struct or enum is boxed into by a conversion, if any.
+fn coercion_iface(c: Coercion) -> ?Ty {
+    return match c {
+        Dyn(target) => target.clone()
+        DynSome(target) => match target {
+            Optional(i) => i.clone()
+            _ => none
+        }
+        DynOk(target) => match target {
+            Result(i, err) => i.clone()
+            _ => none
+        }
+        DynErr(target) => match target {
+            Result(value, e) => e.clone()
+            _ => none
+        }
+        _ => none
     }
 }
 

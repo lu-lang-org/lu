@@ -106,6 +106,7 @@ fn c_type(t: Ty) -> str {
         Str => "lu_str"
         Struct(name, args) => "Lu_{name}"
         Enum(name, args) => "Lu_{name}"
+        Iface(name, args) => "Lu_{name}"
         List(item) => "lu_{type_key(t)}"
         Optional(inner) => "lu_{type_key(t)}"
         Map(key, value) => "lu_{type_key(t)}"
@@ -126,6 +127,7 @@ fn needs_clone_fn(t: Ty) -> bool {
     return match t {
         Struct(name, args) => true
         Enum(name, args) => true
+        Iface(name, args) => true
         List(item) => true
         Optional(inner) => true
         Map(key, value) => true
@@ -543,6 +545,8 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
                 Ty.Str
             } else if g.info.is_enum(name) {
                 Ty.Enum(name, [])
+            } else if g.info.interfaces.has(name) {
+                Ty.Iface(name, [])
             } else {
                 Ty.Struct(name, [])
             }
@@ -599,8 +603,13 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
 
     let composites = composite_types(g.info)
     let order = g.info.type_order.clone()
+    let interfaces = sort_strs(g.info.interfaces.keys())
     for name in order {
         g.line("typedef struct Lu_{name} Lu_{name};")
+    }
+    for name in interfaces {
+        g.line("typedef struct Lu_{name} Lu_{name};")
+        g.line("typedef struct lu_vt_{name} lu_vt_{name};")
     }
     for t in composites {
         let c = c_type(t)
@@ -617,6 +626,11 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
     }
     g.line("")
 
+    // Interface values are a pointer to a boxed value and a pointer to its
+    // method table; both are defined first.
+    for name in interfaces {
+        g.interface_definition(name)
+    }
     // Lists and maps only point to their items, so they can be defined first.
     for t in composites {
         match t {
@@ -642,6 +656,9 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
     var clone_types: []Ty = []
     for name in order {
         clone_types.push(if g.info.is_enum(name) { Ty.Enum(name, []) } else { Ty.Struct(name, []) })
+    }
+    for name in interfaces {
+        clone_types.push(Ty.Iface(name, []))
     }
     for t in composites {
         clone_types.push(t.clone())
@@ -716,8 +733,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
         }
     }
     g.line("")
-    // The method tables of interface values: none in Lu0.
-    g.line("")
+    g.method_tables()
 
     for item in program.items {
         match item {
@@ -831,6 +847,99 @@ fn (g: Gen) visit_node(n: VNode, done: mut map[str]bool, order: mut []VNode) {
         g.visit_node(d, mut done, mut order)
     }
     order.push(n.clone())
+}
+
+/// `struct lu_vt_I { ... }` and `struct Lu_I { void *data; const lu_vt_I *vt; }`.
+fn (g: mut Gen) interface_definition(name: str) {
+    g.line("struct lu_vt_{name} \{")
+    if let iface = g.info.interfaces.get(name) {
+        for im in iface.methods {
+            var params = ["void *self"]
+            for i in 0..im.sig.params.len() {
+                let star = if im.sig.params[i].mode == Mode.Mut { " *" } else { " " }
+                params.push("{c_type(im.sig.params[i].ty)}{star}a{i}")
+            }
+            g.line("    {c_type(im.sig.ret)} (*m_{im.name})({params.join(", ")});")
+        }
+    }
+    g.line("    void *(*clone)(void *self);")
+    g.line("\};")
+    g.line("struct Lu_{name} \{ void *data; const lu_vt_{name} *vt; \};")
+}
+
+/// `lu_vt_<interface>_<type>`: the method table of a type for an interface.
+fn vtable_name(iface: Ty, source: Ty) -> str {
+    var name = ""
+    match iface {
+        Iface(n, args) => {
+            name = n
+        }
+        _ => {}
+    }
+    return "lu_vt_{name.len()}{name}_{type_key(source)}"
+}
+
+/// The adapter from an interface method to the method of a concrete type.
+fn thunk_name(iface: str, source: Ty, method: str) -> str {
+    return "lu_dyn_{type_key(source)}_{mangle(iface, method)}"
+}
+
+/// For every type used as an interface value: adapters that call its methods
+/// on the boxed value, and the static method table.
+fn (g: mut Gen) method_tables() {
+    var keys: []str = []
+    var sources: map[str]Ty = {}
+    var ifaces: map[str]Ty = {}
+    for id in g.info.coercions.keys() {
+        if let coercion = g.info.coercions.get(id) {
+            if let iface = coercion_iface(coercion) {
+                let source = g.info.expr_types.get(id) ?? Ty.Bad
+                let key = vtable_name(iface, source)
+                if !sources.has(key) {
+                    keys.push(key)
+                    sources.set(key, source.clone())
+                    ifaces.set(key, iface.clone())
+                }
+            }
+        }
+    }
+    for table in sort_strs(keys) {
+        let source = sources.get(table) ?? Ty.Bad
+        let iface = ifaces.get(table) ?? Ty.Bad
+        var iface_name = ""
+        match iface {
+            Iface(n, args) => {
+                iface_name = n
+            }
+            _ => {}
+        }
+        let tname = type_name(source) ?? ""
+        let s = c_type(source)
+        var entries: []str = []
+        if let info = g.info.interfaces.get(iface_name) {
+            for im in info.methods {
+                let thunk = thunk_name(iface_name, source, im.name)
+                var params = ["void *self"]
+                var args: []str = []
+                args.push(if im.sig.recv_mode == Mode.Mut { "({s} *)self" } else { "*({s} *)self" })
+                for i in 0..im.sig.params.len() {
+                    let star = if im.sig.params[i].mode == Mode.Mut { " *" } else { " " }
+                    params.push("{c_type(im.sig.params[i].ty)}{star}a{i}")
+                    args.push("a{i}")
+                }
+                let call = "{method_name(tname, im.name)}({args.join(", ")})"
+                let body = if c_has_value(im.sig.ret) { "return {call};" } else { "{call};" }
+                g.line("static {c_type(im.sig.ret)} {thunk}({params.join(", ")}) \{ {body} \}")
+                entries.push(thunk)
+            }
+        }
+        let clone = thunk_name(iface_name, source, "clone")
+        let copied = clone_expr(source, "*({s} *)self")
+        g.line("static void *{clone}(void *self) \{ {s} *p = lu_alloc(sizeof *p); *p = {copied}; return p; \}")
+        entries.push(clone)
+        g.line("static const lu_vt_{iface_name} {table} = \{ {entries.join(", ")} \};")
+    }
+    g.line("")
 }
 
 fn (g: mut Gen) type_definition(name: str) {
@@ -962,6 +1071,10 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
                 if needs_clone_fn(err) {
                     g.line("    if (!v.ok) r.err = {clone_expr(err, "v.err")};")
                 }
+            }
+            // The boxed value is copied through its method table.
+            Iface(name, args) => {
+                g.line("    r.data = v.vt->clone(v.data);")
             }
             Map(key, value) => {
                 let item = clone_expr(value, "v.vals[i]")
@@ -1626,9 +1739,27 @@ fn (g: mut Gen) expr(e: Expr) -> str {
                 }
                 "(({c_type(result)})\{.ok = true, .value = (({c_type(opt)})\{true, {c}\})\})"
             }
+            _ => g.box_value(e, c, coercion)
         }
     }
     return c
+}
+
+/// A struct or enum converted to an interface value: a copy on the heap and
+/// its method table.
+fn (g: mut Gen) box_value(e: Expr, c: str, coercion: Coercion) -> str {
+    let iface = coercion_iface(coercion) ?? Ty.Bad
+    let source = g.info.ty(e)
+    let s = c_type(source)
+    let t = g.fresh("t_box")
+    let boxed = "({c_type(iface)})\{{t}, &{vtable_name(iface, source)}\}"
+    let value = match coercion {
+        DynSome(opt) => "({c_type(opt)})\{true, {boxed}\}"
+        DynOk(result) => "({c_type(result)})\{.ok = true, .value = {boxed}\}"
+        DynErr(result) => "({c_type(result)})\{.ok = false, .err = {boxed}\}"
+        _ => boxed
+    }
+    return "(\{ {s} *{t} = lu_alloc(sizeof *{t}); *{t} = {c}; {value}; \})"
 }
 
 fn (g: mut Gen) raw_expr(e: Expr) -> str {
@@ -1787,6 +1918,14 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
             _ => {}
         }
     }
+    if method != "clone" {
+        match g.info.ty(receiver) {
+            Iface(iface, targs) => {
+                return g.dynamic_call(iface, receiver, method, args)
+            }
+            _ => {}
+        }
+    }
     if g.info.module_calls.has(e.id) {
         let module = match receiver.kind {
             Ident(m) => m
@@ -1835,6 +1974,24 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
         body = g.builtin_method_call(recv_ty, method, seq.cs, line)
     }
     return wrap(seq.prelude, body)
+}
+
+/// A method call through an interface value: `t.vt->method(t.data, args)`.
+/// The interface value is copied, which shares the boxed value, so a `mut`
+/// method changes the value every copy sees (Lu moves values, so there is
+/// only one copy in a valid program).
+fn (g: mut Gen) dynamic_call(iface: str, receiver: Expr, method: str, args: []Arg) -> str {
+    var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone() }]
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    let seq = g.call_operands(operands)
+    let t = g.fresh("t_dyn")
+    var call_args = ["{t}.data"]
+    for i in 1..seq.cs.len() {
+        call_args.push(seq.cs[i])
+    }
+    return "(\{ {seq.prelude}Lu_{iface} {t} = {seq.cs[0]}; {t}.vt->m_{method}({call_args.join(", ")}); \})"
 }
 
 /// `cs[0]` is the receiver (an address for `mut` methods), then the arguments.
@@ -2321,9 +2478,16 @@ fn (g: mut Gen) fail_with(err: str, from: Ty) -> str {
 }
 
 /// The message of a typed error, from its `message()` method.
-fn (g: Gen) error_message(t: Ty, c: str) -> str {
+fn (g: mut Gen) error_message(t: Ty, c: str) -> str {
     if is_error_type(t) {
         return "({c}).message"
+    }
+    match t {
+        Iface(name, args) => {
+            let tmp = g.fresh("t_dyn")
+            return "(\{ Lu_{name} {tmp} = {c}; {tmp}.vt->m_message({tmp}.data); \})"
+        }
+        _ => {}
     }
     return "{method_name(type_name(t) ?? "", "message")}({c})"
 }

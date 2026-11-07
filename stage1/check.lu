@@ -2,8 +2,7 @@
 // messages as stage0's checker (`stage0/src/checker.rs`) for Lu0. It records
 // what the C backend needs in `Info`.
 //
-// Not here yet: generics, interfaces and concurrency. Ownership is checked
-// afterwards, in `own.lu`.
+// Not here yet: concurrency. Ownership is checked afterwards, in `own.lu`.
 
 struct CheckResult {
     info: Info
@@ -232,7 +231,8 @@ fn (c: mut Checker) collect(program: Program) {
                 c.info.enums.set(e.name, EnumInfo{ params: type_param_names(e.type_params) })
             }
             Interface(i) => {
-                c.unsupported("`interface`", i.name_span)
+                c.declare(mut names, i.name, i.name_span)
+                c.info.interfaces.set(i.name, InterfaceInfo{ params: type_param_names(i.type_params) })
             }
             _ => {}
         }
@@ -272,7 +272,9 @@ fn (c: mut Checker) collect(program: Program) {
                     c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock` and `std/ui`")
                 }
             }
-            Interface(i) => {}
+            Interface(i) => {
+                c.collect_interface(i)
+            }
         }
     }
     c.check_copy_structs(program)
@@ -478,10 +480,14 @@ fn is_builtin_bound(name: str) -> bool {
     return name == "Eq" || name == "Ordered" || name == "Hash" || name == "Clone"
 }
 
-/// The type parameters of a struct or enum, or none if `name` is neither.
+/// The type parameters of a struct, enum or interface, or none if `name` is
+/// none of them.
 fn (c: Checker) decl_params(name: str) -> ?[]str {
     if let s = c.info.structs.get(name) {
         return s.params
+    }
+    if let i = c.info.interfaces.get(name) {
+        return i.params
     }
     if let e = c.info.enums.get(name) {
         return e.params
@@ -492,6 +498,9 @@ fn (c: Checker) decl_params(name: str) -> ?[]str {
 fn (c: Checker) named_type(name: str, args: own []Ty) -> Ty {
     if c.info.enums.has(name) {
         return Ty.Enum(name, args)
+    }
+    if c.info.interfaces.has(name) {
+        return Ty.Iface(name, args)
     }
     return Ty.Struct(name, args)
 }
@@ -562,7 +571,37 @@ fn (c: Checker) meets(t: Ty, bound: Ty) -> ?str {
             if is_builtin_bound(name) {
                 return if c.satisfies(t, name) { none } else { "" }
             }
-            return none
+            // Only what can become an interface value meets an interface, so
+            // a generic body that converts a `T` to one is valid in every
+            // expansion.
+            if has_bad(t) || has_bad(bound) {
+                return none
+            }
+            match t {
+                Param(p) => {
+                    for b in c.param_bounds(p) {
+                        if same(b, bound) {
+                            return none
+                        }
+                    }
+                    return "`{show(bound)}` is not among the bounds of `{p}`"
+                }
+                Iface(other, other_args) => {
+                    if same(t, bound) {
+                        return none
+                    }
+                    return "an interface value only meets its own interface"
+                }
+                Struct(type_name, targs) => {
+                    return c.meets_methods(t, type_name, name, args)
+                }
+                Enum(type_name, targs) => {
+                    return c.meets_methods(t, type_name, name, args)
+                }
+                _ => {
+                    return "only structs and enums meet interfaces"
+                }
+            }
         }
         _ => {
             return none
@@ -570,7 +609,35 @@ fn (c: Checker) meets(t: Ty, bound: Ty) -> ?str {
     }
 }
 
-/// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`).
+/// Whether the struct or enum `t` has every method of the interface.
+fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty) -> ?str {
+    let iface = c.info.interfaces.get(iface_name) ?? InterfaceInfo{}
+    let env = param_map(iface.params, args)
+    for im in iface.methods {
+        let wanted = instantiate_sig(im.sig, env)
+        if let decl = c.info.method(type_name, im.name) {
+            // Callers pass closures that do not escape where the interface
+            // takes a function; the method must not keep them.
+            let iface_borrows = fn_borrows(im.sig.params)
+            let own_borrows = fn_borrows(decl.params)
+            for i in 0..iface_borrows.len() {
+                if iface_borrows[i] && !(i < own_borrows.len() && own_borrows[i]) {
+                    return "its method `{im.name}` declares parameter {i + 1} with a type parameter where `{iface_name}` takes a function; declare it with the function type"
+                }
+            }
+            let found = instantiate_method(decl, t)
+            if !same_sig(found, wanted) {
+                return "its method `{show_sig(im.name, found)}` does not match `{show_sig(im.name, wanted)}`"
+            }
+        } else {
+            return "it has no method `{im.name}`"
+        }
+    }
+    return none
+}
+
+/// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or an
+/// interface, possibly generic (`Repository[T]`).
 fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
     var name = ""
     match bound.kind {
@@ -592,6 +659,9 @@ fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
         }
     }
     let t = c.resolve_type(bound)
+    if is_iface(t) {
+        return t
+    }
     if has_bad(t) {
         return Ty.Bad
     }
@@ -632,6 +702,7 @@ fn (c: mut Checker) enter_type_params(params: []TypeParam, bounds_allowed: bool)
             for b in p.bounds {
                 bounds.push(c.resolve_bound(b))
             }
+            c.check_bound_conflicts(p, bounds)
             for k in 0..c.type_params.len() {
                 if c.type_params[k].name == p.name {
                     c.type_params[k].bounds = bounds.clone()
@@ -640,6 +711,77 @@ fn (c: mut Checker) enter_type_params(params: []TypeParam, bounds_allowed: bool)
         }
     }
     return saved
+}
+
+/// `T: A + B` where `A` and `B` declare the same method differently: no type
+/// could meet both.
+fn (c: mut Checker) check_bound_conflicts(param: TypeParam, bounds: []Ty) {
+    var names: []str = []
+    var sigs: []MethodSig = []
+    var owners: []Ty = []
+    for bound in bounds {
+        match bound {
+            Iface(name, args) => {
+                if let iface = c.info.interfaces.get(name) {
+                    let env = param_map(iface.params, args)
+                    for im in iface.methods {
+                        let sig = instantiate_sig(im.sig, env)
+                        var seen = -1
+                        for k in 0..names.len() {
+                            if seen < 0 && names[k] == im.name {
+                                seen = k
+                            }
+                        }
+                        if seen < 0 {
+                            names.push(im.name)
+                            sigs.push(sig)
+                            owners.push(bound.clone())
+                        } else if !same_sig(sigs[seen], sig) {
+                            c.error("the bounds of `{param.name}` disagree on `{im.name}`: `{show(owners[seen])}` has `{show_sig(im.name, sigs[seen])}`, `{show(bound)}` has `{show_sig(im.name, sig)}`", param.span)
+                            return
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (c: mut Checker) collect_interface(i: InterfaceDecl) {
+    let saved = c.enter_type_params(i.type_params, false)
+    var methods: []IfaceMethod = []
+    for m in i.methods {
+        c.reserved(m.name, m.span)
+        if m.name == "clone" {
+            c.error("`clone` is built in for every type and cannot be an interface method", m.span)
+            continue
+        }
+        var duplicate = false
+        for other in methods {
+            duplicate = duplicate || other.name == m.name
+        }
+        if duplicate {
+            c.error("method `{m.name}` is declared more than once in `{i.name}`", m.span)
+            continue
+        }
+        var params: []ParamSig = []
+        var seen: map[str]bool = {}
+        for p in m.params {
+            if seen.has(p.name) {
+                c.error("parameter `{p.name}` is declared more than once", p.span)
+            }
+            seen.set(p.name, true)
+            params.push(ParamSig{ name: p.name, mode: p.mode, ty: c.resolve_type(p.ty) })
+        }
+        var ret = Ty.Unit
+        if let r = m.ret {
+            ret = c.resolve_type(r)
+        }
+        methods.push(IfaceMethod{ name: m.name, sig: MethodSig{ recv_mode: m.mode, params: params, ret: ret } })
+    }
+    c.type_params = saved
+    c.info.interfaces.set(i.name, InterfaceInfo{ params: type_param_names(i.type_params), methods: methods })
 }
 
 fn (c: mut Checker) check_copy_structs(program: Program) {
@@ -1959,6 +2101,50 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
         if is_bad(ty) || is_never(ty) || is_unit(ty) || fits(ty, target) {
             return ty
         }
+        // A struct or enum (or a type parameter bounded by it) used as an
+        // interface value, possibly inside `?I` or `I!`; or as the interface
+        // error of a `T!I`.
+        let boxable = is_struct(ty) || is_enum_ty(ty) || is_param(ty)
+        let wrapped = peel_wrapper(target)
+        if boxable && (is_iface(target) || is_optional(target) || is_result(target)) && is_user_iface(wrapped) {
+            if let reason = c.meets(ty, wrapped) {
+                // Not a success in `I!E`, but maybe the failure.
+                var failure = false
+                match target {
+                    Result(inner, err) => {
+                        failure = fits(ty, err)
+                    }
+                    _ => {}
+                }
+                if failure {
+                    c.info.coercions.set(e.id, Coercion.Err(target.clone()))
+                } else {
+                    c.error("`{show(ty)}` cannot be used as `{show(wrapped)}`: {reason}", e.span)
+                }
+                return target.clone()
+            }
+            c.info.coercions.set(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
+            return target.clone()
+        }
+        match target {
+            Result(inner, err) => {
+                if boxable && is_user_iface(err) && !fits(ty, inner) {
+                    if let reason = c.meets(ty, err) {
+                        c.error("`{show(ty)}` cannot be used as `{show(err)}`: {reason}", e.span)
+                    } else {
+                        c.info.coercions.set(e.id, Coercion.DynErr(target.clone()))
+                    }
+                    return target.clone()
+                }
+            }
+            Iface(name, args) => {
+                if !is_builtin_bound(name) && !is_iface(ty) {
+                    c.error_help("expected `{show(target)}`, found `{show(ty)}`", e.span, "only structs and enums can be used as interface values")
+                    return target.clone()
+                }
+            }
+            _ => {}
+        }
         match target {
             Optional(inner) => {
                 if fits(ty, inner) {
@@ -2313,14 +2499,45 @@ fn (c: mut Checker) check_error_conversion(from: Ty, to: Ty, span: Span) {
     }
 }
 
-/// A method of a user type, or a built-in one.
+/// A method of a user type, an interface (the type of an interface value, or
+/// a bound of a type parameter), or a built-in one.
 fn (c: Checker) method_sig(t: Ty, method: str) -> ?MethodSig {
     if let name = type_name(t) {
         if let m = c.info.method(name, method) {
             return instantiate_method(m, t)
         }
     }
+    match t {
+        Iface(name, args) => {
+            if let m = c.iface_method(name, args, method) {
+                return m
+            }
+        }
+        Param(p) => {
+            for b in c.param_bounds(p) {
+                match b {
+                    Iface(name, args) => {
+                        if let m = c.iface_method(name, args, method) {
+                            return m
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
     return builtin_method(t, method)
+}
+
+/// A method of an interface, with its type arguments.
+fn (c: Checker) iface_method(name: str, args: []Ty, method: str) -> ?MethodSig {
+    if let iface = c.info.interfaces.get(name) {
+        if let sig = iface.method(method) {
+            return instantiate_sig(sig, param_map(iface.params, args))
+        }
+    }
+    return none
 }
 
 /// `fallible or fallback` and `fallible or err { ... }`.
@@ -2928,6 +3145,13 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
         return Ty.Bad
     }
+    if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !c.info.fns.has(callee) && c.lookup(callee).is_none() {
+        c.unsupported("`{callee}`", callee_span)
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
     if is_builtin(callee) {
         if type_args.len() > 0 {
             c.error("`{callee}` is not generic", callee_span)
@@ -3088,6 +3312,34 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             if let d = c.info.method(tn, method) {
                 declared = d.params
             }
+        }
+        match recv_ty {
+            Iface(name, args) => {
+                if let iface = c.info.interfaces.get(name) {
+                    if let d = iface.method(method) {
+                        declared = d.params
+                    }
+                }
+            }
+            Param(p) => {
+                var found_bound = false
+                for b in c.param_bounds(p) {
+                    match b {
+                        Iface(name, args) => {
+                            if !found_bound {
+                                if let iface = c.info.interfaces.get(name) {
+                                    if let d = iface.method(method) {
+                                        declared = d.params
+                                        found_bound = true
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
         let borrows = if mapped { [true] } else { fn_borrows(declared) }
         c.check_args("`{show(recv_ty)}.{method}`", span, m.params, borrows, args)
@@ -3254,7 +3506,9 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
         for f in fields {
             c.check_value(f.value, none)
         }
-        if c.info.enums.has(name) {
+        if c.info.interfaces.has(name) {
+            c.error_help("`{name}` is an interface, not a struct", span, "create a value of a struct or enum that has the methods of `{name}`")
+        } else if c.info.enums.has(name) {
             c.error_help("`{name}` is an enum, not a struct", span, "create a value with `{name}.Variant(...)`")
         } else {
             c.error("unknown struct `{name}`", span)

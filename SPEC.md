@@ -1428,7 +1428,7 @@ The Lu compiler will be written in Lu. Because no Lu compiler existed, it is boo
 
 Lu0 is the smallest subset of Lu that is comfortable for writing a compiler. Every valid Lu0 program is a valid Lu program with the same behavior.
 
-stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. Values are copied in the generated C (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits.
+stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. Values are copied in the generated C (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits, but not for long-running programs such as an agent server. Destruction comes with M13, in the self-hosted compiler.
 
 | Slice | Adds | Status |
 |---|---|---|
@@ -1496,4 +1496,5 @@ stage1 grows to the whole language in slices, each verified like the phases abov
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
 | M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
 | M12 | stage1 compiles the whole language; stage0 is retired (§17, "Completing stage1") | In progress |
-| M13 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |
+| M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code must stop copying moved values, or two copies would free the same buffer | Planned |
+| M14 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

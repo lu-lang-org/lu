@@ -1476,7 +1476,7 @@ stage1 grows to the whole language in slices, each verified like the phases abov
 | Interfaces | interfaces as bounds and as values, and as error types (`T!I`), expanded and dispatched through method tables like stage0 | Done |
 | Concurrency | `spawn`, channels, `select`, `scope`, `Mutex`, `Shared`, `Atomic`, and `std/time`; what tasks capture, with the diagnostics of stage0's checker and ownership checker | Done |
 | The rest of the language | `uses`, the JSON built-ins, `ai.tool`, and the standard modules written in Lu (`std/http`, `std/ai`, `std/ui`), embedded in stage1 (`stage1/stdlib.lu`, generated), and `lu1 caps` | Done |
-| JavaScript | the browser backend | Planned |
+| JavaScript | the browser backend (`stage1/jsgen.lu`): `lu1 emit-js`, and the browser part embedded by `emit-c`, the same JavaScript byte for byte as luc0 | Done |
 | Retirement | `lu`, built from stage1, replaces luc0: the runtimes and standard modules are embedded, and every test passes with it | Planned |
 
 ## 18. Implementation roadmap

@@ -28,6 +28,18 @@ enum Mode {
 
 struct Program {
     items: []Item
+    /// Where the standard library written in Lu starts: a global offset (the
+    /// largest int when the program has none). Names containing `__` are
+    /// allowed from there on.
+    std_from: int
+    /// The standard modules written in Lu: the offset each starts at and its
+    /// import path (`std/http`).
+    std_files: []StdFile
+}
+
+struct StdFile {
+    base: int
+    module: str
 }
 
 enum Item {

@@ -4,7 +4,7 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>     print the tokens of a file\n  lu1 parse <file.lu>   print the syntax tree of a file\n  lu1 check <module>    check a Lu0 program for errors\n  lu1 emit-c <module> <lu_rt.h>\n                        print the C of a Lu0 program, with the runtime\n\nA module is a `.lu` file or a directory of `.lu` files."
+const USAGE = "lu1 - the Lu compiler (stage1)\n\nusage:\n  lu1 lex <file.lu>     print the tokens of a file\n  lu1 parse <file.lu>   print the syntax tree of a file\n  lu1 check <module>    check a Lu0 program for errors\n  lu1 caps <module>     list what the functions with `uses` and the tools may do\n  lu1 emit-c <module> <lu_rt.h>\n                        print the C of a Lu0 program, with the runtime\n\nA module is a `.lu` file or a directory of `.lu` files."
 
 fn main() -> ! {
     let args = os.args()
@@ -20,15 +20,8 @@ fn main() -> ! {
             print_tokens(lex(src))
         }
         "check" => {
-            let map = load_module(path)?
-            let parsed = parse_module(map)
-            if let d = parsed.error {
-                report(map, [d], false)
-                os.exit(1)
-            }
-            if let program = parsed.program {
-                compile(map, program)
-            }
+            let f = front(path)?
+            compile(f)
         }
         "emit-c" => {
             if args.len() != 3 {
@@ -36,15 +29,20 @@ fn main() -> ! {
                 os.exit(2)
             }
             let runtime = fs.read_file(args[2])?
-            let map = load_module(path)?
-            let parsed = parse_module(map)
-            if let d = parsed.error {
-                report(map, [d], false)
-                os.exit(1)
-            }
-            if let program = parsed.program {
-                let checked = compile(map, program)
-                io.write(generate_c(checked.program, checked.info, map, runtime))
+            let f = front(path)?
+            let checked = compile(f)
+            io.write(generate_c(checked.program, checked.info, checked.map, runtime))
+        }
+        "caps" => {
+            let f = front(path)?
+            for l in f.limited {
+                var shown: []str = []
+                for cap in l.caps {
+                    shown.push(show_cap(cap))
+                }
+                let what = if l.is_tool { "tool" } else { "fn" }
+                let caps = if shown.len() == 0 { "nothing (pure)" } else { shown.join(", ") }
+                print("{what} {l.name}: {caps}")
             }
         }
         "parse" => {
@@ -101,17 +99,109 @@ fn magnitude(neg: int) -> str {
     return "{-neg}"
 }
 
+/// `net("*.example.org")`, for `lu1 caps`.
+fn show_cap(cap: Capability) -> str {
+    if let arg = cap.arg {
+        return "{cap.kind}(\"{arg}\")"
+    }
+    return cap.kind
+}
+
 struct Checked {
+    map: SourceMap
     program: Program
     info: Info
 }
 
+/// A parsed module, with `uses` and tools expanded.
+struct Front {
+    map: SourceMap
+    program: Program
+    limited: []Limited
+}
+
+/// Loads and parses a module and expands `uses` (and tools). Reports the
+/// errors and exits if there are any.
+fn front(path: str) -> Front! {
+    var map = load_module(path)?
+    var parsed = parse_module(map)
+    if let d = parsed.error {
+        report(map, [d], false)
+        os.exit(1)
+    }
+    // The standard modules written in Lu that the program imports (and that
+    // those import) are added to it.
+    for true {
+        var imports: []str = []
+        for item in (parsed.program.clone() ?? Program{}).items {
+            match item {
+                Import(p, span) => {
+                    imports.push(p)
+                }
+                _ => {}
+            }
+        }
+        var added = false
+        for module in ["std/http", "std/ai", "std/ui"] {
+            var needed = false
+            for i in imports {
+                if i == module || i.starts_with("{module}/") {
+                    needed = true
+                }
+            }
+            let file = "<std>/{module.slice(4, module.len())}.lu"
+            var present = false
+            for f in map.files {
+                if f.path == file {
+                    present = true
+                }
+            }
+            if needed && !present {
+                map.add(file, std_source(module) ?? "")
+                added = true
+            }
+        }
+        if !added {
+            break
+        }
+        parsed = parse_module(map)
+        if let d = parsed.error {
+            report(map, [d], false)
+            os.exit(1)
+        }
+    }
+    let program = parsed.program ?? Program{}
+    let generated = map.next_base()
+    let tools = expand_tools(program, generated)
+    if tools.diags.len() > 0 {
+        report(map, tools.diags, true)
+        os.exit(1)
+    }
+    var expanded = tools.program
+    // The generated declarations get offsets in a file of their own, and
+    // may use names with `__` like the standard library.
+    if tools.used > 0 {
+        map.add("<generated>", " ".repeat(tools.used))
+        if expanded.std_from > generated {
+            expanded.std_from = generated
+        }
+    }
+    return Front{ map: map, program: expanded, limited: tools.limited }
+}
+
 /// Checks a program like luc0: as written, then its generic expansion,
 /// which is checked again. Reports the errors and exits if there are any.
-fn compile(map: SourceMap, program: Program) -> Checked {
+fn compile(f: own Front) -> Checked {
+    let map = f.map
+    let program = f.program
     let result = check(program)
     if result.diags.len() > 0 {
         report(map, result.diags, true)
+        os.exit(1)
+    }
+    let capped = check_caps(program, result.info.clone(), f.limited)
+    if capped.len() > 0 {
+        report(map, capped, true)
         os.exit(1)
     }
     let expanded = expand(program, result.info)
@@ -125,7 +215,16 @@ fn compile(map: SourceMap, program: Program) -> Checked {
         report(map, again.diags, true)
         os.exit(1)
     }
-    return Checked{ program: expanded.program, info: again.info }
+    // What the native side cannot do (the program has a `main`: one with only
+    // a `browser` is not compiled by stage1).
+    if again.info.fns.has("main") || again.info.fns.has("main__guard") {
+        let problems = native_problems(expanded.program, again.info.clone())
+        if problems.len() > 0 {
+            report(map, problems, true)
+            os.exit(1)
+        }
+    }
+    return Checked{ map: map, program: expanded.program, info: again.info }
 }
 
 /// Prints diagnostics like luc0: the message, where it is, and a hint.

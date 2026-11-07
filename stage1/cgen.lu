@@ -3,6 +3,10 @@
 // rebuild itself. It follows stage0 function by function: the temporaries
 // are numbered in the same order, and the types are emitted in the same order.
 //
+// Concurrency: a task runs a closure on its own thread (see the runtime).
+// Handles (`chan[T]`, `Task[T]`, `Mutex[T]`, `Shared[T]`, `Atomic[int]`) are
+// pointers, so copies of a handle share the same value.
+//
 // A function value is `{env, call}`: `call(env, args...)` runs it. Each
 // closure literal becomes a C function taking its environment, the struct of
 // its captures. A closure that does not escape points to the captured
@@ -52,6 +56,8 @@ struct Gen {
     lifted: []str
     /// Named functions used as values, whose adapter is already generated.
     fn_ref_thunks: map[str]bool
+    /// The `lu_scope` variables of the enclosing `scope` blocks (outside closures).
+    task_scopes: []str
 }
 
 /// The C of a checked Lu0 program. `runtime` is the text of `lu_rt.h`.
@@ -104,6 +110,7 @@ fn c_type(t: Ty) -> str {
         Int => "int64_t"
         Bool => "bool"
         Str => "lu_str"
+        Json => "lu_str"
         Struct(name, args) => "Lu_{name}"
         Enum(name, args) => "Lu_{name}"
         Iface(name, args) => "Lu_{name}"
@@ -112,6 +119,7 @@ fn c_type(t: Ty) -> str {
         Map(key, value) => "lu_{type_key(t)}"
         Result(value, err) => "lu_{type_key(t)}"
         Fn(params, ret) => "lu_{type_key(t)}"
+        Handle(kind, inner) => "lu_{type_key(t)}"
         ErrorT => "lu_error"
         _ => "void"
     }
@@ -345,6 +353,19 @@ fn add_composite(t: Ty, set: mut map[str]Ty) {
                 add_composite(ret, mut set)
             }
         }
+        Handle(kind, inner) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                add_composite(inner, mut set)
+                if kind == HandleKind.Chan {
+                    // Received values.
+                    add_composite(Ty.Optional(inner.clone()), mut set)
+                } else if kind == HandleKind.Task {
+                    // The task's body.
+                    add_composite(Ty.Fn([], inner.clone()), mut set)
+                }
+            }
+        }
         Map(key, value) => {
             if !set.has(type_key(t)) {
                 set.set(type_key(t), t.clone())
@@ -534,6 +555,10 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
             }
             Ty.Fn(ps, r)
         }
+        App(name, args) => {
+            let kind = handle_from_name(name) ?? HandleKind.Chan
+            Ty.Handle(kind, g.resolve(args[0]))
+        }
         Named(name) => {
             if name == "Error" {
                 Ty.ErrorT
@@ -543,6 +568,10 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
                 Ty.Bool
             } else if name == "str" {
                 Ty.Str
+            } else if name == "Json" {
+                Ty.Json
+            } else if name == "Task" {
+                Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
                 Ty.Enum(name, [])
             } else if g.info.interfaces.has(name) {
@@ -551,7 +580,6 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
                 Ty.Struct(name, [])
             }
         }
-        _ => Ty.Bad
     }
 }
 
@@ -613,7 +641,20 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
     }
     for t in composites {
         let c = c_type(t)
-        g.line("typedef struct {c} {c};")
+        match t {
+            Handle(kind, inner) => {
+                if kind == HandleKind.Chan {
+                    g.line("typedef lu_chan *{c};")
+                } else if kind == HandleKind.Atomic {
+                    g.line("typedef lu_atomic *{c};")
+                } else {
+                    g.line("typedef struct {c}_s *{c};")
+                }
+            }
+            _ => {
+                g.line("typedef struct {c} {c};")
+            }
+        }
     }
     for name in order {
         if let e = g.info.enums.get(name) {
@@ -651,6 +692,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
         }
     }
     g.value_type_definitions(composites)
+    g.handle_definitions(composites)
     g.line("")
 
     var clone_types: []Ty = []
@@ -694,6 +736,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
             }
         }
     }
+    g.json_codecs()
 
     for item in program.items {
         match item {
@@ -747,19 +790,46 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str) {
     g.line("int main(int argc, char **argv) \{")
     g.line("    lu_argc = argc;")
     g.line("    lu_argv = argv;")
+    // A `main` with a `uses` clause runs within its capabilities.
+    let main_fn = if g.info.fns.has("main__guard") { "lu_fn_main__guard" } else { "lu_fn_main" }
     if g.info.main_fallible {
         let result = c_type(fallible(Ty.Unit))
-        g.line("    {result} r = lu_fn_main();")
+        g.line("    {result} r = {main_fn}();")
         g.line("    if (!r.ok) \{")
         g.line("        fflush(stdout);")
         g.line("        fprintf(stderr, \"error: %.*s\\n\", (int)r.err.message.len, (const char *)r.err.message.ptr);")
         g.line("        return 1;")
         g.line("    \}")
     } else {
-        g.line("    lu_fn_main();")
+        g.line("    {main_fn}();")
     }
     g.line("    return 0;")
     g.line("\}")
+}
+
+/// The values behind task, mutex and shared handles, and the thread entry of
+/// each task type.
+fn (g: mut Gen) handle_definitions(composites: []Ty) {
+    for t in composites {
+        match t {
+            Handle(kind, inner) => {
+                let c = c_type(t)
+                let value = c_type(inner)
+                if kind == HandleKind.Task {
+                    let body = c_type(Ty.Fn([], inner.clone()))
+                    let result = if c_has_value(inner) { " {value} result;" } else { "" }
+                    g.line("struct {c}_s \{ bool done; {body} body;{result} \};")
+                    let run = if c_has_value(inner) { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
+                    g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} lu_task_finish(&t->done); return NULL; \}")
+                } else if kind == HandleKind.Mutex {
+                    g.line("struct {c}_s \{ lu_lock_t mu; {value} value; \};")
+                } else if kind == HandleKind.Shared {
+                    g.line("struct {c}_s \{ {value} value; \};")
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Defines structs, enums, optionals and results so that every type comes
@@ -1600,6 +1670,32 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             g.line("\}")
         }
         Each(name, name_span, owned, iter) => {
+            if is_any_handle(g.info.ty(iter)) {
+                // Receives until the channel is closed.
+                var received = Ty.Bad
+                match g.info.ty(iter) {
+                    Handle(kind, inner) => {
+                        received = inner.clone()
+                    }
+                    _ => {}
+                }
+                let chan_c = g.expr(iter)
+                let t_chan = g.fresh("t_chan")
+                g.line("\{")
+                g.indent += 1
+                g.line("lu_chan *{t_chan} = {chan_c};")
+                g.line("for (;;) \{")
+                g.scopes.push({})
+                let x = g.declare(name, false)
+                g.line("    {c_type(received)} {x};")
+                g.line("    if (!lu_chan_recv({t_chan}, &{x})) break;")
+                g.block(body)
+                g.scopes.pop()
+                g.line("\}")
+                g.indent -= 1
+                g.line("\}")
+                return
+            }
             let list_ty = g.info.ty(iter)
             var item = Ty.Bad
             match list_ty {
@@ -1836,6 +1932,51 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         Closure(closure) => {
             return g.closure(e, closure, g.info.ty(e))
         }
+        Spawn(closure) => {
+            return g.spawn_task(e, closure)
+        }
+        ChanNew(item, cap) => {
+            var cap_c = "0"
+            if let x = cap {
+                cap_c = g.expr(x)
+            }
+            return "lu_chan_new({cap_c}, sizeof({c_type(g.resolve(item))}), {line})"
+        }
+        Send(channel, value) => {
+            let item = g.info.final_ty(value)
+            let c = g.expr(channel)
+            let v = g.expr(value)
+            let tc = g.fresh("t_chan")
+            let tv = g.fresh("t_val")
+            return "(\{ lu_chan *{tc} = {c}; {c_type(item)} {tv} = {v}; lu_chan_send({tc}, &{tv}, {line}); \})"
+        }
+        Recv(channel) => {
+            var item = Ty.Bad
+            match g.info.ty(channel) {
+                Handle(kind, inner) => {
+                    item = inner.clone()
+                }
+                _ => {}
+            }
+            let opt = c_type(Ty.Optional(item.clone()))
+            let c = g.expr(channel)
+            let t = g.fresh("t_val")
+            let r = g.fresh("t_recv")
+            return "(\{ {c_type(item)} {t}; {opt} {r} = \{0\}; if (lu_chan_recv({c}, &{t})) \{ {r}.some = true; {r}.value = {t}; \} {r}; \})"
+        }
+        Scope(body) => {
+            let sc = g.fresh("t_scope")
+            let saved = g.begin_flat()
+            g.line("lu_scope {sc} = \{0\};")
+            g.task_scopes.push(sc)
+            g.block(body)
+            g.task_scopes.pop()
+            g.line("lu_scope_wait(&{sc});")
+            return g.end_flat(saved)
+        }
+        Select(arms) => {
+            return g.select_cases(arms, line)
+        }
         Unary(op, operand) => {
             if op == "-" {
                 return "lu_neg({g.expr(operand)}, {line})"
@@ -1852,6 +1993,22 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                     value = if local.is_ptr { "(*{local.c_name})" } else { local.c_name }
                 }
                 return g.value_call(fn_ty, value, args)
+            }
+            if g.info.json_calls.has(e.id) {
+                return g.json_call(e, args)
+            }
+            if callee == "ai__caps_push" {
+                let fname = g.expr(args[0].e)
+                let caps = g.expr(args[1].e)
+                let t = g.fresh("t_fn")
+                let l = g.fresh("t_caps")
+                return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push({t}, {l}.ptr, {l}.len); \})"
+            }
+            if callee == "ai__caps_pop" {
+                return "lu_caps_pop()"
+            }
+            if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !g.info.fns.has(callee) {
+                return g.handle_new(e, args)
             }
             return g.call(callee, args, line)
         }
@@ -1906,6 +2063,13 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
         }
         let value = "({g.expr(receiver)}).f_{method}"
         return g.value_call(fn_ty, value, args)
+    }
+    if method == "with" && (is_handle(g.info.ty(receiver), HandleKind.Mutex) || is_handle(g.info.ty(receiver), HandleKind.Shared)) {
+        let recv_ty = g.info.ty(receiver)
+        let result = g.info.ty(e)
+        let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone() }, Operand{ is_mut: false, e: args[0].e.clone() }])
+        let body = g.handle_with(recv_ty, result, seq.cs, line)
+        return wrap(seq.prelude, body)
     }
     if method == "map" {
         match g.info.ty(receiver) {
@@ -2002,6 +2166,9 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
         return clone_expr(recv_ty, r)
     }
     match recv_ty {
+        Handle(kind, inner) => {
+            return g.handle_method(recv_ty, kind, inner, method, cs, line)
+        }
         List(item) => {
             if method == "filter" || method == "find" || method == "any" || method == "all" {
                 return g.list_loop(item, method, recv_ty, cs)
@@ -2163,10 +2330,12 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     let saved_scopes = g.scopes.clone()
     let saved_ret = g.current_ret.clone()
     let saved_try = g.try_stack.clone()
+    let saved_task_scopes = g.task_scopes.clone()
     g.indent = 0
     g.scopes = []
     g.current_ret = info.ret.clone()
     g.try_stack = []
+    g.task_scopes = []
     var captured: map[str]CLocal = {}
     for i in 0..info.captures.len() {
         captured.set(info.captures[i].name, CLocal{ c_name: "env->c{i}", is_ptr: info.by_ref[i] })
@@ -2212,6 +2381,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     g.scopes = saved_scopes
     g.current_ret = saved_ret
     g.try_stack = saved_try
+    g.task_scopes = saved_task_scopes
 
     // The value.
     let fn_c = c_type(fn_ty)
@@ -2223,7 +2393,8 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         ptrs.push(local.is_ptr)
     }
     if info.escaping {
-        // On the heap: copies of the captures.
+        // On the heap: copies (an escaping closure), values moved into a task,
+        // or what a task of a `scope` borrows.
         let t = g.fresh("t_env")
         var init = "struct {env} *{t} = lu_alloc(sizeof *{t}); {t}->caps = lu_caps_top; "
         for i in 0..names.len() {
@@ -2232,7 +2403,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
                 value = if ptrs[i] { names[i] } else { "&{names[i]}" }
             } else {
                 let v = if ptrs[i] { "(*{names[i]})" } else { names[i] }
-                value = clone_expr(info.captures[i].ty, v)
+                value = if info.task { v } else { clone_expr(info.captures[i].ty, v) }
             }
             init += "{t}->c{i} = {value}; "
         }
@@ -2243,6 +2414,219 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         inits.push(if ptrs[i] { names[i] } else { "&{names[i]}" })
     }
     return "(({fn_c})\{&(struct {env})\{{inits.join(", ")}\}, {fn_name}\})"
+}
+
+/// `spawn { ... }`: starts a thread running the closure; in a `scope`, the
+/// scope will wait for it.
+fn (g: mut Gen) spawn_task(e: Expr, closure: Closure) -> str {
+    let task_ty = g.info.ty(e)
+    var result = Ty.Unit
+    match task_ty {
+        Handle(kind, inner) => {
+            result = inner.clone()
+        }
+        _ => {}
+    }
+    let body_ty = Ty.Fn([], result)
+    let body = g.closure(e, closure, body_ty)
+    let t = g.fresh("t_task")
+    let task = c_type(task_ty)
+    var join = ""
+    if g.task_scopes.len() > 0 {
+        join = "lu_scope_add(&{g.task_scopes[g.task_scopes.len() - 1]}, &{t}->done); "
+    }
+    return "(\{ {c_type(body_ty)} t_body = {body}; {task} {t} = lu_alloc(sizeof *{t}); {t}->done = false; {t}->body = t_body; {join}lu_task_start(lu_run_{type_key(task_ty)}, {t}); {t}; \})"
+}
+
+/// `select`: the channels and values first, in order, then `lu_select` picks
+/// a case, whose body runs.
+fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
+    let saved = g.begin_flat()
+    var cases: []str = []
+    var timeout = "-1"
+    var after_body: ?ArmBody = none
+    // The cases with a body, in order: a receive's item type and temporaries.
+    var chosen: []SelectArm = []
+    var items: []Ty = []
+    var values: []str = []
+    var flags: []str = []
+    for arm in arms {
+        match arm.kind {
+            Recv(binding, channel) => {
+                var item = Ty.Bad
+                match g.info.ty(channel) {
+                    Handle(kind, inner) => {
+                        item = inner.clone()
+                    }
+                    _ => {}
+                }
+                let c = g.expr(channel)
+                let tc = g.fresh("t_chan")
+                let td = g.fresh("t_val")
+                let tok = g.fresh("t_ok")
+                g.line("lu_chan *{tc} = {c}; {c_type(item)} {td}; bool {tok} = false;")
+                cases.push("\{false, {tc}, &{td}, &{tok}\}")
+                chosen.push(arm.clone())
+                items.push(item)
+                values.push(td)
+                flags.push(tok)
+            }
+            Send(channel, value) => {
+                let item = g.info.final_ty(value)
+                let c = g.expr(channel)
+                let v = g.expr(value)
+                let tc = g.fresh("t_chan")
+                let tv = g.fresh("t_val")
+                g.line("lu_chan *{tc} = {c}; {c_type(item)} {tv} = {v};")
+                cases.push("\{true, {tc}, &{tv}, NULL\}")
+                chosen.push(arm.clone())
+                items.push(Ty.Bad)
+                values.push("")
+                flags.push("")
+            }
+            After(ms) => {
+                let t = g.fresh("t_ms")
+                let c = g.expr(ms)
+                g.line("int64_t {t} = {c};")
+                timeout = "({t} < 0 ? 0 : {t})"
+                after_body = arm.body.clone()
+            }
+        }
+    }
+    let tcases = g.fresh("t_cases")
+    let k = g.fresh("t_case")
+    let n = cases.len()
+    if n > 0 {
+        g.line("lu_case {tcases}[] = \{{cases.join(", ")}\};")
+    } else {
+        g.line("lu_case *{tcases} = NULL;")
+    }
+    g.line("int64_t {k} = lu_select({tcases}, {n}, {timeout}, {line});")
+    // An `if` chain, not a `switch`: `break` in a body leaves the enclosing loop.
+    for i in 0..chosen.len() {
+        let head = if i == 0 { "" } else { "else " }
+        g.line("{head}if ({k} == {i}) \{")
+        g.indent += 1
+        g.scopes.push({})
+        match chosen[i].kind {
+            Recv(binding, channel) => {
+                if let b = binding {
+                    if b.name != "_" {
+                        let opt = c_type(Ty.Optional(items[i].clone()))
+                        let x = g.declare(b.name, false)
+                        g.line("{opt} {x} = {flags[i]} ? ({opt})\{true, {values[i]}\} : ({opt})\{0\};")
+                    }
+                }
+            }
+            _ => {}
+        }
+        g.arm_body(chosen[i].body)
+        g.scopes.pop()
+        g.indent -= 1
+        g.line("\}")
+    }
+    if let body = after_body {
+        let head = if n == 0 { "" } else { "else " }
+        g.line("{head}if ({k} == {n}) \{")
+        g.indent += 1
+        g.arm_body(body)
+        g.indent -= 1
+        g.line("\}")
+    }
+    return g.end_flat(saved)
+}
+
+fn (g: mut Gen) arm_body(body: ArmBody) {
+    match body {
+        Expr(x) => {
+            g.discard(x)
+        }
+        Block(b) => {
+            g.indent -= 1
+            g.block(b)
+            g.indent += 1
+        }
+    }
+}
+
+/// `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
+fn (g: mut Gen) handle_new(e: Expr, args: []Arg) -> str {
+    let ty = g.info.ty(e)
+    let value = g.expr(args[0].e)
+    let t = g.fresh("t_handle")
+    let c = c_type(ty)
+    if is_handle(ty, HandleKind.Atomic) {
+        return "lu_atomic_new({value})"
+    }
+    if is_handle(ty, HandleKind.Mutex) {
+        return "(\{ {c} {t} = lu_alloc(sizeof *{t}); lu_mutex_init(&{t}->mu); {t}->value = {value}; {t}; \})"
+    }
+    return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {t}->value = {value}; {t}; \})"
+}
+
+/// Methods of handles; `cs[0]` is the handle.
+fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: str, cs: []str, line: int) -> str {
+    let r = cs[0]
+    let c = c_type(recv_ty)
+    let t = g.fresh("t_handle")
+    let value = c_type(inner)
+    if kind == HandleKind.Chan {
+        return "lu_chan_close({r}, {line})"
+    }
+    if kind == HandleKind.Task {
+        if c_has_value(inner) {
+            return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {t}->result; \})"
+        }
+        return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); \})"
+    }
+    if kind == HandleKind.Mutex {
+        if method == "get" {
+            let cloned = clone_expr(inner, "{t}->value")
+            return "(\{ {c} {t} = {r}; lu_mutex_lock(&{t}->mu, {line}); {value} t_v = {cloned}; lu_mutex_unlock(&{t}->mu); t_v; \})"
+        }
+        return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
+    }
+    if kind == HandleKind.Shared {
+        return clone_expr(inner, "({r})->value")
+    }
+    if method == "get" {
+        return "__atomic_load_n(&({r})->value, __ATOMIC_SEQ_CST)"
+    }
+    if method == "set" {
+        return "__atomic_store_n(&({r})->value, {cs[1]}, __ATOMIC_SEQ_CST)"
+    }
+    return "lu_atomic_add({r}, {cs[1]}, {line})"
+}
+
+/// `m.with(f)` and `s.with(f)`: `f` runs on the value, holding the lock of a
+/// `Mutex`. `cs` holds the handle and the function.
+fn (g: mut Gen) handle_with(recv_ty: Ty, result: Ty, cs: []str, line: int) -> str {
+    let c = c_type(recv_ty)
+    let is_mutex = is_handle(recv_ty, HandleKind.Mutex)
+    var inner = Ty.Bad
+    match recv_ty {
+        Handle(kind, x) => {
+            inner = x.clone()
+        }
+        _ => {}
+    }
+    let mode = if is_mutex { Mode.Mut } else { Mode.Read }
+    let f_ty = Ty.Fn([FnParam{ mode: mode, ty: inner }], result.clone())
+    let t = g.fresh("t_handle")
+    let f = g.fresh("t_f")
+    let head = "{c} {t} = {cs[0]}; {c_type(f_ty)} {f} = {cs[1]}; "
+    let arg = if is_mutex { "&{t}->value" } else { "{t}->value" }
+    let call = "{f}.call({f}.env, {arg})"
+    var lock = ""
+    var unlock = ""
+    if is_mutex {
+        lock = "lu_mutex_lock(&{t}->mu, {line}); "
+        unlock = "lu_mutex_unlock(&{t}->mu); "
+    }
+    if c_has_value(result) {
+        return "(\{ {head}{lock}{c_type(result)} t_r = {call}; {unlock}t_r; \})"
+    }
+    return "(\{ {head}{lock}{call}; {unlock}\})"
 }
 
 fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
@@ -2689,6 +3073,28 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "io.write" {
         return "lu_io_write({cs[0]})"
     }
+    if key == "http.get" || key == "http.post" {
+        let r = c_type(fallible(Ty.Str))
+        let h = g.fresh("t_headers")
+        var method = "GET"
+        var body = "(lu_str)\{0\}"
+        var has_body = "false"
+        if name == "post" {
+            method = "POST"
+            body = cs[2]
+            has_body = "true"
+        }
+        return "(\{ {c_type(str_list)} {h} = {cs[1]}; lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_http(\"{method}\", {cs[0]}, {h}.ptr, {h}.len, {body}, {has_body}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if module == "sys" {
+        return g.sys_call(name, cs, out, err, ok)
+    }
+    if key == "time.sleep" {
+        return "lu_sleep_ms({cs[0]})"
+    }
+    if key == "time.now_ms" {
+        return "lu_now_ms()"
+    }
     return "lu_io_eprint({cs[0]})"
 }
 
@@ -2809,5 +3215,58 @@ fn (g: mut Gen) bind_pattern(p: Pattern, enum_name: str, s: str) {
             }
         }
         _ => {}
+    }
+}
+
+/// Calls into `std/sys`, the primitives under `std/http` and `std/ui`.
+fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) -> str {
+    // Padded, since the default text of a call is built before it is chosen.
+    var cs = args.clone()
+    for cs.len() < 3 {
+        cs.push("")
+    }
+    let opt_str = c_type(Ty.Optional(Ty.Str))
+    if name == "listen" || name == "connect" || name == "accept" {
+        let r = c_type(fallible(Ty.Int))
+        var call = "lu_sock_accept({cs[0]}, &{out}, &{err})"
+        if name == "listen" {
+            call = "lu_sock_open({cs[0]}, true, &{out}, &{err})"
+        } else if name == "connect" {
+            call = "lu_sock_open({cs[0]}, false, &{out}, &{err})"
+        }
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "write" || name == "ws_send" {
+        let r = c_type(fallible(Ty.Unit))
+        var call = "lu_sock_write({cs[0]}, {cs[1]}, &{err})"
+        if name == "ws_send" {
+            call = "lu_ws_send({cs[0]}, {cs[1]}, {cs[2]}, &{err})"
+        }
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
+    }
+    if name == "read_until" || name == "read_n" {
+        let r = c_type(fallible(Ty.Str))
+        var call = "lu_sock_read_until({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err})"
+        if name == "read_n" {
+            call = "lu_sock_read_n({cs[0]}, {cs[1]}, &{out}, &{err})"
+        }
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "ws_recv" {
+        let r = c_type(fallible(Ty.Optional(Ty.Str)))
+        let some = g.fresh("t_some")
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})"
+    }
+    return match name {
+        "close" => "lu_sock_close({cs[0]})"
+        "shutdown" => "lu_sock_shutdown({cs[0]})"
+        "timeout" => "lu_sock_timeout({cs[0]}, {cs[1]})"
+        "lower" => "lu_lower_ascii({cs[0]})"
+        "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
+        "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
+        "percent_decode" => "lu_percent_decode({cs[0]})"
+        "ws_accept_key" => "lu_ws_accept_key({cs[0]})"
+        "ws_new_key" => "lu_ws_new_key()"
+        _ => "lu_script"
     }
 }

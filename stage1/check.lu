@@ -2,7 +2,8 @@
 // messages as stage0's checker (`stage0/src/checker.rs`) for Lu0. It records
 // what the C backend needs in `Info`.
 //
-// Not here yet: concurrency. Ownership is checked afterwards, in `own.lu`.
+// Not here yet: `uses` clauses, JSON, and the `std/http`, `std/ai` and `std/ui`
+// modules. Ownership is checked afterwards, in `own.lu`.
 
 struct CheckResult {
     info: Info
@@ -58,6 +59,33 @@ struct Checker {
     allow_reserved: bool
     /// In an expanded program: what the generic program decided.
     hints: Hints
+    /// The `scope` blocks being checked, outermost first.
+    task_scopes: []ScopeFrame
+    /// Where the standard library written in Lu starts (`Program.std_from`):
+    /// it, and code the compiler generates, may use `__` in names.
+    std_from: int
+    std_files: []StdFile
+}
+
+/// A `scope` being checked, with what its tasks and its own code do with the
+/// variables declared outside it.
+struct ScopeFrame {
+    /// Scopes from this index on are inside the `scope`.
+    scope_index: int
+    closure_depth: int
+    loop_depth: int
+    try_count: int
+    reads: map[str]bool
+    writes: map[str]bool
+    tasks: []TaskSite
+}
+
+/// A task spawned directly in a `scope`: the variables it borrows.
+struct TaskSite {
+    reads: map[str]bool
+    writes: map[str]bool
+    in_loop: bool
+    span: Span
 }
 
 /// A closure being checked.
@@ -67,6 +95,11 @@ struct ClosureCtx {
     escaping: bool
     captures: []Field
     mutated: map[str]bool
+    /// The body of a task (`spawn`).
+    is_task: bool
+    /// For a task: the `scope` it was spawned in directly (an index in
+    /// `Checker.task_scopes`), or -1.
+    task_frame: int
 }
 
 /// A function-typed parameter: a borrow of a closure that may live on the
@@ -124,7 +157,7 @@ fn check_expanded(program: Program, hints: own Hints) -> CheckResult {
 }
 
 fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> CheckResult {
-    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints }
+    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone() }
     c.collect(program)
     // Constants first, so functions can use constants declared after them.
     for item in program.items {
@@ -197,21 +230,32 @@ fn (c: mut Checker) unsupported(what: str, span: Span) {
 fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
     if is_builtin(name) {
         c.error("`{name}` is a built-in function and cannot be redefined", span)
-    } else if !c.allow_reserved && name.contains("__") {
+    } else if !c.allow_reserved && name.contains("__") && span.start < c.std_from {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
     } else if name == "Error" || name == "Json" || name == "Task" || name == "Mutex" || name == "Shared" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
     } else if name == "Eq" || name == "Ordered" || name == "Hash" || name == "Clone" {
         c.error("`{name}` is a built-in bound and cannot be redefined", span)
     } else if names.has(name) {
-        c.error("`{name}` is declared more than once", span)
+        let first = names.get(name) ?? span
+        if span.start >= c.std_from && first.start < c.std_from {
+            var module = "std"
+            for f in c.std_files {
+                if f.base <= span.start {
+                    module = f.module
+                }
+            }
+            c.error_help("`{name}` is a name of `{module}`, which this program uses", first, "choose another name for it")
+        } else {
+            c.error("`{name}` is declared more than once", span)
+        }
     } else {
         names.set(name, span)
     }
 }
 
 fn (c: mut Checker) reserved(name: str, span: Span) {
-    if !c.allow_reserved && name.contains("__") {
+    if !c.allow_reserved && name.contains("__") && span.start < c.std_from {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
     }
 }
@@ -224,7 +268,11 @@ fn (c: mut Checker) collect(program: Program) {
         match item {
             Struct(s) => {
                 c.declare(mut names, s.name, s.name_span)
-                c.info.structs.set(s.name, StructInfo{ params: type_param_names(s.type_params), is_copy: s.is_copy })
+                var field_docs: []?str = []
+                for f in s.fields {
+                    field_docs.push(f.doc)
+                }
+                c.info.structs.set(s.name, StructInfo{ params: type_param_names(s.type_params), is_copy: s.is_copy, doc: s.doc, field_docs: field_docs })
             }
             Enum(e) => {
                 c.declare(mut names, e.name, e.name_span)
@@ -246,9 +294,6 @@ fn (c: mut Checker) collect(program: Program) {
                 c.collect_enum(e)
             }
             Fn(f) => {
-                if let caps = f.caps {
-                    c.unsupported("`uses` clauses", f.name_span)
-                }
                 if f.name == "browser" && f.receiver.is_none() {
                     c.unsupported("the browser part of a program (`fn browser()`)", f.name_span)
                 }
@@ -264,10 +309,13 @@ fn (c: mut Checker) collect(program: Program) {
                 c.declare(mut names, decl.name, decl.name_span)
             }
             Import(path, span) => {
-                if path == "std/fs" || path == "std/os" || path == "std/io" {
-                    c.imports.set(path.slice(4, path.len()), true)
-                } else if path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" {
-                    c.unsupported("`{path}`", span)
+                // `std/sys`: the primitives under the standard library written in Lu.
+                let std_only = path == "std/sys" && span.start >= c.std_from
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui"
+                if known || std_only {
+                    // Imports apply to the whole module, so several files may import the same module.
+                    let parts = path.split("/")
+                    c.imports.set(parts[parts.len() - 1], true)
                 } else {
                     c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock` and `std/ui`")
                 }
@@ -339,7 +387,11 @@ fn (c: mut Checker) collect_struct(s: StructDecl) {
     let saved = c.enter_type_params(s.type_params, false)
     let fields = c.resolve_fields(s.fields, "field")
     c.type_params = saved
-    c.info.structs.set(s.name, StructInfo{ params: type_param_names(s.type_params), fields: fields, is_copy: s.is_copy })
+    var field_docs: []?str = []
+    for f in s.fields {
+        field_docs.push(f.doc)
+    }
+    c.info.structs.set(s.name, StructInfo{ params: type_param_names(s.type_params), fields: fields, is_copy: s.is_copy, doc: s.doc, field_docs: field_docs })
 }
 
 fn (c: mut Checker) collect_enum(e: EnumDecl) {
@@ -685,7 +737,7 @@ fn (c: mut Checker) enter_type_params(params: []TypeParam, bounds_allowed: bool)
         if is_builtin_type(p.name) || c.decl_params(p.name).is_some() {
             c.error("type parameter `{p.name}` has the name of an existing type", p.span)
         }
-        if !c.allow_reserved && p.name.contains("__") {
+        if !c.allow_reserved && p.name.contains("__") && p.span.start < c.std_from {
             c.error("`{p.name}`: identifiers containing `__` are reserved for the compiler", p.span)
         }
         if p.bounds.len() > 0 && !bounds_allowed {
@@ -1058,13 +1110,20 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             return Ty.Fn(ps, r)
         }
         App(name, args) => {
-            if name == "Mutex" || name == "Shared" || name == "Atomic" || name == "chan" || name == "Task" {
-                c.unsupported("`{name}`", t.span)
-                return Ty.Bad
-            }
             var arg_types: []Ty = []
             for a in args {
                 arg_types.push(c.resolve_type(a))
+            }
+            if let kind = handle_from_name(name) {
+                if arg_types.len() != 1 {
+                    c.error("`{name}` takes one type argument", t.span)
+                    return Ty.Bad
+                }
+                if kind == HandleKind.Atomic && !is_int(arg_types[0]) && !is_bad(arg_types[0]) {
+                    c.error("`Atomic` only holds an `int`: `Atomic[int]`", t.span)
+                    return Ty.Bad
+                }
+                return Ty.Handle(kind, arg_types[0].clone())
             }
             if let params = c.decl_params(name) {
                 if params.len() == 0 {
@@ -1098,8 +1157,15 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if name == "str" {
                 return Ty.Str
             }
-            if name == "Json" || name == "Task" || name == "Mutex" || name == "Shared" || name == "Atomic" || name == "chan" {
-                c.unsupported("`{name}`", t.span)
+            if name == "Json" {
+                return Ty.Json
+            }
+            // A task that returns nothing.
+            if name == "Task" {
+                return Ty.Handle(HandleKind.Task, Ty.Unit)
+            }
+            if name == "Mutex" || name == "Shared" || name == "Atomic" || name == "chan" {
+                c.error("`{name}` needs a type argument: `{name}[T]`", t.span)
                 return Ty.Bad
             }
             if is_unsupported_number(name) {
@@ -1168,13 +1234,18 @@ fn (c: Checker) peek_type(t: TypeExpr) -> Ty {
             for a in args {
                 arg_types.push(c.peek_type(a))
             }
+            if let kind = handle_from_name(name) {
+                if arg_types.len() == 1 {
+                    return Ty.Handle(kind, arg_types[0].clone())
+                }
+            }
             var ok = false
             if let params = c.decl_params(name) {
                 ok = params.len() == arg_types.len()
             }
             if ok { c.named_type(name, arg_types) } else { Ty.Bad }
         }
-        Named(name) => c.named(name)
+        Named(name) => if name == "Task" { Ty.Handle(HandleKind.Task, Ty.Unit) } else { c.named(name) }
     }
 }
 
@@ -1190,6 +1261,9 @@ fn (c: Checker) named(name: str) -> Ty {
     }
     if name == "str" {
         return Ty.Str
+    }
+    if name == "Json" {
+        return Ty.Json
     }
     if c.is_type_param(name) {
         return Ty.Param(name)
@@ -1425,6 +1499,9 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.check_stmt_expr(e, true)
         }
         Return(value, span) => {
+            if c.own_scope() >= 0 {
+                c.error_help("cannot `return` from inside a `scope`", span, "the scope waits for its tasks: set a variable, and return after the scope")
+            }
             let expected = c.resolve_vars(c.ret)
             if has_vars(expected) {
                 // A closure whose result comes from what it returns (`xs.map(fn(x) \{ ... \})`).
@@ -1473,8 +1550,11 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
 }
 
 fn (c: mut Checker) check_jump(word: str, span: Span) {
+    let frame = c.own_scope()
     if c.in_loop_header {
         c.error("`{word}` cannot be used in a loop header", span)
+    } else if frame >= 0 && c.task_scopes[frame].loop_depth == c.loop_depth && c.loop_depth > 0 {
+        c.error_help("`{word}` cannot leave a `scope`", span, "the scope waits for its tasks: leave the loop after the scope")
     } else if c.loop_depth == 0 {
         c.error("`{word}` outside of a loop", span)
     }
@@ -1497,6 +1577,22 @@ fn (c: mut Checker) check_stmt_expr(e: Expr, strict: bool) {
             c.check_or(e, false)
         }
         Propagate(inner) => {
+            c.check_value(e, none)
+        }
+        // `<-done` waits for a value and drops it.
+        Spawn(closure) => {
+            c.check_value(e, none)
+        }
+        Send(channel, value) => {
+            c.check_value(e, none)
+        }
+        Recv(channel) => {
+            c.check_value(e, none)
+        }
+        Select(arms) => {
+            c.check_value(e, none)
+        }
+        Scope(body) => {
             c.check_value(e, none)
         }
         Call(callee, callee_span, type_args, args) => {
@@ -1551,6 +1647,16 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                 List(item) => {
                     item_ty = item.clone()
                 }
+                // Receives until the channel is closed.
+                Handle(kind, item) => {
+                    if kind == HandleKind.Chan && !owned {
+                        item_ty = item.clone()
+                    } else if kind == HandleKind.Chan {
+                        c.error("received values are already owned: write `for x in channel`", iter.span)
+                    } else {
+                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+                    }
+                }
                 Bad => {}
                 Str => {
                     c.error_help("cannot iterate over a `str`", iter.span, "iterate over its bytes with `for i in 0..s.len() \{ s.byte(i) \}`")
@@ -1562,7 +1668,7 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                     c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
                 }
             }
-            if !owned {
+            if !owned && !is_any_handle(iter_ty) {
                 let path = place_path(iter)
                 if path.len() > 0 {
                     let scope_index = c.binding_scope(path[0])
@@ -1629,9 +1735,59 @@ fn (c: mut Checker) check_place_help(e: Expr, help: str) -> bool {
         return false
     }
     if path.len() > 0 {
+        let index = c.binding_scope(path[0])
+        if index >= 0 {
+            c.note_scope_access(path[0], index, true)
+        }
         return c.note_capture_mutation(path[0], e.span)
     }
     return true
+}
+
+/// Records a use (or a write) of `name`, declared in scope `index`, by the
+/// own code of each enclosing `scope` it is declared outside of (inside one
+/// of the scope's tasks, the task records it as a capture).
+fn (c: mut Checker) note_scope_access(name: str, index: int, write: bool) {
+    for i in 0..c.task_scopes.len() {
+        if index >= c.task_scopes[i].scope_index {
+            continue
+        }
+        let depth = c.task_scopes[i].closure_depth
+        var in_own_task = false
+        if depth < c.closures.len() {
+            in_own_task = c.closures[depth].is_task && c.closures[depth].task_frame == i
+        }
+        if !in_own_task {
+            if write {
+                c.task_scopes[i].writes.set(name, true)
+            } else {
+                c.task_scopes[i].reads.set(name, true)
+            }
+        }
+    }
+}
+
+/// The innermost `scope` whose own code (outside any closure) is being
+/// checked, or -1.
+fn (c: Checker) own_scope() -> int {
+    if c.task_scopes.len() == 0 {
+        return -1
+    }
+    let last = c.task_scopes.len() - 1
+    if c.task_scopes[last].closure_depth == c.closures.len() {
+        return last
+    }
+    return -1
+}
+
+/// Whether the closure `k` borrows a variable declared in scope `index`.
+fn (c: Checker) closure_borrows(k: int, index: int) -> bool {
+    if c.closures[k].is_task {
+        // A task owns what it moved in, and borrows the rest from its `scope`.
+        let frame = c.closures[k].task_frame
+        return frame >= 0 && index < c.task_scopes[frame].scope_index
+    }
+    return !c.closures[k].escaping
 }
 
 /// A closure modifying a variable it captures: only allowed when the
@@ -1646,7 +1802,9 @@ fn (c: mut Checker) note_capture_mutation(name: str, span: Span) -> bool {
         if c.closures[k].scope_base <= index {
             break
         }
-        if c.closures[k].escaping {
+        // A task owns what it moved in, and borrows the rest exclusively
+        // (checked at the end of its `scope`).
+        if c.closures[k].escaping && !c.closures[k].is_task {
             c.error_help("cannot modify `{name}` inside a closure that escapes", span, "a closure stored, returned or passed as `own` keeps its own copy of `{name}`; only one passed directly to a function-typed parameter (`f: fn(...)`) can modify it")
             return false
         }
@@ -1671,7 +1829,7 @@ fn (c: mut Checker) use_local(name: str, span: Span) -> ?Local {
             if c.closures[k].scope_base <= index {
                 break
             }
-            borrowed_capture = borrowed_capture || (c.closures[k].escaping && is_borrowed_fn(local))
+            borrowed_capture = borrowed_capture || (!c.closure_borrows(k, index) && is_borrowed_fn(local))
             var known = false
             for cap in c.closures[k].captures {
                 known = known || cap.name == name
@@ -1681,6 +1839,8 @@ fn (c: mut Checker) use_local(name: str, span: Span) -> ?Local {
             }
             k -= 1
         }
+        // Calling a borrowed function may modify what its closure borrows.
+        c.note_scope_access(name, index, is_borrowed_fn(local))
         if borrowed_capture && !c.allow_reserved {
             c.error_help("the borrowed function `{name}` cannot be used by a closure that escapes", span, "take it as `own` to keep it: `{name}: own {show(local.ty)}`")
         }
@@ -1709,6 +1869,7 @@ fn (c: Checker) resolve_vars(t: Ty) -> Ty {
         Optional(inner) => Ty.Optional(c.resolve_vars(inner))
         Result(value, err) => Ty.Result(c.resolve_vars(value), c.resolve_vars(err))
         Map(key, value) => Ty.Map(c.resolve_vars(key), c.resolve_vars(value))
+        Handle(kind, inner) => Ty.Handle(kind, c.resolve_vars(inner))
         Struct(name, args) => Ty.Struct(name, c.resolve_list(args))
         Enum(name, args) => Ty.Enum(name, c.resolve_list(args))
         Iface(name, args) => Ty.Iface(name, c.resolve_list(args))
@@ -1925,6 +2086,14 @@ fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
             match y {
                 Map(k2, v2) => {
                     return c.unify_types(k1, k2) && c.unify_types(v1, v2)
+                }
+                _ => {}
+            }
+        }
+        Handle(k1, p) => {
+            match y {
+                Handle(k2, q) => {
+                    return k1 == k2 && c.unify_types(p, q)
                 }
                 _ => {}
             }
@@ -2322,7 +2491,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         }
         MethodCall(receiver, method, method_span, args) => {
             if let module = c.module_ref(receiver) {
-                ty = c.check_module_call(e, module, method, method_span, args)
+                ty = c.check_module_call(e, module, method, method_span, args, expected)
             } else if c.is_variant_ref(receiver) {
                 ty = c.check_variant(e, receiver, method, method_span, true, args, expected)
             } else {
@@ -2331,6 +2500,18 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         }
         StructLit(name, type_args, fields) => {
             ty = c.check_struct_lit(e, name, type_args, fields, expected)
+            // The answers of an agent are decoded from JSON.
+            match ty {
+                Struct(s, targs) => {
+                    if s == "Agent" && c.info.interfaces.has("Model") && targs.len() > 0 {
+                        var visiting: []Ty = []
+                        if let problem = c.schema_problem(targs[0], mut visiting) {
+                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         If(binding, cond, then, otherwise) => {
             return c.check_if(e, true, expected)
@@ -2339,25 +2520,33 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             return c.check_match(e, true, expected)
         }
         Closure(closure) => {
-            ty = c.check_closure(e, closure, expected)
+            ty = c.check_closure(e, closure, expected, false)
         }
         Spawn(closure) => {
-            c.unsupported("`spawn`", e.span)
+            ty = c.check_spawn(e, closure)
         }
         ChanNew(item, cap) => {
-            c.unsupported("channels", e.span)
+            let item_ty = c.resolve_type(item)
+            if let x = cap {
+                c.check_against(x, Ty.Int)
+            }
+            ty = Ty.Handle(HandleKind.Chan, item_ty)
         }
         Send(channel, value) => {
-            c.unsupported("channels", e.span)
+            let item = c.chan_item(channel)
+            c.check_against(value, item)
+            ty = Ty.Unit
         }
         Recv(channel) => {
-            c.unsupported("channels", e.span)
+            ty = Ty.Optional(c.chan_item(channel))
         }
         Select(arms) => {
-            c.unsupported("`select`", e.span)
+            c.check_select(e, arms)
+            ty = Ty.Unit
         }
         Scope(body) => {
-            c.unsupported("`scope`", e.span)
+            c.check_scope(body)
+            ty = Ty.Unit
         }
     }
     return c.record(e, ty)
@@ -2466,6 +2655,10 @@ fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
     let ty = c.check_value(inner, none)
     match ty {
         Result(value, err) => {
+            let frame = c.own_scope()
+            if frame >= 0 && c.task_scopes[frame].try_count == c.try_errors.len() {
+                c.error_help("`?` cannot leave a `scope`", span, "handle the error with `or`, or with a `try` inside the scope")
+            }
             if c.try_errors.len() > 0 {
                 // The `catch` decides how errors arrive (see `check_try`).
                 let top = c.try_errors.len() - 1
@@ -2721,7 +2914,13 @@ fn (c: Checker) module_ref(receiver: Expr) -> ?str {
     }
 }
 
-fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Span, args: []Arg) -> Ty {
+fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Span, args: []Arg, expected: ?Ty) -> Ty {
+    // A module written in Lu (`std/ai`): `ai.model(x)` calls `ai__model`.
+    let lu_name = "{module}__{name}"
+    if module_fn(module, name).is_none() && c.info.fns.has(lu_name) {
+        c.info.lu_module_calls.set(e.id, lu_name)
+        return c.check_call(e, lu_name, span, [], args, expected)
+    }
     if let sig = module_fn(module, name) {
         c.check_args("`{module}.{name}`", span, sig.params, [], args)
         c.info.module_calls.set(e.id, true)
@@ -2790,7 +2989,7 @@ fn value_params(params: []FnParam) -> []ParamSig {
 
 /// `fn(x: int, y) -> int \{ ... \}`. Parameter types and the result missing
 /// from the literal come from the expected function type.
-fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> Ty {
+fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty, task: bool) -> Ty {
     var mismatch = false
     var has_expected = false
     var want_params: []FnParam = []
@@ -2836,7 +3035,11 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> T
     } else if has_expected {
         ret = want_ret.clone()
     }
-    let escaping = closure.escapes ?? !c.nonescaping.has(e.id)
+    let escaping = task || (closure.escapes ?? !c.nonescaping.has(e.id))
+    var task_frame = -1
+    if task && c.own_scope() >= 0 {
+        task_frame = c.task_scopes.len() - 1
+    }
 
     // The body is a function of its own: `return`, `?`, `break` and `try`
     // refer to it, not to the enclosing function.
@@ -2848,14 +3051,14 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> T
     c.loop_depth = 0
     c.in_loop_header = false
     c.try_errors = []
-    c.closures.push(ClosureCtx{ scope_base: c.scopes.len(), escaping: escaping })
+    c.closures.push(ClosureCtx{ scope_base: c.scopes.len(), escaping: escaping, is_task: task, task_frame: task_frame })
     c.scopes.push({})
     for k in 0..params.len() {
         c.declare_local(params[k].name, closure.params[k].span, Local{ ty: params[k].ty.clone(), kind: LocalKind.Param, mode: params[k].mode })
     }
     c.check_block(closure.body)
     c.scopes.pop()
-    let ctx = c.closures.pop() ?? ClosureCtx{ scope_base: 0, escaping: escaping }
+    let ctx = c.closures.pop() ?? ClosureCtx{ scope_base: 0, escaping: escaping, is_task: task, task_frame: task_frame }
     c.ret = saved_ret
     c.loop_depth = saved_loop
     c.in_loop_header = saved_header
@@ -2875,13 +3078,356 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty) -> T
     let ty = sig_type(params, final_ret)
     var by_ref: []bool = []
     for cap in ctx.captures {
-        by_ref.push(c.binding_scope(cap.name) >= 0 && !ctx.escaping)
+        let index = c.binding_scope(cap.name)
+        var borrows = false
+        if index >= 0 {
+            if task {
+                borrows = task_frame >= 0 && index < c.task_scopes[task_frame].scope_index
+            } else {
+                borrows = !ctx.escaping
+            }
+        }
+        by_ref.push(borrows)
     }
-    c.info.closures.set(e.id, ClosureInfo{ params: params, ret: final_ret, captures: ctx.captures, mutated: ctx.mutated, escaping: escaping, by_ref: by_ref })
+    // A task of a `scope`: what it borrows, for the scope's checks.
+    if task_frame >= 0 {
+        var borrowed: map[str]bool = {}
+        var writes: map[str]bool = {}
+        for i in 0..ctx.captures.len() {
+            if by_ref[i] {
+                let name = ctx.captures[i].name
+                borrowed.set(name, true)
+                if ctx.mutated.has(name) {
+                    writes.set(name, true)
+                }
+                // Calling a borrowed function may modify what its closure borrows.
+                if let local = c.lookup(name) {
+                    if is_borrowed_fn(local) {
+                        writes.set(name, true)
+                    }
+                }
+            }
+        }
+        let in_loop = c.loop_depth > c.task_scopes[task_frame].loop_depth
+        c.task_scopes[task_frame].tasks.push(TaskSite{ reads: borrowed, writes: writes, in_loop: in_loop, span: e.span })
+    }
+    c.info.closures.set(e.id, ClosureInfo{ params: params, ret: final_ret, captures: ctx.captures, mutated: ctx.mutated, escaping: escaping, by_ref: by_ref, task: task })
     if mismatch {
         return Ty.Bad
     }
     return ty
+}
+
+/// `spawn { ... }`: the body of a task, which returns a `T` (or nothing).
+fn (c: mut Checker) check_spawn(e: Expr, closure: Closure) -> Ty {
+    let result = c.fresh_var()
+    let expected = Ty.Fn([], result)
+    return match c.check_closure(e, closure, expected, true) {
+        Fn(params, ret) => Ty.Handle(HandleKind.Task, ret.clone())
+        _ => Ty.Bad
+    }
+}
+
+/// The item type of a channel.
+fn (c: mut Checker) chan_item(channel: Expr) -> Ty {
+    let t = c.check_value(channel, none)
+    match t {
+        Handle(kind, item) => {
+            if kind == HandleKind.Chan {
+                return item.clone()
+            }
+        }
+        Bad => {
+            return Ty.Bad
+        }
+        _ => {}
+    }
+    c.error("expected a channel, found `{show(t)}`", channel.span)
+    return Ty.Bad
+}
+
+fn (c: mut Checker) check_select(e: Expr, arms: []SelectArm) {
+    if arms.len() == 0 {
+        c.error("`select` needs at least one case", e.span)
+    }
+    var timeouts = 0
+    for arm in arms {
+        c.scopes.push({})
+        match arm.kind {
+            Recv(binding, channel) => {
+                let item = c.chan_item(channel)
+                if let b = binding {
+                    if b.name != "_" {
+                        c.declare_local(b.name, b.span, Local{ ty: Ty.Optional(item), kind: LocalKind.Let, mode: Mode.Read })
+                    }
+                }
+            }
+            Send(channel, value) => {
+                let item = c.chan_item(channel)
+                c.check_against(value, item)
+            }
+            After(ms) => {
+                timeouts += 1
+                if timeouts > 1 {
+                    c.error("a `select` has at most one `after` case", arm.span)
+                }
+                c.check_against(ms, Ty.Int)
+            }
+        }
+        match arm.body {
+            Expr(x) => {
+                c.check_stmt_expr(x, false)
+            }
+            Block(b) => {
+                c.check_block(b)
+            }
+        }
+        c.scopes.pop()
+    }
+}
+
+/// The first name (in order) that is in both sets, or "".
+fn first_common(a: map[str]bool, b: map[str]bool) -> str {
+    for name in sort_strs(a.keys()) {
+        if b.has(name) {
+            return name
+        }
+    }
+    return ""
+}
+
+/// `scope { ... }`: checks the body, then that its tasks and its own code
+/// never write a borrowed variable another of them uses.
+fn (c: mut Checker) check_scope(body: Block) {
+    c.task_scopes.push(ScopeFrame{ scope_index: c.scopes.len(), closure_depth: c.closures.len(), loop_depth: c.loop_depth, try_count: c.try_errors.len() })
+    c.check_block(body)
+    let frame = c.task_scopes.pop() ?? ScopeFrame{}
+    for i in 0..frame.tasks.len() {
+        let task = frame.tasks[i].clone()
+        let names = sort_strs(task.writes.keys())
+        if task.in_loop && names.len() > 0 {
+            c.error_help("`{names[0]}` is modified by a task spawned in a loop: the tasks would write it at the same time", task.span, "give each task its own result (`t.wait()`, a channel), or use a `Mutex`")
+            continue
+        }
+        var conflict = ""
+        for j in (i + 1)..frame.tasks.len() {
+            if conflict == "" {
+                let other = frame.tasks[j].clone()
+                conflict = first_common(task.writes, other.reads)
+                if conflict == "" {
+                    conflict = first_common(task.writes, other.writes)
+                }
+                if conflict == "" {
+                    conflict = first_common(other.writes, task.reads)
+                }
+            }
+        }
+        if conflict != "" {
+            c.error_help("`{conflict}` is used by two tasks of this scope, and one of them modifies it", task.span, "give each task its own variable, or use a `Mutex`")
+            continue
+        }
+        var written = first_common(task.writes, frame.reads)
+        if written == "" {
+            written = first_common(task.writes, frame.writes)
+        }
+        if written != "" {
+            c.error_help("`{written}` is modified by a task while the scope's own code also uses it", task.span, "use it after the `scope`, when every task has finished")
+        } else {
+            let read = first_common(task.reads, frame.writes)
+            if read != "" {
+                c.error_help("`{read}` is read by a task while the scope's own code modifies it", task.span, "modify it before or after the `scope`")
+            }
+        }
+    }
+}
+
+/// `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
+fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, type_args: []TypeExpr, args: []Arg, expected: ?Ty) -> Ty {
+    var arity = 0
+    if op == JsonOp.Encode || op == JsonOp.Decode || op == JsonOp.Parse || op == JsonOp.Output {
+        arity = 1
+    }
+    if args.len() != arity {
+        let s = if arity == 1 { "" } else { "s" }
+        c.error("`{callee}` takes {arity} argument{s}, but {args.len()} were given", span)
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
+    for a in args {
+        c.info.arg_modes.set(a.e.id, Mode.Read)
+        if a.mut_mark {
+            c.error("`{callee}` does not take `mut` arguments", a.e.span)
+        }
+    }
+    var ty = Ty.Bad
+    if op == JsonOp.Encode {
+        ty = c.check_value(args[0].e, none)
+    } else if op == JsonOp.Parse {
+        c.check_against(args[0].e, Ty.Str)
+        ty = Ty.Json
+    } else {
+        var found = false
+        if type_args.len() == 1 {
+            ty = c.resolve_type(type_args[0])
+            found = true
+        } else if type_args.len() == 0 && (op == JsonOp.Decode || op == JsonOp.Output) {
+            if let x = expected {
+                match x {
+                    Result(value, err) => {
+                        ty = value.clone()
+                        found = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !found {
+            c.error("write the type: `{callee}[T](...)`", span)
+            ty = Ty.Bad
+        }
+        if args.len() > 0 {
+            c.check_against(args[0].e, Ty.Str)
+        }
+    }
+    var visiting: []Ty = []
+    if let problem = c.schema_problem(ty, mut visiting) {
+        // The input of a tool (see `tools.lu`): reported once, about the tool.
+        var tool = ""
+        match ty {
+            Struct(name, targs) => {
+                if name.ends_with("__args") {
+                    tool = name.slice(0, name.len() - 6)
+                }
+            }
+            _ => {}
+        }
+        var message = "this value must have a JSON form, but `{show(ty)}` does not: {problem}"
+        if tool != "" {
+            message = "the parameters of the tool `{tool}` must have a JSON form: {problem}"
+        } else if op == JsonOp.CheckSchema {
+            message = "the output type of an agent must have a JSON form, but `{show(ty)}` does not: {problem}"
+        }
+        if tool == "" || op == JsonOp.Decode {
+            c.error_help(message, span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+        }
+    }
+    c.info.json_calls.set(e.id, JsonCall{ op: op, ty: ty.clone() })
+    return match op {
+        Encode => Ty.Str
+        Decode => fallible(ty.clone())
+        Output => fallible(ty.clone())
+        Schema => Ty.Json
+        Parse => fallible(Ty.Json)
+        OutputSchema => Ty.Optional(Ty.Json)
+        CheckSchema => Ty.Unit
+    }
+}
+
+/// Why a type has no JSON form, if it has none.
+fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
+    return match t {
+        // A type parameter is checked in each expansion.
+        Int => none
+        Bool => none
+        Str => none
+        Json => none
+        Bad => none
+        Param(name) => none
+        Var(id) => none
+        List(item) => c.schema_problem(item, mut visiting)
+        Optional(inner) => c.schema_problem(inner, mut visiting)
+        Map(key, value) => {
+            if is_str(key) {
+                c.schema_problem(value, mut visiting)
+            } else {
+                "map keys must be `str`"
+            }
+        }
+        Struct(name, args) => {
+            var seen = false
+            for v in visiting {
+                if same(v, t) {
+                    seen = true
+                }
+            }
+            var problem: ?str = none
+            if !seen {
+                visiting.push(t.clone())
+                if let info = c.info.structs.get(name) {
+                    let env = param_map(info.params, args)
+                    for f in info.fields {
+                        if problem.is_none() {
+                            if let p = c.schema_problem(subst(f.ty, env), mut visiting) {
+                                problem = "field `{f.name}`: {p}"
+                            }
+                        }
+                    }
+                }
+                visiting.pop()
+            }
+            problem
+        }
+        Enum(name, args) => {
+            if c.info.is_plain(name) {
+                none
+            } else {
+                "the enum `{name}` has variants with fields"
+            }
+        }
+        _ => "`{show(t)}` has no JSON form"
+    }
+}
+
+fn (c: mut Checker) check_handle_new(kind: HandleKind, span: Span, type_args: []TypeExpr, args: []Arg, expected: ?Ty) -> Ty {
+    let name = handle_name(kind)
+    if args.len() != 1 {
+        c.error("`{name}` takes 1 argument, but {args.len()} were given", span)
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
+    let arg = args[0].clone()
+    if arg.mut_mark {
+        c.error("`{name}` does not take `mut` arguments", arg.e.span)
+    }
+    // The value moves into the handle.
+    c.info.arg_modes.set(arg.e.id, Mode.Own)
+    var wanted: ?Ty = none
+    if type_args.len() == 1 {
+        wanted = c.resolve_type(type_args[0])
+    } else if type_args.len() > 1 {
+        c.error("`{name}` takes one type argument", span)
+    } else if let x = expected {
+        match x {
+            Handle(k, inner) => {
+                if k == kind {
+                    wanted = inner.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    if kind == HandleKind.Atomic {
+        c.check_against(arg.e, Ty.Int)
+        return Ty.Handle(kind, Ty.Int)
+    }
+    var value = Ty.Bad
+    if let t = wanted {
+        value = c.check_against(arg.e, t)
+    } else {
+        value = c.check_value(arg.e, none)
+    }
+    if let t = wanted {
+        value = t
+    }
+    if !has_value(value) {
+        c.error("this expression has no value", arg.e.span)
+        return Ty.Bad
+    }
+    return Ty.Handle(kind, value)
 }
 
 fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty {
@@ -3157,27 +3703,43 @@ fn (c: mut Checker) check_coalesce(left: Expr, right: Expr) -> Ty {
     }
 }
 
-fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_args: []TypeExpr, args: []Arg, expected: ?Ty) -> Ty {
-    let json = callee == "to_json" || callee == "from_json" || callee == "json_schema" || callee == "json"
-    if json && !c.info.fns.has(callee) && c.lookup(callee).is_none() {
-        c.unsupported("the JSON built-ins", callee_span)
-        for a in args {
-            c.check_value(a.e, none)
-        }
-        return Ty.Bad
+/// A function name as the user wrote it: without the `__guard` the
+/// compiler adds around a function with a `uses` clause.
+fn shown_fn(name: str) -> str {
+    if name.ends_with("__guard") {
+        return name.slice(0, name.len() - 7)
     }
-    if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !c.info.fns.has(callee) && c.lookup(callee).is_none() {
-        c.unsupported("`{callee}`", callee_span)
-        for a in args {
-            c.check_value(a.e, none)
+    return name
+}
+
+fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_args: []TypeExpr, args: []Arg, expected: ?Ty) -> Ty {
+    // Capability frames, around calls of limited functions (see `tools.lu`).
+    if callee == "ai__caps_push" || callee == "ai__caps_pop" {
+        var params: []ParamSig = []
+        if callee == "ai__caps_push" {
+            params.push(param("function", Ty.Str))
+            params.push(param("caps", Ty.List(Ty.Str)))
         }
-        return Ty.Bad
+        c.check_args("`{callee}`", callee_span, params, [], args)
+        return Ty.Unit
+    }
+    if let op = json_op_from_name(callee) {
+        if c.lookup(callee).is_none() && !c.info.fns.has(callee) {
+            return c.check_json(e, op, callee, callee_span, type_args, args, expected)
+        }
     }
     if is_builtin(callee) {
         if type_args.len() > 0 {
             c.error("`{callee}` is not generic", callee_span)
         }
         return c.check_builtin(callee, callee_span, args)
+    }
+    // `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
+    if callee == "Mutex" || callee == "Shared" || callee == "Atomic" {
+        if !c.info.fns.has(callee) && c.lookup(callee).is_none() {
+            let kind = handle_from_name(callee) ?? HandleKind.Mutex
+            return c.check_handle_new(kind, callee_span, type_args, args, expected)
+        }
     }
     // A variable holding a function value (or whose type is already an
     // error, reported where it was declared).
@@ -3210,7 +3772,8 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
     }
     if let sig = c.info.fns.get(callee) {
-        let what = "`{callee}`"
+        // A guard the compiler adds around a function with `uses` is shown as the function.
+        let what = "`{shown_fn(callee)}`"
         var operands: []Operand = []
         for a in args {
             operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
@@ -3296,6 +3859,16 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
                 found = MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "f", mode: Mode.Read, ty: f }], ret: Ty.List(result) }
             }
         }
+        // `m.with(f)`: the result type comes from `f`.
+        Handle(kind, value) => {
+            if method == "with" && (kind == HandleKind.Mutex || kind == HandleKind.Shared) {
+                mapped = true
+                let mode = if kind == HandleKind.Mutex { Mode.Mut } else { Mode.Read }
+                let result = c.fresh_var()
+                let f = Ty.Fn([FnParam{ mode: mode, ty: value.clone() }], result.clone())
+                found = MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "f", mode: Mode.Read, ty: f }], ret: result }
+            }
+        }
         _ => {}
     }
     if !mapped {
@@ -3371,6 +3944,14 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         // Two-phase borrow: the arguments are evaluated before the method
         // takes its receiver mutably, so they may read it.
         c.check_exclusivity(operands, true)
+        if mapped && method == "with" {
+            let ret = c.resolve_vars(m.ret)
+            if has_vars(ret) {
+                c.error_help("cannot infer what the function passed to `with` returns", span, "write its result type: `fn(v) -> int \{ ... \}`")
+                return Ty.Bad
+            }
+            return ret
+        }
         if mapped {
             let ret = c.resolve_vars(m.ret)
             if same(ret, Ty.List(Ty.Unit)) {

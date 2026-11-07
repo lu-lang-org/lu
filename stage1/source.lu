@@ -54,6 +54,21 @@ fn load_files(paths: []str, in_dir: bool) -> SourceMap! {
     return map
 }
 
+/// The global offset the next file would start at.
+fn (m: SourceMap) next_base() -> int {
+    if m.files.len() == 0 {
+        return 0
+    }
+    let last = m.files[m.files.len() - 1].clone()
+    return last.base + last.src.len() + 1
+}
+
+/// Adds a file after the others.
+fn (m: mut SourceMap) add(path: str, src: str) {
+    let base = m.next_base()
+    m.files.push(SourceFile{ path: path, src: src, base: base })
+}
+
 /// The index of the file that contains a global offset.
 fn (m: SourceMap) file_index(offset: int) -> int {
     var found = 0

@@ -54,7 +54,18 @@ fn parse_module(map: SourceMap) -> ParseResult {
         }
         next_id = parsed.next_id
     }
-    return ParseResult{ program: Program{ items: items } }
+    var std_from = 9223372036854775807
+    var std_files: []StdFile = []
+    for file in map.files {
+        if file.path.starts_with("<std>") {
+            if std_from == 9223372036854775807 {
+                std_from = file.base
+            }
+            let name = file.path.slice(6, file.path.len() - 3)
+            std_files.push(StdFile{ base: file.base, module: "std/{name}" })
+        }
+    }
+    return ParseResult{ program: Program{ items: items, std_from: std_from, std_files: std_files } }
 }
 
 /// A parse, and the next free expression id.
@@ -288,7 +299,7 @@ fn (p: mut Parser) program() -> Program! {
         }
         items.push(p.item()?)
     }
-    return Program{ items: items }
+    return Program{ items: items, std_from: 9223372036854775807 }
 }
 
 /// The doc comment of the current token.

@@ -1,0 +1,430 @@
+// What each side of a program runs, the same as stage0's `reach.rs`: the
+// functions reachable from its entry (`main` for the native side) through
+// calls, functions used as values, methods, and the method tables of
+// interface values. A side reports what it cannot do at the user's call
+// that leads there.
+
+struct Ref {
+    key: str
+    span: Span
+}
+
+/// Where a function was first reached from.
+struct Parent {
+    caller: str
+    span: Span
+}
+
+struct Reach {
+    /// Functions, and methods as `Type.method`, in the order they were reached.
+    order: []str
+    set: map[str]bool
+    /// For each one but the entry: the function that reached it first, and where.
+    parent: map[str]Parent
+    /// The ones reached only through the method tables of interface values:
+    /// whether they run depends on which values are used.
+    dynamic_only: map[str]bool
+}
+
+/// `f`, or `Type.method` for a method.
+fn reach_fn_key(f: FnDecl) -> str {
+    if let r = f.receiver {
+        match r.ty.kind {
+            Named(n) => return "{n}.{f.name}"
+            App(n, args) => return "{n}.{f.name}"
+            _ => {}
+        }
+    }
+    return f.name
+}
+
+fn is_std_module(name: str) -> bool {
+    return name == "fs" || name == "os" || name == "io" || name == "time" || name == "http" || name == "ai" || name == "mock" || name == "ui"
+}
+
+/// The text before the first `__` of a name, and the rest.
+fn split_dunder(name: str) -> ?[]str {
+    if let i = name.find("__") {
+        return [name.slice(0, i), name.slice(i + 2, name.len())]
+    }
+    return none
+}
+
+/// A function as the user writes it: `http.serve` for `http__serve`, `max`
+/// for the instance `max__i`, `Agent.ask` for `Agent__s.ask`.
+fn shown_key(key: str) -> str {
+    if let dot = key.find(".") {
+        let type_name = key.slice(0, dot)
+        let method = key.slice(dot + 1, key.len())
+        var base = type_name
+        if let parts = split_dunder(type_name) {
+            base = parts[0]
+        }
+        return "{base}.{method}"
+    }
+    var name = key
+    if name.ends_with("__guard") {
+        name = name.slice(0, name.len() - 7)
+    }
+    if let parts = split_dunder(name) {
+        if is_std_module(parts[0]) {
+            var rest = parts[1]
+            if let inner = split_dunder(rest) {
+                rest = inner[0]
+            }
+            return "{parts[0]}.{rest}"
+        }
+        return parts[0]
+    }
+    return name
+}
+
+/// Where the user's code leads to `span` in `key`: when that is in the
+/// standard library (or code the compiler generated), the call from the
+/// user's code into it, and the name of what it called.
+fn (r: Reach) user_site(key: str, span: Span, what: str, std_from: int) -> Site {
+    var k = key
+    var s = span
+    var shown = what
+    for s.start >= std_from {
+        if let p = r.parent.get(k) {
+            shown = shown_key(k)
+            k = p.caller
+            s = p.span
+        } else {
+            break
+        }
+    }
+    return Site{ what: shown, span: s }
+}
+
+/// Where the user's code first leads to the function `key`, if it does.
+fn (r: Reach) call_into(key: str, std_from: int) -> ?Site {
+    if let p = r.parent.get(key) {
+        return r.user_site(p.caller, p.span, shown_key(key), std_from)
+    }
+    return none
+}
+
+/// The functions reachable from `entry`.
+fn reach(program: Program, info: Info, entry: str) -> Reach {
+    let full = reach_walk(program, info, entry, true)
+    let fixed = reach_walk(program, info, entry, false)
+    var dynamic_only: map[str]bool = {}
+    for key in full.order {
+        if !fixed.set.has(key) {
+            dynamic_only.set(key, true)
+        }
+    }
+    return Reach{ order: full.order.clone(), set: full.set.clone(), parent: full.parent.clone(), dynamic_only: dynamic_only }
+}
+
+/// The functions reachable from `entry`, through method tables too when `dynamic`.
+fn reach_walk(program: Program, info: Info, entry: str, dynamic: bool) -> Reach {
+    var bodies: map[str]FnDecl = {}
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                bodies.set(reach_fn_key(f), f.clone())
+            }
+            _ => {}
+        }
+    }
+    var r = Reach{}
+    if bodies.has(entry) {
+        r.set.set(entry, true)
+        r.order.push(entry)
+    }
+    var w = RefWalker{ info: info.clone(), dynamic: dynamic }
+    var next = 0
+    for next < r.order.len() {
+        let key = r.order[next]
+        next += 1
+        if let f = bodies.get(key) {
+            w.refs = []
+            w.block(f.body)
+            for ref in w.refs {
+                if bodies.has(ref.key) && !r.set.has(ref.key) {
+                    r.set.set(ref.key, true)
+                    r.order.push(ref.key)
+                    r.parent.set(ref.key, Parent{ caller: key, span: ref.span })
+                }
+            }
+        }
+    }
+    return r
+}
+
+struct RefWalker {
+    info: Info
+    dynamic: bool
+    refs: []Ref
+}
+
+/// The functions and methods one expression refers to (not those inside it).
+fn (w: mut RefWalker) refs_of(e: Expr) {
+    match e.kind {
+        Ident(name) => {
+            if w.info.fn_refs.has(e.id) {
+                w.refs.push(Ref{ key: name, span: e.span })
+            }
+        }
+        Call(callee, callee_span, type_args, args) => {
+            if !w.info.fn_calls.has(e.id) && w.info.fns.has(callee) {
+                w.refs.push(Ref{ key: callee, span: e.span })
+            }
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            if let name = w.info.lu_module_calls.get(e.id) {
+                w.refs.push(Ref{ key: name, span: e.span })
+            } else if let t = type_name(w.info.ty(receiver)) {
+                if w.info.methods.has("{t}.{method}") {
+                    w.refs.push(Ref{ key: "{t}.{method}", span: e.span })
+                }
+            }
+        }
+        // A typed error passed on as an `Error` gives its `message()`.
+        Propagate(inner) => {
+            match w.info.final_ty(inner) {
+                Result(value, err) => {
+                    if let t = type_name(err) {
+                        w.refs.push(Ref{ key: "{t}.message", span: e.span })
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    // A value used as an interface value: the methods of its method table.
+    if w.dynamic {
+        if let c = w.info.coercions.get(e.id) {
+            if let iface = coercion_iface(c) {
+                match iface {
+                    Iface(name, args) => {
+                        if let t = type_name(w.info.ty(e)) {
+                            if let i = w.info.interfaces.get(name) {
+                                for m in i.methods {
+                                    w.refs.push(Ref{ key: "{t}.{m.name}", span: e.span })
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// What the native side cannot do: `ui.render` only works in the browser,
+/// and `http.script` needs a `fn browser()`, which stage1 does not compile,
+/// so a program that gets here has none.
+fn native_problems(program: Program, info: Info) -> []Diagnostic {
+    var entry = "main"
+    if info.fns.has("main__guard") {
+        entry = "main__guard"
+    }
+    let r = reach(program, info, entry)
+    var diags: []Diagnostic = []
+    if let site = r.call_into("ui__render", program.std_from) {
+        diags.push(Diagnostic{ message: "`{site.what}` only works in the browser", help: "call it from `fn browser()`, which runs in the browser", start: site.span.start, end: site.span.end })
+    }
+    if !info.fns.has("browser") {
+        if let site = r.call_into("http__script", program.std_from) {
+            diags.push(Diagnostic{ message: "`{site.what}` serves the program's browser part, but there is no `fn browser()`", help: "add `fn browser()`: the code that runs in the browser starts there", start: site.span.start, end: site.span.end })
+        }
+    }
+    return diags
+}
+
+fn (w: mut RefWalker) block(b: Block) {
+    for s in b.stmts {
+        match s {
+            Let(name, name_span, mutable, ty, value) => {
+                w.expr(value)
+            }
+            Assign(target, op, value) => {
+                w.expr(target)
+                w.expr(value)
+            }
+            Expr(e) => {
+                w.expr(e)
+            }
+            Return(value, span) => {
+                if let x = value {
+                    w.expr(x)
+                }
+            }
+            Break(span) => {}
+            Continue(span) => {}
+            For(kind, body) => {
+                match kind {
+                    Infinite => {}
+                    Cond(cond) => {
+                        w.expr(cond)
+                    }
+                    Range(name, name_span, start, end) => {
+                        w.expr(start)
+                        w.expr(end)
+                    }
+                    Each(name, name_span, owned, iter) => {
+                        w.expr(iter)
+                    }
+                }
+                w.block(body)
+            }
+        }
+    }
+}
+
+fn (w: mut RefWalker) arm(body: ArmBody) {
+    match body {
+        Expr(e) => {
+            w.expr(e)
+        }
+        Block(b) => {
+            w.block(b)
+        }
+    }
+}
+
+fn (w: mut RefWalker) args(args: []Arg) {
+    for a in args {
+        w.expr(a.e)
+    }
+}
+
+fn (w: mut RefWalker) expr(e: Expr) {
+    w.refs_of(e)
+    match e.kind {
+        Int(v) => {}
+        Bool(b) => {}
+        None => {}
+        TypePath(n, args) => {}
+        Ident(name) => {}
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        w.expr(x)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Map(entries) => {
+            for entry in entries {
+                w.expr(entry.key)
+                w.expr(entry.value)
+            }
+        }
+        Propagate(x) => {
+            w.expr(x)
+        }
+        Unary(op, x) => {
+            w.expr(x)
+        }
+        Recv(x) => {
+            w.expr(x)
+        }
+        Field(x, name, span) => {
+            w.expr(x)
+        }
+        Or(value, binding, handler) => {
+            w.expr(value)
+            match handler {
+                Value(x) => {
+                    w.expr(x)
+                }
+                Block(b) => {
+                    w.block(b)
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            w.block(body)
+            w.block(handler)
+        }
+        Index(a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Binary(op, a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Send(ch, value) => {
+            w.expr(ch)
+            w.expr(value)
+        }
+        Call(callee, callee_span, type_args, args) => {
+            w.args(args)
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            w.expr(receiver)
+            w.args(args)
+        }
+        Match(scrutinee, arms) => {
+            w.expr(scrutinee)
+            for arm in arms {
+                w.arm(arm.body)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            for f in fields {
+                w.expr(f.value)
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            w.expr(cond)
+            w.block(then)
+            if let other = otherwise {
+                match other {
+                    Block(b) => {
+                        w.block(b)
+                    }
+                    If(x) => {
+                        w.expr(x)
+                    }
+                }
+            }
+        }
+        Closure(c) => {
+            w.block(c.body)
+        }
+        Spawn(c) => {
+            w.block(c.body)
+        }
+        ChanNew(item, cap) => {
+            if let c = cap {
+                w.expr(c)
+            }
+        }
+        Select(arms) => {
+            for arm in arms {
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        w.expr(channel)
+                    }
+                    Send(channel, value) => {
+                        w.expr(channel)
+                        w.expr(value)
+                    }
+                    After(ms) => {
+                        w.expr(ms)
+                    }
+                }
+                w.arm(arm.body)
+            }
+        }
+        Scope(b) => {
+            w.block(b)
+        }
+    }
+}

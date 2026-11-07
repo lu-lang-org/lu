@@ -38,6 +38,9 @@ struct StructInfo {
     params: []str
     fields: []Field
     is_copy: bool
+    /// Doc comments of the struct and of each field, for JSON schemas.
+    doc: ?str
+    field_docs: []?str
 }
 
 struct VariantInfo {
@@ -181,6 +184,11 @@ struct Info {
     variant_refs: map[int]VariantRef
     /// `module.function(...)` calls of the standard library.
     module_calls: map[int]bool
+    /// `module.function(...)` calls of a standard module written in Lu, with
+    /// the function they call (`ai.model(x)` calls `ai__model`).
+    lu_module_calls: map[int]str
+    /// Calls of the JSON built-ins, with the type they convert.
+    json_calls: map[int]JsonCall
     main_fallible: bool
     /// The mode each argument (and method receiver) is passed with.
     arg_modes: map[int]Mode
@@ -203,6 +211,48 @@ struct Info {
     field_calls: map[int]bool
 }
 
+/// The built-ins that convert values to and from JSON.
+enum JsonOp {
+    /// `to_json(value) -> str`
+    Encode
+    /// `from_json[T](text) -> T!`
+    Decode
+    /// `json_schema[T]() -> Json`
+    Schema
+    /// `json(text) -> Json!`
+    Parse
+    /// `ai__output_schema[T]() -> ?Json`: none for plain text.
+    OutputSchema
+    /// `ai__output[T](text) -> T!`: the text itself for `str`.
+    Output
+    /// `ai__check_schema[T]()`: only checks that `T` has a JSON form.
+    CheckSchema
+}
+
+/// The JSON built-in a name stands for. The `ai__` names are the same, for
+/// std/ai and generated code (never shadowed).
+fn json_op_from_name(name: str) -> ?JsonOp {
+    return match name {
+        "to_json" => JsonOp.Encode
+        "ai__to_json" => JsonOp.Encode
+        "from_json" => JsonOp.Decode
+        "ai__from_json" => JsonOp.Decode
+        "json_schema" => JsonOp.Schema
+        "ai__json_schema" => JsonOp.Schema
+        "json" => JsonOp.Parse
+        "ai__json" => JsonOp.Parse
+        "ai__output_schema" => JsonOp.OutputSchema
+        "ai__output" => JsonOp.Output
+        "ai__check_schema" => JsonOp.CheckSchema
+        _ => none
+    }
+}
+
+struct JsonCall {
+    op: JsonOp
+    ty: Ty
+}
+
 struct ClosureInfo {
     params: []ParamSig
     ret: Ty
@@ -215,6 +265,8 @@ struct ClosureInfo {
     /// For each capture: whether the closure points to the variable (instead
     /// of holding its own copy).
     by_ref: []bool
+    /// The body of a task (`spawn`): its captures are moved into it.
+    task: bool
 }
 
 /// The type of an expression before any conversion.
@@ -287,10 +339,13 @@ fn (i: Info) is_copy(t: Ty) -> bool {
         Bool => true
         Str => true
         ErrorT => true
+        Json => true
         Unit => true
         Never => true
         Bad => true
         Fn(params, ret) => true
+        // Handles share their value; a task is waited for once.
+        Handle(kind, inner) => kind != HandleKind.Task
         Struct(name, args) => {
             var copy_struct = false
             if let s = i.structs.get(name) {
@@ -353,6 +408,28 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "io.read_line" => FnSig{ params: [], ret: Ty.Optional(Ty.Str) }
         "io.write" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
         "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        "time.sleep" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
+        "time.now_ms" => FnSig{ params: [], ret: Ty.Int }
+        "http.get" => FnSig{ params: [param("url", Ty.Str), param("headers", Ty.List(Ty.Str))], ret: fallible(Ty.Str) }
+        "http.post" => FnSig{ params: [param("url", Ty.Str), param("headers", Ty.List(Ty.Str)), param("body", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.listen" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.connect" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.accept" => FnSig{ params: [param("socket", Ty.Int)], ret: fallible(Ty.Int) }
+        "sys.write" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.read_until" => FnSig{ params: [param("socket", Ty.Int), param("end", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
+        "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
+        "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
+        "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
+        "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }
+        "sys.lower" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Str }
+        "sys.script" => FnSig{ params: [], ret: Ty.Str }
+        "sys.utf8_valid" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Bool }
+        "sys.percent_decode" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Str }
+        "sys.ws_accept_key" => FnSig{ params: [param("key", Ty.Str)], ret: Ty.Str }
+        "sys.ws_new_key" => FnSig{ params: [], ret: Ty.Str }
+        "sys.ws_send" => FnSig{ params: [param("socket", Ty.Int), param("text", Ty.Str), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
+        "sys.ws_recv" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.Str)) }
+        "sys.ws_close" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: Ty.Unit }
         _ => none
     }
 }
@@ -364,7 +441,8 @@ fn read_method(params: own []ParamSig, ret: own Ty) -> MethodSig {
 /// The methods every list, string, optional and map has, and `clone` on
 /// every type.
 fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
-    if name == "clone" && has_value(recv) && !is_bad(recv) {
+    // A task is waited for once, so its handle is not duplicated.
+    if name == "clone" && has_value(recv) && !is_bad(recv) && !is_handle(recv, HandleKind.Task) {
         return read_method([], recv.clone())
     }
     match recv {
@@ -411,6 +489,15 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
             }
             return none
         }
+        Json => {
+            if name == "text" {
+                return read_method([], Ty.Str)
+            }
+            return none
+        }
+        Handle(kind, inner) => {
+            return handle_method(kind, inner, name)
+        }
         Map(key, value) => {
             return match name {
                 "len" => read_method([], Ty.Int)
@@ -428,6 +515,47 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
             return none
         }
     }
+}
+
+/// The methods of handles (`with` is checked with the call, which infers its result).
+fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
+    match kind {
+        Chan => {
+            if name == "close" {
+                return read_method([], Ty.Unit)
+            }
+        }
+        Task => {
+            if name == "wait" {
+                return MethodSig{ recv_mode: Mode.Own, params: [], ret: inner.clone() }
+            }
+        }
+        Mutex => {
+            if name == "get" {
+                return read_method([], inner.clone())
+            }
+            if name == "set" {
+                return MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "value", mode: Mode.Own, ty: inner.clone() }], ret: Ty.Unit }
+            }
+        }
+        Shared => {
+            if name == "get" {
+                return read_method([], inner.clone())
+            }
+        }
+        Atomic => {
+            if name == "get" {
+                return read_method([], Ty.Int)
+            }
+            if name == "set" {
+                return read_method([param("value", Ty.Int)], Ty.Unit)
+            }
+            if name == "add" {
+                return read_method([param("n", Ty.Int)], Ty.Int)
+            }
+        }
+    }
+    return none
 }
 
 /// `fn(T) -> bool`, what `filter`, `find`, `any` and `all` take.

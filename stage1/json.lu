@@ -1,0 +1,350 @@
+// The JSON built-ins in C (SPEC §9), the same as stage0's `codegen.rs`: the
+// call forms, the JSON Schema of a type, and an encoder and a decoder for
+// every type a built-in converts.
+
+/// The hex digit of a number below 16.
+fn hex_digit(n: int) -> str {
+    return "0123456789abcdef".slice(n, n + 1)
+}
+
+/// A JSON string literal.
+fn json_text(s: str) -> str {
+    var pieces: []str = ["\""]
+    var run = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        var replacement = ""
+        if b == 34 {
+            replacement = "\\\""
+        } else if b == 92 {
+            replacement = "\\\\"
+        } else if b == 10 {
+            replacement = "\\n"
+        } else if b == 9 {
+            replacement = "\\t"
+        } else if b == 13 {
+            replacement = "\\r"
+        } else if b < 32 {
+            replacement = "\\u00" + hex_digit(b / 16) + hex_digit(b % 16)
+        }
+        if replacement != "" {
+            if i > run {
+                pieces.push(s.slice(run, i))
+            }
+            pieces.push(replacement)
+            run = i + 1
+        }
+    }
+    if run < s.len() {
+        pieces.push(s.slice(run, s.len()))
+    }
+    pieces.push("\"")
+    return pieces.join("")
+}
+
+/// The JSON key of a field: a trailing `_` is left out, so a field `type_`
+/// stands for the key `type` (a Lu keyword).
+fn json_key(field: str) -> str {
+    if field.len() > 1 && field.ends_with("_") {
+        return field.slice(0, field.len() - 1)
+    }
+    return field
+}
+
+/// A schema object with a `description` first.
+fn with_description(schema: str, doc: str) -> str {
+    let rest = schema.slice(1, schema.len())
+    let sep = if rest.starts_with("\}") { "" } else { "," }
+    return "\{\"description\":{json_text(doc)}{sep}{rest}"
+}
+
+/// The JSON Schema of a type, with the doc comments of structs and fields
+/// as descriptions. A struct inside itself is any value (`{}`).
+fn json_schema(info: Info, t: Ty, visiting: mut []str) -> str {
+    return match t {
+        Int => "\{\"type\":\"integer\"\}"
+        Bool => "\{\"type\":\"boolean\"\}"
+        Str => "\{\"type\":\"string\"\}"
+        List(item) => "\{\"type\":\"array\",\"items\":{json_schema(info, item, mut visiting)}\}"
+        Optional(inner) => "\{\"anyOf\":[{json_schema(info, inner, mut visiting)},\{\"type\":\"null\"\}]\}"
+        Map(key, value) => "\{\"type\":\"object\",\"additionalProperties\":{json_schema(info, value, mut visiting)}\}"
+        Enum(name, args) => {
+            var names: []str = []
+            if let e = info.enums.get(name) {
+                for v in e.variants {
+                    names.push(json_text(v.name))
+                }
+            }
+            "\{\"type\":\"string\",\"enum\":[{names.join(",")}]\}"
+        }
+        Struct(name, args) => json_struct_schema(info, name, mut visiting)
+        _ => "\{\}"
+    }
+}
+
+fn contains_name(names: []str, name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+fn json_struct_schema(info: Info, name: str, visiting: mut []str) -> str {
+    // A struct inside itself is any value.
+    if contains_name(visiting, name) {
+        return "\{\}"
+    }
+    visiting.push(name)
+    var props: []str = []
+    var required: []str = []
+    var doc: ?str = none
+    if let s = info.structs.get(name) {
+        doc = s.doc.clone()
+        for i in 0..s.fields.len() {
+            let field = s.fields[i].name
+            // An optional field may be left out: its schema is the inner one.
+            var inner = s.fields[i].ty.clone()
+            var optional = false
+            match s.fields[i].ty {
+                Optional(x) => {
+                    inner = x.clone()
+                    optional = true
+                }
+                _ => {}
+            }
+            var schema = json_schema(info, inner, mut visiting)
+            if let d = s.field_docs[i] {
+                schema = with_description(schema, d)
+            }
+            let key = json_key(field)
+            props.push("{json_text(key)}:{schema}")
+            if !optional {
+                required.push(json_text(key))
+            }
+        }
+    }
+    visiting.pop()
+    let schema = "\{\"type\":\"object\",\"properties\":\{{props.join(",")}\},\"required\":[{required.join(",")}],\"additionalProperties\":false\}"
+    if let d = doc {
+        return with_description(schema, d)
+    }
+    return schema
+}
+
+/// The types an encoder and a decoder are needed for: the converted types
+/// and the types inside them.
+fn collect_json_types(info: Info, t: Ty, out: mut map[str]Ty) {
+    let key = type_key(t)
+    if out.has(key) {
+        return
+    }
+    out.set(key, t.clone())
+    match t {
+        List(item) => {
+            collect_json_types(info, item, mut out)
+        }
+        Optional(inner) => {
+            collect_json_types(info, inner, mut out)
+        }
+        Map(k, value) => {
+            collect_json_types(info, value, mut out)
+        }
+        Struct(name, args) => {
+            if let s = info.structs.get(name) {
+                for f in s.fields {
+                    collect_json_types(info, f.ty, mut out)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_json_builtin(t: Ty) -> bool {
+    return match t {
+        Int => true
+        Bool => true
+        Str => true
+        _ => false
+    }
+}
+
+/// The JSON built-ins (see `JsonOp`).
+fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
+    let call = g.info.json_calls.get(e.id) ?? JsonCall{ op: JsonOp.Encode, ty: Ty.Bad }
+    let op = call.op
+    let ty = call.ty.clone()
+    var arg = ""
+    if args.len() > 0 {
+        arg = g.expr(args[0].e)
+    }
+    let key = type_key(ty)
+    if op == JsonOp.Encode {
+        let b = g.fresh("t_buf")
+        return "(\{ lu_buf {b} = \{0\}; lu_jenc_{key}(&{b}, {arg}); lu_buf_str(&{b}); \})"
+    }
+    if op == JsonOp.Decode {
+        return g.json_decode(ty, arg)
+    }
+    var visiting: []str = []
+    if op == JsonOp.Schema {
+        return str_literal(json_schema(g.info, ty, mut visiting))
+    }
+    if op == JsonOp.Parse {
+        let r = c_type(fallible(Ty.Json))
+        let s = g.fresh("t_text")
+        let p = g.fresh("t_jp")
+        return "(\{ lu_str {s} = {arg}; lu_jp {p} = lu_jp_new({s}); bool t_ok = lu_jp_skip(&{p}) && lu_jp_end(&{p}); t_ok ? (({r})\{.ok = true, .value = {s}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\}); \})"
+    }
+    if op == JsonOp.OutputSchema {
+        let opt = c_type(Ty.Optional(Ty.Json))
+        if same(ty, Ty.Str) {
+            return "(({opt})\{0\})"
+        }
+        return "(({opt})\{true, {str_literal(json_schema(g.info, ty, mut visiting))}\})"
+    }
+    if op == JsonOp.Output {
+        if same(ty, Ty.Str) {
+            return "(({c_type(fallible(Ty.Str))})\{.ok = true, .value = {arg}\})"
+        }
+        return g.json_decode(ty, "lu_json_unfence({arg})")
+    }
+    return "((void)0)"
+}
+
+/// Decodes `text` as a `ty`: checked as JSON first (with its nesting
+/// limited), then decoded.
+fn (g: mut Gen) json_decode(ty: Ty, text: str) -> str {
+    let r = c_type(fallible(ty.clone()))
+    let p = g.fresh("t_jp")
+    let v = g.fresh("t_val")
+    let t = g.fresh("t_text")
+    let check = g.fresh("t_jp")
+    let key = type_key(ty)
+    return "(\{ lu_str {t} = {text}; lu_jp {check} = lu_jp_new({t}); lu_jp {p} = lu_jp_new({t}); {c_type(ty)} {v}; bool t_ok = lu_jp_skip(&{check}) && lu_jp_end(&{check}); if (!t_ok) {p} = {check}; else t_ok = lu_jdec_{key}(&{p}, &{v}) && lu_jp_end(&{p}); t_ok ? (({r})\{.ok = true, .value = {v}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\}); \})"
+}
+
+/// Encoders and decoders for every type a JSON built-in converts.
+fn (g: mut Gen) json_codecs() {
+    var set: map[str]Ty = {}
+    for id in g.info.json_calls.keys() {
+        if let call = g.info.json_calls.get(id) {
+            if call.op == JsonOp.Encode || call.op == JsonOp.Decode || call.op == JsonOp.Output {
+                collect_json_types(g.info, call.ty, mut set)
+            }
+        }
+    }
+    if set.len() == 0 {
+        return
+    }
+    var types: []Ty = []
+    for key in sort_strs(set.keys()) {
+        if let t = set.get(key) {
+            if !is_json_builtin(t) {
+                types.push(t)
+            }
+        }
+    }
+    for t in types {
+        let k = type_key(t)
+        let c = c_type(t)
+        g.line("static void lu_jenc_{k}(lu_buf *b, {c} v);")
+        g.line("static bool lu_jdec_{k}(lu_jp *p, {c} *out);")
+    }
+    for t in types {
+        let k = type_key(t)
+        let c = c_type(t)
+        var enc = ""
+        var dec = ""
+        match t {
+            Json => {
+                enc = "lu_buf_raw(b, v);"
+                dec = "return lu_jdec_raw(p, out);"
+            }
+            List(item) => {
+                let ik = type_key(item)
+                enc = "lu_buf_cstr(b, \"[\"); for (int64_t i = 0; i < v.len; i++) \{ if (i > 0) lu_buf_cstr(b, \",\"); lu_jenc_{ik}(b, v.ptr[i]); \} lu_buf_cstr(b, \"]\");"
+                dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '[', \"expected a list\")) return false; if (!lu_jp_eat(p, ']')) for (;;) \{ {c_type(item)} x; if (!lu_jdec_{ik}(p, &x)) return lu_jp_wrap(p, \"a list item\", (lu_str)\{0\}); {c}_push(&r, x); if (lu_jp_eat(p, ']')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `]`\")) return false; \} *out = r; return true;"
+            }
+            Optional(inner) => {
+                let ik = type_key(inner)
+                enc = "if (v.some) lu_jenc_{ik}(b, v.value); else lu_buf_cstr(b, \"null\");"
+                dec = "if (lu_jp_null(p)) \{ *out = ({c})\{0\}; return true; \} {c_type(inner)} x; if (!lu_jdec_{ik}(p, &x)) return false; *out = ({c})\{true, x\}; return true;"
+            }
+            Map(key, value) => {
+                let vk = type_key(value)
+                enc = "bool first = true; lu_buf_cstr(b, \"\{\"); for (int64_t i = 0; i < v.n; i++) \{ if (!v.alive[i]) continue; if (!first) lu_buf_cstr(b, \",\"); first = false; lu_jenc_s(b, v.keys[i]); lu_buf_cstr(b, \":\"); lu_jenc_{vk}(b, v.vals[i]); \} lu_buf_cstr(b, \"\}\");"
+                dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; {c_type(value)} x; if (!lu_jdec_s(p, &k) || !lu_jp_expect(p, ':', \"expected `:`\")) return false; if (!lu_jdec_{vk}(p, &x)) return lu_jp_wrap(p, \"key\", k); {c}_set(&r, k, x); if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) return false; \} *out = r; return true;"
+            }
+            Enum(name, args) => {
+                enc = "switch (v.tag) \{"
+                dec = "lu_str s; if (!lu_jdec_s(p, &s)) return false;"
+                var names: []str = []
+                if let info = g.info.enums.get(name) {
+                    for v in info.variants {
+                        let lit = c_string(v.name)
+                        enc += " case {tag(name, v.name)}: lu_buf_cstr(b, \"\\\"{lit}\\\"\"); break;"
+                        dec += " if (s.len == {v.name.len()} && memcmp(s.ptr, \"{lit}\", {v.name.len()}) == 0) \{ *out = {ctor_name(name, v.name)}(); return true; \}"
+                        names.push("`{v.name}`")
+                    }
+                }
+                enc += " \}"
+                let listed = c_string(names.join(", "))
+                dec += " return lu_jp_fail(p, \"expected one of {listed}\");"
+            }
+            Struct(name, args) => {
+                if let s = g.info.structs.get(name) {
+                    let count = if s.fields.len() > 1 { s.fields.len() } else { 1 }
+                    enc = "bool first = true; lu_buf_cstr(b, \"\{\");"
+                    dec = "{c} r = \{0\}; bool seen[{count}] = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; if (!lu_jdec_s(p, &k) || !lu_jp_expect(p, ':', \"expected `:`\")) return false;"
+                    var missing = ""
+                    for i in 0..s.fields.len() {
+                        let field = s.fields[i].name
+                        let fty = s.fields[i].ty.clone()
+                        let key = json_key(field)
+                        let fk = type_key(fty)
+                        let quoted = c_string(json_text(key))
+                        let put = "if (!first) lu_buf_cstr(b, \",\"); first = false; lu_buf_cstr(b, \"{quoted}:\"); lu_jenc_{fk}(b, v.f_{field});"
+                        var is_optional = false
+                        var may_miss = false
+                        match fty {
+                            Optional(x) => {
+                                is_optional = true
+                                may_miss = true
+                            }
+                            List(x) => {
+                                may_miss = true
+                            }
+                            Map(x, y) => {
+                                may_miss = true
+                            }
+                            _ => {}
+                        }
+                        // A `none` field is left out.
+                        if is_optional {
+                            enc += " if (v.f_{field}.some) \{ {put} \}"
+                        } else {
+                            enc += " {put}"
+                        }
+                        let otherwise = if i == 0 { "" } else { "else " }
+                        let ckey = c_string(key)
+                        dec += " {otherwise}if (k.len == {key.len()} && memcmp(k.ptr, \"{ckey}\", {key.len()}) == 0) \{ if (!lu_jdec_{fk}(p, &r.f_{field})) return lu_jp_wrap(p, \"field\", LU_STR(\"{ckey}\", {key.len()})); seen[{i}] = true; \}"
+                        // Optional fields, lists and maps may be missing.
+                        if !may_miss {
+                            missing += " if (!seen[{i}]) return lu_jp_fail(p, \"missing field `{ckey}`\");"
+                        }
+                    }
+                    enc += " lu_buf_cstr(b, \"\}\");"
+                    let otherwise = if s.fields.len() == 0 { "" } else { "else " }
+                    dec += " {otherwise}\{ if (!lu_jp_skip(p)) return false; \} if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) return false; \}{missing} *out = r; return true;"
+                }
+            }
+            _ => {}
+        }
+        g.line("static void lu_jenc_{k}(lu_buf *b, {c} v) \{ {enc} \}")
+        g.line("static bool lu_jdec_{k}(lu_jp *p, {c} *out) \{ {dec} \}")
+    }
+    g.line("")
+}

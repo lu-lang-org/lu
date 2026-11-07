@@ -205,7 +205,7 @@ fn expand(program: Program, info: own Info) -> Expanded {
     if m.runaway != "" {
         return Expanded{ program: Program{}, error: m.runaway }
     }
-    return Expanded{ program: Program{ items: m.items }, hints: m.hints }
+    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone() }, hints: m.hints }
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
@@ -213,6 +213,7 @@ fn type_size(t: Ty) -> int {
     return 1 + match t {
         List(item) => type_size(item)
         Optional(inner) => type_size(inner)
+        Handle(kind, inner) => type_size(inner)
         Result(value, err) => type_size(value) + type_size(err)
         Map(key, value) => type_size(key) + type_size(value)
         Struct(name, args) => sizes(args)
@@ -242,6 +243,7 @@ fn type_depth(t: Ty) -> int {
     return 1 + match t {
         List(item) => type_depth(item)
         Optional(inner) => type_depth(inner)
+        Handle(kind, inner) => type_depth(inner)
         Result(value, err) => max_int(type_depth(value), type_depth(err))
         Map(key, value) => max_int(type_depth(key), type_depth(value))
         Struct(name, args) => depths(args)
@@ -279,9 +281,11 @@ fn type_code(t: Ty) -> str {
         Str => "s"
         Unit => "v"
         ErrorT => "e"
+        Json => "j"
         List(item) => "L{type_code(item)}"
         Optional(inner) => "O{type_code(inner)}"
         Result(value, err) => "R{type_code(value)}{type_code(err)}"
+        Handle(kind, inner) => "H{handle_code(kind)}{type_code(inner)}"
         Map(key, value) => "M{type_code(key)}{type_code(value)}"
         Struct(name, args) => named_code(name, args)
         Enum(name, args) => named_code(name, args)
@@ -440,6 +444,10 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
                 Ty.Str
             } else if name == "Error" {
                 Ty.ErrorT
+            } else if name == "Json" {
+                Ty.Json
+            } else if name == "Task" {
+                Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if let bound = env.get(name) {
                 bound
             } else if m.info.enums.has(name) {
@@ -454,6 +462,9 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
             var arg_types: []Ty = []
             for a in args {
                 arg_types.push(m.ty_of(a, env))
+            }
+            if let kind = handle_from_name(name) {
+                return Ty.Handle(kind, arg_types[0].clone())
             }
             if m.info.enums.has(name) {
                 Ty.Enum(name, arg_types)
@@ -498,6 +509,7 @@ fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
         Bool => TypeKind.Named("bool")
         Str => TypeKind.Named("str")
         ErrorT => TypeKind.Named("Error")
+        Json => TypeKind.Named("Json")
         Struct(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         Enum(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         Iface(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
@@ -509,6 +521,13 @@ fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
             TypeKind.Result(v, e)
         }
         Map(key, value) => TypeKind.Map(m.type_expr_of(key, span), m.type_expr_of(value, span))
+        Handle(kind, inner) => {
+            if kind == HandleKind.Task && is_unit(inner) {
+                TypeKind.Named("Task")
+            } else {
+                TypeKind.App(handle_name(kind), [m.type_expr_of(inner, span)])
+            }
+        }
         Fn(params, ret) => {
             var ps: []ParamType = []
             for p in params {
@@ -753,11 +772,19 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             }
         }
         MethodCall(receiver, method, method_span, args) => {
-            if !is_variant && !m.info.module_calls.has(e.id) {
-                m.request_method(receiver, method, env)
+            if let lu_name = m.info.lu_module_calls.get(e.id) {
+                var callee_name = lu_name
+                if m.generic_fns.has(lu_name) {
+                    callee_name = m.request(lu_name, m.args_of(e.id, env), true)
+                }
+                ExprKind.Call(callee_name, e.span, [], m.args(args, env))
+            } else {
+                if !is_variant && !m.info.module_calls.has(e.id) {
+                    m.request_method(receiver, method, env)
+                }
+                let r = if is_variant { m.variant_base(e, receiver, env) } else { m.expr(receiver, env) }
+                ExprKind.MethodCall(r, method, method_span, m.args(args, env))
             }
-            let r = if is_variant { m.variant_base(e, receiver, env) } else { m.expr(receiver, env) }
-            ExprKind.MethodCall(r, method, method_span, m.args(args, env))
         }
         StructLit(name, type_args, fields) => {
             var concrete = name
@@ -835,7 +862,44 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             }
             ExprKind.Closure(Closure{ params: params, escapes: escapes, ret: ret, body: m.block(closure.body, env) })
         }
-        _ => e.kind.clone()
+        // The expansion keeps whether the closure escapes, as decided for the
+        // generic code (a `T` parameter may become a function type).
+        Spawn(closure) => {
+            ExprKind.Spawn(Closure{ params: [], escapes: true, ret: none, body: m.block(closure.body, env) })
+        }
+        ChanNew(item, cap) => {
+            let item_ty = m.type_expr(item, env)
+            var c: ?Expr = none
+            if let x = cap {
+                c = m.expr(x, env)
+            }
+            ExprKind.ChanNew(item_ty, c)
+        }
+        Send(channel, value) => {
+            let ch = m.expr(channel, env)
+            ExprKind.Send(ch, m.expr(value, env))
+        }
+        Recv(channel) => ExprKind.Recv(m.expr(channel, env))
+        Scope(body) => ExprKind.Scope(m.block(body, env))
+        Select(arms) => {
+            var out: []SelectArm = []
+            for arm in arms {
+                let kind = match arm.kind {
+                    Recv(binding, channel) => SelectKind.Recv(binding, m.expr(channel, env))
+                    Send(channel, value) => {
+                        let ch = m.expr(channel, env)
+                        SelectKind.Send(ch, m.expr(value, env))
+                    }
+                    After(ms) => SelectKind.After(m.expr(ms, env))
+                }
+                let body = match arm.body {
+                    Expr(x) => ArmBody.Expr(m.expr(x, env))
+                    Block(b) => ArmBody.Block(m.block(b, env))
+                }
+                out.push(SelectArm{ kind: kind, body: body, span: arm.span })
+            }
+            ExprKind.Select(out)
+        }
     }
     let id = m.fresh_id()
     if let c = m.info.coercions.get(e.id) {

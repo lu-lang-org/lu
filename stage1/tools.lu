@@ -1,0 +1,883 @@
+// Tools and capabilities (SPEC §10) become ordinary declarations before
+// checking, the same as stage0's (`stage0/src/tools.rs`):
+//
+// - A function with a `uses` clause gets `f__guard`, which runs it with its
+//   capabilities: every call of `f`, and `f` used as a value, go through it.
+//
+// Generated declarations get offsets in a source file of their own, after
+// the module's.
+
+/// What the expansion did, for the next phases.
+struct Expansion {
+    program: Program
+    /// How many generated offsets it used.
+    used: int
+    /// The functions whose effects must be checked: the ones with a `uses`
+    /// clause and the tools, with what they may do.
+    limited: []Limited
+    diags: []Diagnostic
+}
+
+struct Limited {
+    name: str
+    span: Span
+    caps: []Capability
+    is_tool: bool
+}
+
+/// A capability as the runtime reads it: `net:*.example.org`, `exit`...
+fn encode_cap(cap: Capability) -> str {
+    if let arg = cap.arg {
+        return "{cap.kind}:{arg}"
+    }
+    return cap.kind
+}
+
+struct ToolGen {
+    next_id: int
+    next_offset: int
+    diags: []Diagnostic
+    /// The functions with a `uses` clause.
+    guarded: map[str]bool
+    /// The scopes of local variables where the code being rewritten is.
+    scopes: []map[str]bool
+    /// Whether the program imports `std/ai`.
+    ai_imported: bool
+    /// The plain functions, for `ai.tool`.
+    functions: map[str]FnDecl
+    /// The functions given to `ai.tool`, in order.
+    tools: []str
+}
+
+/// Expands `uses`. Generated declarations get offsets starting at
+/// `generated`, one byte each.
+fn expand_tools(program: Program, generated: int) -> Expansion {
+    var gen = ToolGen{ next_id: max_id(program) + 1, next_offset: generated }
+    for item in program.items {
+        match item {
+            Import(path, span) => {
+                if path == "std/ai" {
+                    gen.ai_imported = true
+                }
+            }
+            _ => {}
+        }
+    }
+    var functions: map[str]FnDecl = {}
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.receiver.is_none() {
+                    functions.set(f.name, f.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+
+    gen.functions = functions.clone()
+
+    // Capabilities: only on plain functions.
+    var guarded: []str = []
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if let caps = f.caps {
+                    if f.receiver.is_some() || f.type_params.len() > 0 {
+                        gen.error("`uses` is only supported on functions that are not methods or generic, in Lu0", f.name_span)
+                        continue
+                    }
+                    for cap in caps {
+                        gen.check_capability(cap)
+                    }
+                    guarded.push(f.name)
+                    gen.guarded.set(f.name, true)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Calls and values of guarded functions go through the guard.
+    var items: []Item = []
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                var names: map[str]bool = {}
+                for p in f.params {
+                    names.set(p.name, true)
+                }
+                if let r = f.receiver {
+                    names.set(r.name, true)
+                }
+                gen.scopes = [names]
+                let body = gen.block(f.body)
+                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
+            }
+            _ => {
+                items.push(item.clone())
+            }
+        }
+    }
+
+    var limited: []Limited = []
+    let tool_names = gen.tools.clone()
+    for name in tool_names {
+        if let f = functions.get(name) {
+            gen.tool(f, mut items)
+            limited.push(Limited{ name: name, span: f.name_span, caps: f.caps ?? [], is_tool: true })
+        }
+    }
+    for name in guarded {
+        if let f = functions.get(name) {
+            items.push(gen.guard(f))
+            if !contains_name(gen.tools, name) {
+                limited.push(Limited{ name: name, span: f.name_span, caps: f.caps ?? [], is_tool: false })
+            }
+        }
+    }
+    return Expansion{
+        program: Program{ items: items, std_from: program.std_from, std_files: program.std_files.clone() },
+        used: gen.next_offset - generated,
+        limited: limited,
+        diags: gen.diags.clone()
+    }
+}
+
+fn (g: mut ToolGen) error(message: str, span: Span) {
+    g.diags.push(Diagnostic{ message: message, start: span.start, end: span.end })
+}
+
+fn (g: mut ToolGen) error_help(message: str, span: Span, help: str) {
+    g.diags.push(Diagnostic{ message: message, help: help, start: span.start, end: span.end })
+}
+
+fn (g: mut ToolGen) id() -> int {
+    g.next_id += 1
+    return g.next_id
+}
+
+/// A span of its own, for a generated declaration.
+fn (g: mut ToolGen) fresh_span() -> Span {
+    g.next_offset += 1
+    return Span{ start: g.next_offset - 1, end: g.next_offset - 1 }
+}
+
+fn (g: mut ToolGen) expr(kind: own ExprKind, span: Span) -> Expr {
+    return Expr{ id: g.id(), kind: kind, span: span }
+}
+
+fn (g: mut ToolGen) ident(name: str, span: Span) -> Expr {
+    return g.expr(ExprKind.Ident(name), span)
+}
+
+fn (g: mut ToolGen) call(callee: str, args: own []Expr, span: Span) -> Expr {
+    var out: []Arg = []
+    for a in own args {
+        out.push(Arg{ mut_mark: false, e: a })
+    }
+    return g.expr(ExprKind.Call(callee, span, [], out), span)
+}
+
+fn (g: mut ToolGen) string(text: str, span: Span) -> Expr {
+    return g.expr(ExprKind.Str([StrSegment.Text(text)]), span)
+}
+
+fn (g: mut ToolGen) param(name: str, mode: Mode, ty: own TypeExpr) -> Param {
+    return Param{ name: name, mode: mode, ty: ty, span: g.fresh_span() }
+}
+
+fn (g: mut ToolGen) function(name: str, params: own []Param, ret: own ?TypeExpr, stmts: own []Stmt, span: Span) -> Item {
+    let name_span = g.fresh_span()
+    return Item.Fn(FnDecl{ name: name, name_span: name_span, params: params, ret: ret, body: Block{ stmts: stmts, span: span } })
+}
+
+fn (g: mut ToolGen) let_(name: str, value: own Expr) -> Stmt {
+    return Stmt.Let(name, g.fresh_span(), false, none, value)
+}
+
+fn (g: mut ToolGen) check_capability(cap: Capability) {
+    var needs_arg = false
+    if cap.kind == "net" || cap.kind == "fs.read" || cap.kind == "fs.write" || cap.kind == "env" {
+        needs_arg = true
+    } else if cap.kind != "exit" {
+        g.error_help("unknown capability `{cap.kind}`", cap.span, "the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")` and `exit`")
+        return
+    }
+    if let arg = cap.arg {
+        if !needs_arg {
+            g.error("`{cap.kind}` takes no argument", cap.span)
+        } else if arg == "" {
+            g.error("`{cap.kind}` needs a non-empty argument", cap.span)
+        }
+    } else if needs_arg {
+        g.error("`{cap.kind}` needs what it allows: `{cap.kind}(\"...\")`", cap.span)
+    }
+}
+
+/// `ai__caps_push("f", [...])`: the start of a run of `f` with its capabilities.
+fn (g: mut ToolGen) push_caps(f: FnDecl, span: Span) -> Stmt {
+    let name = g.string(f.name, span)
+    var caps: []Expr = []
+    if let cs = f.caps {
+        for c in cs {
+            caps.push(g.string(encode_cap(c), span))
+        }
+    }
+    let list = g.expr(ExprKind.List(caps), span)
+    return Stmt.Expr(g.call("ai__caps_push", [name, list], span))
+}
+
+fn (g: mut ToolGen) pop_caps(span: Span) -> Stmt {
+    return Stmt.Expr(g.call("ai__caps_pop", [], span))
+}
+
+/// Calls `f` with `args` between pushing and popping its capabilities,
+/// keeping its result in `r` when it has one.
+fn (g: mut ToolGen) limited_call(f: FnDecl, args: own []Arg, span: Span, stmts: mut []Stmt) {
+    stmts.push(g.push_caps(f, span))
+    let call = g.expr(ExprKind.Call(f.name, span, [], args), span)
+    if f.ret.is_some() {
+        stmts.push(g.let_("r", call))
+    } else {
+        stmts.push(Stmt.Expr(call))
+    }
+    stmts.push(g.pop_caps(span))
+}
+
+/// `f__guard`, with the parameters and result of `f`, which runs `f`
+/// with its capabilities.
+fn (g: mut ToolGen) guard(f: FnDecl) -> Item {
+    let span = f.name_span
+    var params: []Param = []
+    for p in f.params {
+        params.push(g.param(p.name, p.mode, p.ty.clone()))
+    }
+    // `mut` arguments are passed on as `mut`.
+    var args: []Arg = []
+    for p in f.params {
+        args.push(Arg{ mut_mark: p.mode == Mode.Mut, e: g.ident(p.name, span) })
+    }
+    var stmts: []Stmt = []
+    g.limited_call(f, args, span, mut stmts)
+    if f.ret.is_some() {
+        let r = g.ident("r", span)
+        stmts.push(Stmt.Return(r, span))
+    }
+    return g.function("{f.name}__guard", params, f.ret.clone(), stmts, f.body.span)
+}
+
+// ----------------------------------------------------------------- rewriting
+
+fn (g: ToolGen) is_local(name: str) -> bool {
+    for s in g.scopes {
+        if s.has(name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (g: mut ToolGen) push_scope(declared: []str) {
+    var frame: map[str]bool = {}
+    for n in declared {
+        frame.set(n, true)
+    }
+    g.scopes.push(frame)
+}
+
+fn (g: mut ToolGen) pop_scope() {
+    g.scopes.pop()
+}
+
+fn (g: mut ToolGen) declare(name: str) {
+    g.scopes[g.scopes.len() - 1].set(name, true)
+}
+
+/// A block, with its own scope.
+fn (g: mut ToolGen) block(b: Block) -> Block {
+    g.push_scope([])
+    var stmts: []Stmt = []
+    for s in b.stmts {
+        stmts.push(g.stmt(s))
+    }
+    g.pop_scope()
+    return Block{ stmts: stmts, span: b.span }
+}
+
+/// A block with some names declared just for it.
+fn (g: mut ToolGen) scoped(names: []str, b: Block) -> Block {
+    g.push_scope(names)
+    let out = g.block(b)
+    g.pop_scope()
+    return out
+}
+
+fn binding_names(b: ?Binding) -> []str {
+    if let x = b {
+        return [x.name]
+    }
+    return []
+}
+
+fn (g: mut ToolGen) stmt(s: Stmt) -> Stmt {
+    return match s {
+        Let(name, name_span, mutable, ty, value) => {
+            let v = g.expr_of(value)
+            g.declare(name)
+            Stmt.Let(name, name_span, mutable, ty.clone(), v)
+        }
+        Assign(target, op, value) => {
+            let t = g.expr_of(target)
+            Stmt.Assign(t, op, g.expr_of(value))
+        }
+        Expr(e) => Stmt.Expr(g.expr_of(e))
+        Return(value, span) => {
+            var v: ?Expr = none
+            if let x = value {
+                v = g.expr_of(x)
+            }
+            Stmt.Return(v, span)
+        }
+        Break(span) => Stmt.Break(span)
+        Continue(span) => Stmt.Continue(span)
+        For(kind, body) => {
+            var declared: []str = []
+            let k = match kind {
+                Infinite => ForKind.Infinite
+                Cond(cond) => ForKind.Cond(g.expr_of(cond))
+                Range(name, name_span, start, end) => {
+                    let a = g.expr_of(start)
+                    let b = g.expr_of(end)
+                    declared.push(name)
+                    ForKind.Range(name, name_span, a, b)
+                }
+                Each(name, name_span, owned, iter) => {
+                    let i = g.expr_of(iter)
+                    declared.push(name)
+                    ForKind.Each(name, name_span, owned, i)
+                }
+            }
+            Stmt.For(k, g.scoped(declared, body))
+        }
+    }
+}
+
+fn (g: mut ToolGen) args(args: []Arg) -> []Arg {
+    var out: []Arg = []
+    for a in args {
+        out.push(Arg{ mut_mark: a.mut_mark, e: g.expr_of(a.e) })
+    }
+    return out
+}
+
+fn (g: mut ToolGen) arm_body(body: ArmBody) -> ArmBody {
+    return match body {
+        Expr(x) => ArmBody.Expr(g.expr_of(x))
+        Block(b) => ArmBody.Block(g.block(b))
+    }
+}
+
+/// An expression with its children rewritten first; calls and values of
+/// guarded functions use the guard.
+fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
+    let kind = match e.kind {
+        Int(v) => ExprKind.Int(v)
+        Bool(b) => ExprKind.Bool(b)
+        None => ExprKind.None
+        Ident(n) => {
+            if g.guarded.has(n) && !g.is_local(n) {
+                ExprKind.Ident("{n}__guard")
+            } else {
+                ExprKind.Ident(n)
+            }
+        }
+        TypePath(n, args) => ExprKind.TypePath(n, args.clone())
+        Str(segments) => {
+            var out: []StrSegment = []
+            for s in segments {
+                match s {
+                    Text(t) => {
+                        out.push(StrSegment.Text(t))
+                    }
+                    Code(x) => {
+                        out.push(StrSegment.Code(g.expr_of(x)))
+                    }
+                }
+            }
+            ExprKind.Str(out)
+        }
+        List(items) => {
+            var out: []Expr = []
+            for x in items {
+                out.push(g.expr_of(x))
+            }
+            ExprKind.List(out)
+        }
+        Map(entries) => {
+            var out: []MapEntry = []
+            for entry in entries {
+                let k = g.expr_of(entry.key)
+                out.push(MapEntry{ key: k, value: g.expr_of(entry.value) })
+            }
+            ExprKind.Map(out)
+        }
+        Index(base, index) => {
+            let b = g.expr_of(base)
+            ExprKind.Index(b, g.expr_of(index))
+        }
+        Unary(op, operand) => ExprKind.Unary(op, g.expr_of(operand))
+        Binary(op, left, right) => {
+            let l = g.expr_of(left)
+            ExprKind.Binary(op, l, g.expr_of(right))
+        }
+        Call(callee, callee_span, type_args, args) => {
+            let rewritten = g.args(args)
+            if g.guarded.has(callee) && !g.is_local(callee) {
+                ExprKind.Call("{callee}__guard", callee_span, type_args.clone(), rewritten)
+            } else {
+                ExprKind.Call(callee, callee_span, type_args.clone(), rewritten)
+            }
+        }
+        Field(base, field, span) => ExprKind.Field(g.expr_of(base), field, span)
+        MethodCall(receiver, method, method_span, args) => {
+            let r = g.expr_of(receiver)
+            let rewritten = g.args(args)
+            var is_ai = false
+            match receiver.kind {
+                Ident(m) => {
+                    is_ai = m == "ai" && !g.is_local(m)
+                }
+                _ => {}
+            }
+            if g.ai_imported && method == "tool" && is_ai {
+                // The argument was visited first: a guarded function is already `f__guard`.
+                var target = ""
+                if rewritten.len() == 1 && !rewritten[0].mut_mark {
+                    match rewritten[0].e.kind {
+                        Ident(n) => {
+                            var base = n
+                            if n.ends_with("__guard") && g.guarded.has(n.slice(0, n.len() - 7)) {
+                                base = n.slice(0, n.len() - 7)
+                            }
+                            if g.functions.has(base) && !g.is_local(base) {
+                                target = base
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if target == "" {
+                    g.error_help("`ai.tool` takes the name of a function declared with `fn`", e.span, "write `ai.tool(search_web)`")
+                    ExprKind.MethodCall(r, method, method_span, rewritten)
+                } else {
+                    if !contains_name(g.tools, target) {
+                        g.tools.push(target)
+                    }
+                    ExprKind.Call("{target}__tool", e.span, [], [])
+                }
+            } else {
+                ExprKind.MethodCall(r, method, method_span, rewritten)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            var out: []FieldInit = []
+            for f in fields {
+                out.push(FieldInit{ name: f.name, value: g.expr_of(f.value), span: f.span })
+            }
+            ExprKind.StructLit(name, type_args.clone(), out)
+        }
+        If(binding, cond, then, otherwise) => {
+            let c = g.expr_of(cond)
+            let t = g.scoped(binding_names(binding), then)
+            var o: ?Else = none
+            if let other = otherwise {
+                o = match other {
+                    Block(b) => Else.Block(g.block(b))
+                    If(x) => Else.If(g.expr_of(x))
+                }
+            }
+            ExprKind.If(binding, c, t, o)
+        }
+        Match(scrutinee, arms) => {
+            let s = g.expr_of(scrutinee)
+            var out: []Arm = []
+            for arm in arms {
+                var bound: []str = []
+                match arm.pattern.kind {
+                    Variant(name, has_bindings, bindings) => {
+                        for b in bindings {
+                            bound.push(b.name)
+                        }
+                    }
+                    _ => {}
+                }
+                g.push_scope(bound)
+                let body = g.arm_body(arm.body)
+                g.pop_scope()
+                out.push(Arm{ pattern: arm.pattern.clone(), body: body })
+            }
+            ExprKind.Match(s, out)
+        }
+        Propagate(inner) => ExprKind.Propagate(g.expr_of(inner))
+        Or(value, binding, handler) => {
+            let v = g.expr_of(value)
+            let h = match handler {
+                Value(x) => OrHandler.Value(g.expr_of(x))
+                Block(b) => OrHandler.Block(g.scoped(binding_names(binding), b))
+            }
+            ExprKind.Or(v, binding, h)
+        }
+        TryCatch(body, binding, handler) => {
+            let b = g.block(body)
+            ExprKind.TryCatch(b, binding, g.scoped([binding.name], handler))
+        }
+        Closure(closure) => ExprKind.Closure(g.closure(closure))
+        Spawn(closure) => ExprKind.Spawn(g.closure(closure))
+        ChanNew(item, cap) => {
+            var c: ?Expr = none
+            if let x = cap {
+                c = g.expr_of(x)
+            }
+            ExprKind.ChanNew(item.clone(), c)
+        }
+        Send(channel, value) => {
+            let ch = g.expr_of(channel)
+            ExprKind.Send(ch, g.expr_of(value))
+        }
+        Recv(channel) => ExprKind.Recv(g.expr_of(channel))
+        Scope(body) => ExprKind.Scope(g.block(body))
+        Select(arms) => {
+            var out: []SelectArm = []
+            for arm in arms {
+                var bound: []str = []
+                let kind = match arm.kind {
+                    Recv(binding, channel) => {
+                        let ch = g.expr_of(channel)
+                        bound = binding_names(binding)
+                        SelectKind.Recv(binding, ch)
+                    }
+                    Send(channel, value) => {
+                        let ch = g.expr_of(channel)
+                        SelectKind.Send(ch, g.expr_of(value))
+                    }
+                    After(ms) => SelectKind.After(g.expr_of(ms))
+                }
+                g.push_scope(bound)
+                let body = g.arm_body(arm.body)
+                g.pop_scope()
+                out.push(SelectArm{ kind: kind, body: body, span: arm.span })
+            }
+            ExprKind.Select(out)
+        }
+    }
+    return Expr{ id: e.id, kind: kind, span: e.span }
+}
+
+fn (g: mut ToolGen) closure(c: Closure) -> Closure {
+    var names: []str = []
+    for p in c.params {
+        names.push(p.name)
+    }
+    let body = g.scoped(names, c.body)
+    return Closure{ params: c.params.clone(), escapes: c.escapes, ret: c.ret.clone(), body: body }
+}
+
+// ----------------------------------------------------------------- node ids
+
+/// The largest node id of a program, so generated nodes get new ones.
+fn max_id(program: Program) -> int {
+    var m = 0
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                m = id_block(f.body, m)
+            }
+            Const(c) => {
+                m = id_expr(c.value, m)
+            }
+            _ => {}
+        }
+    }
+    return m
+}
+
+fn bigger(a: int, b: int) -> int {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn id_block(b: Block, m: int) -> int {
+    var out = m
+    for s in b.stmts {
+        out = id_stmt(s, out)
+    }
+    return out
+}
+
+fn id_stmt(s: Stmt, m: int) -> int {
+    return match s {
+        Let(name, name_span, mutable, ty, value) => id_expr(value, m)
+        Assign(target, op, value) => id_expr(value, id_expr(target, m))
+        Expr(e) => id_expr(e, m)
+        Return(value, span) => {
+            if let x = value {
+                id_expr(x, m)
+            } else {
+                m
+            }
+        }
+        Break(span) => m
+        Continue(span) => m
+        For(kind, body) => {
+            var out = m
+            match kind {
+                Infinite => {}
+                Cond(cond) => {
+                    out = id_expr(cond, out)
+                }
+                Range(name, name_span, start, end) => {
+                    out = id_expr(end, id_expr(start, out))
+                }
+                Each(name, name_span, owned, iter) => {
+                    out = id_expr(iter, out)
+                }
+            }
+            id_block(body, out)
+        }
+    }
+}
+
+fn id_arm(body: ArmBody, m: int) -> int {
+    return match body {
+        Expr(x) => id_expr(x, m)
+        Block(b) => id_block(b, m)
+    }
+}
+
+fn id_args(args: []Arg, m: int) -> int {
+    var out = m
+    for a in args {
+        out = id_expr(a.e, out)
+    }
+    return out
+}
+
+fn id_expr(e: Expr, m: int) -> int {
+    var out = bigger(m, e.id)
+    match e.kind {
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        out = id_expr(x, out)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        List(items) => {
+            for x in items {
+                out = id_expr(x, out)
+            }
+        }
+        Map(entries) => {
+            for entry in entries {
+                out = id_expr(entry.value, id_expr(entry.key, out))
+            }
+        }
+        Propagate(x) => {
+            out = id_expr(x, out)
+        }
+        Unary(op, x) => {
+            out = id_expr(x, out)
+        }
+        Recv(x) => {
+            out = id_expr(x, out)
+        }
+        Field(x, name, span) => {
+            out = id_expr(x, out)
+        }
+        Or(value, binding, handler) => {
+            out = id_expr(value, out)
+            match handler {
+                Value(x) => {
+                    out = id_expr(x, out)
+                }
+                Block(b) => {
+                    out = id_block(b, out)
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            out = id_block(handler, id_block(body, out))
+        }
+        Index(a, b) => {
+            out = id_expr(b, id_expr(a, out))
+        }
+        Binary(op, a, b) => {
+            out = id_expr(b, id_expr(a, out))
+        }
+        Send(ch, value) => {
+            out = id_expr(value, id_expr(ch, out))
+        }
+        Call(callee, callee_span, type_args, args) => {
+            out = id_args(args, out)
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            out = id_args(args, id_expr(receiver, out))
+        }
+        Match(scrutinee, arms) => {
+            out = id_expr(scrutinee, out)
+            for arm in arms {
+                out = id_arm(arm.body, out)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            for f in fields {
+                out = id_expr(f.value, out)
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            out = id_block(then, id_expr(cond, out))
+            if let other = otherwise {
+                match other {
+                    Block(b) => {
+                        out = id_block(b, out)
+                    }
+                    If(x) => {
+                        out = id_expr(x, out)
+                    }
+                }
+            }
+        }
+        Closure(c) => {
+            out = id_block(c.body, out)
+        }
+        Spawn(c) => {
+            out = id_block(c.body, out)
+        }
+        ChanNew(item, cap) => {
+            if let x = cap {
+                out = id_expr(x, out)
+            }
+        }
+        Select(arms) => {
+            for arm in arms {
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        out = id_expr(channel, out)
+                    }
+                    Send(channel, value) => {
+                        out = id_expr(value, id_expr(channel, out))
+                    }
+                    After(ms) => {
+                        out = id_expr(ms, out)
+                    }
+                }
+                out = id_arm(arm.body, out)
+            }
+        }
+        Scope(b) => {
+            out = id_block(b, out)
+        }
+        _ => {}
+    }
+    return out
+}
+
+// -------------------------------------------------------------------- tools
+
+fn named_type(name: str, span: Span) -> TypeExpr {
+    return TypeExpr{ kind: TypeKind.Named(name), span: span }
+}
+
+fn (g: mut ToolGen) struct_lit(name: str, fields: own []FieldInit, span: Span) -> Expr {
+    return g.expr(ExprKind.StructLit(name, [], fields), span)
+}
+
+fn field_init(name: str, value: own Expr, span: Span) -> FieldInit {
+    return FieldInit{ name: name, value: value, span: span }
+}
+
+/// `ai.tool(f)`, for `f(a: A, b: B) -> R`: `f__args { a: A, b: B }`,
+/// `f__run(input: Json) -> str!` and `f__tool() -> Tool`.
+fn (g: mut ToolGen) tool(f: FnDecl, items: mut []Item) {
+    let span = f.name_span
+    let name = f.name
+    let doc = f.doc ?? ""
+    if f.doc.is_none() {
+        g.error_help("`{name}` needs a `///` comment to be a tool", span, "the model reads it to decide when to call the tool")
+        return
+    }
+    if f.type_params.len() > 0 {
+        g.error("a generic function cannot be a tool", span)
+        return
+    }
+    for p in f.params {
+        if p.mode == Mode.Mut {
+            g.error("the parameters of a tool cannot be `mut`: `{p.name}`", p.span)
+            return
+        }
+    }
+    let args_name = "{name}__args"
+    var fields: []FieldDecl = []
+    for p in f.params {
+        fields.push(FieldDecl{ name: p.name, doc: p.doc, ty: p.ty.clone(), span: p.span })
+    }
+    items.push(Item.Struct(StructDecl{ name: args_name, name_span: g.fresh_span(), fields: fields }))
+
+    // f__run(input: Json) -> str!
+    let input = g.param("input", Mode.Read, named_type("Json", span))
+    let input_ref = g.ident("input", span)
+    let text = g.expr(ExprKind.MethodCall(input_ref, "text", span, []), span)
+    let decoded = g.expr(ExprKind.Call("ai__from_json", span, [named_type(args_name, span)], [Arg{ mut_mark: false, e: text }]), span)
+    let propagated = g.expr(ExprKind.Propagate(decoded), span)
+    var stmts: []Stmt = [g.let_("a", propagated)]
+    var call_args: []Arg = []
+    for p in f.params {
+        let a = g.ident("a", span)
+        call_args.push(Arg{ mut_mark: false, e: g.expr(ExprKind.Field(a, p.name, span), span) })
+    }
+    // The tool runs with its capabilities: none without a `uses` clause.
+    g.limited_call(f, call_args, span, mut stmts)
+    var ret_span = span
+    var shape = 3
+    if let r = f.ret {
+        ret_span = r.span
+        match r.kind {
+            Result(value, err) => {
+                shape = if value.is_some() { 2 } else { 1 }
+            }
+            _ => {}
+        }
+    } else {
+        shape = 0
+    }
+    if shape == 0 {
+        stmts.push(Stmt.Return(g.string("null", span), span))
+    } else if shape == 1 {
+        let r = g.ident("r", ret_span)
+        stmts.push(Stmt.Expr(g.expr(ExprKind.Propagate(r), ret_span)))
+        stmts.push(Stmt.Return(g.string("null", span), span))
+    } else if shape == 2 {
+        let r = g.ident("r", ret_span)
+        let checked = g.expr(ExprKind.Propagate(r), ret_span)
+        stmts.push(Stmt.Return(g.call("ai__to_json", [checked], ret_span), span))
+    } else {
+        let r = g.ident("r", ret_span)
+        stmts.push(Stmt.Return(g.call("ai__to_json", [r], ret_span), span))
+    }
+    let fallible_str = TypeExpr{ kind: TypeKind.Result(named_type("str", span), none), span: span }
+    items.push(g.function("{name}__run", [input], fallible_str, stmts, f.body.span))
+
+    // f__tool() -> Tool
+    let schema = g.expr(ExprKind.Call("ai__json_schema", span, [named_type(args_name, span)], []), span)
+    let spec_fields = [field_init("name", g.string(name, span), span), field_init("description", g.string(doc, span), span), field_init("schema", schema, span)]
+    let spec = g.struct_lit("ToolSpec", spec_fields, span)
+    let run = g.ident("{name}__run", span)
+    let tool = g.struct_lit("Tool", [field_init("spec", spec, span), field_init("run", run, span)], span)
+    items.push(g.function("{name}__tool", [], named_type("Tool", span), [Stmt.Return(tool, span)], span))
+}

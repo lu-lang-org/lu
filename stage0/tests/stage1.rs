@@ -12,6 +12,7 @@
 //!   location, help and note (lu1 prints no source snippets).
 //! - C backend: `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for
 //!   byte, for those programs and for stage1.
+//! - Capabilities: `lu1 caps` prints what `luc0 caps` prints.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
 //!   the same C.
 
@@ -81,6 +82,7 @@ fn checkers_agree() {
     let unsupported = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).contains("stage1 does not compile");
     let mut failures = Vec::new();
     let mut checked = 0;
+    let mut skipped = Vec::new();
 
     // Valid programs: accepted, unless they use more than Lu0.
     let mut valid = Vec::new();
@@ -95,6 +97,8 @@ fn checkers_agree() {
             checked += 1;
         } else if !unsupported(&out) {
             failures.push(format!("{}: lu1 rejects it:\n{}", program.display(), String::from_utf8_lossy(&out.stderr)));
+        } else {
+            skipped.push(program.clone());
         }
     }
     let valid_checked = checked;
@@ -109,6 +113,7 @@ fn checkers_agree() {
         let Some(expected) = src.lines().next().and_then(|l| l.strip_prefix("// error: ")) else { continue };
         let out = run(file);
         if unsupported(&out) {
+            skipped.push(file.clone());
             continue;
         }
         checked += 1;
@@ -123,6 +128,12 @@ fn checkers_agree() {
         }
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    // Only the browser part of a program (the JavaScript backend) is left out.
+    let names: Vec<String> = skipped.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    eprintln!("checkers_agree: {valid_checked} valid programs, {} error cases checked; {} skipped: {}", checked - valid_checked, skipped.len(), names.join(", "));
+    let browser_only = ["browser_entry.lu", "native_const.lu", "browser_big_int.lu", "browser_fs.lu", "browser_serve.lu"];
+    let unexpected: Vec<&String> = names.iter().filter(|n| !browser_only.contains(&n.as_str())).collect();
+    assert!(unexpected.is_empty(), "lu1 skips programs that do not need the browser: {unexpected:?}");
     assert!(valid_checked > 25 && checked > valid_checked + 50, "too few Lu0 cases: {valid_checked} valid, {checked} in all");
     assert!(moves >= 15, "too few ownership cases: {moves}");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
@@ -160,10 +171,12 @@ fn backends_agree() {
     programs.push(repo().join("stage1"));
     let mut failures = Vec::new();
     let mut compared = 0;
+    let mut skipped = 0;
     for program in &programs {
         let check = Command::new(&lu1).arg("check").arg(program).output().unwrap();
         if !check.status.success() {
-            continue; // more than Lu0 (see `checkers_agree`)
+            skipped += 1;
+            continue; // the browser part of a program (see `checkers_agree`)
         }
         compared += 1;
         let expected = Command::new(LUC0).arg("emit-c").arg(program).output().unwrap();
@@ -182,6 +195,8 @@ fn backends_agree() {
         }
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    eprintln!("backends_agree: {compared} programs compared, {skipped} skipped");
+    assert_eq!(skipped, 0, "lu1 skips programs of tests/run");
     assert!(compared > 25, "too few Lu0 programs: {compared}");
     assert!(failures.is_empty(), "{} of {compared} programs differ:\n{}", failures.len(), failures.join("\n"));
 }
@@ -253,4 +268,87 @@ fn compare(command: &str, unit: &str, mut files: Vec<PathBuf>) {
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
     assert!(failures.is_empty(), "{} of {} files differ:\n{}", failures.len(), files.len(), failures.join("\n"));
+}
+
+/// A Lu string literal for arbitrary text.
+fn lu_literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `stage1/stdlib.lu`: the standard modules written in Lu (`stage0/std`), as
+/// constants, since Lu0 cannot embed files. Regenerate with
+/// `LU_UPDATE_STDLIB=1 cargo test stdlib_is_current`.
+fn render_stdlib() -> String {
+    let mut out = String::from(
+        "// Generated from `stage0/std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
+    );
+    let modules = ["http", "ai", "ui"];
+    for m in modules {
+        let src = std::fs::read_to_string(repo().join("stage0").join("std").join(format!("{m}.lu"))).unwrap();
+        out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));
+    }
+    out.push_str("/// The source of a standard module written in Lu, by import path.\nfn std_source(module: str) -> ?str {\n    return match module {\n");
+    for m in modules {
+        out.push_str(&format!("        \"std/{m}\" => STD_{}\n", m.to_uppercase()));
+    }
+    out.push_str("        _ => none\n    }\n}\n");
+    out
+}
+
+#[test]
+fn stdlib_is_current() {
+    let path = repo().join("stage1").join("stdlib.lu");
+    let want = render_stdlib();
+    if std::env::var("LU_UPDATE_STDLIB").is_ok() {
+        std::fs::write(&path, &want).unwrap();
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(have == want, "stage1/stdlib.lu is out of date: run `LU_UPDATE_STDLIB=1 cargo test stdlib_is_current`");
+}
+
+/// `lu1 caps` lists what functions with `uses` and tools may do, like `luc0 caps`.
+#[test]
+fn caps_agree() {
+    let mut files = Vec::new();
+    lu_files(&repo().join("stage0").join("tests").join("run"), &mut files);
+    lu_files(&repo().join("stage0").join("tests").join("js"), &mut files);
+    files.sort();
+    let lu1 = build_stage1();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for file in &files {
+        let expected = Command::new(LUC0).arg("caps").arg(file).output().unwrap();
+        if !expected.status.success() {
+            continue;
+        }
+        compared += 1;
+        let actual = Command::new(&lu1).arg("caps").arg(file).output().unwrap();
+        if !actual.status.success() || actual.stdout != expected.stdout {
+            failures.push(format!(
+                "{}:\n  luc0: {}\n  lu1:  {}{}",
+                file.display(),
+                String::from_utf8_lossy(&expected.stdout),
+                String::from_utf8_lossy(&actual.stdout),
+                String::from_utf8_lossy(&actual.stderr)
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    eprintln!("caps_agree: {compared} programs compared");
+    assert!(compared > 25, "too few programs: {compared}");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }

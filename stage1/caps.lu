@@ -1,0 +1,455 @@
+// Capabilities at compile time (SPEC §10), the same as stage0's (`stage0/
+// src/caps.rs`): a function with a `uses` clause, or given to `ai.tool`, may
+// only reach the standard library operations its capabilities allow. Calls
+// are followed through functions and methods at any depth; calls through
+// interfaces and function values cannot be, and the runtime covers those.
+
+// The effects, in the order they are reported.
+const NET = 0
+const FS_READ = 1
+const FS_WRITE = 2
+const ENV = 3
+const EXIT = 4
+
+/// The effect of a standard library function, or -1.
+fn effect_of(module: str, name: str) -> int {
+    if module == "fs" {
+        if name == "read_file" || name == "exists" || name == "list_dir" {
+            return FS_READ
+        }
+        if name == "write_file" {
+            return FS_WRITE
+        }
+    }
+    if module == "http" {
+        return NET
+    }
+    if module == "sys" && (name == "listen" || name == "connect") {
+        return NET
+    }
+    if module == "os" && name == "env" {
+        return ENV
+    }
+    if module == "os" && name == "exit" {
+        return EXIT
+    }
+    return -1
+}
+
+fn effect_doing(effect: int) -> str {
+    return match effect {
+        0 => "use the network"
+        1 => "read files"
+        2 => "write files"
+        3 => "read the environment"
+        _ => "end the program"
+    }
+}
+
+fn effect_capability(effect: int) -> str {
+    return match effect {
+        0 => "net(\"host\")"
+        1 => "fs.read(\"dir\")"
+        2 => "fs.write(\"dir\")"
+        3 => "env(\"NAME\")"
+        _ => "exit"
+    }
+}
+
+fn effect_allowed_by(effect: int, cap: Capability) -> bool {
+    if effect == NET {
+        return cap.kind == "net"
+    }
+    if effect == FS_READ {
+        return cap.kind == "fs.read" || cap.kind == "fs.write"
+    }
+    if effect == FS_WRITE {
+        return cap.kind == "fs.write"
+    }
+    if effect == ENV {
+        return cap.kind == "env"
+    }
+    return cap.kind == "exit"
+}
+
+/// Where an effect happens: the operation and its span.
+struct Site {
+    what: str
+    span: Span
+}
+
+struct EffectSite {
+    effect: int
+    site: Site
+}
+
+struct CallSite {
+    callee: str
+    site: Site
+}
+
+/// The effects reachable from a function, and the calls it makes.
+struct FnEffects {
+    effects: []EffectSite
+    calls: []CallSite
+}
+
+fn has_effect(effects: []EffectSite, effect: int) -> bool {
+    for e in effects {
+        if e.effect == effect {
+            return true
+        }
+    }
+    return false
+}
+
+fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnostic {
+    // Each function's own effects and the functions it calls.
+    var order: []str = []
+    var table: map[str]FnEffects = {}
+    var w = Walker{ info: info }
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                let key = caps_fn_key(f)
+                w.effects = []
+                w.calls = []
+                w.block(f.body)
+                order.push(key)
+                table.set(key, FnEffects{ effects: w.effects.clone(), calls: w.calls.clone() })
+            }
+            _ => {}
+        }
+    }
+    // Everything reachable, to a fixed point.
+    var reach: map[str][]EffectSite = {}
+    for key in order {
+        if let t = table.get(key) {
+            reach.set(key, t.effects.clone())
+        }
+    }
+    var changed = true
+    for changed {
+        changed = false
+        for f in order {
+            let fe = table.get(f) ?? FnEffects{}
+            for call in fe.calls {
+                let theirs = reach.get(call.callee)
+                if theirs.is_none() {
+                    continue
+                }
+                var mine = reach.get(f) ?? []
+                // Shown where this function makes the call that leads to it.
+                for e in theirs ?? [] {
+                    if !has_effect(mine, e.effect) {
+                        mine.push(EffectSite{ effect: e.effect, site: call.site.clone() })
+                        changed = true
+                    }
+                }
+                reach.set(f, mine)
+            }
+        }
+    }
+
+    var diags: []Diagnostic = []
+    for l in limited {
+        let found = reach.get(l.name)
+        if found.is_none() {
+            continue
+        }
+        let effects = found ?? []
+        // Reported in the order of the effects.
+        for effect in 0..5 {
+            for es in effects {
+                if es.effect != effect {
+                    continue
+                }
+                var allowed = false
+                for c in l.caps {
+                    if effect_allowed_by(effect, c) {
+                        allowed = true
+                    }
+                }
+                if allowed {
+                    continue
+                }
+                var message = "`{l.name}` may {effect_doing(effect)}, but its `uses` clause does not allow it"
+                if l.caps.len() == 0 {
+                    message = "`{l.name}` is a tool without a `uses` clause, so it cannot {effect_doing(effect)}"
+                }
+                diags.push(Diagnostic{
+                    message: message,
+                    help: "add `uses {effect_capability(effect)}`",
+                    start: l.span.start,
+                    end: l.span.end,
+                    note: "`{es.site.what}` is called here",
+                    note_at: es.site.span.start
+                })
+            }
+        }
+    }
+    return diags
+}
+
+/// `f`, or `Type.method` for a method.
+fn caps_fn_key(f: FnDecl) -> str {
+    if let r = f.receiver {
+        match r.ty.kind {
+            Named(n) => {
+                return "{n}.{f.name}"
+            }
+            App(n, args) => {
+                return "{n}.{f.name}"
+            }
+            _ => {}
+        }
+    }
+    return f.name
+}
+
+struct Walker {
+    info: Info
+    effects: []EffectSite
+    calls: []CallSite
+}
+
+/// A function's name as written: without the `__guard` the compiler adds.
+fn shown_guard(name: str) -> str {
+    if name.ends_with("__guard") {
+        return name.slice(0, name.len() - 7)
+    }
+    return name
+}
+
+
+/// A call (or a use as a value) of `key`. The adapters `ai.tool` makes
+/// are not followed: building a tool does not run it, and a tool is
+/// checked on its own.
+fn (w: mut Walker) call(key: str, shown: str, span: Span) {
+    if key.ends_with("__tool") || key.ends_with("__run") {
+        return
+    }
+    w.calls.push(CallSite{ callee: key, site: Site{ what: shown, span: span } })
+}
+
+fn (w: mut Walker) block(b: Block) {
+    for s in b.stmts {
+        match s {
+            Let(name, name_span, mutable, ty, value) => {
+                w.expr(value)
+            }
+            Assign(target, op, value) => {
+                w.expr(target)
+                w.expr(value)
+            }
+            Expr(e) => {
+                w.expr(e)
+            }
+            Return(value, span) => {
+                if let x = value {
+                    w.expr(x)
+                }
+            }
+            Break(span) => {}
+            Continue(span) => {}
+            For(kind, body) => {
+                match kind {
+                    Infinite => {}
+                    Cond(cond) => {
+                        w.expr(cond)
+                    }
+                    Range(name, name_span, start, end) => {
+                        w.expr(start)
+                        w.expr(end)
+                    }
+                    Each(name, name_span, owned, iter) => {
+                        w.expr(iter)
+                    }
+                }
+                w.block(body)
+            }
+        }
+    }
+}
+
+fn (w: mut Walker) arm(body: ArmBody) {
+    match body {
+        Expr(e) => {
+            w.expr(e)
+        }
+        Block(b) => {
+            w.block(b)
+        }
+    }
+}
+
+fn (w: mut Walker) args(args: []Arg) {
+    for a in args {
+        w.expr(a.e)
+    }
+}
+
+fn (w: mut Walker) expr(e: Expr) {
+    match e.kind {
+        Int(v) => {}
+        Bool(b) => {}
+        None => {}
+        TypePath(n, args) => {}
+        // A function used as a value may be called: it counts.
+        Ident(name) => {
+            if w.info.fn_refs.has(e.id) {
+                w.call(name, shown_guard(name), e.span)
+            }
+        }
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        w.expr(x)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Map(entries) => {
+            for entry in entries {
+                w.expr(entry.key)
+                w.expr(entry.value)
+            }
+        }
+        Propagate(x) => {
+            w.expr(x)
+        }
+        Unary(op, x) => {
+            w.expr(x)
+        }
+        Recv(x) => {
+            w.expr(x)
+        }
+        Field(x, name, span) => {
+            w.expr(x)
+        }
+        Or(value, binding, handler) => {
+            w.expr(value)
+            match handler {
+                Value(x) => {
+                    w.expr(x)
+                }
+                Block(b) => {
+                    w.block(b)
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            w.block(body)
+            w.block(handler)
+        }
+        Index(a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Binary(op, a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Send(ch, value) => {
+            w.expr(ch)
+            w.expr(value)
+        }
+        Call(callee, callee_span, type_args, args) => {
+            if !w.info.fn_calls.has(e.id) && w.info.fns.has(callee) {
+                w.call(callee, shown_guard(callee), e.span)
+            }
+            w.args(args)
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            if let lu_name = w.info.lu_module_calls.get(e.id) {
+                var module = ""
+                match receiver.kind {
+                    Ident(m) => {
+                        module = m
+                    }
+                    _ => {}
+                }
+                w.call(lu_name, "{module}.{method}", e.span)
+            } else if w.info.module_calls.has(e.id) {
+                match receiver.kind {
+                    Ident(module) => {
+                        let effect = effect_of(module, method)
+                        if effect >= 0 && !has_effect(w.effects, effect) {
+                            w.effects.push(EffectSite{ effect: effect, site: Site{ what: "{module}.{method}", span: e.span } })
+                        }
+                    }
+                    _ => {}
+                }
+            } else if let type_name = type_name(w.info.ty(receiver)) {
+                if w.info.methods.has("{type_name}.{method}") {
+                    w.call("{type_name}.{method}", "{type_name}.{method}", e.span)
+                }
+            }
+            w.expr(receiver)
+            w.args(args)
+        }
+        Match(scrutinee, arms) => {
+            w.expr(scrutinee)
+            for arm in arms {
+                w.arm(arm.body)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            for f in fields {
+                w.expr(f.value)
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            w.expr(cond)
+            w.block(then)
+            if let other = otherwise {
+                match other {
+                    Block(b) => {
+                        w.block(b)
+                    }
+                    If(x) => {
+                        w.expr(x)
+                    }
+                }
+            }
+        }
+        Closure(c) => {
+            w.block(c.body)
+        }
+        Spawn(c) => {
+            w.block(c.body)
+        }
+        ChanNew(item, cap) => {
+            if let c = cap {
+                w.expr(c)
+            }
+        }
+        Select(arms) => {
+            for arm in arms {
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        w.expr(channel)
+                    }
+                    Send(channel, value) => {
+                        w.expr(channel)
+                        w.expr(value)
+                    }
+                    After(ms) => {
+                        w.expr(ms)
+                    }
+                }
+                w.arm(arm.body)
+            }
+        }
+        Scope(b) => {
+            w.block(b)
+        }
+    }
+}

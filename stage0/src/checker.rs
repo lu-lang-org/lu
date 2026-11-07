@@ -2703,8 +2703,13 @@ impl Checker {
         let ty = self.check_expr(expr, expected);
         let Some(target) = expected else { return ty };
         if let Some(make) = self.hints.coercions.get(&expr.id) {
-            if !ty.is_error() {
-                self.info.coercions.insert(expr.id, make(target.clone()));
+            let coercion = make(target.clone());
+            // A boxing hint from the generic body does not apply when `T` was
+            // instantiated with the interface itself: that value is already boxed,
+            // so the ordinary rules below decide (wrapping it, if needed).
+            let already_boxed = coercion.iface().is_some_and(|iface| ty.fits(iface));
+            if !ty.is_error() && !already_boxed {
+                self.info.coercions.insert(expr.id, coercion);
                 return target.clone();
             }
         }

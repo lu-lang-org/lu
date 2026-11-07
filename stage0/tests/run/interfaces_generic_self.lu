@@ -1,0 +1,32 @@
+// A type parameter bounded by an interface, instantiated with that interface
+// itself: the value is already boxed, so nothing is boxed again.
+interface Shape { fn area() -> int }
+struct Sq { side: int }
+fn (s: Sq) area() -> int { return s.side * s.side }
+struct Rect { w: int, h: int }
+fn (r: Rect) area() -> int { return r.w * r.h }
+
+fn lift[T: Shape](x: own T) -> Shape { return x }
+fn maybe[T: Shape](x: own T) -> ?Shape { return x }
+fn good[T: Shape](x: own T) -> Shape! { return x }
+fn bad[T: Shape](x: own T) -> int!Shape { return x }
+
+fn main() -> ! {
+    let s: Shape = Sq{ side: 3 }
+    print(lift(s).area())
+    print(lift(Rect{ w: 2, h: 5 }).area())
+
+    let s2: Shape = Sq{ side: 4 }
+    print((maybe(s2) ?? Sq{ side: 0 }).area())
+    print((maybe(Sq{ side: 2 }) ?? Sq{ side: 0 }).area())
+
+    let s3: Shape = Rect{ w: 3, h: 3 }
+    print(good(s3)?.area())
+    print(good(Sq{ side: 5 })?.area())
+
+    let s4: Shape = Sq{ side: 6 }
+    let r = bad(s4) or err { err.area() }
+    print(r)
+    let r2 = bad(Rect{ w: 1, h: 7 }) or err { err.area() }
+    print(r2)
+}

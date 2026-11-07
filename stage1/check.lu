@@ -2085,6 +2085,24 @@ fn (c: mut Checker) check_against(e: Expr, expected: Ty) -> Ty {
     return ty
 }
 
+/// Whether a boxing conversion of kind `kind` to `target` has nothing to box
+/// because `ty` already is the interface it would box into.
+fn already_boxed(kind: str, target: Ty, ty: Ty) -> bool {
+    if kind == "Dyn" {
+        return fits(ty, target)
+    }
+    if kind == "DynSome" || kind == "DynOk" {
+        return fits(ty, peel_wrapper(target))
+    }
+    if kind == "DynErr" {
+        return match target {
+            Result(value, err) => fits(ty, err)
+            _ => false
+        }
+    }
+    return false
+}
+
 /// Checks an expression used as a value. `expected` is the type the context
 /// wants, if known: it types `none` and `[]`, and lets a `T` be used as a
 /// `?T`. Returns the type after that conversion.
@@ -2093,7 +2111,10 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
     if let target = expected {
         // In an expansion, the conversion the generic program chose.
         if let kind = c.hints.coercions.get(e.id) {
-            if !is_bad(ty) {
+            // A boxing hint does not apply when `T` was instantiated with the
+            // interface itself: that value is already boxed, so the ordinary
+            // rules below decide.
+            if !is_bad(ty) && !already_boxed(kind, target, ty) {
                 c.info.coercions.set(e.id, make_coercion(kind, target))
                 return target.clone()
             }

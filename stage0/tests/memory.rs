@@ -252,14 +252,19 @@ fn leak_ratchet() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
-/// The drop methods print, so the output is the order of destruction. The
-/// programs leave temporaries undropped (M13 slice 7), so leaks are not judged.
+/// The drop methods print, so the output is the order of destruction. These
+/// programs must not leak either.
 #[test]
 fn drop_order() {
     let outcomes = run_these(drop_programs(), &|c| {
-        c.env("LU_DROPS", "1").env("LU_POISON", "1");
+        c.env("LU_DROPS", "1").env("LU_POISON", "1").env("LU_LEAKS", "1");
     });
-    let failures = failures_of(&outcomes);
+    let mut failures = failures_of(&outcomes);
+    for o in &outcomes {
+        if let Leak::Leaks(n) = o.leak {
+            failures.push(format!("{}: leaks {n} allocations", o.id));
+        }
+    }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 

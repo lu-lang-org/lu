@@ -179,7 +179,7 @@ fn front(path: str) -> Front! {
     var map = load_module(path)?
     var parsed = parse_module(map)
     if let d = parsed.error {
-        report(map, [d], false)
+        report(map, [d.clone()], false)
         os.exit(1)
     }
     // The standard modules written in Lu that the program imports (and that
@@ -219,7 +219,7 @@ fn front(path: str) -> Front! {
         }
         parsed = parse_module(map)
         if let d = parsed.error {
-            report(map, [d], false)
+            report(map, [d.clone()], false)
             os.exit(1)
         }
     }

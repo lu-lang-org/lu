@@ -41,6 +41,12 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
+#if defined(__has_include)
+#if __has_include(<execinfo.h>)
+#include <execinfo.h>
+#define LU_HAVE_EXECINFO 1
+#endif
+#endif
 
 #define LU_PANIC_EXIT 101
 
@@ -115,6 +121,71 @@ static int lu_poison = 0; /* LU_POISON=1: see above; set before main */
 
 static int64_t lu_live_count(void) { return __atomic_load_n(&lu_live, __ATOMIC_SEQ_CST); }
 
+/* LU_LEAKS=2: besides the count, remember the call stack of every live block
+ * (a side table, plain malloc) and print the leaked ones grouped by stack at
+ * exit. Build the program with `LU_CFLAGS="-O0 -g"` for readable frames. */
+#define LU_SITE_FRAMES 14
+typedef struct {
+    void *block; /* NULL: free slot; (void *)1: deleted */
+    int64_t size;
+    int n;
+    void *frames[LU_SITE_FRAMES];
+} lu_site;
+static int lu_track = 0;
+static lu_site *lu_sites = NULL;
+static size_t lu_sites_cap = 0, lu_sites_used = 0;
+static pthread_mutex_t lu_sites_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static size_t lu_site_hash(void *p) { return (size_t)(((uintptr_t)p >> 4) * 0x9E3779B97F4A7C15ULL) ; }
+
+static void lu_site_put(void *block, int64_t size);
+
+static void lu_site_grow(void) {
+    lu_site *old = lu_sites;
+    size_t old_cap = lu_sites_cap;
+    lu_sites_cap = old_cap ? old_cap * 2 : 4096;
+    lu_sites = calloc(lu_sites_cap, sizeof(lu_site));
+    lu_sites_used = 0;
+    for (size_t i = 0; i < old_cap; i++) {
+        if (old[i].block && old[i].block != (void *)1) {
+            size_t h = lu_site_hash(old[i].block) % lu_sites_cap;
+            while (lu_sites[h].block) h = (h + 1) % lu_sites_cap;
+            lu_sites[h] = old[i];
+            lu_sites_used++;
+        }
+    }
+    free(old);
+}
+
+static void lu_site_put(void *block, int64_t size) {
+#ifdef LU_HAVE_EXECINFO
+    pthread_mutex_lock(&lu_sites_lock);
+    if ((lu_sites_used + 1) * 2 > lu_sites_cap) lu_site_grow();
+    size_t h = lu_site_hash(block) % lu_sites_cap;
+    while (lu_sites[h].block && lu_sites[h].block != (void *)1) h = (h + 1) % lu_sites_cap;
+    if (!lu_sites[h].block) lu_sites_used++;
+    lu_sites[h].block = block;
+    lu_sites[h].size = size;
+    lu_sites[h].n = backtrace(lu_sites[h].frames, LU_SITE_FRAMES);
+    pthread_mutex_unlock(&lu_sites_lock);
+#endif
+}
+
+static void lu_site_del(void *block) {
+    pthread_mutex_lock(&lu_sites_lock);
+    if (lu_sites_cap) {
+        size_t h = lu_site_hash(block) % lu_sites_cap;
+        while (lu_sites[h].block) {
+            if (lu_sites[h].block == block) {
+                lu_sites[h].block = (void *)1;
+                break;
+            }
+            h = (h + 1) % lu_sites_cap;
+        }
+    }
+    pthread_mutex_unlock(&lu_sites_lock);
+}
+
 static void *lu_alloc(int64_t size) {
     size_t n = size > 0 ? (size_t)size : 1;
     lu_block *b = malloc(sizeof(lu_block) + n);
@@ -126,6 +197,7 @@ static void *lu_alloc(int64_t size) {
     b->magic = LU_BLOCK_MAGIC;
     b->size = (int64_t)n;
     __atomic_add_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    if (lu_track) lu_site_put(b + 1, (int64_t)n);
     return b + 1;
 }
 
@@ -143,6 +215,7 @@ static lu_block *lu_block_of(void *p) {
 static void lu_free(void *p) {
     if (!p) return;
     lu_block *b = lu_block_of(p);
+    if (lu_track) lu_site_del(p);
     b->magic = LU_BLOCK_FREED;
     __atomic_sub_fetch(&lu_live, 1, __ATOMIC_RELAXED);
     if (lu_poison) {
@@ -155,6 +228,7 @@ static void lu_free(void *p) {
 static void *lu_realloc(void *p, int64_t size) {
     if (!p) return lu_alloc(size);
     size_t n = size > 0 ? (size_t)size : 1;
+    if (lu_track) lu_site_del(p);
     lu_block *b = realloc(lu_block_of(p), sizeof(lu_block) + n);
     if (!b) {
         lu_abnormal_exit = 1;
@@ -162,6 +236,7 @@ static void *lu_realloc(void *p, int64_t size) {
         exit(LU_PANIC_EXIT);
     }
     b->size = (int64_t)n;
+    if (lu_track) lu_site_put(b + 1, (int64_t)n);
     return b + 1;
 }
 
@@ -176,11 +251,34 @@ static void lu_leaks_report(void) {
     }
     int64_t n = lu_live_count();
     if (n > 0) fprintf(stderr, "lu: %lld allocations leaked\n", (long long)n);
+#ifdef LU_HAVE_EXECINFO
+    if (n > 0 && lu_track) {
+        /* group by the innermost frames (skipping the tracker's own) */
+        for (size_t i = 0; i < lu_sites_cap; i++) {
+            lu_site *a = &lu_sites[i];
+            if (!a->block || a->block == (void *)1 || a->size < 0) continue;
+            int64_t count = 0, bytes = 0;
+            for (size_t j = i; j < lu_sites_cap; j++) {
+                lu_site *b = &lu_sites[j];
+                if (!b->block || b->block == (void *)1 || b->size < 0 || b->n != a->n) continue;
+                if (memcmp(b->frames + 1, a->frames + 1, (size_t)(a->n - 1) * sizeof(void *)) != 0) continue;
+                count++;
+                bytes += b->size;
+                if (j != i) b->size = -1;
+            }
+            fprintf(stderr, "lu: leak x%lld (%lld bytes)\n", (long long)count, (long long)bytes);
+            char **names = backtrace_symbols(a->frames + 1, a->n - 1);
+            for (int k = 0; names && k < a->n - 1; k++) fprintf(stderr, "lu:     %s\n", names[k]);
+            free(names);
+        }
+    }
+#endif
 }
 
 __attribute__((constructor)) static void lu_leaks_init(void) {
     const char *v = getenv("LU_LEAKS");
-    if (v && strcmp(v, "1") == 0) atexit(lu_leaks_report);
+    if (v && (strcmp(v, "1") == 0 || strcmp(v, "2") == 0)) atexit(lu_leaks_report);
+    if (v && strcmp(v, "2") == 0) lu_track = 1;
     v = getenv("LU_POISON");
     if (v && strcmp(v, "1") == 0) lu_poison = 1;
 }
@@ -604,6 +702,13 @@ typedef struct lu_caps {
      * still apply when it is called elsewhere (`items` is unused). */
     struct lu_caps *link;
     struct lu_caps *parent;
+    /* Frames are counted (atomically: a closure or a task may hold one on
+     * another thread). A thread's `lu_caps_top` owns one count of the top
+     * frame, and a frame owns one of its `parent` and one of its `link`.
+     * Without destruction (LU_DROPS) nothing releases the count a frame is
+     * made with, so frames are never freed, as before. */
+    int64_t rc;
+    bool own_items; /* the frame frees `items`: lu_caps_push_own */
 } lu_caps;
 
 static __thread lu_caps *lu_caps_top = NULL;
@@ -614,8 +719,16 @@ static void lu_caps_push(lu_str fn, const lu_str *items, int64_t n) {
     c->items = items;
     c->n = n;
     c->link = NULL;
-    c->parent = lu_caps_top;
+    c->parent = lu_caps_top; /* the count the top had moves to the new frame */
+    c->rc = 1;
+    c->own_items = false;
     lu_caps_top = c;
+}
+
+/* Like lu_caps_push, for `items` a block the frame owns (the buffer of a list). */
+static void lu_caps_push_own(lu_str fn, const lu_str *items, int64_t n) {
+    lu_caps_push(fn, items, n);
+    lu_caps_top->own_items = true;
 }
 
 /* Entering a closure created under the frames `link`. */
@@ -623,13 +736,57 @@ static void lu_caps_enter(lu_caps *link) {
     if (!link) return;
     lu_caps *c = lu_alloc(sizeof *c);
     memset(c, 0, sizeof *c);
+    __atomic_add_fetch(&link->rc, 1, __ATOMIC_RELAXED);
     c->link = link;
     c->parent = lu_caps_top;
+    c->rc = 1;
     lu_caps_top = c;
+}
+
+static lu_caps *lu_caps_retain(lu_caps *c) {
+    if (c) __atomic_add_fetch(&c->rc, 1, __ATOMIC_RELAXED);
+    return c;
+}
+
+static void lu_caps_release(lu_caps *c) {
+    while (c) {
+        if (__atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL) != 0) return;
+        lu_caps *parent = c->parent;
+        lu_caps_release(c->link);
+        if (c->own_items) {
+            for (int64_t i = 0; i < c->n; i++) lu_str_release(c->items[i]);
+            lu_free((void *)c->items);
+        }
+        lu_free(c);
+        c = parent;
+    }
 }
 
 static void lu_caps_pop(void) {
     if (lu_caps_top) lu_caps_top = lu_caps_top->parent;
+}
+
+/* The end of a frame when the program destroys its values: the top moves to
+ * the parent, and the frame dies unless a closure or a task still holds it. */
+static void lu_caps_pop_free(void) {
+    lu_caps *c = lu_caps_top;
+    if (!c) return;
+    lu_caps_top = lu_caps_retain(c->parent);
+    lu_caps_release(c);
+}
+
+/* Back to the frames `saved` (a closure returns): the ones entered since die. */
+static void lu_caps_leave(lu_caps *saved) {
+    while (lu_caps_top != saved && lu_caps_top) lu_caps_pop_free();
+}
+
+/* The frames a task's thread started with, which it owns until it is done. */
+static __thread lu_caps *lu_caps_base = NULL;
+
+static void lu_caps_thread_end(void) {
+    lu_caps_release(lu_caps_base);
+    lu_caps_base = NULL;
+    lu_caps_top = NULL;
 }
 
 static bool lu_ieq(const uint8_t *a, const uint8_t *b, int64_t n) {
@@ -1172,11 +1329,14 @@ typedef struct {
 
 static void *lu_task_boot_run(void *p) {
     lu_task_boot *boot = p;
-    lu_caps_top = boot->caps;
+    lu_caps_base = boot->caps; /* the count taken by lu_task_start moves to the thread */
+    lu_caps_top = lu_caps_base;
     void *(*run)(void *) = boot->run;
     void *arg = boot->arg;
     lu_free(boot);
-    return run(arg);
+    void *result = run(arg);
+    lu_caps_thread_end(); /* the task normally did it in lu_task_finish */
+    return result;
 }
 
 /* The tasks other than the main thread that have not finished (running or
@@ -1187,7 +1347,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     lu_task_boot *boot = lu_alloc(sizeof *boot);
     boot->run = run;
     boot->arg = arg;
-    boot->caps = lu_caps_top;
+    boot->caps = lu_caps_retain(lu_caps_top);
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -1206,6 +1366,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
 
 /* Called by a task's thread when it is done. */
 static void lu_task_finish(bool *done) {
+    lu_caps_thread_end();
     lu_lock();
     *done = true;
     lu_notify();
@@ -1215,14 +1376,21 @@ static void lu_task_finish(bool *done) {
 
 /* Like lu_task_finish, for a task whose block the thread still holds a count of:
  * `after(arg)` (that release) runs once the task is done and before the task
- * stops counting as awake, so the exit check never sees it half-way. */
-static void lu_task_finish_then(bool *done, void (*after)(void *), void *arg) {
+ * stops counting as awake, so the exit check never sees it half-way.
+ * `fin`, when not NULL, is the flag a `scope` waits on: it is set after the
+ * release, so whatever the thread was the last to hold has died before the
+ * scope ends (the scope holds a count too, which keeps the block alive until
+ * it has seen `fin`). */
+static void lu_task_finish_then(bool *done, bool *fin, void (*after)(void *), void *arg) {
     lu_lock();
     *done = true;
     lu_notify();
     lu_unlock();
     after(arg);
+    lu_caps_thread_end();
     lu_lock();
+    if (fin) *fin = true;
+    lu_notify();
     lu_awake--;
     lu_unlock();
 }

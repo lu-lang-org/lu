@@ -162,6 +162,21 @@ fn http__serve(addr: str, handler: own fn(Request) -> Response) -> ! {
     }
 }
 
+/// Serves `count` connections on `addr`, waits for them to finish, and returns
+/// (closing the listener): a server that ends, for tests and one-shot tools.
+fn http__serve_n(addr: str, count: int, handler: own fn(Request) -> Response) -> ! {
+    let listener = sys.listen(addr)?
+    scope {
+        for i in 0..count {
+            let socket = sys.accept(listener) or err { continue }
+            spawn {
+                Http__connection(socket, handler)
+            }
+        }
+    }
+    sys.close(listener)
+}
+
 fn Http__max_connections() -> int {
     return 1024
 }

@@ -381,6 +381,15 @@ fn stage1_builds_itself_with_drops() {
         .unwrap();
     assert!(built.status.success(), "lu could not build stage1 with LU_DROPS=1:\n{}", String::from_utf8_lossy(&built.stderr));
     let mut failures = Vec::new();
+    // The compiler that frees memory leaks none on its own source, nor on a
+    // program that imports the standard modules written in Lu.
+    for (command, target) in [("emit-c", repo().join("stage1")), ("caps", repo().join("stage0").join("tests").join("run").join("agents.lu"))] {
+        let run = Command::new(&lu2).arg(command).arg(&target).current_dir(repo()).env_remove("LU_DROPS").env("LU_LEAKS", "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        if !run.status.success() || stderr.contains("leaked") {
+            failures.push(format!("lu2 {command} {}: {}", target.display(), stderr.lines().find(|l| l.contains("leaked")).unwrap_or("failed")));
+        }
+    }
     let mut compared = 0;
     for program in &valid_programs() {
         let expected = emit_c(lu, program);

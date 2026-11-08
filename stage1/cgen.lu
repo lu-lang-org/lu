@@ -84,6 +84,9 @@ struct Gen {
     /// The statements being generated, innermost last: where the temporaries
     /// of each are declared and how far the cleanup stack stood (see `drops.lu`).
     temp_frames: []TempFrame
+    /// For the `if let` just opened: the drops of the temporaries its condition
+    /// made, which the branch that is not taken must run too.
+    let_else: []str
     /// The place chain (`a().b[i]`) being generated is read, not moved, so its
     /// temporary root is held and dropped with the statement.
     hold_chain: bool
@@ -865,7 +868,10 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                     let result = if has { " {value} result;" } else { "" }
                     // `taken`: `wait()` moved the result out.
                     let taken = if g.drops && has { " bool taken;" } else { "" }
-                    g.line("struct {c}_s \{ {rc}bool done;{taken} {body} body;{result} \};")
+                    // `scoped`, `fin`: a `scope` waits for `fin`, set when the thread has
+                    // released its count and so dropped anything it was the last to hold.
+                    let scoped = if g.drops { " bool scoped; bool fin;" } else { "" }
+                    g.line("struct {c}_s \{ {rc}bool done;{taken}{scoped} {body} body;{result} \};")
                     var run = if has { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
                     var finish = "lu_task_finish(&t->done);"
                     if g.drops {
@@ -874,7 +880,7 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                         // up its count last.
                         g.line("static void lu_taskrel_{type_key(t)}(void *p);")
                         run += " lu_free(t->body.env);"
-                        finish = "lu_task_finish_then(&t->done, lu_taskrel_{type_key(t)}, t);"
+                        finish = "lu_task_finish_then(&t->done, t->scoped ? &t->fin : NULL, lu_taskrel_{type_key(t)}, t);"
                     }
                     g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} {finish} return NULL; \}")
                 } else if kind == HandleKind.Mutex {
@@ -1746,6 +1752,7 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
             if binding.is_none() {
                 g.begin_temps()
             }
+            let base = g.cleanups.len()
             let cond_c = g.expr(cond)
             if let b = binding {
                 let opt_ty = g.info.ty(cond)
@@ -1761,6 +1768,7 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.indent += 1
                 g.line("{c_type(opt_ty)} {t} = {cond_c};")
                 g.line("if ({t}.some) \{")
+                g.let_else = if g.drops { g.drop_lines(base) } else { [] }
                 g.scopes.push({})
                 // The binding owns the value of a temporary.
                 let owns = g.drops && g.owned_rvalue(cond) && needs_drop(g.info, inner)
@@ -1821,6 +1829,7 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
             }
             let mark = g.cleanups.len()
             let is_let = if is_else_if { false } else { g.open_if(e) }
+            let else_drops = if is_let { g.let_else.clone() } else { [] }
             g.block(then)
             if is_let {
                 g.end_iteration(mark, then.stmts)
@@ -1830,6 +1839,11 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
                 match o {
                     Block(b) => {
                         g.line("\} else \{")
+                        g.indent += 1
+                        for l in else_drops {
+                            g.line(l)
+                        }
+                        g.indent -= 1
                         g.block(b)
                         g.line("\}")
                     }
@@ -1843,6 +1857,9 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
                             // and so does a condition with temporaries.
                             g.line("\} else \{")
                             g.indent += 1
+                            for l in else_drops {
+                                g.line(l)
+                            }
                             g.if_stmt(x, false)
                             g.indent -= 1
                             g.line("\}")
@@ -1852,6 +1869,14 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
                         }
                     }
                 }
+            } else if else_drops.len() > 0 {
+                g.line("\} else \{")
+                g.indent += 1
+                for l in else_drops {
+                    g.line(l)
+                }
+                g.indent -= 1
+                g.line("\}")
             } else {
                 g.line("\}")
             }
@@ -1938,7 +1963,8 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                     }
                     _ => {}
                 }
-                let chan_c = g.expr(iter)
+                // A channel that is a temporary dies with the statement.
+                let chan_c = g.borrowed(iter)
                 let t_chan = g.fresh("t_chan")
                 g.line("\{")
                 g.indent += 1
@@ -2255,7 +2281,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         Send(channel, value) => {
             let item = g.info.final_ty(value)
-            let c = g.expr(channel)
+            let c = g.borrowed(channel)
             let v = g.expr(value)
             let tc = g.fresh("t_chan")
             let tv = g.fresh("t_val")
@@ -2270,7 +2296,8 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 _ => {}
             }
             let opt = c_type(Ty.Optional(item.clone()))
-            let c = g.expr(channel)
+            // A channel that is a temporary dies with the statement.
+            let c = g.borrowed(channel)
             let t = g.fresh("t_val")
             let r = g.fresh("t_recv")
             return "(\{ {c_type(item)} {t}; {opt} {r} = \{0\}; if (lu_chan_recv({c}, &{t})) \{ {r}.some = true; {r}.value = {t}; \} {r}; \})"
@@ -2323,9 +2350,16 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 let caps = g.expr(args[1].e)
                 let t = g.fresh("t_fn")
                 let l = g.fresh("t_caps")
+                if g.drops {
+                    // The frame owns the list of capabilities, which nobody else holds.
+                    return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push_own({t}, {l}.ptr, {l}.len); \})"
+                }
                 return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push({t}, {l}.ptr, {l}.len); \})"
             }
             if callee == "ai__caps_pop" {
+                if g.drops {
+                    return "lu_caps_pop_free()"
+                }
                 return "lu_caps_pop()"
             }
             if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !g.info.fns.has(callee) {
@@ -2753,7 +2787,9 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     let ret = c_type(info.ret)
     let keep = if c_has_value(info.ret) { "{ret} t_r = " } else { "" }
     let give = if c_has_value(info.ret) { "return t_r; " } else { "" }
-    g.line("static {ret} {fn_name}({wrapper_params.join(", ")}) \{ lu_caps *t_saved = lu_caps_top; lu_caps_enter(((struct {env} *)env_)->caps); {keep}{call}; lu_caps_top = t_saved; {give}\}")
+    // The frames entered for the call die with it when destruction is on.
+    let restore = if g.drops { "lu_caps_leave(t_saved);" } else { "lu_caps_top = t_saved;" }
+    g.line("static {ret} {fn_name}({wrapper_params.join(", ")}) \{ lu_caps *t_saved = lu_caps_top; lu_caps_enter(((struct {env} *)env_)->caps); {keep}{call}; {restore} {give}\}")
     let function = g.bufs.pop() ?? []
     for piece in function {
         g.lifted.push(piece)
@@ -2798,8 +2834,9 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
                         }
                     }
                 }
-                g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} \}\n")
-                init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; "
+                // It also holds a count of the capability frames it was created under.
+                g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} lu_caps_release(e->caps); \}\n")
+                init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; {t}->caps = lu_caps_retain({t}->caps); "
             }
         }
         for i in 0..names.len() {
@@ -2850,15 +2887,16 @@ fn (g: mut Gen) spawn_task(e: Expr, closure: Closure) -> str {
         if g.task_scopes.len() > 0 {
             counts = 3
         }
-        count = "{t}->rc = {counts}; {t}->taken = false; "
+        let scoped = if g.task_scopes.len() > 0 { "true" } else { "false" }
+        count = "{t}->rc = {counts}; {t}->taken = false; {t}->scoped = {scoped}; {t}->fin = false; "
         if !c_has_value(result) {
-            count = "{t}->rc = {counts}; "
+            count = "{t}->rc = {counts}; {t}->scoped = {scoped}; {t}->fin = false; "
         }
     }
     if g.task_scopes.len() > 0 {
         let scope_c = g.task_scopes[g.task_scopes.len() - 1]
         if g.drops {
-            join = "lu_scope_add2(&{scope_c}, &{t}->done, {t}, lu_taskrel_{type_key(task_ty)}); "
+            join = "lu_scope_add2(&{scope_c}, &{t}->fin, {t}, lu_taskrel_{type_key(task_ty)}); "
         } else {
             join = "lu_scope_add(&{scope_c}, &{t}->done); "
         }
@@ -2888,7 +2926,7 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
                     }
                     _ => {}
                 }
-                let c = g.expr(channel)
+                let c = g.borrowed(channel)
                 let tc = g.fresh("t_chan")
                 let td = g.fresh("t_val")
                 let tok = g.fresh("t_ok")
@@ -2901,7 +2939,7 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
             }
             Send(channel, value) => {
                 let item = g.info.final_ty(value)
-                let c = g.expr(channel)
+                let c = g.borrowed(channel)
                 let v = g.expr(value)
                 let tc = g.fresh("t_chan")
                 let tv = g.fresh("t_val")
@@ -3052,15 +3090,15 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
             let cloned = g.clone_c(inner, "{t}->value")
             return "(\{ {c} {t} = {r}; lu_mutex_lock(&{t}->mu, {line}); {value} t_v = {cloned}; lu_mutex_unlock(&{t}->mu); t_v; \})"
         }
-        // The value it held dies.
-        var old = ""
+        // The value it held dies, after the lock is released: a `drop` method
+        // may be slow, or use the same mutex.
         if g.drops {
-            old = drop_stmt(g.info, inner, "{t}->value")
-            if old != "" {
-                old += " "
+            let gone = drop_stmt(g.info, inner, "t_o")
+            if gone != "" {
+                return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {value} t_o = {t}->value; {t}->value = t_v; lu_mutex_unlock(&{t}->mu); {gone} \})"
             }
         }
-        return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {old}{t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
+        return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
     }
     if kind == HandleKind.Shared {
         return g.clone_c(inner, "({r})->value")
@@ -3574,6 +3612,11 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         let l = c_type(str_list)
         let r = c_type(fallible(str_list.clone()))
         let n = g.fresh("t_count")
+        if g.drops {
+            // The list copies the names; the runtime's array is freed.
+            let res = g.fresh("t_res")
+            return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+        }
         return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; \})"
     }
     if key == "os.args" {

@@ -1,0 +1,36 @@
+// A channel that is a temporary (a call's result, a field of one) is released
+// at the end of the statement that received from it, with what it still holds.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+struct Bag {
+    ch: chan[Guard]
+}
+
+fn make(tag: str) -> chan[Guard] {
+    let c = chan[Guard](3)
+    c <- Guard{ name: "{tag}1" }
+    c <- Guard{ name: "{tag}2" }
+    return c
+}
+
+fn bag() -> Bag {
+    return Bag{ ch: make("f") }
+}
+
+fn main() {
+    let a = <-make("a")
+    print("received")
+    select {
+        x = <-make("s") => print("selected")
+        after(1000) => print("timeout")
+    }
+    print("after select")
+    let b = <-bag().ch
+    print("done")
+}

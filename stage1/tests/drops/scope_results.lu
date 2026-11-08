@@ -1,0 +1,19 @@
+// What a task returns and nobody takes dies before its `scope` ends, on every
+// run: the thread drops it before the scope sees the task finish, not after
+// the code that follows the scope has started.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn main() {
+    scope {
+        for i in 0..20 {
+            spawn { return Guard{ name: "res" } }
+        }
+    }
+    print("after scope")
+}

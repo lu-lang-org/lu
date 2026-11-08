@@ -196,7 +196,9 @@ fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
         let r = c_type(fallible(Ty.Json))
         let s = g.fresh("t_text")
         let p = g.fresh("t_jp")
-        return "(\{ lu_str {s} = {arg}; lu_jp {p} = lu_jp_new({s}); bool t_ok = lu_jp_skip(&{p}) && lu_jp_end(&{p}); t_ok ? (({r})\{.ok = true, .value = {s}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\}); \})"
+        // The Json value is another owned reference to the text.
+        let value = if g.drops { "lu_str_retain({s})" } else { s }
+        return "(\{ lu_str {s} = {arg}; lu_jp {p} = lu_jp_new({s}); bool t_ok = lu_jp_skip(&{p}) && lu_jp_end(&{p}); t_ok ? (({r})\{.ok = true, .value = {value}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\}); \})"
     }
     if op == JsonOp.OutputSchema {
         let opt = c_type(Ty.Optional(Ty.Json))
@@ -207,7 +209,8 @@ fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
     }
     if op == JsonOp.Output {
         if same(ty, Ty.Str) {
-            return "(({c_type(fallible(Ty.Str))})\{.ok = true, .value = {arg}\})"
+            let value = if g.drops { "lu_str_retain({arg})" } else { arg }
+            return "(({c_type(fallible(Ty.Str))})\{.ok = true, .value = {value}\})"
         }
         return g.json_decode(ty, "lu_json_unfence({arg})")
     }

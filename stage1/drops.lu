@@ -1,0 +1,342 @@
+// Destruction in C (SPEC §6, "Destruction"): the drop function of every type
+// that owns something, and the duplicate function of every copy type that
+// has heap data. They are the counterpart of the clone functions.
+//
+// All of it is generated only when destruction is on (`LU_DROPS=1`, see
+// `Gen.drops`); without it the C is the same as luc0's.
+//
+// - `lu_drop_<key>(T *v)` destroys what `*v` owns, never `v` itself: the
+//   `drop` method of the type, if it has one, runs first; then the fields in
+//   declaration order, the payload of an enum (and the box of a recursive
+//   one), the items of a list in order and then its buffer, the entries of a
+//   map in insertion order and then its arrays, the payload of an optional or
+//   result. A string gives up one count.
+// - `lu_dup_<key>(T v)` returns another owned copy of a copy type: strings
+//   count one more, and so do the strings inside a `copy struct`, an optional
+//   or a result. Copy types without heap data need no duplicate.
+//
+// Not yet owned, so not dropped: function values, handles and interface
+// values.
+
+/// Whether a value of this type owns something that must be destroyed.
+fn needs_drop(info: Info, t: Ty) -> bool {
+    return match t {
+        Str => true
+        Json => true
+        ErrorT => true
+        List(item) => true
+        Map(key, value) => true
+        Optional(inner) => needs_drop(info, inner)
+        Result(value, err) => needs_drop(info, value) || needs_drop(info, err)
+        Struct(name, args) => struct_needs_drop(info, name)
+        Enum(name, args) => enum_needs_drop(info, name)
+        _ => false
+    }
+}
+
+fn struct_needs_drop(info: Info, name: str) -> bool {
+    if info.method(name, "drop").is_some() {
+        return true
+    }
+    if let s = info.structs.get(name) {
+        for f in s.fields {
+            if needs_drop(info, f.ty) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn enum_needs_drop(info: Info, name: str) -> bool {
+    if info.method(name, "drop").is_some() {
+        return true
+    }
+    if let e = info.enums.get(name) {
+        // A box is freed. Checked first: it also ends the recursion.
+        for v in e.variants {
+            for b in v.boxed {
+                if b {
+                    return true
+                }
+            }
+        }
+        for v in e.variants {
+            for f in v.fields {
+                if needs_drop(info, f.ty) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+/// Whether a value of this type holds a counted string anywhere inside
+/// (`visiting` breaks the cycles of recursive types).
+fn holds_counted(info: Info, t: Ty, visiting: mut []str) -> bool {
+    return match t {
+        Str => true
+        Json => true
+        ErrorT => true
+        List(item) => holds_counted(info, item, mut visiting)
+        Optional(inner) => holds_counted(info, inner, mut visiting)
+        Map(key, value) => holds_counted(info, key, mut visiting) || holds_counted(info, value, mut visiting)
+        Result(value, err) => holds_counted(info, value, mut visiting) || holds_counted(info, err, mut visiting)
+        Struct(name, args) => {
+            var found = false
+            if !contains_name(visiting, name) {
+                visiting.push(name)
+                if let s = info.structs.get(name) {
+                    for f in s.fields {
+                        found = found || holds_counted(info, f.ty, mut visiting)
+                    }
+                }
+            }
+            found
+        }
+        Enum(name, args) => {
+            var found = false
+            if !contains_name(visiting, name) {
+                visiting.push(name)
+                if let e = info.enums.get(name) {
+                    for v in e.variants {
+                        for f in v.fields {
+                            found = found || holds_counted(info, f.ty, mut visiting)
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => false
+    }
+}
+
+/// Whether a container may destroy a value of this type it replaces or
+/// removes, today. Copies of strings are not counted yet (that comes with the
+/// duplicates at the places a copy is made), so a string may be shared
+/// without the count knowing; only values with no string inside are sure to
+/// be owned by one place. Until then the rest are left alone (a leak).
+fn drop_is_sure(info: Info, t: Ty) -> bool {
+    var visiting: []str = []
+    return needs_drop(info, t) && !holds_counted(info, t, mut visiting)
+}
+
+/// The drop of a value a container replaces or removes, if `drop_is_sure`.
+fn (g: Gen) sure_drop(t: Ty, place: str) -> str {
+    if drop_is_sure(g.info, t) {
+        return drop_stmt(g.info, t, place)
+    }
+    return ""
+}
+
+/// Whether copying a value of this type needs a duplicate: a copy type with
+/// heap data.
+fn needs_dup(info: Info, t: Ty) -> bool {
+    return info.is_copy(t) && needs_drop(info, t)
+}
+
+/// `str`, `Json` and `Error` are the copy types whose data is a counted string.
+fn is_counted(t: Ty) -> bool {
+    return is_str(t) || is_json(t) || is_error_type(t)
+}
+
+/// The C expression of another owned copy of `c`, a value of the copy type
+/// `t`; `c` itself when the type has no heap data.
+fn dup_expr(info: Info, t: Ty, c: str) -> str {
+    if is_str(t) || is_json(t) {
+        return "lu_str_retain({c})"
+    }
+    if is_error_type(t) {
+        return "((lu_error)\{lu_str_retain(({c}).message)\})"
+    }
+    if needs_dup(info, t) {
+        return "lu_dup_{type_key(t)}({c})"
+    }
+    return c
+}
+
+/// The C statement that destroys what the place `place` (an lvalue) owns; ""
+/// for a type that owns nothing.
+fn drop_stmt(info: Info, t: Ty, place: str) -> str {
+    if is_str(t) || is_json(t) {
+        return "lu_str_release({place});"
+    }
+    if is_error_type(t) {
+        return "lu_str_release(({place}).message);"
+    }
+    if needs_drop(info, t) {
+        return "lu_drop_{type_key(t)}(&({place}));"
+    }
+    return ""
+}
+
+/// Whether a drop function is generated for the type (as opposed to the
+/// inline `lu_str_release` of the counted strings).
+fn has_drop_fn(info: Info, t: Ty) -> bool {
+    return !is_counted(t) && !has_bad(t) && needs_drop(info, t)
+}
+
+fn has_dup_fn(info: Info, t: Ty) -> bool {
+    return !is_counted(t) && !has_bad(t) && needs_dup(info, t)
+}
+
+/// A deep copy of `c`. With destruction on, the strings it holds are counted
+/// once more, since the copy owns them.
+fn (g: Gen) clone_c(t: Ty, c: str) -> str {
+    if needs_clone_fn(t) {
+        return "lu_clone_{type_key(t)}({c})"
+    }
+    if g.drops && is_counted(t) {
+        return dup_expr(g.info, t, c)
+    }
+    return c
+}
+
+/// Another owned copy of a value of a copy type: the value itself unless
+/// destruction is on.
+fn (g: Gen) copy_c(t: Ty, c: str) -> str {
+    if g.drops {
+        return dup_expr(g.info, t, c)
+    }
+    return c
+}
+
+/// Whether `clone_c` does more than copy the bytes of the value.
+fn (g: Gen) clone_needed(t: Ty) -> bool {
+    return needs_clone_fn(t) || (g.drops && is_counted(t))
+}
+
+/// Declarations of the drop and duplicate functions, before the helpers that
+/// call them.
+fn (g: mut Gen) drop_prototypes(types: []Ty) {
+    for t in types {
+        let c = c_type(t)
+        if has_drop_fn(g.info, t) {
+            g.line("static void lu_drop_{type_key(t)}({c} *v);")
+        }
+        if has_dup_fn(g.info, t) {
+            g.line("static {c} lu_dup_{type_key(t)}({c} v);")
+        }
+    }
+}
+
+/// Definitions of the drop and duplicate functions. They come after the
+/// prototypes of the program's functions, since a `drop` method is called.
+fn (g: mut Gen) drop_functions(types: []Ty) {
+    for t in types {
+        if has_drop_fn(g.info, t) {
+            g.drop_function(t)
+        }
+        if has_dup_fn(g.info, t) {
+            g.dup_function(t)
+        }
+    }
+}
+
+fn (g: mut Gen) drop_function(t: Ty) {
+    let c = c_type(t)
+    g.line("static void lu_drop_{type_key(t)}({c} *v) \{")
+    match t {
+        Struct(name, args) => {
+            if g.info.method(name, "drop").is_some() {
+                g.line("    {method_name(name, "drop")}(v);")
+            }
+            if let s = g.info.structs.get(name) {
+                for f in s.fields {
+                    let d = drop_stmt(g.info, f.ty, "v->f_{f.name}")
+                    if d != "" {
+                        g.line("    {d}")
+                    }
+                }
+            }
+        }
+        Enum(name, args) => {
+            if g.info.method(name, "drop").is_some() {
+                g.line("    {method_name(name, "drop")}(v);")
+            }
+            if let e = g.info.enums.get(name) {
+                for v in e.variants {
+                    var body: []str = []
+                    for i in 0..v.fields.len() {
+                        let member = "v->u.v_{v.name}.f_{v.fields[i].name}"
+                        if v.boxed[i] {
+                            body.push("\{ {drop_stmt(g.info, v.fields[i].ty, "(*{member})")} lu_free({member}); \}")
+                        } else {
+                            let d = drop_stmt(g.info, v.fields[i].ty, member)
+                            if d != "" {
+                                body.push(d)
+                            }
+                        }
+                    }
+                    if body.len() > 0 {
+                        g.line("    if (v->tag == {tag(name, v.name)}) \{")
+                        for b in body {
+                            g.line("        {b}")
+                        }
+                        g.line("    \}")
+                    }
+                }
+            }
+        }
+        List(item) => {
+            let d = drop_stmt(g.info, item, "v->ptr[i]")
+            if d != "" {
+                g.line("    for (int64_t i = 0; i < v->len; i++) {d}")
+            }
+            g.line("    lu_free(v->ptr);")
+        }
+        Map(key, value) => {
+            let k = drop_stmt(g.info, key, "v->keys[i]")
+            let x = drop_stmt(g.info, value, "v->vals[i]")
+            if k != "" || x != "" {
+                g.line("    for (int64_t i = 0; i < v->n; i++) if (v->alive[i]) \{ {k} {x} \}")
+            }
+            g.line("    lu_free(v->keys); lu_free(v->vals); lu_free(v->alive); lu_free(v->slots);")
+        }
+        Optional(inner) => {
+            g.line("    if (v->some) \{ {drop_stmt(g.info, inner, "v->value")} \}")
+        }
+        Result(value, err) => {
+            var on_ok = ""
+            if !is_unit(value) {
+                on_ok = drop_stmt(g.info, value, "v->value")
+            }
+            let on_err = drop_stmt(g.info, err, "v->err")
+            g.line("    if (v->ok) \{ {on_ok} \} else \{ {on_err} \}")
+        }
+        _ => {}
+    }
+    g.line("\}")
+}
+
+fn (g: mut Gen) dup_function(t: Ty) {
+    let c = c_type(t)
+    g.line("static {c} lu_dup_{type_key(t)}({c} v) \{")
+    match t {
+        Struct(name, args) => {
+            if let s = g.info.structs.get(name) {
+                for f in s.fields {
+                    if needs_dup(g.info, f.ty) {
+                        g.line("    v.f_{f.name} = {dup_expr(g.info, f.ty, "v.f_{f.name}")};")
+                    }
+                }
+            }
+        }
+        Optional(inner) => {
+            g.line("    if (v.some) v.value = {dup_expr(g.info, inner, "v.value")};")
+        }
+        Result(value, err) => {
+            if !is_unit(value) && needs_dup(g.info, value) {
+                g.line("    if (v.ok) v.value = {dup_expr(g.info, value, "v.value")};")
+            }
+            if needs_dup(g.info, err) {
+                g.line("    if (!v.ok) v.err = {dup_expr(g.info, err, "v.err")};")
+            }
+        }
+        _ => {}
+    }
+    g.line("    return v;")
+    g.line("\}")
+}

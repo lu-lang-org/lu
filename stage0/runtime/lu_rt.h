@@ -301,6 +301,24 @@ static lu_str lu_str_join(int64_t n, const lu_str *parts) {
     return r;
 }
 
+/* The parts joined with a separator between them: a new string. */
+static lu_str lu_str_join_sep(int64_t n, const lu_str *parts, lu_str sep) {
+    int64_t total = 0;
+    for (int64_t i = 0; i < n; i++) total += parts[i].len + (i > 0 ? sep.len : 0);
+    lu_str r = lu_str_new(total);
+    int64_t at = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (i > 0 && sep.len > 0) { memcpy((uint8_t *)r.ptr + at, sep.ptr, (size_t)sep.len); at += sep.len; }
+        if (parts[i].len > 0) { memcpy((uint8_t *)r.ptr + at, parts[i].ptr, (size_t)parts[i].len); at += parts[i].len; }
+    }
+    return r;
+}
+
+/* `len` bytes of `s` from `start`, without bounds checks: a retained part that shares the buffer. */
+static lu_str lu_str_part(lu_str s, int64_t start, int64_t len) {
+    return lu_str_retain((lu_str){s.len > 0 ? s.ptr + start : s.ptr, len, s.buf});
+}
+
 static bool lu_str_eq(lu_str a, lu_str b) {
     if (a.len != b.len) return false;
     if (a.len == 0) return true;
@@ -1762,6 +1780,8 @@ static lu_error lu_jp_error(lu_jp *p) {
     lu_buf b = {0};
     lu_buf_cstr(&b, "invalid JSON: ");
     lu_buf_raw(&b, p->err);
+    lu_str_release(p->err); /* the parser's message is consumed: an error is made once per parser */
+    p->err = (lu_str){0};
     return (lu_error){lu_buf_str(&b)};
 }
 

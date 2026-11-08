@@ -58,13 +58,17 @@ struct Gen {
     fn_ref_thunks: map[str]bool
     /// The `lu_scope` variables of the enclosing `scope` blocks (outside closures).
     task_scopes: []str
+    /// Destruction is on (`LU_DROPS=1`): drop and duplicate functions are
+    /// generated, strings are counted when copied, and the containers free
+    /// what they replace. Off, the C is the same as luc0's.
+    drops: bool
 }
 
 /// The C of a checked program. `runtime` is the text of `lu_rt.h`, and
 /// `script` the browser part as JavaScript, for `http.script()` (empty when
-/// the program has none).
-fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str, script: str) -> str {
-    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit }
+/// the program has none). With `drops`, values are destroyed (see `drops.lu`).
+fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str, script: str, drops: bool) -> str {
+    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit, drops: drops }
     var paths: []str = []
     for file in map.files {
         var starts = [0]
@@ -144,14 +148,6 @@ fn needs_clone_fn(t: Ty) -> bool {
         Result(value, err) => true
         _ => false
     }
-}
-
-fn clone_expr(t: Ty, c: str) -> str {
-    if needs_clone_fn(t) {
-        return "lu_clone_{type_key(t)}({c})"
-    }
-    // Ints, bools, strings and errors, which are immutable.
-    return c
 }
 
 /// Encodes bytes as a C string literal body, escaping anything unusual.
@@ -711,6 +707,9 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         let c = c_type(t)
         g.line("static {c} lu_clone_{type_key(t)}({c} v);")
     }
+    if g.drops {
+        g.drop_prototypes(clone_types)
+    }
     for t in composites {
         match t {
             List(item) => {
@@ -778,6 +777,9 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         }
     }
     g.line("")
+    if g.drops {
+        g.drop_functions(clone_types)
+    }
     g.method_tables()
 
     for item in program.items {
@@ -1006,7 +1008,7 @@ fn (g: mut Gen) method_tables() {
             }
         }
         let clone = thunk_name(iface_name, source, "clone")
-        let copied = clone_expr(source, "*({s} *)self")
+        let copied = g.clone_c(source, "*({s} *)self")
         g.line("static void *{clone}(void *self) \{ {s} *p = lu_alloc(sizeof *p); *p = {copied}; return p; \}")
         entries.push(clone)
         g.line("static const lu_vt_{iface_name} {table} = \{ {entries.join(", ")} \};")
@@ -1063,6 +1065,10 @@ fn (g: mut Gen) list_helpers(list: Ty, item: Ty) {
     g.raw("        int64_t cap = l->cap ? l->cap * 2 : 4;")
     g.raw("        {e} *p = lu_alloc(cap * (int64_t)sizeof({e}));")
     g.raw("        if (l->len > 0) memcpy(p, l->ptr, (size_t)l->len * sizeof({e}));")
+    if g.drops {
+        // The items moved to the new buffer; the old one is not needed.
+        g.raw("        lu_free(l->ptr);")
+    }
     g.raw("        l->ptr = p; l->cap = cap;")
     g.raw("    \}")
     g.raw("    l->ptr[l->len++] = v;")
@@ -1092,8 +1098,8 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
             Struct(name, args) => {
                 if let s = g.info.structs.get(name) {
                     for f in s.fields {
-                        if needs_clone_fn(f.ty) {
-                            g.line("    r.f_{f.name} = {clone_expr(f.ty, "v.f_{f.name}")};")
+                        if g.clone_needed(f.ty) {
+                            g.line("    r.f_{f.name} = {g.clone_c(f.ty, "v.f_{f.name}")};")
                         }
                     }
                 }
@@ -1103,7 +1109,7 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
                     for v in e.variants {
                         var any = false
                         for i in 0..v.fields.len() {
-                            any = any || v.boxed[i] || needs_clone_fn(v.fields[i].ty)
+                            any = any || v.boxed[i] || g.clone_needed(v.fields[i].ty)
                         }
                         if !any {
                             continue
@@ -1111,14 +1117,14 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
                         g.line("    if (v.tag == {tag(name, v.name)}) \{")
                         for i in 0..v.fields.len() {
                             let fty = v.fields[i].ty.clone()
-                            if !v.boxed[i] && !needs_clone_fn(fty) {
+                            if !v.boxed[i] && !g.clone_needed(fty) {
                                 continue
                             }
                             let member = "u.v_{v.name}.f_{v.fields[i].name}"
                             if v.boxed[i] {
-                                g.line("        \{ {c_type(fty)} *p = lu_alloc(sizeof *p); *p = {clone_expr(fty, "*v.{member}")}; r.{member} = p; \}")
+                                g.line("        \{ {c_type(fty)} *p = lu_alloc(sizeof *p); *p = {g.clone_c(fty, "*v.{member}")}; r.{member} = p; \}")
                             } else {
-                                g.line("        r.{member} = {clone_expr(fty, "v.{member}")};")
+                                g.line("        r.{member} = {g.clone_c(fty, "v.{member}")};")
                             }
                         }
                         g.line("    \}")
@@ -1127,21 +1133,21 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
             }
             List(item) => {
                 g.line("    r = {c}_from(v.len, v.ptr);")
-                if needs_clone_fn(item) {
-                    g.line("    for (int64_t i = 0; i < v.len; i++) r.ptr[i] = {clone_expr(item, "v.ptr[i]")};")
+                if g.clone_needed(item) {
+                    g.line("    for (int64_t i = 0; i < v.len; i++) r.ptr[i] = {g.clone_c(item, "v.ptr[i]")};")
                 }
             }
             Optional(inner) => {
-                if needs_clone_fn(inner) {
-                    g.line("    if (v.some) r.value = {clone_expr(inner, "v.value")};")
+                if g.clone_needed(inner) {
+                    g.line("    if (v.some) r.value = {g.clone_c(inner, "v.value")};")
                 }
             }
             Result(value, err) => {
-                if needs_clone_fn(value) {
-                    g.line("    if (v.ok) r.value = {clone_expr(value, "v.value")};")
+                if g.clone_needed(value) {
+                    g.line("    if (v.ok) r.value = {g.clone_c(value, "v.value")};")
                 }
-                if needs_clone_fn(err) {
-                    g.line("    if (!v.ok) r.err = {clone_expr(err, "v.err")};")
+                if g.clone_needed(err) {
+                    g.line("    if (!v.ok) r.err = {g.clone_c(err, "v.err")};")
                 }
             }
             // The boxed value is copied through its method table.
@@ -1149,9 +1155,10 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
                 g.line("    r.data = v.vt->clone(v.data);")
             }
             Map(key, value) => {
-                let item = clone_expr(value, "v.vals[i]")
+                let item = g.clone_c(value, "v.vals[i]")
+                let key_copy = g.copy_c(key, "v.keys[i]")
                 g.line("    r = ({c})\{0\};")
-                g.line("    for (int64_t i = 0; i < v.n; i++) if (v.alive[i]) {c}_set(&r, v.keys[i], {item});")
+                g.line("    for (int64_t i = 0; i < v.n; i++) if (v.alive[i]) {c}_set(&r, {key_copy}, {item});")
             }
             _ => {}
         }
@@ -1170,8 +1177,10 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     let h = type_key(key)
     let opt = c_type(Ty.Optional(value.clone()))
     // `get` and `values` return copies: the map keeps its own values.
-    let got = clone_expr(value, "m.vals[found]")
-    let each = clone_expr(value, "m.vals[i]")
+    let got = g.clone_c(value, "m.vals[found]")
+    let each = g.clone_c(value, "m.vals[i]")
+    // `keys` returns copies of the keys, which are copy types.
+    let each_key = g.copy_c(key, "m.keys[i]")
     let keys = c_type(Ty.List(key.clone()))
     let vals = c_type(Ty.List(value.clone()))
     g.raw("static int64_t {m}_slot(const {m} *m, {k} key) \{")
@@ -1204,13 +1213,24 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     g.raw("    \}")
     g.raw("    int64_t *slots = lu_alloc(nslots * (int64_t)sizeof(int64_t));")
     g.raw("    memset(slots, 0, (size_t)nslots * sizeof(int64_t));")
+    if g.drops {
+        // The live entries moved to the new arrays.
+        g.raw("    lu_free(m->keys); lu_free(m->vals); lu_free(m->alive); lu_free(m->slots);")
+    }
     g.raw("    m->keys = keys; m->vals = vals; m->alive = alive; m->n = n; m->cap = cap; m->len = n;")
     g.raw("    m->slots = slots; m->nslots = nslots;")
     g.raw("    for (int64_t i = 0; i < n; i++) m->slots[{m}_slot(m, keys[i])] = i + 1;")
     g.raw("\}")
     g.raw("static void {m}_set({m} *m, {k} key, {v} value) \{")
     g.raw("    int64_t found = {m}_find(m, key);")
-    g.raw("    if (found >= 0) \{ m->vals[found] = value; return; \}")
+    if g.drops {
+        // The old value dies; the map keeps its own key, so the new one is not needed.
+        let old = g.sure_drop(value, "m->vals[found]")
+        let spare = g.sure_drop(key, "key")
+        g.raw("    if (found >= 0) \{ {old} {spare} m->vals[found] = value; return; \}")
+    } else {
+        g.raw("    if (found >= 0) \{ m->vals[found] = value; return; \}")
+    }
     g.raw("    if ((m->n + 1) * 4 > m->nslots * 3) {m}_rebuild(m, m->len + 1);")
     g.raw("    if (m->n == m->cap) \{")
     g.raw("        int64_t cap = m->cap * 2;")
@@ -1220,6 +1240,9 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     g.raw("        memcpy(keys, m->keys, (size_t)m->n * sizeof({k}));")
     g.raw("        memcpy(vals, m->vals, (size_t)m->n * sizeof({v}));")
     g.raw("        memcpy(alive, m->alive, (size_t)m->n);")
+    if g.drops {
+        g.raw("        lu_free(m->keys); lu_free(m->vals); lu_free(m->alive);")
+    }
     g.raw("        m->keys = keys; m->vals = vals; m->alive = alive; m->cap = cap;")
     g.raw("    \}")
     g.raw("    m->keys[m->n] = key; m->vals[m->n] = value; m->alive[m->n] = true;")
@@ -1242,12 +1265,19 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     g.raw("    int64_t s = m->slots[slot];")
     g.raw("    if (s <= 0) return r;")
     g.raw("    r.some = true; r.value = m->vals[s - 1];")
+    if g.drops {
+        // The value goes to the caller; the key, which stays behind, dies.
+        let gone = g.sure_drop(key, "m->keys[s - 1]")
+        if gone != "" {
+            g.raw("    {gone}")
+        }
+    }
     g.raw("    m->alive[s - 1] = false; m->slots[slot] = -1; m->len--;")
     g.raw("    return r;")
     g.raw("\}")
     g.raw("static {keys} {m}_keys({m} m) \{")
     g.raw("    {keys} out = \{0\};")
-    g.raw("    for (int64_t i = 0; i < m.n; i++) if (m.alive[i]) {keys}_push(&out, m.keys[i]);")
+    g.raw("    for (int64_t i = 0; i < m.n; i++) if (m.alive[i]) {keys}_push(&out, {each_key});")
     g.raw("    return out;")
     g.raw("\}")
     g.raw("static {vals} {m}_values({m} m) \{")
@@ -1269,6 +1299,30 @@ fn (g: mut Gen) std_helpers() {
 
 fn (g: mut Gen) string_split() {
     let list = c_type(Ty.List(Ty.Str))
+    if g.drops {
+        // Owned strings: the joined text is a new counted string, and each
+        // part of a split shares the buffer of the source and counts it.
+        g.raw("static lu_str lu_str_list_join({list} parts, lu_str sep) \{")
+        g.raw("    return lu_str_join_sep(parts.len, parts.ptr, sep);")
+        g.raw("\}")
+        g.raw("static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) \{")
+        g.raw("    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);")
+        g.raw("    {list} out = \{0\};")
+        g.raw("    int64_t start = 0;")
+        g.raw("    for (int64_t i = 0; i + sep.len <= s.len;) \{")
+        g.raw("        if (memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) \{")
+        g.raw("            {list}_push(&out, lu_str_part(s, start, i - start));")
+        g.raw("            i += sep.len;")
+        g.raw("            start = i;")
+        g.raw("        \} else \{")
+        g.raw("            i++;")
+        g.raw("        \}")
+        g.raw("    \}")
+        g.raw("    {list}_push(&out, lu_str_part(s, start, s.len - start));")
+        g.raw("    return out;")
+        g.raw("\}")
+        return
+    }
     g.raw("static lu_str lu_str_list_join({list} parts, lu_str sep) \{")
     g.raw("    int64_t total = 0;")
     g.raw("    for (int64_t i = 0; i < parts.len; i++) total += parts.ptr[i].len + (i > 0 ? sep.len : 0);")
@@ -2165,7 +2219,7 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
     let r = cs[0]
     let opt_int = c_type(Ty.Optional(Ty.Int))
     if method == "clone" {
-        return clone_expr(recv_ty, r)
+        return g.clone_c(recv_ty, r)
     }
     match recv_ty {
         Handle(kind, inner) => {
@@ -2209,7 +2263,11 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
             return if method == "is_some" { "({r}).some" } else { "(!({r}).some)" }
         }
         ErrorT => {
-            return "({r}).message"
+            return if g.drops { "lu_str_retain(({r}).message)" } else { "({r}).message" }
+        }
+        Json => {
+            // `text()`: another owned reference to the same text.
+            return if g.drops { "lu_str_retain({r})" } else { r }
         }
         Map(key, value) => {
             return match method {
@@ -2248,7 +2306,7 @@ fn (g: mut Gen) list_loop(item: Ty, method: str, result: Ty, cs: []str) -> str {
     let head = "{list} {l} = {cs[0]}; {c_type(f_ty)} {f} = {cs[1]}; "
     let each = "for (int64_t {i} = 0; {i} < {l}.len; {i}++)"
     let call = "{f}.call({f}.env, {l}.ptr[{i}])"
-    let item_copy = clone_expr(item, "{l}.ptr[{i}]")
+    let item_copy = g.clone_c(item, "{l}.ptr[{i}]")
     if method == "map" {
         let out = c_type(result)
         return "(\{ {head}{out} {r} = \{0\}; {each} \{ {out}_push(&{r}, {call}); \} {r}; \})"
@@ -2405,7 +2463,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
                 value = if ptrs[i] { names[i] } else { "&{names[i]}" }
             } else {
                 let v = if ptrs[i] { "(*{names[i]})" } else { names[i] }
-                value = if info.task { v } else { clone_expr(info.captures[i].ty, v) }
+                value = if info.task { v } else { g.clone_c(info.captures[i].ty, v) }
             }
             init += "{t}->c{i} = {value}; "
         }
@@ -2583,13 +2641,13 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
     }
     if kind == HandleKind.Mutex {
         if method == "get" {
-            let cloned = clone_expr(inner, "{t}->value")
+            let cloned = g.clone_c(inner, "{t}->value")
             return "(\{ {c} {t} = {r}; lu_mutex_lock(&{t}->mu, {line}); {value} t_v = {cloned}; lu_mutex_unlock(&{t}->mu); t_v; \})"
         }
         return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
     }
     if kind == HandleKind.Shared {
-        return clone_expr(inner, "({r})->value")
+        return g.clone_c(inner, "({r})->value")
     }
     if method == "get" {
         return "__atomic_load_n(&({r})->value, __ATOMIC_SEQ_CST)"

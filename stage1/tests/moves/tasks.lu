@@ -1,0 +1,17 @@
+fn work(items: own []str, label: str) -> int {
+    return items.len() + label.len()
+}
+
+fn main() {
+    let items = ["a", "b"]
+    let label = "x" + "y"
+    let count = 3
+    let task = spawn {
+        return work(items, label) + count
+    }
+    print("{task.wait()}")
+    for w in own ["p", "q"] {
+        let again = w
+        print(again)
+    }
+}

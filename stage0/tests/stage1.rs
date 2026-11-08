@@ -277,6 +277,40 @@ fn js_backends_agree() {
     assert!(failures.is_empty(), "{} of {} programs differ:\n{}", failures.len(), programs.len(), failures.join("\n"));
 }
 
+/// The ownership pass over the expanded program: `lu moves` prints what each
+/// expression moves, copies (and so duplicates) and hands to a task, and the
+/// output matches `stage1/tests/moves/*.out`. Rewrite them with
+/// `LU_UPDATE_MOVES=1`.
+#[test]
+fn moves_snapshots() {
+    let lu1 = build_stage1();
+    let mut files = Vec::new();
+    lu_files(&repo().join("stage1").join("tests").join("moves"), &mut files);
+    files.sort();
+    assert!(files.len() >= 2, "too few cases in stage1/tests/moves");
+    let mut failures = Vec::new();
+    for file in &files {
+        let out = Command::new(&lu1).arg("moves").arg(file).output().unwrap();
+        let actual = String::from_utf8_lossy(&out.stdout).into_owned();
+        let expected_file = file.with_extension("out");
+        if std::env::var("LU_UPDATE_MOVES").is_ok() {
+            std::fs::write(&expected_file, &actual).unwrap();
+            continue;
+        }
+        let expected = std::fs::read_to_string(&expected_file).unwrap_or_default();
+        if !out.status.success() || actual != expected {
+            failures.push(format!(
+                "{}: exit {:?}\n--- expected\n{expected}--- actual\n{actual}{}",
+                file.display(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Builds the C that `compiler` emits for stage1 into a new compiler.
 fn rebuild(compiler: &Path, out: &Path) -> Vec<u8> {
     let c = emit_c(compiler, &repo().join("stage1"));

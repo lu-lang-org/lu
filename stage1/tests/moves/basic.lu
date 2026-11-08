@@ -1,0 +1,58 @@
+struct Pair {
+    left: []int
+    right: str
+}
+
+copy struct Tag {
+    name: str
+    id: int
+}
+
+enum Tree {
+    Leaf
+    Node(left: Tree, value: []int)
+}
+
+fn take(xs: own []int) -> int {
+    return xs.len()
+}
+
+fn keep(s: str) -> str {
+    let t = s
+    return t
+}
+
+fn tag(t: Tag) -> Tag {
+    let u = t
+    return u
+}
+
+fn first[T](x: own T) -> T {
+    let y = x
+    return y
+}
+
+fn walk(t: own Tree) -> int {
+    match t {
+        Leaf => {
+            return 0
+        }
+        Node(left, value) => {
+            let n = take(value)
+            return n + walk(left)
+        }
+    }
+}
+
+fn main() {
+    let xs = [1, 2, 3]
+    let n = take(xs)
+    let p = Pair{ left: [1], right: "a" + "b" }
+    let l = p.left
+    let r = p.right
+    let g = first("text")
+    let h = first([4])
+    let tg = tag(Tag{ name: "n", id: 1 })
+    let t = Tree.Node(Tree.Leaf, [1])
+    print("{n} {l.len()} {r} {g} {h.len()} {tg.id} {keep(r)} {walk(t)}")
+}

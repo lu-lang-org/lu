@@ -209,6 +209,53 @@ struct Info {
     fn_calls: map[int]Ty
     /// Calls `s.f(...)` of a struct field holding a function value.
     field_calls: map[int]bool
+    /// What each expression moves out of a place, or copies (and so needs a
+    /// duplicate of), by expression id. Only the expanded program has it
+    /// (recorded by `own.lu` when destruction is on), because only it is
+    /// generated.
+    moves: map[int]MoveSite
+}
+
+/// A place: a variable and the fields below it. The variable is named by the
+/// offset of its declaration (a parameter, a `let`, a match binding...), or by
+/// a number from `SYNTHETIC_KEY` up for what a task owns inside its body.
+struct Place {
+    key: int
+    /// The variable's name, for messages.
+    name: str
+    /// `[]` for the whole variable; fields, `"[]"` for a list item. A match
+    /// binding that moves a part of the place it matched ends the path of that
+    /// place in `#part`.
+    path: []str
+}
+
+/// A variable a `spawn`ed task takes from the code around it.
+struct TaskCapture {
+    name: str
+    /// The variable outside the task.
+    outer: int
+    /// The variable of the same name inside the task's body (0 if the task
+    /// borrows it): what the task owns.
+    inner: int
+    /// The variable moves into the task.
+    moved: bool
+    /// A copy type with heap data, which the task takes a duplicate of.
+    dup: bool
+}
+
+/// What one expression does with places.
+struct MoveSite {
+    /// Where the expression starts.
+    at: int
+    /// The places it moves: a variable or a field path of it. A match binding
+    /// that is part of a place the function owns moves the binding and marks
+    /// the place (`#part`).
+    moved: []Place
+    /// A copy-type place with heap data used where a value is owned: the
+    /// value needs a duplicate (a `str` needs its count raised).
+    dups: []Place
+    /// For a `spawn`: what the task takes.
+    captures: []TaskCapture
 }
 
 /// The built-ins that convert values to and from JSON.

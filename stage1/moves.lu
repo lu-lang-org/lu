@@ -1,0 +1,87 @@
+// `lu moves <module>`: what the ownership pass records on the expanded
+// program (see `record_moves` in `own.lu`), one line per move, per copy that
+// needs a duplicate, and per variable a task takes. It is a hidden command,
+// for the snapshot tests of the pass.
+//
+//     7:13 move a@6:9
+//     9:20 dup s@8:9
+//     12:5 move p@10:9.left
+//     15:9 move l@14:15
+//     15:9 move t@13:9.#part
+//     18:11 task f@16:9 moved
+//
+// A place is `name@line:column` of the declaration, then its path; `#part`
+// marks the place a match binding is part of. A variable a task owns inside
+// its body has no declaration: `name@task`.
+
+/// `line:column` of an offset, in its own file.
+fn site_position(map: SourceMap, offset: int) -> str {
+    let i = map.file_index(offset)
+    return line_col(map.files[i].src, offset - map.files[i].base)
+}
+
+fn show_place(map: SourceMap, p: Place) -> str {
+    var text = p.name
+    if p.key >= SYNTHETIC_KEY {
+        text += "@task"
+    } else {
+        text += "@" + site_position(map, p.key)
+    }
+    for part in p.path {
+        if part == "[]" {
+            text += "[]"
+        } else {
+            text += "." + part
+        }
+    }
+    return text
+}
+
+/// The sites of the program the user wrote (not the standard library written
+/// in Lu), in source order.
+fn show_moves(c: Checked) -> str {
+    var ids: []int = []
+    for id in c.info.moves.keys() {
+        let at = (c.info.moves.get(id) ?? MoveSite{}).at
+        if at < c.program.std_from {
+            // Insertion sort by position, then by id.
+            ids.push(id)
+            var j = ids.len() - 1
+            for j > 0 {
+                let a = (c.info.moves.get(ids[j - 1]) ?? MoveSite{}).at
+                if a < at || (a == at && ids[j - 1] < id) {
+                    break
+                }
+                ids[j] = ids[j - 1]
+                ids[j - 1] = id
+                j -= 1
+            }
+        }
+    }
+    var lines: []str = []
+    for id in ids {
+        let site = c.info.moves.get(id) ?? MoveSite{}
+        let at = site_position(c.map, site.at)
+        for p in site.moved {
+            lines.push("{at} move {show_place(c.map, p)}")
+        }
+        for p in site.dups {
+            lines.push("{at} dup {show_place(c.map, p)}")
+        }
+        for t in site.captures {
+            var how = "borrowed"
+            if t.moved {
+                how = "moved"
+            } else if t.dup {
+                how = "dup"
+            } else if t.inner != 0 {
+                how = "copied"
+            }
+            lines.push("{at} task {t.name}@{site_position(c.map, t.outer)} {how}")
+        }
+    }
+    if lines.len() == 0 {
+        return ""
+    }
+    return lines.join("\n") + "\n"
+}

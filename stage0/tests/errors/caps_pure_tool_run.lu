@@ -1,0 +1,9 @@
+// error: `compile` is a tool without a `uses` clause, so it cannot run programs
+import "std/ai"
+import "std/os"
+/// Compiles.
+fn compile() -> str {
+    let code = os.run("cc", []) or err { return err.message() }
+    return "{code}"
+}
+fn main() { let t = ai.tool(compile) }

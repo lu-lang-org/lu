@@ -18,6 +18,7 @@ enum Effect {
     FsWrite,
     Env,
     Exit,
+    Process,
 }
 
 impl Effect {
@@ -28,6 +29,7 @@ impl Effect {
             ("http", _) | ("sys", "listen" | "connect") => Effect::Net,
             ("os", "env") => Effect::Env,
             ("os", "exit") => Effect::Exit,
+            ("os", "run") => Effect::Process,
             _ => return None,
         })
     }
@@ -39,6 +41,7 @@ impl Effect {
             Effect::FsWrite => "write files",
             Effect::Env => "read the environment",
             Effect::Exit => "end the program",
+            Effect::Process => "run programs",
         }
     }
 
@@ -49,12 +52,13 @@ impl Effect {
             Effect::FsWrite => "fs.write(\"dir\")",
             Effect::Env => "env(\"NAME\")",
             Effect::Exit => "exit",
+            Effect::Process => "process(\"name\")",
         }
     }
 
     fn allowed_by(self, cap: &Capability) -> bool {
         match (self, cap.kind.as_str()) {
-            (Effect::Net, "net") | (Effect::FsWrite, "fs.write") | (Effect::Env, "env") | (Effect::Exit, "exit") => true,
+            (Effect::Net, "net") | (Effect::FsWrite, "fs.write") | (Effect::Env, "env") | (Effect::Exit, "exit") | (Effect::Process, "process") => true,
             (Effect::FsRead, "fs.read" | "fs.write") => true,
             _ => false,
         }

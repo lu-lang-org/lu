@@ -8,6 +8,8 @@
  */
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <limits.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -16,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <spawn.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 
 #define LU_PANIC_EXIT 101
@@ -354,7 +358,7 @@ static lu_str lu_buf_str(lu_buf *b) { return (lu_str){b->ptr, b->len}; }
  * capabilities; frames nest, and an operation must be allowed by every
  * frame. The frames are per thread, and a task starts with its parent's.
  * Capabilities are strings: "net:*.example.org", "fs.read:./data",
- * "fs.write:./out", "env:API_*", "exit".
+ * "fs.write:./out", "env:API_*", "process:cc", "exit".
  */
 
 typedef struct lu_caps {
@@ -540,6 +544,8 @@ static lu_caps *lu_caps_deny_in(lu_caps *top, const char *kind, lu_str value) {
             if (strcmp(kind, "net") == 0) allowed = is && lu_host_matches(arg, lu_url_host(value));
             else if (strcmp(kind, "env") == 0) allowed = is && lu_name_matches(arg, value);
             else if (strcmp(kind, "exit") == 0) allowed = is;
+            else if (strcmp(kind, "process") == 0)
+                allowed = is && ((arg.len == 1 && arg.ptr[0] == '*') || (arg.len == value.len && memcmp(arg.ptr, value.ptr, (size_t)arg.len) == 0));
             else if (strcmp(kind, "fs.read") == 0) {
                 bool fs = is || (klen == 8 && memcmp(item.ptr, "fs.write", 8) == 0);
                 allowed = fs && lu_path_within(arg, value);
@@ -682,6 +688,75 @@ __attribute__((noreturn)) static void lu_os_exit(int64_t code) {
     }
     fflush(stdout);
     exit((int)code);
+}
+
+extern char **environ;
+
+static lu_error lu_error_from_msg(const char *verb, lu_str what, const char *why) {
+    lu_buf b = {0};
+    lu_buf_cstr(&b, verb);
+    lu_buf_cstr(&b, " `");
+    lu_buf_raw(&b, what);
+    lu_buf_cstr(&b, "`: ");
+    lu_buf_cstr(&b, why);
+    return (lu_error){lu_buf_str(&b)};
+}
+
+/* Runs `program` (looked up in PATH when it has no slash) with `args`, waits
+ * for it and gives its exit status; a program ended by a signal gives 128 plus
+ * the signal number, as a shell does. Its standard streams are ours. */
+static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t *code, lu_error *err) {
+    lu_caps *c = lu_caps_deny("process", program);
+    if (c) {
+        *err = lu_caps_error(c, "run", program, "`process(\"...\")`");
+        return false;
+    }
+    if (memchr(program.ptr, 0, (size_t)program.len)) {
+        lu_buf b = {0};
+        lu_buf_cstr(&b, "cannot run a program whose name contains a NUL byte");
+        *err = (lu_error){lu_buf_str(&b)};
+        return false;
+    }
+    for (int64_t i = 0; i < nargs; i++) {
+        if (memchr(args[i].ptr, 0, (size_t)args[i].len)) {
+            *err = lu_error_from_msg("cannot run", program, "an argument contains a NUL byte");
+            return false;
+        }
+    }
+    char **argv = lu_alloc((nargs + 2) * (int64_t)sizeof(char *));
+    argv[0] = (char *)lu_cstr(program);
+    for (int64_t i = 0; i < nargs; i++) argv[i + 1] = (char *)lu_cstr(args[i]);
+    argv[nargs + 1] = NULL;
+    fflush(stdout);
+    fflush(stderr);
+    /* The child starts with default signal dispositions and an empty mask: we
+     * ignore SIGPIPE ourselves, and the child must not inherit that. */
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t none, dfl;
+    sigemptyset(&none);
+    sigemptyset(&dfl);
+    sigaddset(&dfl, SIGPIPE);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setsigdefault(&attr, &dfl);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    pid_t pid;
+    int rc = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        errno = rc;
+        *err = lu_error_from_errno("cannot run", program);
+        return false;
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            *err = lu_error_from_errno("cannot wait for", program);
+            return false;
+        }
+    }
+    *code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    return true;
 }
 
 /* ---------------------------------------------------------------- std/io */
@@ -1657,6 +1732,7 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
     for (struct addrinfo *a = res; a; a = a->ai_next) {
         s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (s < 0) continue;
+        fcntl(s, F_SETFD, FD_CLOEXEC); /* children from os.run do not inherit it */
         int one = 1;
 #ifdef SO_NOSIGPIPE
         setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
@@ -1688,6 +1764,7 @@ static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
     for (;;) {
         int c = accept((int)fd, NULL, NULL);
         if (c >= 0) {
+            fcntl(c, F_SETFD, FD_CLOEXEC);
             int one = 1;
 #ifdef SO_NOSIGPIPE
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);

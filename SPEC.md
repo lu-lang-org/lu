@@ -1107,6 +1107,7 @@ fn delete_file(path: str) -> ! uses fs.write("./workspace") {
 | `fs.read("dir")` | reading files in `dir` and below (`fs.read_file`, `fs.exists`, `fs.list_dir`) |
 | `fs.write("dir")` | writing files in `dir` and below, and reading them |
 | `env("NAME")` | reading the environment variable `NAME`; `"PREFIX_*"` allows every name with the prefix |
+| `process("name")` | running the program `name` with `os.run`; `"*"` allows any program. `name` is compared with the program exactly as the call gives it, with no search of `PATH` and no path normalization: `process("cc")` allows `os.run("cc", ...)`, not `os.run("/usr/bin/cc", ...)` |
 | `exit` | ending the program with `os.exit` |
 
 Printing, the clock, `sleep` and spawning tasks need no capability.
@@ -1177,6 +1178,7 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `std/os` | `args()` | `[]str`, the arguments after the program name |
 | | `env(name)` | `?str` |
 | | `exit(code)` | does not return |
+| | `run(program, args)` | `int!`: runs `program` (found in `PATH` when it has no `/`) with `args`, waits for it and gives its exit code; its standard streams are the program's own. A program ended by a signal gives 128 plus the signal number. An error if it cannot be started, or if the program name or an argument contains a NUL byte. The program starts with default signal dispositions (a `SIGPIPE` we ignore is not inherited), and the runtime's sockets are close-on-exec. Needs `process("...")` (see §10) |
 | `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
 | | `write(text)` | writes to stdout without a newline |
 | | `eprint(text)` | writes a line to stderr |
@@ -1277,7 +1279,7 @@ fn browser() -> ! {
 ```
 
 - **Building.** `luc0 build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `luc0 build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `luc0 run --js app.lu` runs it with Node, and `luc0 emit-js` prints it.
-- **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: the browser has no `std/fs`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
+- **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: the browser has no `std/fs`, `os.run`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
 - **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int` is exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow`, and a larger literal is a compile error.
 - **Tasks** run on one thread, each until it waits (a channel, `select`, `wait`, `time.sleep`, a `Mutex` or I/O): `time.sleep(0)` lets the others run, and a task that never waits keeps them waiting. Channels, `select`, `scope` and deadlock detection behave as in native code. Recursion is limited by the JavaScript engine's stack (about 10,000 calls in Node).
 - **I/O.** `http.get` and `http.post` use `fetch` (a URL may be relative to the page), `http.connect_ws` and `http.events` the browser's connections. Redirects are not followed, on either side. `print` and `io.eprint` write to the console. In the browser, `os.args()` is empty, `os.env` gives `none`, `io.read_line()` gives `none`, and `os.exit` stops the program. Capabilities are checked as in native code.
@@ -1331,8 +1333,12 @@ A single `lu` binary, Go-style:
 
 | Command | Purpose |
 |---|---|
-| `lu run file.lu` | Compile and run |
-| `lu build` | Build a native binary |
+| `lu run file.lu [args]` | Compile and run, passing the arguments; the exit code is the program's |
+| `lu build module [-o out]` | Build a native binary (named after the module by default) |
+| `lu run --js`, `lu build --js` | Compile to JavaScript (the browser part) and run it with Node, or write it |
+| `lu check module` | Check for errors only |
+| `lu caps module` | List what each function with `uses` and each tool may touch |
+| `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu test` | Run `test fn` functions |
 | `lu fmt` | Canonical formatter (no configuration) |
 

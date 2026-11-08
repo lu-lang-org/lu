@@ -1,0 +1,7 @@
+// error: `build` may run programs, but its `uses` clause does not allow it
+import "std/os"
+/// Builds.
+fn build() -> int! uses env("PATH") {
+    return os.run("cc", ["-c", "x.c"])
+}
+fn main() {}

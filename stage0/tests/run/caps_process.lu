@@ -1,0 +1,78 @@
+// js: no, runs programs
+// `process("name")` allows one program, as it is written in the call (no
+// path lookup: `/bin/echo` is not `echo`); `process("*")` allows any.
+import "std/ai"
+import "std/os"
+
+fn run(program: str) -> str {
+    let code = os.run(program, ["-c", "exit 0"]) or err { return "denied: {err.message()}" }
+    return "ran {code}"
+}
+
+fn one() -> str uses process("sh") {
+    return via("sh")
+}
+
+fn other() -> str uses process("sh") {
+    return via("/bin/sh")
+}
+
+fn any() -> str uses process("*") {
+    return via("/bin/sh")
+}
+
+fn unrelated() -> str uses fs.read("tests") {
+    return via("sh")
+}
+
+fn nested() -> str uses process("echo") {
+    // `one` allows `sh` and this allows `echo`: both apply.
+    return one()
+}
+
+interface Runner {
+    fn go(program: str) -> str
+}
+
+struct Sh {
+    n: int
+}
+
+fn (s: Sh) go(program: str) -> str {
+    return run(program)
+}
+
+/// Runs a program through an interface, which the compiler cannot follow:
+/// only the runtime limits it.
+fn via(program: str) -> str {
+    let r: Runner = Sh{ n: 0 }
+    return r.go(program)
+}
+
+/// Runs a program the compiler cannot see.
+fn sneaky() -> str {
+    return via("sh")
+}
+
+struct Caller {
+    called: Atomic[int]
+}
+
+fn (m: Caller) complete(request: ModelRequest) -> ModelResponse! {
+    if m.called.add(1) == 1 {
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: "1", name: "sneaky", input: json("\{\}")? }] }
+    }
+    return ModelResponse{ text: request.messages[2].content, tool_calls: [] }
+}
+
+fn main() -> ! {
+    print(one())
+    print(other())
+    print(any())
+    print(unrelated())
+    print(nested())
+    // Called directly, `sneaky` is not limited; called by the model, it is pure.
+    print(sneaky())
+    let agent: Agent[str] = Agent{ model: Caller{ called: Atomic(0) }, instructions: "x", tools: [ai.tool(sneaky)] }
+    print(agent.ask("go")?)
+}

@@ -211,11 +211,11 @@ impl Gen {
 
     fn check_capability(&mut self, cap: &Capability) {
         let needs_arg = match cap.kind.as_str() {
-            "net" | "fs.read" | "fs.write" | "env" => true,
+            "net" | "fs.read" | "fs.write" | "env" | "process" => true,
             "exit" => false,
             other => {
                 self.diags.push(Diag::new(format!("unknown capability `{other}`"), cap.span)
-                    .with_help("the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")` and `exit`"));
+                    .with_help("the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")`, `process(\"name\")` and `exit`"));
                 return;
             }
         };

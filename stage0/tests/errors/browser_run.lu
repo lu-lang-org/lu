@@ -1,0 +1,12 @@
+// error: `os.run` is not available in the browser
+import "std/os"
+
+fn build() -> int! {
+    return os.run("cc", [])
+}
+
+fn main() {}
+
+fn browser() -> ! {
+    print(build()?)
+}

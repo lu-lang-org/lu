@@ -198,10 +198,10 @@ fn (g: mut ToolGen) let_(name: str, value: own Expr) -> Stmt {
 
 fn (g: mut ToolGen) check_capability(cap: Capability) {
     var needs_arg = false
-    if cap.kind == "net" || cap.kind == "fs.read" || cap.kind == "fs.write" || cap.kind == "env" {
+    if cap.kind == "net" || cap.kind == "fs.read" || cap.kind == "fs.write" || cap.kind == "env" || cap.kind == "process" {
         needs_arg = true
     } else if cap.kind != "exit" {
-        g.error_help("unknown capability `{cap.kind}`", cap.span, "the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")` and `exit`")
+        g.error_help("unknown capability `{cap.kind}`", cap.span, "the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")`, `process(\"name\")` and `exit`")
         return
     }
     if let arg = cap.arg {

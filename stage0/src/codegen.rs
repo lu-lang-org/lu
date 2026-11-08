@@ -2802,6 +2802,16 @@ static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) {{
                 format!("({{ lu_str {out} = {{0}}; bool {ok} = lu_os_env({}, &{out}); ({opt_str}){{{ok}, {out}}}; }})", cs[0])
             }
             ("os", "exit") => format!("lu_os_exit({})", cs[0]),
+            ("os", "run") => {
+                let r = c_type(&Ty::fallible(Ty::Int));
+                let l = c_type(&str_list);
+                let a = self.fresh("t_args");
+                let code = self.fresh("t_code");
+                format!(
+                    "({{ {l} {a} = {}; int64_t {code} = 0; lu_error {err} = {{0}}; bool {ok} = lu_os_run({}, {a}.ptr, {a}.len, &{code}, &{err}); ({r}){{{ok}, {code}, {err}}}; }})",
+                    cs[1], cs[0]
+                )
+            }
             ("io", "read_line") => {
                 format!("({{ lu_str {out} = {{0}}; bool {ok} = lu_io_read_line(&{out}); ({opt_str}){{{ok}, {out}}}; }})")
             }

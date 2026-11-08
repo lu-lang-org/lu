@@ -1,0 +1,20 @@
+// js: no, runs programs
+// `os.run` runs a program, waits, and gives its exit code. The program's
+// output goes where ours goes, in order.
+import "std/os"
+
+fn main() -> ! {
+    print("start")
+    print(os.run("true", [])?)
+    print(os.run("false", [])?)
+    print(os.run("sh", ["-c", "exit 3"])?)
+    print(os.run("sh", ["-c", "echo from child; exit 0"])?)
+    print("between")
+    print(os.run("sh", ["-c", "kill -9 $$"])?)
+    let missing = os.run("lu-no-such-program", []) or err { print(err.message()); 0 - 1 }
+    print(missing)
+    let nul_arg = os.run("sh", ["-c", "echo a\0b; echo c"]) or err { print(err.message()); 0 - 1 }
+    print(nul_arg)
+    let nul_prog = os.run("sh\0x", []) or err { print(err.message()); 0 - 1 }
+    print(nul_prog)
+}

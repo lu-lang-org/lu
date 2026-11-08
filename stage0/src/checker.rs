@@ -640,6 +640,7 @@ pub fn module_fn(module: &str, name: &str) -> Option<FnSig> {
         ("sys", "ws_close") => sig(vec![("socket", Ty::Int), ("mask", Ty::Bool)], Ty::Unit),
         ("os", "env") => sig(vec![("name", Ty::Str)], Ty::Optional(Box::new(Ty::Str))),
         ("os", "exit") => sig(vec![("code", Ty::Int)], Ty::Never),
+        ("os", "run") => sig(vec![("program", Ty::Str), ("args", str_list())], fallible(Ty::Int)),
         ("io", "read_line") => sig(vec![], Ty::Optional(Box::new(Ty::Str))),
         ("io", "write" | "eprint") => sig(vec![("text", Ty::Str)], Ty::Unit),
         _ => return None,

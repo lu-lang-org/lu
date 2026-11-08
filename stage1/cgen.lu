@@ -3069,6 +3069,13 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "os.exit" {
         return "lu_os_exit({cs[0]})"
     }
+    if key == "os.run" {
+        let r = c_type(fallible(Ty.Int))
+        let l = c_type(str_list)
+        let a = g.fresh("t_args")
+        let code = g.fresh("t_code")
+        return "(\{ {l} {a} = {cs[1]}; int64_t {code} = 0; lu_error {err} = \{0\}; bool {ok} = lu_os_run({cs[0]}, {a}.ptr, {a}.len, &{code}, &{err}); ({r})\{{ok}, {code}, {err}\}; \})"
+    }
     if key == "io.read_line" {
         return "(\{ lu_str {out} = \{0\}; bool {ok} = lu_io_read_line(&{out}); ({opt_str})\{{ok}, {out}\}; \})"
     }

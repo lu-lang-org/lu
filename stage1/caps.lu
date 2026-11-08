@@ -10,6 +10,7 @@ const FS_READ = 1
 const FS_WRITE = 2
 const ENV = 3
 const EXIT = 4
+const PROCESS = 5
 
 /// The effect of a standard library function, or -1.
 fn effect_of(module: str, name: str) -> int {
@@ -33,6 +34,9 @@ fn effect_of(module: str, name: str) -> int {
     if module == "os" && name == "exit" {
         return EXIT
     }
+    if module == "os" && name == "run" {
+        return PROCESS
+    }
     return -1
 }
 
@@ -42,6 +46,7 @@ fn effect_doing(effect: int) -> str {
         1 => "read files"
         2 => "write files"
         3 => "read the environment"
+        5 => "run programs"
         _ => "end the program"
     }
 }
@@ -52,6 +57,7 @@ fn effect_capability(effect: int) -> str {
         1 => "fs.read(\"dir\")"
         2 => "fs.write(\"dir\")"
         3 => "env(\"NAME\")"
+        5 => "process(\"name\")"
         _ => "exit"
     }
 }
@@ -68,6 +74,9 @@ fn effect_allowed_by(effect: int, cap: Capability) -> bool {
     }
     if effect == ENV {
         return cap.kind == "env"
+    }
+    if effect == PROCESS {
+        return cap.kind == "process"
     }
     return cap.kind == "exit"
 }
@@ -159,7 +168,7 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
         }
         let effects = found ?? []
         // Reported in the order of the effects.
-        for effect in 0..5 {
+        for effect in 0..6 {
             for es in effects {
                 if es.effect != effect {
                     continue

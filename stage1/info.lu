@@ -405,6 +405,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "os.args" => FnSig{ params: [], ret: Ty.List(Ty.Str) }
         "os.env" => FnSig{ params: [param("name", Ty.Str)], ret: Ty.Optional(Ty.Str) }
         "os.exit" => FnSig{ params: [param("code", Ty.Int)], ret: Ty.Never }
+        "os.run" => FnSig{ params: [param("program", Ty.Str), param("args", Ty.List(Ty.Str))], ret: fallible(Ty.Int) }
         "io.read_line" => FnSig{ params: [], ret: Ty.Optional(Ty.Str) }
         "io.write" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
         "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }

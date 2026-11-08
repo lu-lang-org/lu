@@ -397,7 +397,12 @@ impl WorkDir {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("luc0-{}-{nanos}", std::process::id()));
+        // An empty TMPDIR counts as unset (`temp_dir` alone would give a relative path).
+        let tmp = match std::env::var_os("TMPDIR") {
+            Some(v) if !v.is_empty() => std::path::PathBuf::from(v),
+            _ => std::path::PathBuf::from("/tmp"),
+        };
+        let path = tmp.join(format!("luc0-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&path).map_err(|e| format!("error: cannot create temp dir: {e}"))?;
         Ok(WorkDir { path })
     }

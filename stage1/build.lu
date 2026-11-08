@@ -1,0 +1,234 @@
+// The `build` and `run` commands, like luc0's: the program as C (or as
+// JavaScript), then the system C compiler (or Node), started with `os.run`
+// in a temporary directory.
+
+import "std/fs"
+import "std/io"
+import "std/os"
+import "std/time"
+
+/// `lu build <module> [-o out]` and `lu build --js <module> [-o out.js]`.
+fn build_command(args: []str) -> ! {
+    var js = false
+    var at = 1
+    if args.len() > 1 && args[1] == "--js" {
+        js = true
+        at = 2
+    }
+    if args.len() <= at {
+        usage()
+    }
+    var out: ?str = none
+    if args.len() == at + 3 && args[at + 1] == "-o" {
+        out = args[at + 2]
+    } else if args.len() != at + 1 {
+        usage()
+    }
+    let module = args[at]
+    if js {
+        let f = front(module)?
+        let checked = compile(f)
+        let script = browser_js(checked, RUNTIME_JS)
+        let target = out ?? js_name(default_output(module))
+        fs.write_file(target, script) or err {
+            return error(err.message())
+        }
+        return
+    }
+    let c = compile_to_c(module)?
+    let target = out ?? default_output(module)
+    if is_dir(target) {
+        return error("`{target}` is a directory; choose the output with `-o <file>`")
+    }
+    let work = make_work_dir()?
+    let built = build_binary(c, work, target) or err {
+        remove_dir(work)
+        return error(err.message())
+    }
+    remove_dir(work)
+    if !built {
+        os.exit(1)
+    }
+}
+
+/// `lu run <module> [args...]` and `lu run --js <module> [args...]`: the
+/// exit code is the program's.
+fn run_command(args: []str) -> ! {
+    var js = false
+    var at = 1
+    if args.len() > 1 && args[1] == "--js" {
+        js = true
+        at = 2
+    }
+    if args.len() <= at {
+        usage()
+    }
+    let module = args[at]
+    var program_args: []str = []
+    var i = at + 1
+    for i < args.len() {
+        program_args.push(args[i])
+        i += 1
+    }
+    if js {
+        run_js(module, program_args)?
+        return
+    }
+    let c = compile_to_c(module)?
+    let work = make_work_dir()?
+    let exe = "{work}/program"
+    let built = build_binary(c, work, exe) or err {
+        remove_dir(work)
+        return error(err.message())
+    }
+    if !built {
+        remove_dir(work)
+        os.exit(1)
+    }
+    let code = os.run(exe, program_args) or err {
+        remove_dir(work)
+        return error("cannot run the program: {err.message()}")
+    }
+    remove_dir(work)
+    os.exit(code)
+}
+
+fn run_js(module: str, program_args: []str) -> ! {
+    let f = front(module)?
+    let checked = compile(f)
+    let script_text = browser_js(checked, RUNTIME_JS)
+    let work = make_work_dir()?
+    let script = "{work}/program.js"
+    fs.write_file(script, script_text) or err {
+        remove_dir(work)
+        return error("cannot write JavaScript file: {err.message()}")
+    }
+    var node_args: []str = [script]
+    for a in program_args {
+        node_args.push(a)
+    }
+    let code = os.run("node", node_args) or err {
+        remove_dir(work)
+        return error("running JavaScript needs Node (`node`): {err.message()}")
+    }
+    remove_dir(work)
+    os.exit(code)
+}
+
+/// Parses, checks and generates C for a module (a file or a directory).
+fn compile_to_c(module: str) -> str! {
+    let f = front(module)?
+    let checked = compile(f)
+    return native_c(checked, RUNTIME_C, RUNTIME_JS)
+}
+
+/// Compiles `c` into the binary `out` with the C compiler (`CC`, or `cc`).
+/// `false` if the C did not compile; the compiler has said why.
+fn build_binary(c: str, work: str, out: str) -> bool! {
+    let c_path = "{work}/program.c"
+    fs.write_file(c_path, c) or err {
+        return error("cannot write C file: {err.message()}")
+    }
+    let cc = os.env("CC") ?? "cc"
+    var flags: []str = ["-std=gnu11", "-O2", "-w", "-pthread"]
+    // Deeply nested Lu expressions become deeply nested C; clang stops at 256 levels by default.
+    if is_clang(cc) {
+        flags.push("-fbracket-depth=4096")
+    }
+    flags.push("-o")
+    flags.push(out)
+    flags.push(c_path)
+    let code = os.run(cc, flags) or err {
+        return error("cannot run the C compiler `{cc}`: {err.message()}")
+    }
+    if code != 0 {
+        io.eprint("internal error: the generated C did not compile (this is a lu bug)")
+        return false
+    }
+    return true
+}
+
+/// Whether the C compiler is clang. `os.run` gives only the exit code, so
+/// the shell looks at the output of `--version`.
+fn is_clang(cc: str) -> bool {
+    let code = os.run("sh", ["-c", "\"$0\" --version 2>/dev/null | grep -q clang", cc]) or err {
+        return false
+    }
+    return code == 0
+}
+
+/// A new private directory in the temporary directory (`TMPDIR`, or `/tmp`).
+/// `mkdir` without `-p` fails if the name is taken, so a name is never shared.
+fn make_work_dir() -> str! {
+    var tmp = os.env("TMPDIR") ?? ""
+    if tmp.len() == 0 {
+        tmp = "/tmp" // an empty TMPDIR counts as unset, as in luc0
+    }
+    for tmp.len() > 1 && tmp.ends_with("/") {
+        tmp = tmp.slice(0, tmp.len() - 1)
+    }
+    if !is_dir(tmp) {
+        return error("cannot create temp dir: `{tmp}` is not a directory")
+    }
+    let stamp = time.now_ms()
+    for n in 0..100 {
+        let dir = "{tmp}/lu-{stamp}-{n}"
+        if !fs.exists(dir) {
+            let code = os.run("mkdir", ["-m", "700", dir])?
+            if code == 0 {
+                return dir
+            }
+        }
+    }
+    return error("cannot create temp dir in `{tmp}`")
+}
+
+/// Removes a work directory and everything in it.
+fn remove_dir(dir: str) {
+    let code = os.run("rm", ["-rf", dir]) or err {
+        0
+    }
+}
+
+/// The binary name for a module: the file name without `.lu`, or the
+/// directory name. `.` and `..` are resolved against `PWD`.
+fn default_output(module: str) -> str {
+    var full = module
+    if !module.starts_with("/") {
+        let here = os.env("PWD") ?? ""
+        full = "{here}/{module}"
+    }
+    var parts: []str = []
+    for part in full.split("/") {
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            parts.pop()
+        } else {
+            parts.push(part)
+        }
+    }
+    let last = parts.pop() ?? "a.out"
+    if is_dir(module) {
+        return last
+    }
+    return stem(last)
+}
+
+/// The name without its last extension.
+fn stem(name: str) -> str {
+    var i = name.len() - 1
+    for i > 0 {
+        if name.byte(i) == 46 {
+            return name.slice(0, i)
+        }
+        i -= 1
+    }
+    return name
+}
+
+/// `name` with the extension `.js` instead of its own.
+fn js_name(name: str) -> str {
+    return "{stem(name)}.js"
+}

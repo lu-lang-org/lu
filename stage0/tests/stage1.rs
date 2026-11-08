@@ -17,6 +17,10 @@
 //!   `luc0 emit-js`, byte for byte, for every program luc0 compiles to
 //!   JavaScript, and rejects the others with the same diagnostics.
 //! - Capabilities: `lu1 caps` prints what `luc0 caps` prints.
+//! - Runtimes: `stage1/runtime.lu` embeds `lu_rt.h` and `lu_rt.js`, so
+//!   `emit-c` and `emit-js` need no runtime files.
+//! - Driver: `lu` (stage1) builds and runs programs like luc0, and builds
+//!   itself.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
 //!   the same C.
 
@@ -160,16 +164,14 @@ fn diagnostics(stderr: &str) -> String {
     out
 }
 
-/// `lu1 emit-c` with the runtimes (the JavaScript one is for the browser part).
+/// `lu1 emit-c`, with the runtimes it embeds.
 fn emit_c(compiler: &Path, module: &Path) -> std::process::Output {
-    let runtime = repo().join("stage0").join("runtime");
-    Command::new(compiler).arg("emit-c").arg(module).arg(runtime.join("lu_rt.h")).arg(runtime.join("lu_rt.js")).output().unwrap()
+    Command::new(compiler).arg("emit-c").arg(module).output().unwrap()
 }
 
-/// `lu1 emit-js` with the runtime.
+/// `lu1 emit-js`, with the runtime it embeds.
 fn emit_js(compiler: &Path, module: &Path) -> std::process::Output {
-    let runtime = repo().join("stage0").join("runtime").join("lu_rt.js");
-    Command::new(compiler).arg("emit-js").arg(module).arg(runtime).output().unwrap()
+    Command::new(compiler).arg("emit-js").arg(module).output().unwrap()
 }
 
 /// The first line where two outputs differ, for messages.
@@ -301,6 +303,92 @@ fn stage1_builds_itself() {
     assert!(c2 == c3, "lu2 emits different C for stage1 than lu1: not a fixed point");
 }
 
+/// The driver: `lu run` and `lu build` do what luc0's do, and `lu build
+/// stage1` makes a compiler that emits the same C as the one that built it.
+#[test]
+fn driver_builds_and_runs() {
+    let lu1 = build_stage1();
+    let dir = lu1.parent().unwrap().to_path_buf();
+    let tests = repo().join("stage0").join("tests");
+
+    // `lu run` gives the program's output and exit code, and passes arguments.
+    let mut failures = Vec::new();
+    for name in ["arithmetic", "control_flow", "enums", "os_run", "caps_process", "std_io", "errors"] {
+        let program = tests.join("run").join(format!("{name}.lu"));
+        let src = std::fs::read_to_string(&program).unwrap();
+        let expected = std::fs::read_to_string(program.with_extension("out")).unwrap();
+        let args: Vec<String> = src
+            .lines()
+            .find_map(|l| l.strip_prefix("// args: "))
+            .map(|a| a.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        let code: i32 = src
+            .lines()
+            .find_map(|l| l.strip_prefix("// exit: "))
+            .map(|e| e.split_whitespace().next().unwrap().parse().unwrap())
+            .unwrap_or(0);
+        let out = Command::new(&lu1).arg("run").arg(&program).args(&args).current_dir(repo().join("stage0")).output().unwrap();
+        if String::from_utf8_lossy(&out.stdout) != expected || out.status.code() != Some(code) {
+            failures.push(format!(
+                "lu run {name}: exit {:?} (want {code})\n{}\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    // `lu build` writes a binary, named after the module by default.
+    let program = tests.join("run").join("arithmetic.lu");
+    let built = Command::new(&lu1).arg("build").arg(&program).current_dir(&dir).output().unwrap();
+    assert!(built.status.success(), "lu build failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(dir.join("arithmetic")).output().unwrap();
+    if ran.stdout != std::fs::read(program.with_extension("out")).unwrap() {
+        failures.push("the binary `lu build` wrote prints something else".to_string());
+    }
+
+    // The same through JavaScript, when Node is there.
+    if Command::new("node").arg("--version").output().is_ok() {
+        let out = Command::new(&lu1).arg("run").arg("--js").arg(&program).output().unwrap();
+        if out.stdout != std::fs::read(program.with_extension("out")).unwrap() || !out.status.success() {
+            failures.push(format!("lu run --js differs:\n{}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let js = Command::new(&lu1).arg("build").arg("--js").arg(&program).current_dir(&dir).output().unwrap();
+        let want = Command::new(LUC0).arg("emit-js").arg(&program).output().unwrap();
+        if !js.status.success() || std::fs::read(dir.join("arithmetic.js")).unwrap() != want.stdout {
+            failures.push("lu build --js writes other JavaScript than luc0".to_string());
+        }
+    }
+
+    // Errors: the diagnostics, an exit code of 1, and no output file.
+    let bad = tests.join("errors").join("caps_process.lu");
+    let out = Command::new(&lu1).arg("build").arg(&bad).arg("-o").arg(dir.join("bad")).output().unwrap();
+    if out.status.code() != Some(1) || dir.join("bad").exists() || !String::from_utf8_lossy(&out.stderr).contains("may run programs") {
+        failures.push(format!("lu build of a program with errors: {:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+    }
+    let out = Command::new(&lu1).arg("build").arg(&program).arg("-o").arg(&dir).output().unwrap();
+    if out.status.code() != Some(1) || !String::from_utf8_lossy(&out.stderr).contains("is a directory") {
+        failures.push("lu build -o <directory> does not refuse".to_string());
+    }
+
+    // Self-build: lu2 = `lu1 build stage1`; it emits the same C as lu1.
+    let lu2 = dir.join("lu2");
+    let built = Command::new(&lu1).arg("build").arg(repo().join("stage1")).arg("-o").arg(&lu2).output().unwrap();
+    assert!(built.status.success(), "lu build stage1 failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    let c1 = emit_c(&lu1, &repo().join("stage1")).stdout;
+    let c2 = emit_c(&lu2, &repo().join("stage1")).stdout;
+    if c1 != c2 {
+        failures.push("the compiler `lu build stage1` makes emits other C than lu1".to_string());
+    }
+    // And it builds and runs programs too.
+    let out = Command::new(&lu2).arg("run").arg(&program).output().unwrap();
+    if out.stdout != std::fs::read(program.with_extension("out")).unwrap() {
+        failures.push("lu2 run differs".to_string());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// Runs `luc0 <command>` and `lu1 <command>` on every file: their outputs
 /// must be the same. `unit` names a line of output in messages.
 fn compare(command: &str, unit: &str, mut files: Vec<PathBuf>) {
@@ -388,6 +476,29 @@ fn stdlib_is_current() {
     }
     let have = std::fs::read_to_string(&path).unwrap_or_default();
     assert!(have == want, "stage1/stdlib.lu is out of date: run `LU_UPDATE_STDLIB=1 cargo test stdlib_is_current`");
+}
+
+/// `stage1/runtime.lu`: the C and JavaScript runtimes (`stage0/runtime`) as
+/// constants, for the same reason. Regenerate with
+/// `LU_UPDATE_RUNTIME=1 cargo test runtime_is_current`.
+fn render_runtime() -> String {
+    let read = |name: &str| std::fs::read_to_string(repo().join("stage0").join("runtime").join(name)).unwrap();
+    format!(
+        "// Generated from `stage0/runtime/lu_rt.h` and `lu_rt.js` by `cargo test runtime_is_current`\n// with `LU_UPDATE_RUNTIME=1`. Do not edit.\n\n/// The C runtime, the start of every program's C.\nconst RUNTIME_C = {}\n\n/// The JavaScript runtime, the start of every program's JavaScript.\nconst RUNTIME_JS = {}\n",
+        lu_literal(&read("lu_rt.h")),
+        lu_literal(&read("lu_rt.js"))
+    )
+}
+
+#[test]
+fn runtime_is_current() {
+    let path = repo().join("stage1").join("runtime.lu");
+    let want = render_runtime();
+    if std::env::var("LU_UPDATE_RUNTIME").is_ok() {
+        std::fs::write(&path, &want).unwrap();
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(have == want, "stage1/runtime.lu is out of date: run `LU_UPDATE_RUNTIME=1 cargo test runtime_is_current`");
 }
 
 /// `lu1 caps` lists what functions with `uses` and tools may do, like `luc0 caps`.

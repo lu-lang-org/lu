@@ -968,6 +968,9 @@ fn (g: mut Gen) interface_definition(name: str) {
         }
     }
     g.line("    void *(*clone)(void *self);")
+    if g.drops {
+        g.line("    void (*drop)(void *self);")
+    }
     g.line("\};")
     g.line("struct Lu_{name} \{ void *data; const lu_vt_{name} *vt; \};")
 }
@@ -1042,6 +1045,12 @@ fn (g: mut Gen) method_tables() {
         let copied = g.clone_c(source, "*({s} *)self")
         g.line("static void *{clone}(void *self) \{ {s} *p = lu_alloc(sizeof *p); *p = {copied}; return p; \}")
         entries.push(clone)
+        if g.drops {
+            // Destroys the boxed value and frees the box.
+            let drop = thunk_name(iface_name, source, "drop")
+            g.line("static void {drop}(void *self) \{ {drop_stmt(g.info, source, "*({s} *)self")} lu_free(self); \}")
+            entries.push(drop)
+        }
         g.line("static const lu_vt_{iface_name} {table} = \{ {entries.join(", ")} \};")
     }
     g.line("")
@@ -2340,7 +2349,7 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
         if let tn = type_name(g.info.ty(receiver)) {
             fn_ty = g.info.field_type(tn, method) ?? Ty.Bad
         }
-        let value = "({g.expr(receiver)}).f_{method}"
+        let value = "({g.borrowed(receiver)}).f_{method}"
         return g.value_call(fn_ty, value, args)
     }
     if method == "with" && (is_handle(g.info.ty(receiver), HandleKind.Mutex) || is_handle(g.info.ty(receiver), HandleKind.Shared)) {
@@ -2424,7 +2433,15 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
 /// method changes the value every copy sees (Lu moves values, so there is
 /// only one copy in a valid program).
 fn (g: mut Gen) dynamic_call(iface: str, receiver: Expr, method: str, args: []Arg) -> str {
-    var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone() }]
+    var read_receiver = true
+    if let info = g.info.interfaces.get(iface) {
+        for im in info.methods {
+            if im.name == method {
+                read_receiver = im.sig.recv_mode != Mode.Mut
+            }
+        }
+    }
+    var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone(), held: g.drops && read_receiver }]
     for a in args {
         operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
@@ -2605,7 +2622,9 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         let star = if info.by_ref[i] { " *" } else { " " }
         fields.push("{c_type(info.captures[i].ty)}{star}c{i};")
     }
-    g.lifted.push("struct {env} \{ lu_caps *caps; {fields.join(" ")} \};\n")
+    // With destruction on, the environment starts with its count (see `lu_envh`).
+    let header = if g.drops { "lu_envh h; " } else { "" }
+    g.lifted.push("struct {env} \{ {header}lu_caps *caps; {fields.join(" ")} \};\n")
 
     // The function, generated with fresh state; nested closures land in `lifted` first.
     g.bufs.push([])
@@ -2697,6 +2716,25 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         // or what a task of a `scope` borrows.
         let t = g.fresh("t_env")
         var init = "struct {env} *{t} = lu_alloc(sizeof *{t}); {t}->caps = lu_caps_top; "
+        if g.drops {
+            if info.task {
+                // A task's environment is not counted yet: it lives on.
+                init += "{t}->h = (lu_envh)\{0, NULL\}; "
+            } else {
+                // The copies of a closure share it; the last one destroys the captures.
+                var drops: []str = []
+                for i in 0..names.len() {
+                    if !info.by_ref[i] {
+                        let d = drop_stmt(g.info, info.captures[i].ty, "e->c{i}")
+                        if d != "" {
+                            drops.push(d)
+                        }
+                    }
+                }
+                g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} \}\n")
+                init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; "
+            }
+        }
         for i in 0..names.len() {
             var value = ""
             if info.by_ref[i] {
@@ -2711,6 +2749,10 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         return "(\{ {init}({fn_c})\{{t}, {fn_name}\}; \})"
     }
     var inits = ["lu_caps_top"]
+    if g.drops {
+        // A count of 0: on the stack, never counted.
+        inits = ["\{0, NULL\}", "lu_caps_top"]
+    }
     for i in 0..names.len() {
         inits.push(if ptrs[i] { names[i] } else { "&{names[i]}" })
     }

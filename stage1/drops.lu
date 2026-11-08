@@ -15,8 +15,15 @@
 //   count one more, and so do the strings inside a `copy struct`, an optional
 //   or a result. Copy types without heap data need no duplicate.
 //
-// Not yet owned, so not dropped: function values, handles and interface
-// values.
+// - A function value `{env, call}` owns a count of its environment when that
+//   is on the heap (an escaping closure): `lu_env_retain` duplicates it and
+//   `lu_env_release` drops it; at zero the environment drops its captures. A
+//   `fn_ref` has no environment and a closure that does not escape has one on
+//   the stack with a count of 0, which is never counted.
+// - An interface value owns its box: the method table has a `drop` entry that
+//   destroys the boxed value and frees the box.
+//
+// Not yet owned, so not dropped: handles.
 
 /// Whether the program defines any `drop` method: when it does not, no
 /// value runs user code as it dies.
@@ -88,6 +95,8 @@ fn needs_drop(info: Info, t: Ty) -> bool {
         ErrorT => true
         List(item) => true
         Map(key, value) => true
+        Fn(params, ret) => true
+        Iface(name, args) => true
         Optional(inner) => needs_drop(info, inner)
         Result(value, err) => needs_drop(info, value) || needs_drop(info, err)
         Struct(name, args) => struct_needs_drop(info, name)
@@ -191,7 +200,7 @@ fn (g: Gen) clone_c(t: Ty, c: str) -> str {
     if needs_clone_fn(t) {
         return "lu_clone_{type_key(t)}({c})"
     }
-    if g.drops && is_counted(t) {
+    if g.inline_dup(t) {
         return dup_expr(g.info, t, c)
     }
     return c
@@ -208,7 +217,13 @@ fn (g: Gen) copy_c(t: Ty, c: str) -> str {
 
 /// Whether `clone_c` does more than copy the bytes of the value.
 fn (g: Gen) clone_needed(t: Ty) -> bool {
-    return needs_clone_fn(t) || (g.drops && is_counted(t))
+    return needs_clone_fn(t) || g.inline_dup(t)
+}
+
+/// Whether a copy of the value is made by `dup_expr` alone, with no clone
+/// function: a counted string or a function value.
+fn (g: Gen) inline_dup(t: Ty) -> bool {
+    return g.drops && !needs_clone_fn(t) && needs_dup(g.info, t)
 }
 
 /// Declarations of the drop and duplicate functions, before the helpers that
@@ -301,6 +316,12 @@ fn (g: mut Gen) drop_function(t: Ty) {
         Optional(inner) => {
             g.line("    if (v->some) \{ {drop_stmt(g.info, inner, "v->value")} \}")
         }
+        Fn(params, ret) => {
+            g.line("    lu_env_release(v->env);")
+        }
+        Iface(name, args) => {
+            g.line("    if (v->data) v->vt->drop(v->data);")
+        }
         Result(value, err) => {
             var on_ok = ""
             if !is_unit(value) {
@@ -329,6 +350,9 @@ fn (g: mut Gen) dup_function(t: Ty) {
         }
         Optional(inner) => {
             g.line("    if (v.some) v.value = {dup_expr(g.info, inner, "v.value")};")
+        }
+        Fn(params, ret) => {
+            g.line("    lu_env_retain(v.env);")
         }
         Result(value, err) => {
             if !is_unit(value) && needs_dup(g.info, value) {
@@ -485,6 +509,12 @@ fn has_code(segments: []StrSegment) -> bool {
 /// Whether the value of an expression is certainly a new owned value (a
 /// result, a literal), as opposed to a place or something borrowed.
 fn (g: Gen) owned_rvalue(e: Expr) -> bool {
+    // Boxing a value for an interface makes a new box.
+    if let coercion = g.info.coercions.get(e.id) {
+        if coercion_iface(coercion).is_some() {
+            return true
+        }
+    }
     return match e.kind {
         Call(callee, callee_span, type_args, args) => true
         MethodCall(receiver, method, method_span, args) => true
@@ -494,6 +524,11 @@ fn (g: Gen) owned_rvalue(e: Expr) -> bool {
         Map(entries) => true
         Str(segments) => has_code(segments)
         Recv(channel) => true
+        // Either the success value of a call, or what the handler gives.
+        Or(value, binding, handler) => g.owned_rvalue(value)
+        // The environment of a closure that escapes is new; one on the stack is
+        // never counted.
+        Closure(closure) => true
         // The text of a concatenation is new.
         Binary(op, left, right) => (op == "+" && is_str(g.info.ty(left))) || (op == "??" && g.owned_rvalue(right))
         _ => false

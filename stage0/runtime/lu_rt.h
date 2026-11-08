@@ -280,6 +280,26 @@ static void lu_str_release(lu_str s) {
     lu_free(s.buf);
 }
 
+/* The header of a closure environment (LU_DROPS=1). A heap environment starts
+ * with one count; a copy of the function value retains it and a drop releases
+ * it, and at zero `drop` destroys what the environment captured and the block
+ * is freed. A count of 0 is an immortal environment (on the stack, or a task's)
+ * that is never retained or released; so is the NULL environment of `fn_ref`. */
+typedef struct lu_envh { int64_t rc; void (*drop)(void *); } lu_envh;
+
+static void lu_env_retain(void *env) {
+    lu_envh *h = env;
+    if (h && h->rc > 0) __atomic_add_fetch(&h->rc, 1, __ATOMIC_RELAXED);
+}
+
+static void lu_env_release(void *env) {
+    lu_envh *h = env;
+    if (!h || h->rc <= 0) return;
+    if (__atomic_sub_fetch(&h->rc, 1, __ATOMIC_ACQ_REL) > 0) return;
+    if (h->drop) h->drop(env);
+    lu_free(env);
+}
+
 static lu_str lu_str_concat(lu_str a, lu_str b) {
     if (a.len == 0) return lu_str_retain(b);
     if (b.len == 0) return lu_str_retain(a);

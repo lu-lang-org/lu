@@ -1,0 +1,96 @@
+// Interface values own their box (SPEC §6): the boxed value runs its `drop`
+// method when the interface value dies, and the box is freed.
+interface Shape {
+    fn name() -> str
+}
+
+struct Square {
+    id: str
+}
+
+fn (s: Square) name() -> str {
+    return "square {s.id}"
+}
+
+fn (s: mut Square) drop() {
+    print("drop square {s.id}")
+}
+
+struct Disc {
+    id: str
+}
+
+fn (d: Disc) name() -> str {
+    return "disc {d.id}"
+}
+
+fn (d: mut Disc) drop() {
+    print("drop disc {d.id}")
+}
+
+fn make(id: str, round: bool) -> Shape {
+    if round {
+        return Disc{ id: id }
+    }
+    return Square{ id: id }
+}
+
+struct Scene {
+    main: Shape
+    extra: []Shape
+}
+
+fn scope_end() {
+    print("-- scope end")
+    let a = make("a", false)
+    let b = make("b", true)
+    print(a.name())
+    print("end of scope end")
+}
+
+fn temporary() {
+    print("-- temporary")
+    print(make("t", true).name())
+    print("after the statement")
+}
+
+fn cloned() {
+    print("-- clone")
+    let a = make("c", false)
+    let b = a.clone()
+    print("end of clone")
+}
+
+fn in_struct() {
+    print("-- struct")
+    let scene = Scene{ main: make("m", false), extra: [make("e1", true), make("e2", false)] }
+    print(scene.main.name())
+    print("end of struct")
+}
+
+fn moved(s: Shape) {
+    print("got {s.name()}")
+}
+
+fn passed() {
+    print("-- moved")
+    let a = make("p", true)
+    moved(a)
+    print("after moved")
+}
+
+fn optional() {
+    print("-- optional")
+    let o: ?Shape = make("o", false)
+    print("end of optional")
+}
+
+fn main() {
+    scope_end()
+    temporary()
+    cloned()
+    in_struct()
+    passed()
+    optional()
+    print("-- end")
+}

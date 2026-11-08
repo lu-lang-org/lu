@@ -1,0 +1,97 @@
+// Closures that escape own what they capture (SPEC §6): the environment is
+// shared by the copies of the function value, and the captured values die
+// when the last copy does. A closure that does not escape owns nothing, and
+// neither does a reference to a named function. The argument of a `read`
+// parameter is a temporary, so the `Guard` a closure was made from dies with
+// the statement, and the closure's own copy of it with the closure.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn adder(g: Guard) -> fn() -> str {
+    return fn() -> str { return "call {g.name}" }
+}
+
+fn named() -> str {
+    return "named"
+}
+
+fn apply(f: fn() -> str) -> str {
+    return f()
+}
+
+struct Holder {
+    run: fn() -> str
+    tag: str
+}
+
+fn last_copy() {
+    print("-- last copy")
+    let f = adder(guard("a"))
+    let g = f
+    print(f())
+    print("g gone")
+}
+
+fn returned() -> fn() -> str {
+    let inner = guard("b")
+    return fn() -> str { return "call {inner.name}" }
+}
+
+fn through_return() {
+    print("-- returned")
+    let f = returned()
+    print(f())
+    print("end of through_return")
+}
+
+fn stored_in_struct() {
+    print("-- struct")
+    let h = Holder{ run: adder(guard("c")), tag: "h" }
+    print(h.run())
+    print("end of struct")
+}
+
+fn stored_in_list() {
+    print("-- list")
+    var fs: []fn() -> str = []
+    fs.push(adder(guard("d")))
+    fs.push(adder(guard("e")))
+    let first = fs[0]
+    print(first())
+    print("end of list")
+}
+
+fn not_escaping() {
+    print("-- not escaping")
+    let x = guard("x")
+    print(apply(fn() -> str { return "sees {x.name}" }))
+    print(apply(named))
+    print("end of not escaping")
+}
+
+fn reassigned() {
+    print("-- reassigned")
+    var f = adder(guard("f1"))
+    print("before")
+    f = adder(guard("f2"))
+    print("after")
+}
+
+fn main() {
+    last_copy()
+    through_return()
+    stored_in_struct()
+    stored_in_list()
+    not_escaping()
+    reassigned()
+    print("-- end")
+}

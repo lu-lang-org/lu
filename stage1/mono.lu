@@ -356,10 +356,12 @@ fn (m: mut Mono) instantiate(r: Request) {
             let env = param_map(type_param_names(s.type_params), r.args)
             let item = m.struct_decl(s, env, mangled)
             m.items.push(Item.Struct(item))
+            m.request_drop(r.name, r.args)
         } else if let e = m.generic_enums.get(r.name) {
             let env = param_map(type_param_names(e.type_params), r.args)
             let item = m.enum_decl(e, env, mangled)
             m.items.push(Item.Enum(item))
+            m.request_drop(r.name, r.args)
         }
         return
     }
@@ -391,6 +393,18 @@ fn (m: mut Mono) instantiate(r: Request) {
             m.items.push(Item.Fn(item))
         }
         return
+    }
+}
+
+/// Nothing calls `drop` by name (the compiler runs it when a value dies), so
+/// a generic type's `drop` is expanded together with each instantiation.
+fn (m: mut Mono) request_drop(name: str, args: []Ty) {
+    let key = "{mangle_name(name, args)}.drop"
+    for f in m.generic_methods.get(name) ?? [] {
+        if f.name == "drop" && !m.requested.has(key) {
+            m.requested.set(key, true)
+            m.queue.push(Request{ kind: "method", name: name, args: args.clone(), method: "drop" })
+        }
     }
 }
 

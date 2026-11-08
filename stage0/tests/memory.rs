@@ -18,6 +18,11 @@
 //!   free once values are freed. Leak detection is off (`leaks.txt` does that).
 //! - `gmalloc` (opt-in with `LU_GMALLOC=1`, macOS): the same programs run
 //!   with Guard Malloc injected, where AddressSanitizer is unusable.
+//! - `drop_order`: the programs of `stage1/tests/drops` have a `drop` method
+//!   that prints, so their output is the order in which values die (SPEC §6,
+//!   "Drop order"). They only mean something with destruction on, so they are
+//!   not part of the golden suite (which runs with it off, and in JavaScript);
+//!   asan and gmalloc run them too.
 //! - `runtime_counts_allocations`: a small C program checks the allocation
 //!   counter and the leak report of the runtime itself.
 
@@ -103,10 +108,37 @@ struct Outcome {
     leak: Leak,
 }
 
+/// The drop-order programs: `stage1/tests/drops/*.lu`, each with an `.out`.
+fn drop_programs() -> Vec<common::Program> {
+    let dir = common::repo().join("stage1").join("tests").join("drops");
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lu"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no programs in {}", dir.display());
+    files
+        .into_iter()
+        .map(|p| common::Program { id: format!("drops/{}", common::name(&p)), header_file: p.clone(), out_file: p.with_extension("out"), path: p })
+        .collect()
+}
+
+/// The golden suite and the drop-order programs: for the checkers of memory
+/// errors, which have no leak list.
+fn all_programs() -> Vec<common::Program> {
+    let mut programs = common::programs(false);
+    programs.extend(drop_programs());
+    programs
+}
+
 /// Runs every program of the golden suite with `configure` applied to the
 /// command, a few at a time.
 fn run_programs(configure: &(dyn Fn(&mut Command) + Sync)) -> Vec<Outcome> {
-    let programs = common::programs(false);
+    run_these(common::programs(false), configure)
+}
+
+fn run_these(programs: Vec<common::Program>, configure: &(dyn Fn(&mut Command) + Sync)) -> Vec<Outcome> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
@@ -213,6 +245,17 @@ fn leak_ratchet() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// The drop methods print, so the output is the order of destruction. The
+/// programs leave temporaries undropped (M13 slice 7), so leaks are not judged.
+#[test]
+fn drop_order() {
+    let outcomes = run_these(drop_programs(), &|c| {
+        c.env("LU_DROPS", "1").env("LU_POISON", "1");
+    });
+    let failures = failures_of(&outcomes);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
 #[test]
 fn asan() {
     if !std::env::var("LU_ASAN").is_ok_and(|v| v == "1") {
@@ -221,7 +264,7 @@ fn asan() {
     }
     let flags = asan_flags();
     check_sanitizers_start(&flags);
-    let outcomes = run_programs(&|c| {
+    let outcomes = run_these(all_programs(), &|c| {
         c.env("LU_DROPS", "1")
             .env("LU_CFLAGS", &flags)
             .env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0");
@@ -258,7 +301,7 @@ fn gmalloc() {
 /// Builds each program of the suite (`lu build`) and runs it with `library`
 /// injected (`DYLD_INSERT_LIBRARIES`), a few at a time.
 fn run_programs_injected(dir: &Path, library: &str) -> Vec<Outcome> {
-    let programs = common::programs(false);
+    let programs = all_programs();
     let next = AtomicUsize::new(0);
     let results = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);

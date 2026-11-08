@@ -1,0 +1,31 @@
+// A `scope` ends after its tasks, so what they drop comes before the code that
+// follows the scope; a task's locals are dropped before `wait` returns. (One
+// task at a time: the order between tasks is not defined.)
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn main() {
+    let outer = guard("outer")
+    scope {
+        spawn {
+            print("task sees {outer.name}")
+            let b = guard("in task")
+        }
+    }
+    print("after scope")
+    let t = spawn {
+        let owned = guard("task local")
+        return 7
+    }
+    print(t.wait())
+    print("end of main")
+}

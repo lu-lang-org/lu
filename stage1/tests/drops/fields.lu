@@ -1,0 +1,94 @@
+// A type's `drop` runs before its fields, which are dropped in declaration
+// order; list items go in order, and an enum payload goes after the enum's own
+// `drop`.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+struct Pair {
+    first: Guard
+    second: Guard
+}
+
+fn (p: mut Pair) drop() {
+    print("drop pair")
+}
+
+struct Plain {
+    left: Guard
+    right: Guard
+}
+
+struct Outer {
+    pair: Pair
+    tail: Guard
+}
+
+enum Slot {
+    Empty
+    Full(g: Guard)
+}
+
+fn (s: mut Slot) drop() {
+    print("drop slot")
+}
+
+struct Holder {
+    items: []Guard
+}
+
+fn main() {
+    print("-- pair")
+    if true {
+        let p = Pair{ first: guard("first"), second: guard("second") }
+        print("pair built")
+    }
+    print("-- plain")
+    if true {
+        let p = Plain{ left: guard("left"), right: guard("right") }
+        print("plain built")
+    }
+    print("-- nested")
+    if true {
+        let o = Outer{ pair: Pair{ first: guard("f"), second: guard("s") }, tail: guard("tail") }
+        print("outer built")
+    }
+    print("-- list")
+    if true {
+        let items = [guard("x"), guard("y"), guard("z")]
+        let tail = guard("after list")
+        print("list built")
+    }
+    print("-- holder")
+    if true {
+        let h = Holder{ items: [guard("h1"), guard("h2")] }
+        print("holder built")
+    }
+    print("-- enum")
+    if true {
+        let e = Slot.Full(guard("payload"))
+        let empty = Slot.Empty
+        print("enum built")
+    }
+    print("-- optional")
+    if true {
+        let o: ?Guard = guard("maybe")
+        let n: ?Guard = none
+        print("optional built")
+    }
+    print("-- map")
+    if true {
+        var m: map[str]Guard = {}
+        m.set("one", guard("m1"))
+        m.set("two", guard("m2"))
+        print("map built")
+    }
+}

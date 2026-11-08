@@ -1,0 +1,12 @@
+// error: the `drop` method must be declared `fn (x: mut Guard) drop()`
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() -> ! {
+    print(g.name)
+}
+
+fn main() {
+    let g = Guard{ name: "a" }
+}

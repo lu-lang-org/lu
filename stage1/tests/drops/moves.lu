@@ -1,0 +1,75 @@
+// A value moved on some paths only is dropped on the others (a drop flag), and
+// an `own` parameter is dropped after the callee's locals.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn consume(g: own Guard) {
+    let local = guard("local of consume")
+    print("in consume {g.name}")
+}
+
+fn discard(g: own Guard) {}
+
+fn keep(g: own Guard) -> Guard {
+    return g
+}
+
+fn flagged(cond: bool) {
+    let a = guard("a")
+    let b = guard("b")
+    if cond {
+        consume(a)
+        print("moved a")
+        return
+    }
+    print("kept a")
+}
+
+fn flagged_loop() {
+    let g = guard("g")
+    var n = 0
+    for n < 2 {
+        n += 1
+        if n == 2 {
+            discard(g)
+            break
+        }
+    }
+    print("after loop")
+}
+
+fn passed_through() {
+    let a = guard("a")
+    let b = keep(a)
+    print("got {b.name}")
+}
+
+fn reassign_moved() {
+    var a = guard("first")
+    discard(a)
+    print("moved first")
+    a = guard("second")
+    print("end of reassign_moved")
+}
+
+fn main() {
+    print("-- flagged true")
+    flagged(true)
+    print("-- flagged false")
+    flagged(false)
+    print("-- flagged loop")
+    flagged_loop()
+    print("-- passed through")
+    passed_through()
+    print("-- reassign moved")
+    reassign_moved()
+}

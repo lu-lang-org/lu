@@ -1,0 +1,16 @@
+// error: cannot move `g.items` out of a `Guard`, which has a `drop` method
+struct Guard {
+    name: str
+    items: []int
+}
+
+fn (g: mut Guard) drop() {
+    print(g.name)
+}
+
+fn take(items: own []int) {}
+
+fn main() {
+    var g = Guard{ name: "a", items: [1] }
+    take(g.items)
+}

@@ -18,6 +18,68 @@
 // Not yet owned, so not dropped: function values, handles and interface
 // values.
 
+/// Whether the program defines any `drop` method: when it does not, no
+/// value runs user code as it dies.
+fn has_drop_methods(info: Info) -> bool {
+    for key in info.methods.keys() {
+        if key.ends_with(".drop") {
+            return true
+        }
+    }
+    return false
+}
+
+/// The `drop` methods (`Type.drop`) that destroying a value of type `t` may
+/// run: its own, and those of the types it holds, found through lists, maps,
+/// optionals, results, struct fields and enum payloads. Interface values and
+/// function values are not followed: what they hold is unknown here.
+fn collect_drops(info: Info, t: Ty, seen: mut map[str]bool, out: mut []str) {
+    let shown = show(t)
+    if seen.has(shown) {
+        return
+    }
+    seen.set(shown, true)
+    match t {
+        List(item) => {
+            collect_drops(info, item, mut seen, mut out)
+        }
+        Map(key, value) => {
+            collect_drops(info, key, mut seen, mut out)
+            collect_drops(info, value, mut seen, mut out)
+        }
+        Optional(inner) => {
+            collect_drops(info, inner, mut seen, mut out)
+        }
+        Result(value, err) => {
+            collect_drops(info, value, mut seen, mut out)
+            collect_drops(info, err, mut seen, mut out)
+        }
+        Struct(name, args) => {
+            if info.method(name, "drop").is_some() {
+                out.push("{name}.drop")
+            }
+            if let s = info.structs.get(name) {
+                for f in s.fields {
+                    collect_drops(info, f.ty, mut seen, mut out)
+                }
+            }
+        }
+        Enum(name, args) => {
+            if info.method(name, "drop").is_some() {
+                out.push("{name}.drop")
+            }
+            if let e = info.enums.get(name) {
+                for v in e.variants {
+                    for f in v.fields {
+                        collect_drops(info, f.ty, mut seen, mut out)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether a value of this type owns something that must be destroyed.
 fn needs_drop(info: Info, t: Ty) -> bool {
     return match t {

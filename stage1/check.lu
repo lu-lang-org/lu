@@ -471,6 +471,9 @@ fn (c: mut Checker) collect_method_in_scope(f: FnDecl, receiver: Param, recv_ty:
                 return
             }
             let sig = c.fn_sig(f)
+            if f.name == "drop" {
+                c.check_drop_method(f, receiver, sig, type_name)
+            }
             for p in sig.params {
                 if p.name == receiver.name {
                     c.error("parameter `{receiver.name}` has the same name as the receiver", receiver.span)
@@ -489,6 +492,30 @@ fn (c: mut Checker) collect_method_in_scope(f: FnDecl, receiver: Param, recv_ty:
         } else if !is_bad(recv_ty) {
             c.error("methods can only be declared on structs and enums", receiver.ty.span)
         }
+    }
+}
+
+/// The rules of the `drop` method (stage 1 only): the compiler calls it when a
+/// value dies, so its signature is fixed and nothing else may call it.
+fn (c: mut Checker) check_drop_method(f: FnDecl, receiver: Param, sig: FnSig, type_name: str) {
+    if let info = c.info.structs.get(type_name) {
+        if info.is_copy {
+            c.error_help("`copy struct {type_name}` cannot have a `drop` method", f.name_span, "a copy struct is duplicated freely, so there is no single moment to run `drop`; remove `copy` or the method")
+            return
+        }
+    }
+    var problem = ""
+    if receiver.mode != Mode.Mut {
+        problem = "the receiver must be `mut`"
+    } else if sig.params.len() > 0 {
+        problem = "it takes no parameters"
+    } else if !is_unit(sig.ret) && !is_bad(sig.ret) {
+        problem = "it returns nothing and cannot be fallible"
+    } else if f.caps.is_some() {
+        problem = "it has no `uses` clause"
+    }
+    if problem != "" {
+        c.error_help("the `drop` method must be declared `fn (x: mut {type_name}) drop()`", f.name_span, problem)
     }
 }
 
@@ -809,6 +836,10 @@ fn (c: mut Checker) collect_interface(i: InterfaceDecl) {
         c.reserved(m.name, m.span)
         if m.name == "clone" {
             c.error("`clone` is built in for every type and cannot be an interface method", m.span)
+            continue
+        }
+        if m.name == "drop" {
+            c.error_help("`drop` cannot be an interface method", m.span, "the compiler calls `drop` when a value dies; it is not part of what an interface can ask for")
             continue
         }
         var duplicate = false
@@ -3897,6 +3928,13 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         }
     }
     if let m = found {
+        if method == "drop" && !mapped {
+            if let tn = type_name(recv_ty) {
+                if c.info.method(tn, "drop").is_some() {
+                    c.error_help("`drop` cannot be called explicitly", span, "the compiler calls it when the value dies; to end a value early, move it into a function that does nothing: `fn discard(x: own {show(recv_ty)}) \{\}`")
+                }
+            }
+        }
         c.info.arg_modes.set(receiver.id, m.recv_mode)
         if m.recv_mode == Mode.Mut {
             c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")

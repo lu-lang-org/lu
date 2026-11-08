@@ -1,0 +1,79 @@
+// Drop order of locals (SPEC §6, "Drop order"): reverse declaration order,
+// shadowed bindings live to the end of their scope, `let _ = e` drops at once,
+// an assignment drops the old value after the new one is evaluated, and nested
+// scopes drop at their own end.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    print("make {name}")
+    return Guard{ name: name }
+}
+
+fn reverse() {
+    print("-- reverse")
+    let a = guard("a")
+    let b = guard("b")
+    let c = guard("c")
+    print("end of reverse")
+}
+
+fn shadowing() {
+    print("-- shadowing")
+    let a = guard("a")
+    let b = guard("b")
+    if true {
+        let a = guard("a2")
+        print("inner {a.name}")
+    }
+    print("end of shadowing {a.name}")
+}
+
+fn underscore() {
+    print("-- underscore")
+    let a = guard("a")
+    let _ = guard("c")
+    print("after underscore")
+}
+
+fn reassignment() {
+    print("-- reassignment")
+    var a = guard("old")
+    a = guard("new")
+    print("after assignment {a.name}")
+    a = guard("newer")
+    print("end of reassignment")
+}
+
+fn nested() {
+    print("-- nested")
+    let outer = guard("outer")
+    if true {
+        let x = guard("x")
+        if true {
+            let y = guard("y")
+            print("innermost")
+        }
+        print("after y")
+    }
+    if true {
+        let z = guard("z")
+    }
+    for i in 0..2 {
+        let it = guard("it{i}")
+    }
+    print("end of nested")
+}
+
+fn main() {
+    reverse()
+    shadowing()
+    underscore()
+    reassignment()
+    nested()
+}

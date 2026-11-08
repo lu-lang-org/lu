@@ -1,0 +1,15 @@
+// error: `Guard` has a `drop` method, which the browser cannot run
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print(g.name)
+}
+
+fn main() {}
+
+fn browser() {
+    let g = Guard{ name: "a" }
+    print(g.name)
+}

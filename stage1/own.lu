@@ -781,6 +781,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             let after_cond = o.state.clone()
             o.scopes.push({})
             if let b = binding {
+                o.check_destructure(cond, scrutinee, b.name, b.span)
                 o.declare_binding(b.name, b.span, scrutinee)
             }
             o.value_block(then, consume)
@@ -815,6 +816,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                     Variant(name, has_bindings, bindings) => {
                         for b in bindings {
                             if b.name != "_" {
+                                o.check_destructure(scrutinee, owner, b.name, b.span)
                                 o.declare_binding(b.name, b.span, owner)
                             }
                         }
@@ -1034,6 +1036,28 @@ fn (o: Owner) scrutinee(e: Expr) -> Scrutinee {
     return Scrutinee.Borrowed
 }
 
+/// Whether the type has a `drop` method (SPEC §6, "The `drop` method").
+fn (o: Owner) has_drop(t: Ty) -> bool {
+    if let name = type_name(t) {
+        return o.info.method(name, "drop").is_some()
+    }
+    return false
+}
+
+/// A pattern that binds a non-copy part of a value with `drop` would move it
+/// out, which would leave the value half destroyed.
+fn (o: mut Owner) check_destructure(scrutinee: Expr, owner: Scrutinee, name: str, span: Span) {
+    let borrowed = match owner {
+        Borrowed => true
+        _ => false
+    }
+    let ty = o.info.ty(scrutinee)
+    if borrowed || !o.has_drop(ty) || o.is_copy(o.local_ty(span)) {
+        return
+    }
+    o.error(span.start, span.start, Diagnostic{ message: "cannot move `{name}` out of a `{show(ty)}`, which has a `drop` method", help: "a value with `drop` cannot be taken apart; match on a borrow of it, clone the part, or end the value early by moving it into `fn discard(x: own {show(ty)}) \{\}`", start: span.start, end: span.end })
+}
+
 fn (o: mut Owner) declare_binding(name: str, span: Span, scrutinee: Scrutinee) {
     let access = match scrutinee {
         Borrowed => Access.MatchBinding
@@ -1072,6 +1096,8 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     var reversed: []str = []
     var root = ""
     var cur = e.clone()
+    // The first type on the way that has a `drop` method: nothing can be moved out of it.
+    var dropper: ?Ty = none
     for {
         var next: ?Expr = none
         var stop = false
@@ -1086,6 +1112,9 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
                     return
                 }
                 reversed.push(field)
+                if dropper.is_none() && o.has_drop(o.info.ty(base)) {
+                    dropper = o.info.ty(base)
+                }
                 next = base.clone()
             }
             Index(base, index) => {
@@ -1158,6 +1187,10 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     } else {
         match binding.access {
             Owned => {
+                if let d = dropper {
+                    o.error(e.span.start, key, Diagnostic{ message: "cannot move `{text}` out of a `{show(d)}`, which has a `drop` method", help: "a value with `drop` cannot be taken apart; clone the field: `{text}.clone()`, or end the value early by moving it into `fn discard(x: own {show(d)}) \{\}`", start: e.span.start, end: e.span.end })
+                    return
+                }
                 if !iterated && !task_borrowed {
                     o.record(key, path, e.span)
                     var moved = [Place{ key: key, name: root, path: path.clone() }]

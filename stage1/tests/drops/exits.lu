@@ -1,0 +1,126 @@
+// Drops run at every way out of a scope: `return`, `break`, `continue`, `?`,
+// and the handlers of `or` and `catch`.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn early(flag: bool) -> int {
+    let a = guard("a")
+    if flag {
+        let b = guard("b")
+        return 1
+    }
+    let c = guard("c")
+    return 2
+}
+
+fn loops() {
+    let outer = guard("outer")
+    for i in 0..4 {
+        let it = guard("it{i}")
+        if i == 1 {
+            continue
+        }
+        if i == 2 {
+            let inner = guard("inner")
+            break
+        }
+        print("body {i}")
+    }
+    print("after loop")
+}
+
+fn fails(flag: bool) -> int! {
+    if flag {
+        return error("no")
+    }
+    return 7
+}
+
+fn propagate(flag: bool) -> int! {
+    let a = guard("a")
+    let n = fails(flag)?
+    let b = guard("b")
+    return n
+}
+
+fn handlers() {
+    let a = guard("a")
+    let n = fails(true) or err {
+        let h = guard("handler")
+        print("handling {err.message()}")
+        0
+    }
+    print("n = {n}")
+    let m = try {
+        let t = guard("t")
+        let v = fails(true)?
+        v
+    } catch err {
+        let c = guard("catch")
+        -1
+    }
+    print("m = {m}")
+}
+
+// `continue` inside an `or` handler and `return` inside a `catch` handler
+// leave the handler's scope, the loop body's scope and the function's.
+fn handler_exits() -> int {
+    let a = guard("a")
+    for i in 0..2 {
+        let g = guard("g{i}")
+        let v = fails(true) or err {
+            let h = guard("h")
+            continue
+        }
+    }
+    let b = guard("b")
+    let r = try {
+        let t = guard("t2")
+        fails(true)?
+    } catch e {
+        let c = guard("c")
+        return 5
+    }
+    return r
+}
+
+fn nested_loops() {
+    for i in 0..2 {
+        let a = guard("a{i}")
+        for j in 0..2 {
+            let b = guard("b{i}{j}")
+            if j == 1 {
+                break
+            }
+            if i == 1 {
+                continue
+            }
+        }
+    }
+}
+
+fn main() {
+    print("-- early")
+    print(early(true))
+    print(early(false))
+    print("-- loops")
+    loops()
+    print("-- propagate")
+    print(propagate(true) or 0)
+    print(propagate(false) or 0)
+    print("-- handlers")
+    handlers()
+    print("-- handler exits")
+    print(handler_exits())
+    print("-- nested loops")
+    nested_loops()
+}

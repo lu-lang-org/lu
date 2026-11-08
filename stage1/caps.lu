@@ -116,13 +116,14 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
     // Each function's own effects and the functions it calls.
     var order: []str = []
     var table: map[str]FnEffects = {}
-    var w = Walker{ info: info }
+    var w = Walker{ info: info.clone(), any_drop: has_drop_methods(info) }
     for item in program.items {
         match item {
             Fn(f) => {
                 let key = caps_fn_key(f)
                 w.effects = []
                 w.calls = []
+                w.own_params(f)
                 w.block(f.body)
                 order.push(key)
                 table.set(key, FnEffects{ effects: w.effects.clone(), calls: w.calls.clone() })
@@ -200,6 +201,33 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
     return diags
 }
 
+/// The `own` parameters of `f` are dropped when it ends.
+fn (w: mut Walker) own_params(f: FnDecl) {
+    var sig: ?MethodSig = none
+    if let r = f.receiver {
+        var tn = ""
+        match r.ty.kind {
+            Named(n) => {
+                tn = n
+            }
+            App(n, args) => {
+                tn = n
+            }
+            _ => {}
+        }
+        sig = w.info.method(tn, f.name)
+    } else if let s = w.info.fns.get(f.name) {
+        sig = MethodSig{ recv_mode: Mode.Read, params: s.params.clone(), ret: s.ret.clone() }
+    }
+    if let m = sig {
+        for p in m.params {
+            if p.mode == Mode.Own {
+                w.owns(p.ty, f.name_span)
+            }
+        }
+    }
+}
+
 /// `f`, or `Type.method` for a method.
 fn caps_fn_key(f: FnDecl) -> str {
     if let r = f.receiver {
@@ -220,6 +248,37 @@ struct Walker {
     info: Info
     effects: []EffectSite
     calls: []CallSite
+    /// The `drop` methods a type can lead to, by `show(type)`.
+    drops: map[str][]str
+    /// Whether the program has any `drop` method.
+    any_drop: bool
+}
+
+/// The `drop` methods that destroying a value of type `t` may run (see
+/// `collect_drops`), remembered per type.
+fn (w: mut Walker) drop_methods(t: Ty) -> []str {
+    let shown = show(t)
+    if let known = w.drops.get(shown) {
+        return known
+    }
+    var seen: map[str]bool = {}
+    var found: []str = []
+    collect_drops(w.info, t, mut seen, mut found)
+    w.drops.set(shown, found.clone())
+    return found
+}
+
+/// Destroying a value runs its `drop` method, so a function that owns a value
+/// of that type calls it (SPEC §6, "The `drop` method"). Any function that
+/// has a value of the type in an expression is taken to own it: an
+/// over-approximation, so a `drop` that reaches a capability is never missed.
+fn (w: mut Walker) owns(t: Ty, span: Span) {
+    if !w.any_drop {
+        return
+    }
+    for key in w.drop_methods(t) {
+        w.call(key, key, span)
+    }
 }
 
 /// A function's name as written: without the `__guard` the compiler adds.
@@ -299,6 +358,7 @@ fn (w: mut Walker) args(args: []Arg) {
 }
 
 fn (w: mut Walker) expr(e: Expr) {
+    w.owns(w.info.ty(e), e.span)
     match e.kind {
         Int(v) => {}
         Bool(b) => {}

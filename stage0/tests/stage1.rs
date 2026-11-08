@@ -151,6 +151,32 @@ fn checkers_agree() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Rules that stage1 has and luc0 does not (the `drop` method, SPEC §6): the
+/// cases in `stage1/tests/errors` start with `// error: <message>`, and
+/// `lu check` must fail with that message. They are not in
+/// `stage0/tests/errors` because `checkers_agree` compares with luc0, which
+/// accepts these programs.
+#[test]
+fn stage1_only_errors() {
+    let lu1 = build_stage1();
+    let mut files = Vec::new();
+    lu_files(&repo().join("stage1").join("tests").join("errors"), &mut files);
+    files.sort();
+    let mut failures = Vec::new();
+    for file in &files {
+        let src = std::fs::read_to_string(file).unwrap();
+        let expected = src.lines().next().and_then(|l| l.strip_prefix("// error: ")).unwrap_or_else(|| panic!("{} has no `// error:` line", file.display()));
+        let out = Command::new(&lu1).arg("check").arg(file).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() || !stderr.contains(expected) || !stderr.contains("1 error found") {
+            failures.push(format!("{}: expected exactly one error, `{expected}`; got:\n{stderr}", file.display()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    assert!(files.len() >= 8, "too few cases: {}", files.len());
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
 /// The lines of a diagnostic report both compilers print: the messages,
 /// locations, helps and notes, without luc0's source snippets.
 fn diagnostics(stderr: &str) -> String {

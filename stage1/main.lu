@@ -348,6 +348,21 @@ fn entry_fn(info: Info, name: str) -> ?str {
 fn browser_js(c: Checked, runtime: str) -> str {
     let entry = entry_fn(c.info, "browser") ?? entry_fn(c.info, "main") ?? "main"
     let r = reach(c.program, c.info, entry, js_overrides())
+    // A value with a `drop` method dies where the browser part holds it, and
+    // JavaScript has no deterministic destruction.
+    var dropping: []Diagnostic = []
+    for key in r.order {
+        if key.ends_with(".drop") && c.info.methods.has(key) {
+            if let site = r.call_into(key, c.program.std_from) {
+                let shown = shown_key(key)
+                dropping.push(Diagnostic{ message: "`{shown.slice(0, shown.len() - 5)}` has a `drop` method, which the browser cannot run", help: "JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches", start: site.span.start, end: site.span.end })
+            }
+        }
+    }
+    if dropping.len() > 0 {
+        report(c.map, dropping, true)
+        os.exit(1)
+    }
     let result = generate_js(c.program, c.info, c.map, r, entry, runtime)
     if result.errors.len() == 0 {
         return result.code

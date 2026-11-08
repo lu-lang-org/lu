@@ -1,0 +1,19 @@
+// error: cannot move `items` out of a `Shape`, which has a `drop` method
+enum Shape {
+    Many(items: []int)
+    Empty
+}
+
+fn (s: mut Shape) drop() {
+    print("dropped")
+}
+
+fn take(items: own []int) {}
+
+fn main() {
+    let s = Shape.Many([1])
+    match s {
+        Many(items) => take(items)
+        Empty => {}
+    }
+}

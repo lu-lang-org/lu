@@ -1,0 +1,23 @@
+// error: `scan` may write files, but its `uses` clause does not allow it
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn open_log(path: str) -> Log {
+    return Log{ path: path }
+}
+
+fn scan() -> int uses fs.read("data") {
+    let log = open_log("data/log.txt")
+    return 1
+}
+
+fn main() {
+    print(scan())
+}

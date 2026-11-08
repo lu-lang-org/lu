@@ -1,0 +1,12 @@
+// error: `copy struct Id` cannot have a `drop` method
+copy struct Id {
+    n: int
+}
+
+fn (i: mut Id) drop() {
+    print("{i.n}")
+}
+
+fn main() {
+    let i = Id{ n: 1 }
+}

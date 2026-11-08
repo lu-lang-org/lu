@@ -136,7 +136,7 @@ fn reach_walk(program: Program, info: Info, entry: str, opaque: []str, dynamic: 
         r.set.set(entry, true)
         r.order.push(entry)
     }
-    var w = RefWalker{ info: info.clone(), dynamic: dynamic }
+    var w = RefWalker{ info: info.clone(), dynamic: dynamic, any_drop: has_drop_methods(info) }
     var next = 0
     for next < r.order.len() {
         let key = r.order[next]
@@ -162,11 +162,22 @@ fn reach_walk(program: Program, info: Info, entry: str, opaque: []str, dynamic: 
 struct RefWalker {
     info: Info
     dynamic: bool
+    /// Whether the program has any `drop` method.
+    any_drop: bool
     refs: []Ref
 }
 
 /// The functions and methods one expression refers to (not those inside it).
 fn (w: mut RefWalker) refs_of(e: Expr) {
+    // A value that dies runs its `drop` method: the code that holds it reaches it.
+    if w.any_drop {
+        var seen: map[str]bool = {}
+        var drops: []str = []
+        collect_drops(w.info, w.info.ty(e), mut seen, mut drops)
+        for key in drops {
+            w.refs.push(Ref{ key: key, span: e.span })
+        }
+    }
     match e.kind {
         Ident(name) => {
             if w.info.fn_refs.has(e.id) {

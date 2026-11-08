@@ -1,0 +1,13 @@
+// error: `drop` cannot be called explicitly
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print(g.name)
+}
+
+fn main() {
+    var g = Guard{ name: "a" }
+    g.drop()
+}

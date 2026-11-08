@@ -1,0 +1,240 @@
+// js: no, tests native memory
+// Values are destroyed at the end of their scope and on every way out of it:
+// `return`, `break`, `continue`, `?`, `or` and `catch`. A value moved on some
+// paths only is destroyed on the others. This program keeps nothing alive at
+// exit, which tests/memory.rs checks (it is not in tests/leaks.txt).
+struct Item {
+    name: str
+    tags: []str
+}
+
+enum Shape {
+    Dot
+    Label(text: str)
+    Pair(item: Item, extra: []int)
+}
+
+fn item(name: str) -> Item {
+    let tags = [name, name]
+    return Item{ name: name, tags: tags }
+}
+
+fn consume(it: own Item) -> int {
+    return it.tags.len()
+}
+
+fn pass(it: own Item) -> Item {
+    return it
+}
+
+// The one not returned is destroyed on the way out.
+fn pick(flag: bool, a: own Item, b: own Item) -> Item {
+    if flag {
+        return a
+    }
+    return b
+}
+
+// `it` is destroyed only on the paths that did not move it.
+fn moved_in_branch(flag: bool) -> int {
+    let it = item("branch")
+    var n = 0
+    if flag {
+        n = consume(it)
+    }
+    return n
+}
+
+fn reassigned() -> int {
+    var it = item("first")
+    let a = consume(it)
+    it = item("second")
+    it = item("third")
+    return a + it.tags.len()
+}
+
+fn leaving(limit: int) -> int {
+    let outer = item("outer")
+    var seen = 0
+    for i in 0..10 {
+        let inner = item("inner")
+        if i == 2 {
+            continue
+        }
+        if i == limit {
+            return seen + outer.tags.len()
+        }
+        if i == 8 {
+            break
+        }
+        seen += inner.tags.len()
+    }
+    return seen
+}
+
+fn fallible(ok: bool) -> str! {
+    let name = "x".repeat(3)
+    if !ok {
+        let why = "bad " + name
+        return error(why)
+    }
+    return name
+}
+
+fn chained(ok: bool) -> str! {
+    let it = item("chain")
+    let s = fallible(ok)?
+    return s + it.name
+}
+
+fn recovered(ok: bool) -> str {
+    let it = item("recover")
+    let s = chained(ok) or err {
+        let extra = item("handler")
+        let m = err.message()
+        return m + extra.name
+    }
+    return s + it.name
+}
+
+fn caught(ok: bool) -> str {
+    let it = item("catch")
+    let s = try {
+        let inside = item("inside")
+        let r = chained(ok)?
+        r + inside.name
+    } catch err {
+        let m = err.message()
+        m + it.name
+    }
+    return s
+}
+
+fn owned_loop() -> int {
+    var items: []Item = []
+    items.push(item("one"))
+    items.push(item("two"))
+    items.push(item("three"))
+    var total = 0
+    for it in own items {
+        let extra = item("extra")
+        total += consume(it) + extra.tags.len()
+    }
+    return total
+}
+
+fn containers() -> int {
+    var items: []Item = []
+    items.push(item("a"))
+    items.push(item("b"))
+    items[0] = item("c")
+    items[1].name = "renamed" + "!"
+    let last = items.pop()
+    var by_name: map[str]Item = {}
+    by_name.set("k", item("v1"))
+    by_name.set("k", item("v2"))
+    by_name.set("j", item("v3"))
+    let gone = by_name.remove("j")
+    var names: map[str][]str = {}
+    names.set("a", ["x" + "1"])
+    names.set("a", ["y" + "2"])
+    var n = items.len() + by_name.len()
+    if last.is_some() && gone.is_some() {
+        n += 100
+    }
+    return n
+}
+
+fn text() -> int {
+    var s = "a" + "b"
+    s += "c"
+    s += s
+    let t = s
+    var u = t + "!"
+    u = u + u
+    let parts = u.split("c")
+    let joined = parts.join("-")
+    let kept = joined
+    return kept.len()
+}
+
+fn shapes() -> int {
+    let a = Shape.Dot
+    let b = Shape.Label("hi" + "!")
+    let c = Shape.Pair(item("p"), [1, 2])
+    var n = 0
+    match b {
+        Dot => {
+            n += 1
+        }
+        Label(t) => {
+            n += t.len()
+        }
+        Pair(i, e) => {
+            n += e.len()
+        }
+    }
+    match c {
+        Dot => {
+            n += 1
+        }
+        Label(t) => {
+            n += t.len()
+        }
+        Pair(i, e) => {
+            n += i.name.len() + e.len()
+        }
+    }
+    return n
+}
+
+fn discarded() -> int {
+    let _ = item("discarded")
+    item("statement")
+    let it = item("kept")
+    let _ = pass(it)
+    return 1
+}
+
+fn check(name: str, got: int, want: int) {
+    if got == want {
+        print(name)
+    } else {
+        print("FAIL " + name)
+    }
+}
+
+fn check_text(name: str, got: str, want: str) {
+    if got == want {
+        print(name)
+    } else {
+        print("FAIL " + name)
+    }
+}
+
+fn main() {
+    let a = item("a")
+    let b = item("b")
+    let c = pick(true, a, b)
+    let d = pass(c)
+    let e = d.name
+    check_text("pick", e, "a")
+    check("moved", moved_in_branch(true), 2)
+    check("kept", moved_in_branch(false), 0)
+    check("reassigned", reassigned(), 4)
+    check("leaving", leaving(5), 10)
+    check("leaving all", leaving(20), 14)
+    let r1 = recovered(true)
+    check_text("recovered", r1, "xxxchainrecover")
+    let r2 = recovered(false)
+    check_text("recovered error", r2, "bad xxxhandler")
+    let r3 = caught(true)
+    check_text("caught", r3, "xxxchaininside")
+    let r4 = caught(false)
+    check_text("caught error", r4, "bad xxxcatch")
+    check("owned loop", owned_loop(), 12)
+    check("containers", containers(), 102)
+    check("text", text(), 14)
+    check("shapes", shapes(), 6)
+    check("discarded", discarded(), 1)
+}

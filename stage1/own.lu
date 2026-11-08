@@ -494,7 +494,8 @@ fn (o: mut Owner) stmt(s: Stmt) {
             }
         }
         Assign(target, op, value) => {
-            o.expr(value, true)
+            // `x = v` takes the value; `x += v` only reads it.
+            o.expr(value, op == "=")
             var handled = false
             if op == "=" {
                 if let fp = o.field_path(target) {

@@ -1,0 +1,101 @@
+// js: no, tests native memory
+// Destruction next to tasks, channels, closures and `scope`: what moves into
+// a task is not destroyed by the code that spawned it, a copy of a string a
+// task shares is counted, and the owned values received from a channel are
+// destroyed by the receiver. Tasks, channels and mutexes themselves are not
+// freed yet, so this program is listed in tests/leaks.txt.
+import "std/time"
+
+struct Job {
+    name: str
+    lines: []str
+}
+
+fn make(name: str, n: int) -> Job {
+    var lines: []str = []
+    for i in 0..n {
+        lines.push(name + "!")
+    }
+    return Job{ name: name, lines: lines }
+}
+
+fn size(job: Job) -> int {
+    return job.lines.len() + job.name.len()
+}
+
+fn main() {
+    // A string shared with a task is counted by both.
+    let label = "lab" + "el"
+    let t = spawn {
+        return label.len()
+    }
+    print(label)
+    print(t.wait())
+
+    // A struct moves into a task and its result moves out.
+    let job = make("moved", 2)
+    let u = spawn {
+        return size(job)
+    }
+    print(u.wait())
+
+    // Values sent through a channel belong to the receiver.
+    let jobs = chan[Job](4)
+    let done = chan[int](4)
+    spawn {
+        for j in jobs {
+            done <- size(j)
+        }
+        done.close()
+    }
+    jobs <- make("a", 1)
+    jobs <- make("bb", 2)
+    jobs.close()
+    var total = 0
+    for n in done {
+        total += n
+    }
+    print(total)
+
+    // A `select` binding owns what it received.
+    let texts = chan[str](2)
+    texts <- "x" + "y"
+    select {
+        s = <-texts => {
+            let got = s ?? "none"
+            print(got)
+        }
+        after(100) => print("timeout")
+    }
+
+    // A closure that escapes holds its own copies.
+    let prefix = "pre" + "fix"
+    let add = fn(s: str) -> str { return prefix + s }
+    let joined = add("-1")
+    print(joined)
+    let adders = [add, fn(s: str) -> str { return s + prefix }]
+    let second = adders[1]
+    let again = second("2-")
+    print(again)
+
+    // A `scope` waits for its tasks before its locals die.
+    let words = ["one", "two", "three"]
+    var first = 0
+    var second_len = 0
+    scope {
+        let note = "inside" + "!"
+        spawn {
+            first = words[0].len() + note.len()
+        }
+        spawn {
+            second_len = words[1].len()
+        }
+    }
+    print(first + second_len)
+
+    // A mutex holds a string that is replaced.
+    let m = Mutex("a" + "b")
+    m.set("c" + "d")
+    print(m.get())
+    time.sleep(10)
+}

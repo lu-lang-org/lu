@@ -4098,6 +4098,10 @@ fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
         }
     } else if callee == "panic" || callee == "error" {
         c.check_against(args[0].e, Ty.Str)
+        if callee == "error" {
+            // The error holds the message: it is another owner of the text.
+            c.info.arg_modes.set(args[0].e.id, Mode.Own)
+        }
     } else {
         c.check_against(args[0].e, Ty.Int)
     }

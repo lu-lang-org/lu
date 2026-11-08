@@ -31,6 +31,11 @@ pub fn cc(source: &Path, out: &Path) {
 pub fn lu() -> &'static Path {
     static LU: OnceLock<PathBuf> = OnceLock::new();
     LU.get_or_init(|| {
+        // A compiler to test in place of the one built from the seed, e.g. one
+        // that stage1 built while the seed is behind (`LU_BIN=/path/to/lu`).
+        if let Some(path) = std::env::var_os("LU_BIN") {
+            return PathBuf::from(path);
+        }
         let seed = repo().join("bootstrap").join("lu.c");
         let text = std::fs::read(&seed).unwrap_or_else(|e| panic!("cannot read {}: {e}", seed.display()));
         let mut hasher = std::collections::hash_map::DefaultHasher::new();

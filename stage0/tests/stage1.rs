@@ -23,6 +23,8 @@
 //!   itself.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
 //!   the same C.
+//! - Destruction: `lu` with `LU_DROPS=1` builds stage1 into a compiler that
+//!   frees memory, which emits the same C as `lu` (also with `LU_POISON=1`).
 //! - Bootstrap seed: `bootstrap/lu.c` is the C of stage1; the system C
 //!   compiler turns it into `lu`, which builds a compiler that emits the
 //!   same seed.
@@ -331,6 +333,55 @@ fn stage1_builds_itself() {
     let c3 = rebuild(&dir.join("lu2"), &dir.join("lu3"));
     let _ = std::fs::remove_dir_all(&dir);
     assert!(c2 == c3, "lu2 emits different C for stage1 than lu1: not a fixed point");
+}
+
+/// Destruction (M13): `lu` with `LU_DROPS=1` builds stage1 into lu2, the first
+/// compiler that frees memory. With destruction off, lu2 must emit the same C
+/// as `lu` for stage1 and for every program, and again with `LU_POISON=1`,
+/// which turns a use after free or a double free into garbage or an abort.
+#[test]
+fn stage1_builds_itself_with_drops() {
+    let lu = common::lu();
+    let dir = std::env::temp_dir().join(format!("lu-drops-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let lu2 = dir.join("lu2");
+    let built = Command::new(lu)
+        .arg("build")
+        .arg(repo().join("stage1"))
+        .arg("-o")
+        .arg(&lu2)
+        .env("LU_DROPS", "1")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "lu could not build stage1 with LU_DROPS=1:\n{}", String::from_utf8_lossy(&built.stderr));
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for program in &valid_programs() {
+        let expected = emit_c(lu, program);
+        for poison in [false, true] {
+            let mut command = Command::new(&lu2);
+            command.arg("emit-c").arg(program).env_remove("LU_DROPS");
+            if poison {
+                command.env("LU_POISON", "1");
+            }
+            let actual = command.output().unwrap();
+            compared += 1;
+            if actual.status.code() != expected.status.code() || actual.stdout != expected.stdout {
+                failures.push(format!(
+                    "{} (poison: {poison}): exit {:?}, expected {:?}; the C differs at {}\n{}",
+                    program.display(),
+                    actual.status.code(),
+                    expected.status.code(),
+                    first_difference(&expected.stdout, &actual.stdout),
+                    String::from_utf8_lossy(&actual.stderr)
+                ));
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("stage1_builds_itself_with_drops: {compared} runs compared");
+    assert!(compared > 50, "too few runs: {compared}");
+    assert!(failures.is_empty(), "{} runs differ:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// The driver: `lu run` and `lu build` do what luc0's do, and `lu build

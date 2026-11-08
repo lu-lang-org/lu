@@ -172,7 +172,7 @@ fn write_leaks(names: &BTreeMap<String, String>) {
 #[test]
 fn leak_ratchet() {
     let outcomes = run_programs(&|c| {
-        c.env("LU_DROPS", "1").env("LU_LEAKS", "1");
+        c.env("LU_DROPS", "1").env("LU_LEAKS", "1").env("LU_POISON", "1");
     });
     let mut failures = failures_of(&outcomes);
     let listed = read_leaks();

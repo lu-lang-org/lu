@@ -72,65 +72,6 @@ fn enum_needs_drop(info: Info, name: str) -> bool {
     return false
 }
 
-/// Whether a value of this type holds a counted string anywhere inside
-/// (`visiting` breaks the cycles of recursive types).
-fn holds_counted(info: Info, t: Ty, visiting: mut []str) -> bool {
-    return match t {
-        Str => true
-        Json => true
-        ErrorT => true
-        List(item) => holds_counted(info, item, mut visiting)
-        Optional(inner) => holds_counted(info, inner, mut visiting)
-        Map(key, value) => holds_counted(info, key, mut visiting) || holds_counted(info, value, mut visiting)
-        Result(value, err) => holds_counted(info, value, mut visiting) || holds_counted(info, err, mut visiting)
-        Struct(name, args) => {
-            var found = false
-            if !contains_name(visiting, name) {
-                visiting.push(name)
-                if let s = info.structs.get(name) {
-                    for f in s.fields {
-                        found = found || holds_counted(info, f.ty, mut visiting)
-                    }
-                }
-            }
-            found
-        }
-        Enum(name, args) => {
-            var found = false
-            if !contains_name(visiting, name) {
-                visiting.push(name)
-                if let e = info.enums.get(name) {
-                    for v in e.variants {
-                        for f in v.fields {
-                            found = found || holds_counted(info, f.ty, mut visiting)
-                        }
-                    }
-                }
-            }
-            found
-        }
-        _ => false
-    }
-}
-
-/// Whether a container may destroy a value of this type it replaces or
-/// removes, today. Copies of strings are not counted yet (that comes with the
-/// duplicates at the places a copy is made), so a string may be shared
-/// without the count knowing; only values with no string inside are sure to
-/// be owned by one place. Until then the rest are left alone (a leak).
-fn drop_is_sure(info: Info, t: Ty) -> bool {
-    var visiting: []str = []
-    return needs_drop(info, t) && !holds_counted(info, t, mut visiting)
-}
-
-/// The drop of a value a container replaces or removes, if `drop_is_sure`.
-fn (g: Gen) sure_drop(t: Ty, place: str) -> str {
-    if drop_is_sure(g.info, t) {
-        return drop_stmt(g.info, t, place)
-    }
-    return ""
-}
-
 /// Whether copying a value of this type needs a duplicate: a copy type with
 /// heap data.
 fn needs_dup(info: Info, t: Ty) -> bool {
@@ -339,4 +280,282 @@ fn (g: mut Gen) dup_function(t: Ty) {
     }
     g.line("    return v;")
     g.line("\}")
+}
+
+// ------------------------------------------------------------- cleanups
+//
+// The generated code destroys what a function owns at every way out of a
+// scope. `Gen.cleanups` is the stack of the owned locals in scope, in
+// declaration order; a scope remembers its height when it opens and, when it
+// closes (or when `return`, `break`, `continue` or `?` leave it early), the
+// code drops what is above it, newest first.
+//
+// A variable that is moved on some path has a drop flag, `bool df_N = true`,
+// cleared where the move happens, `(df_N = false, l_x)`, and set again by an
+// assignment; its drop is `if (df_N) lu_drop_T(&l_x);`. The flags are decided
+// by `Info.moves` before generating: a variable gets one if it is moved as a
+// whole anywhere.
+//
+// What is left alone, on purpose (a missing drop only leaks, an extra one
+// frees twice):
+// - a variable that has a part moved out (`x.field`, or a match binding that
+//   is part of it), or moves into a task: it is never dropped;
+// - the bindings of `match` and `if let`, which own part of the scrutinee;
+// - temporaries that are neither bound nor discarded, and the iterated list of
+//   a `for` that does not own it;
+// - function values, handles and interface values (see `needs_drop`).
+
+/// An owned local that is destroyed when it goes out of scope.
+struct Cleanup {
+    /// The variable, by the offset of its declaration (see `Place.key`).
+    key: int
+    /// The C variable.
+    c_name: str
+    ty: Ty
+    /// The C drop flag, or "" when the variable is never moved as a whole.
+    flag: str
+}
+
+/// An `own` parameter, whose cleanup starts with the function.
+struct OwnedParam {
+    key: int
+    c_name: str
+    ty: Ty
+}
+
+/// Decides from the recorded moves which variables need a drop flag
+/// (`flagged`) and which are never dropped (`leaky`).
+fn (g: mut Gen) plan_moves() {
+    for id in g.info.moves.keys() {
+        let site = g.info.moves.get(id) ?? MoveSite{}
+        for p in site.moved {
+            if p.path.len() == 0 {
+                g.flagged.set(p.key, true)
+            } else {
+                g.leaky.set(p.key, true)
+            }
+        }
+        for t in site.captures {
+            if t.moved {
+                g.leaky.set(t.outer, true)
+            }
+        }
+    }
+}
+
+/// `text ` for a prefix, or nothing for no text.
+fn spaced(text: str) -> str {
+    if text == "" {
+        return ""
+    }
+    return text + " "
+}
+
+/// Whether the statements end in a jump, so that nothing after them runs.
+fn ends_flow(stmts: []Stmt) -> bool {
+    if stmts.len() == 0 {
+        return false
+    }
+    return match stmts[stmts.len() - 1] {
+        Return(value, span) => true
+        Break(span) => true
+        Continue(span) => true
+        _ => false
+    }
+}
+
+/// Whether the value of an expression is certainly a new owned value (a
+/// result, a literal), as opposed to a place or something borrowed.
+fn owned_rvalue(e: Expr) -> bool {
+    return match e.kind {
+        Call(callee, callee_span, type_args, args) => true
+        MethodCall(receiver, method, method_span, args) => true
+        Propagate(inner) => true
+        StructLit(name, type_args, fields) => true
+        List(items) => true
+        Map(entries) => true
+        Str(segments) => true
+        _ => false
+    }
+}
+
+/// The local variable, by the offset of its declaration, in the cleanup stack.
+fn (g: Gen) find_cleanup(key: int) -> ?int {
+    var i = g.cleanups.len() - 1
+    for i >= 0 {
+        if g.cleanups[i].key == key {
+            return i
+        }
+        i -= 1
+    }
+    return none
+}
+
+/// The cleanup of the C variable `c_name`.
+fn (g: Gen) cleanup_of(c_name: str) -> ?int {
+    var i = g.cleanups.len() - 1
+    for i >= 0 {
+        if g.cleanups[i].c_name == c_name {
+            return i
+        }
+        i -= 1
+    }
+    return none
+}
+
+/// A local that owns a value of type `t` and has just been declared in C: it
+/// is destroyed at the end of its scope, unless moved.
+fn (g: mut Gen) own_local(key: int, c_name: str, t: Ty) {
+    if !g.drops || !needs_drop(g.info, t) || g.leaky.has(key) {
+        return
+    }
+    var flag = ""
+    if g.flagged.has(key) {
+        flag = g.fresh("df")
+        g.line("bool {flag} = true;")
+    }
+    g.cleanups.push(Cleanup{ key: key, c_name: c_name, ty: t.clone(), flag: flag })
+}
+
+/// The statements that destroy the cleanups above `mark`, newest first.
+fn (g: Gen) drop_lines(mark: int) -> []str {
+    var lines: []str = []
+    var i = g.cleanups.len() - 1
+    for i >= mark {
+        let c = g.cleanups[i].clone()
+        let d = drop_stmt(g.info, c.ty, c.c_name)
+        if d != "" {
+            if c.flag != "" {
+                lines.push("if ({c.flag}) \{ {d} \}")
+            } else {
+                lines.push(d)
+            }
+        }
+        i -= 1
+    }
+    return lines
+}
+
+/// The drops of a jump out to `mark`, as one line of C ("" for none).
+fn (g: Gen) exit_drops(mark: int) -> str {
+    if !g.drops {
+        return ""
+    }
+    return g.drop_lines(mark).join(" ")
+}
+
+/// The drops of a `break` or `continue`: the locals of the loop body.
+fn (g: Gen) loop_drops() -> str {
+    if g.loops.len() == 0 {
+        return ""
+    }
+    return g.exit_drops(g.loops[g.loops.len() - 1])
+}
+
+fn (g: mut Gen) truncate_cleanups(mark: int) {
+    for g.cleanups.len() > mark {
+        g.cleanups.pop()
+    }
+}
+
+/// The end of a scope that opened at `mark`: its locals are dropped (unless
+/// the code before it jumped away) and leave the stack.
+fn (g: mut Gen) end_scope(mark: int, stmts: []Stmt) {
+    if !g.drops {
+        return
+    }
+    if !ends_flow(stmts) {
+        for l in g.drop_lines(mark) {
+            g.line(l)
+        }
+    }
+    g.truncate_cleanups(mark)
+}
+
+/// The end of one iteration of a loop, whose header is written by hand one
+/// level in.
+fn (g: mut Gen) end_iteration(mark: int, stmts: []Stmt) {
+    g.indent += 1
+    g.end_scope(mark, stmts)
+    g.indent -= 1
+}
+
+/// The `own` parameters of the function being generated start the stack.
+fn (g: mut Gen) own_params() {
+    let params = g.param_owned.clone()
+    g.param_owned = []
+    for p in params {
+        g.own_local(p.key, p.c_name, p.ty)
+    }
+}
+
+/// The root variable of a place (`x`, `x.f`, `x[i]`).
+fn place_root(e: Expr) -> ?str {
+    return match e.kind {
+        Ident(name) => name
+        Field(base, field, field_span) => place_root(base)
+        Index(base, index) => place_root(base)
+        _ => none
+    }
+}
+
+/// Whether assigning to the place drops the value it holds: it belongs to a
+/// local the function owns, or to a `mut` parameter. A captured variable, a
+/// loop variable or a binding is left alone.
+fn (g: Gen) assign_drops(target: Expr, ty: Ty, op: str) -> bool {
+    if !g.drops || !needs_drop(g.info, ty) || (op != "=" && !is_str(ty)) {
+        return false
+    }
+    let root = place_root(target) ?? ""
+    if root == "" {
+        return false
+    }
+    let local = g.lookup(root) ?? CLocal{ c_name: "", is_ptr: false }
+    if local.c_name == "" {
+        return false
+    }
+    if g.cleanup_of(local.c_name).is_some() {
+        return true
+    }
+    return local.is_ptr && !local.c_name.starts_with("env->")
+}
+
+/// The flag of the whole variable `target` assigns, to set it again.
+fn (g: Gen) assign_flag(target: Expr) -> str {
+    match target.kind {
+        Ident(name) => {
+            if let local = g.lookup(name) {
+                if let i = g.cleanup_of(local.c_name) {
+                    return g.cleanups[i].flag
+                }
+            }
+        }
+        _ => {}
+    }
+    return ""
+}
+
+/// What a use of an expression does with the places it reads, in the
+/// destruction scheme: a move clears the drop flag of the variable, and a copy
+/// of a value with heap data is another owned reference.
+fn (g: mut Gen) owned_use(e: Expr, c: str) -> str {
+    if !g.info.moves.has(e.id) {
+        return c
+    }
+    let site = g.info.moves.get(e.id) ?? MoveSite{}
+    var out = c
+    for p in site.moved {
+        if p.path.len() == 0 {
+            if let i = g.find_cleanup(p.key) {
+                let flag = g.cleanups[i].flag
+                if flag != "" {
+                    out = "({flag} = false, {out})"
+                }
+            }
+        }
+    }
+    if site.dups.len() > 0 {
+        out = dup_expr(g.info, g.info.ty(e), out)
+    }
+    return out
 }

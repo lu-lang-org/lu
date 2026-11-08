@@ -1,0 +1,58 @@
+// Assigning to a variable a closure that does not escape points to drops the
+// old value, and a call keeps the function value it started with alive even
+// when an argument assigns the variable it came from.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+struct Holder {
+    g: Guard
+    label: str
+}
+
+fn run(f: fn()) {
+    f()
+}
+
+fn adder(g: Guard) -> fn(int) -> int {
+    return fn(n: int) -> int { return n + g.name.len() }
+}
+
+fn three(f: fn() -> int) -> int {
+    return f()
+}
+
+fn main() {
+    print("-- variable")
+    var a = guard("a1")
+    run(fn() { a = guard("a2") })
+    print("after a")
+    print("-- field")
+    var h = Holder{ g: guard("h1"), label: "x" }
+    run(fn() { h.g = guard("h2") })
+    print("after h")
+    print("-- string")
+    var s = "one" + "1"
+    run(fn() { s = "two" + "2" })
+    print(s)
+    print("-- list")
+    var l = [guard("l1")]
+    run(fn() { l = [guard("l2")] })
+    print("after l")
+    print("-- function value in use")
+    var f = adder(guard("old"))
+    print(f(three(fn() -> int {
+        f = adder(guard("new"))
+        return 3
+    })))
+    print("after f")
+    print("-- end")
+}

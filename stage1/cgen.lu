@@ -87,6 +87,13 @@ struct Gen {
     /// The place chain (`a().b[i]`) being generated is read, not moved, so its
     /// temporary root is held and dropped with the statement.
     hold_chain: bool
+    /// The `??` being generated gives a new value from one side only: the value
+    /// is held when that side is taken (see `qq_held`).
+    hold_qq: bool
+    /// The by-reference captures (`env->cN`) of the closure being generated
+    /// whose variable is an owned local of the enclosing function that is
+    /// never moved: assigning to it drops the old value.
+    byref_owned: map[str]bool
 }
 
 /// The C of a checked program. `runtime` is the text of `lu_rt.h`, and
@@ -850,16 +857,30 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
             Handle(kind, inner) => {
                 let c = c_type(t)
                 let value = c_type(inner)
+                // With destruction on, a handle block starts with its count.
+                let rc = if g.drops { "int64_t rc; " } else { "" }
                 if kind == HandleKind.Task {
                     let body = c_type(Ty.Fn([], inner.clone()))
-                    let result = if c_has_value(inner) { " {value} result;" } else { "" }
-                    g.line("struct {c}_s \{ bool done; {body} body;{result} \};")
-                    let run = if c_has_value(inner) { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
-                    g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} lu_task_finish(&t->done); return NULL; \}")
+                    let has = c_has_value(inner)
+                    let result = if has { " {value} result;" } else { "" }
+                    // `taken`: `wait()` moved the result out.
+                    let taken = if g.drops && has { " bool taken;" } else { "" }
+                    g.line("struct {c}_s \{ {rc}bool done;{taken} {body} body;{result} \};")
+                    var run = if has { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
+                    var finish = "lu_task_finish(&t->done);"
+                    if g.drops {
+                        // The environment is the task's own: its captures were dropped
+                        // by the body, and the block dies with the task. The thread gives
+                        // up its count last.
+                        g.line("static void lu_taskrel_{type_key(t)}(void *p);")
+                        run += " lu_free(t->body.env);"
+                        finish = "lu_task_finish_then(&t->done, lu_taskrel_{type_key(t)}, t);"
+                    }
+                    g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} {finish} return NULL; \}")
                 } else if kind == HandleKind.Mutex {
-                    g.line("struct {c}_s \{ lu_lock_t mu; {value} value; \};")
+                    g.line("struct {c}_s \{ {rc}lu_lock_t mu; {value} value; \};")
                 } else if kind == HandleKind.Shared {
-                    g.line("struct {c}_s \{ {value} value; \};")
+                    g.line("struct {c}_s \{ {rc}{value} value; \};")
                 }
             }
             _ => {}
@@ -1573,6 +1594,11 @@ fn (g: mut Gen) stmt(s: Stmt) {
                         let t = g.fresh("t_ret")
                         g.line("\{ {c_type(g.info.final_ty(v))} {t} = {c}; {drops} return {t}; \}")
                     }
+                } else if g.drops {
+                    // A call with no value: what the function owns still dies, and
+                    // the function ends.
+                    let leave = if c_has_value(g.current_ret) { "" } else { " return;" }
+                    g.line("{c}; {drops}{leave}")
                 } else {
                     g.line("{c};")
                 }
@@ -2138,6 +2164,8 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
     // Whether `e` is a place of a temporary that is only read (see `borrowed`).
     let hold_root = g.hold_chain
     g.hold_chain = false
+    let hold_qq = g.hold_qq
+    g.hold_qq = false
     match e.kind {
         Int(v) => {
             return int_literal(v)
@@ -2218,7 +2246,12 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             if let x = cap {
                 cap_c = g.expr(x)
             }
-            return "lu_chan_new({cap_c}, sizeof({c_type(g.resolve(item))}), {line})"
+            let item_ty = g.resolve(item)
+            if g.drops && c_has_value(item_ty) && needs_drop(g.info, item_ty) {
+                // The values left in the buffer are destroyed with the channel.
+                return "lu_chan_new2({cap_c}, sizeof({c_type(item_ty)}), lu_chdrop_{type_key(g.info.ty(e))}, {line})"
+            }
+            return "lu_chan_new({cap_c}, sizeof({c_type(item_ty)}), {line})"
         }
         Send(channel, value) => {
             let item = g.info.final_ty(value)
@@ -2269,6 +2302,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return "(!{g.expr(operand)})"
         }
         Binary(op, left, right) => {
+            if hold_qq {
+                return g.qq_held(e, left, right)
+            }
             return g.binary(op, left, right, line)
         }
         Call(callee, callee_span, type_args, args) => {
@@ -2307,6 +2343,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             }
             if hold_root {
                 return "({g.borrowed(base)}).f_{field}"
+            }
+            if let taken = g.field_of_temp(e) {
+                return taken
             }
             return "({g.expr(base)}).f_{field}"
         }
@@ -2568,7 +2607,13 @@ fn (g: mut Gen) list_loop(item: Ty, method: str, result: Ty, cs: []str) -> str {
 /// order: `(\{ F t = f; t.call(t.env, args); \})`.
 fn (g: mut Gen) value_call(fn_ty: Ty, value: str, args: []Arg) -> str {
     let t = g.fresh("t_fn")
-    let head = "{c_type(fn_ty)} {t} = {value}; "
+    // The call keeps the function value it started with alive: an argument may
+    // assign the variable it came from, which drops the old environment.
+    var receiver = value
+    if g.drops && needs_dup(g.info, fn_ty) {
+        receiver = g.hold(dup_expr(g.info, fn_ty, value), fn_ty)
+    }
+    let head = "{c_type(fn_ty)} {t} = {receiver}; "
     var operands: []Operand = []
     for a in args {
         operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
@@ -2627,6 +2672,15 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     g.lifted.push("struct {env} \{ {header}lu_caps *caps; {fields.join(" ")} \};\n")
 
     // The function, generated with fresh state; nested closures land in `lifted` first.
+    var owned_refs: map[str]bool = {}
+    if g.drops {
+        for i in 0..info.captures.len() {
+            if info.by_ref[i] && g.capture_droppable(info.captures[i].name) {
+                owned_refs.set("env->c{i}", true)
+            }
+        }
+    }
+    let saved_byref = g.byref_owned.clone()
     g.bufs.push([])
     let saved_indent = g.indent
     let saved_scopes = g.scopes.clone()
@@ -2644,6 +2698,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     g.task_scopes = []
     g.cleanups = []
     g.loops = []
+    g.byref_owned = owned_refs
     var captured: map[str]CLocal = {}
     for i in 0..info.captures.len() {
         captured.set(info.captures[i].name, CLocal{ c_name: "env->c{i}", is_ptr: info.by_ref[i] })
@@ -2669,6 +2724,16 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     }
     g.param_owned = owned
     g.own_params()
+    if g.drops && info.task {
+        // What moved into the task, and the copies it took, are the body's: they
+        // die when it ends (or when it moves them away).
+        let site = g.info.moves.get(e.id) ?? MoveSite{}
+        for i in 0..info.captures.len() {
+            if !info.by_ref[i] && i < site.captures.len() && site.captures[i].inner != 0 {
+                g.own_local(site.captures[i].inner, "env->c{i}", info.captures[i].ty)
+            }
+        }
+    }
     g.stmts(closure.body.stmts)
     g.end_scope(0, closure.body.stmts)
     if is_unit_result(info.ret) {
@@ -2701,6 +2766,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     g.cleanups = saved_cleanups
     g.loops = saved_loops
     g.temp_frames = saved_frames
+    g.byref_owned = saved_byref
 
     // The value.
     let fn_c = c_type(fn_ty)
@@ -2718,7 +2784,8 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         var init = "struct {env} *{t} = lu_alloc(sizeof *{t}); {t}->caps = lu_caps_top; "
         if g.drops {
             if info.task {
-                // A task's environment is not counted yet: it lives on.
+                // A task's environment is not counted: its own thread frees it, and
+                // the body drops what was moved or copied into it.
                 init += "{t}->h = (lu_envh)\{0, NULL\}; "
             } else {
                 // The copies of a closure share it; the last one destroys the captures.
@@ -2770,15 +2837,33 @@ fn (g: mut Gen) spawn_task(e: Expr, closure: Closure) -> str {
         }
         _ => {}
     }
-    let body_ty = Ty.Fn([], result)
+    let body_ty = Ty.Fn([], result.clone())
     let body = g.closure(e, closure, body_ty)
     let t = g.fresh("t_task")
     let task = c_type(task_ty)
     var join = ""
-    if g.task_scopes.len() > 0 {
-        join = "lu_scope_add(&{g.task_scopes[g.task_scopes.len() - 1]}, &{t}->done); "
+    var count = ""
+    if g.drops {
+        // The handle and the thread each hold a count, and so does a `scope`
+        // until it has seen the task end.
+        var counts = 2
+        if g.task_scopes.len() > 0 {
+            counts = 3
+        }
+        count = "{t}->rc = {counts}; {t}->taken = false; "
+        if !c_has_value(result) {
+            count = "{t}->rc = {counts}; "
+        }
     }
-    return "(\{ {c_type(body_ty)} t_body = {body}; {task} {t} = lu_alloc(sizeof *{t}); {t}->done = false; {t}->body = t_body; {join}lu_task_start(lu_run_{type_key(task_ty)}, {t}); {t}; \})"
+    if g.task_scopes.len() > 0 {
+        let scope_c = g.task_scopes[g.task_scopes.len() - 1]
+        if g.drops {
+            join = "lu_scope_add2(&{scope_c}, &{t}->done, {t}, lu_taskrel_{type_key(task_ty)}); "
+        } else {
+            join = "lu_scope_add(&{scope_c}, &{t}->done); "
+        }
+    }
+    return "(\{ {c_type(body_ty)} t_body = {body}; {task} {t} = lu_alloc(sizeof *{t}); {count}{t}->done = false; {t}->body = t_body; {join}lu_task_start(lu_run_{type_key(task_ty)}, {t}); {t}; \})"
 }
 
 /// `select`: the channels and values first, in order, then `lu_select` picks
@@ -2932,10 +3017,11 @@ fn (g: mut Gen) handle_new(e: Expr, args: []Arg) -> str {
     if is_handle(ty, HandleKind.Atomic) {
         return "lu_atomic_new({value})"
     }
+    let count = if g.drops { "{t}->rc = 1; " } else { "" }
     if is_handle(ty, HandleKind.Mutex) {
-        return "(\{ {c} {t} = lu_alloc(sizeof *{t}); lu_mutex_init(&{t}->mu); {t}->value = {value}; {t}; \})"
+        return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {count}lu_mutex_init(&{t}->mu); {t}->value = {value}; {t}; \})"
     }
-    return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {t}->value = {value}; {t}; \})"
+    return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {count}{t}->value = {value}; {t}; \})"
 }
 
 /// Methods of handles; `cs[0]` is the handle.
@@ -2948,6 +3034,14 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
         return "lu_chan_close({r}, {line})"
     }
     if kind == HandleKind.Task {
+        // `wait()` takes the result and gives up the handle.
+        if g.drops {
+            let release = "lu_drop_{type_key(recv_ty)}(&{t});"
+            if c_has_value(inner) {
+                return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {value} t_v = {t}->result; {t}->taken = true; {release} t_v; \})"
+            }
+            return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {release} \})"
+        }
         if c_has_value(inner) {
             return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {t}->result; \})"
         }
@@ -2958,7 +3052,15 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
             let cloned = g.clone_c(inner, "{t}->value")
             return "(\{ {c} {t} = {r}; lu_mutex_lock(&{t}->mu, {line}); {value} t_v = {cloned}; lu_mutex_unlock(&{t}->mu); t_v; \})"
         }
-        return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
+        // The value it held dies.
+        var old = ""
+        if g.drops {
+            old = drop_stmt(g.info, inner, "{t}->value")
+            if old != "" {
+                old += " "
+            }
+        }
+        return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {old}{t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
     }
     if kind == HandleKind.Shared {
         return g.clone_c(inner, "({r})->value")

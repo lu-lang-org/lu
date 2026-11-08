@@ -1213,26 +1213,51 @@ static void lu_task_finish(bool *done) {
     lu_unlock();
 }
 
+/* Like lu_task_finish, for a task whose block the thread still holds a count of:
+ * `after(arg)` (that release) runs once the task is done and before the task
+ * stops counting as awake, so the exit check never sees it half-way. */
+static void lu_task_finish_then(bool *done, void (*after)(void *), void *arg) {
+    lu_lock();
+    *done = true;
+    lu_notify();
+    lu_unlock();
+    after(arg);
+    lu_lock();
+    lu_awake--;
+    lu_unlock();
+}
+
 static void lu_task_join(bool *done) {
     lu_lock();
     while (!*done) lu_wait();
     lu_unlock();
 }
 
-/* The tasks spawned directly inside a `scope`, joined at its end. */
+/* The tasks spawned directly inside a `scope`, joined at its end. With
+ * destruction on, a task also holds a count of its task block for the scope
+ * (`lu_scope_add2`), released when the scope has seen it done. */
 typedef struct {
     bool **done;
     int64_t len, cap;
+    void **task;
+    void (**release)(void *);
 } lu_scope;
 
-static void lu_scope_add(lu_scope *s, bool *done) {
+static void lu_scope_add2(lu_scope *s, bool *done, void *task, void (*release)(void *)) {
     if (s->len == s->cap) {
         int64_t cap = s->cap ? s->cap * 2 : 8;
         s->done = lu_realloc(s->done, cap * (int64_t)sizeof(bool *));
+        s->task = lu_realloc(s->task, cap * (int64_t)sizeof(void *));
+        s->release = lu_realloc(s->release, cap * (int64_t)sizeof(void (*)(void *)));
         s->cap = cap;
     }
-    s->done[s->len++] = done;
+    s->done[s->len] = done;
+    s->task[s->len] = task;
+    s->release[s->len] = release;
+    s->len++;
 }
+
+static void lu_scope_add(lu_scope *s, bool *done) { lu_scope_add2(s, done, NULL, NULL); }
 
 static void lu_scope_wait(lu_scope *s) {
     lu_lock();
@@ -1240,8 +1265,15 @@ static void lu_scope_wait(lu_scope *s) {
         while (!*s->done[i]) lu_wait();
     }
     lu_unlock();
+    for (int64_t i = 0; i < s->len; i++) {
+        if (s->release[i]) s->release[i](s->task[i]);
+    }
     lu_free(s->done); /* every task is done: the list is not needed again */
+    lu_free(s->task);
+    lu_free(s->release);
     s->done = NULL;
+    s->task = NULL;
+    s->release = NULL;
     s->len = s->cap = 0;
 }
 
@@ -1255,6 +1287,8 @@ typedef struct {
     bool closed;
     int64_t receivers; /* receivers waiting: an unbuffered send needs one */
     int64_t sent, taken;
+    int64_t rc;                  /* handles to the channel (destruction on) */
+    void (*drop_item)(void *);   /* destroys a value left in the buffer, or NULL */
 } lu_chan;
 
 static lu_chan *lu_chan_new(int64_t cap, size_t size, int64_t line) {
@@ -1264,7 +1298,35 @@ static lu_chan *lu_chan_new(int64_t cap, size_t size, int64_t line) {
     c->cap = cap;
     c->size = size;
     c->buf = lu_alloc((cap > 0 ? cap : 1) * (int64_t)size);
+    c->rc = 1;
     return c;
+}
+
+/* Like lu_chan_new, for a channel whose values are destroyed with it. */
+static lu_chan *lu_chan_new2(int64_t cap, size_t size, void (*drop_item)(void *), int64_t line) {
+    lu_chan *c = lu_chan_new(cap, size, line);
+    c->drop_item = drop_item;
+    return c;
+}
+
+/* Reference counts of the handles (channel, Mutex, Shared, Atomic, Task):
+ * atomic, since the last handle may die on any thread. */
+static void lu_rc_retain(int64_t *rc) { __atomic_add_fetch(rc, 1, __ATOMIC_RELAXED); }
+
+/* True when this was the last count: the caller destroys the block. */
+static bool lu_rc_release(int64_t *rc) { return __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == 0; }
+
+static void lu_chan_retain(lu_chan *c) { if (c) lu_rc_retain(&c->rc); }
+
+/* The last handle destroys the values nobody received, then the ring. */
+static void lu_chan_release(lu_chan *c) {
+    if (!c || !lu_rc_release(&c->rc)) return;
+    if (c->drop_item) {
+        int64_t slots = c->cap > 0 ? c->cap : 1;
+        for (int64_t i = 0; i < c->len; i++) c->drop_item(c->buf + ((c->head + i) % slots) * (int64_t)c->size);
+    }
+    lu_free(c->buf);
+    lu_free(c);
 }
 
 static int64_t lu_chan_slots(lu_chan *c) { return c->cap > 0 ? c->cap : 1; }
@@ -1449,6 +1511,8 @@ static void lu_mutex_init(lu_lock_t *l) {
     l->held = false;
 }
 
+static void lu_mutex_destroy(lu_lock_t *l) { pthread_mutex_destroy(&l->mu); }
+
 static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
     for (;;) {
         if (pthread_mutex_trylock(&l->mu) == 0) break;
@@ -1474,11 +1538,13 @@ static void lu_mutex_unlock(lu_lock_t *l) {
 
 typedef struct {
     int64_t value;
+    int64_t rc; /* handles (destruction on) */
 } lu_atomic;
 
 static lu_atomic *lu_atomic_new(int64_t v) {
     lu_atomic *a = lu_alloc(sizeof *a);
     __atomic_store_n(&a->value, v, __ATOMIC_SEQ_CST);
+    a->rc = 1;
     return a;
 }
 

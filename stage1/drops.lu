@@ -23,7 +23,10 @@
 // - An interface value owns its box: the method table has a `drop` entry that
 //   destroys the boxed value and frees the box.
 //
-// Not yet owned, so not dropped: handles.
+// - A handle (`chan`, `Mutex`, `Shared`, `Atomic`, `Task`) is a block with an
+//   atomic count: a copy retains it and a drop releases it, and the last
+//   release destroys what the block holds (see `drop_function`). A `Task`
+//   is not a copy type, but its block is shared with the thread.
 
 /// Whether the program defines any `drop` method: when it does not, no
 /// value runs user code as it dies.
@@ -61,6 +64,9 @@ fn collect_drops(info: Info, t: Ty, seen: mut map[str]bool, out: mut []str) {
             collect_drops(info, value, mut seen, mut out)
             collect_drops(info, err, mut seen, mut out)
         }
+        Handle(kind, inner) => {
+            collect_drops(info, inner, mut seen, mut out)
+        }
         Struct(name, args) => {
             if info.method(name, "drop").is_some() {
                 out.push("{name}.drop")
@@ -97,6 +103,7 @@ fn needs_drop(info: Info, t: Ty) -> bool {
         Map(key, value) => true
         Fn(params, ret) => true
         Iface(name, args) => true
+        Handle(kind, inner) => true
         Optional(inner) => needs_drop(info, inner)
         Result(value, err) => needs_drop(info, value) || needs_drop(info, err)
         Struct(name, args) => struct_needs_drop(info, name)
@@ -250,6 +257,25 @@ fn (g: mut Gen) drop_functions(types: []Ty) {
         if has_dup_fn(g.info, t) {
             g.dup_function(t)
         }
+        g.handle_wrappers(t)
+    }
+}
+
+/// The functions the runtime calls with a `void *`: the destroyer of the values
+/// left in a channel, and the release of a task block by the `scope` that
+/// waited for it.
+fn (g: mut Gen) handle_wrappers(t: Ty) {
+    match t {
+        Handle(kind, inner) => {
+            if kind == HandleKind.Chan && c_has_value(inner) && needs_drop(g.info, inner) {
+                let d = drop_stmt(g.info, inner, "(*v)")
+                g.line("static void lu_chdrop_{type_key(t)}(void *p) \{ {c_type(inner)} *v = p; {d} \}")
+            }
+            if kind == HandleKind.Task {
+                g.line("static void lu_taskrel_{type_key(t)}(void *p) \{ {c_type(t)} t = p; lu_drop_{type_key(t)}(&t); \}")
+            }
+        }
+        _ => {}
     }
 }
 
@@ -322,6 +348,32 @@ fn (g: mut Gen) drop_function(t: Ty) {
         Iface(name, args) => {
             g.line("    if (v->data) v->vt->drop(v->data);")
         }
+        Handle(kind, inner) => {
+            // The last release destroys the block and what it holds.
+            if kind == HandleKind.Chan {
+                g.line("    lu_chan_release(*v);")
+            } else if kind == HandleKind.Atomic {
+                g.line("    if (*v && lu_rc_release(&(*v)->rc)) lu_free(*v);")
+            } else {
+                var inside = ""
+                if kind == HandleKind.Mutex {
+                    inside = "lu_mutex_destroy(&(*v)->mu); "
+                }
+                var value = drop_stmt(g.info, inner, "(*v)->value")
+                if kind == HandleKind.Task {
+                    value = ""
+                    if c_has_value(inner) {
+                        let d = drop_stmt(g.info, inner, "(*v)->result")
+                        if d != "" {
+                            value = "if (!(*v)->taken) \{ {d} \} "
+                        }
+                    }
+                } else if value != "" {
+                    value += " "
+                }
+                g.line("    if (*v && lu_rc_release(&(*v)->rc)) \{ {value}{inside}lu_free(*v); \}")
+            }
+        }
         Result(value, err) => {
             var on_ok = ""
             if !is_unit(value) {
@@ -353,6 +405,13 @@ fn (g: mut Gen) dup_function(t: Ty) {
         }
         Fn(params, ret) => {
             g.line("    lu_env_retain(v.env);")
+        }
+        Handle(kind, inner) => {
+            if kind == HandleKind.Chan {
+                g.line("    lu_chan_retain(v);")
+            } else {
+                g.line("    if (v) lu_rc_retain(&v->rc);")
+            }
         }
         Result(value, err) => {
             if !is_unit(value) && needs_dup(g.info, value) {
@@ -388,8 +447,7 @@ fn (g: mut Gen) dup_function(t: Ty) {
 //   is part of it), or moves into a task: it is never dropped;
 // - the bindings of `match` and `if let`, which own part of the scrutinee;
 // - temporaries that are neither bound nor discarded, and the iterated list of
-//   a `for` that does not own it;
-// - function values, handles and interface values (see `needs_drop`).
+//   a `for` that does not own it.
 
 /// An owned local that is destroyed when it goes out of scope.
 struct Cleanup {
@@ -524,13 +582,109 @@ fn (g: Gen) owned_rvalue(e: Expr) -> bool {
         Map(entries) => true
         Str(segments) => has_code(segments)
         Recv(channel) => true
-        // Either the success value of a call, or what the handler gives.
-        Or(value, binding, handler) => g.owned_rvalue(value)
+        // A new channel, a new task.
+        ChanNew(item, cap) => true
+        Spawn(closure) => true
+        // Either the success value, which the expression takes (a call gives a
+        // new one, a place is moved or copied), or what the handler gives: the
+        // handler decides.
+        Or(value, binding, handler) => g.handler_owned(handler)
         // The environment of a closure that escapes is new; one on the stack is
         // never counted.
         Closure(closure) => true
         // The text of a concatenation is new.
-        Binary(op, left, right) => (op == "+" && is_str(g.info.ty(left))) || (op == "??" && g.owned_rvalue(right))
+        Binary(op, left, right) => (op == "+" && is_str(g.info.ty(left))) || (op == "??" && g.qq_owned(left, right))
+        // A value that comes out of a branch is new when every branch gives
+        // a new value.
+        If(binding, cond, then, otherwise) => g.block_owned(then) && g.else_owned(otherwise)
+        Match(scrutinee, arms) => g.arms_owned(arms)
+        TryCatch(body, binding, handler) => g.block_owned(body) && g.block_owned(handler)
+        _ => false
+    }
+}
+
+/// Whether a block yields a new owned value: its last expression is one, or it
+/// ends in a jump and so yields nothing.
+fn (g: Gen) block_owned(b: Block) -> bool {
+    if b.stmts.len() == 0 {
+        return false
+    }
+    if ends_flow(b.stmts) {
+        return true
+    }
+    return match b.stmts[b.stmts.len() - 1] {
+        Expr(x) => g.owned_or_inert(x)
+        _ => false
+    }
+}
+
+/// A value that dying is harmless for although nobody counted it: a string
+/// literal, an empty list or map, `none`. A branch that gives one can sit next
+/// to branches that give new values.
+fn inert_const(e: Expr) -> bool {
+    return match e.kind {
+        Str(segments) => !has_code(segments)
+        List(items) => items.len() == 0
+        Map(entries) => entries.len() == 0
+        None => true
+        _ => false
+    }
+}
+
+fn (g: Gen) owned_or_inert(e: Expr) -> bool {
+    return g.owned_rvalue(e) || inert_const(e)
+}
+
+fn (g: Gen) body_owned(body: ArmBody) -> bool {
+    return match body {
+        Expr(x) => g.owned_or_inert(x)
+        Block(b) => g.block_owned(b)
+    }
+}
+
+/// The `else` of an `if` that gives a value: it must exist.
+fn (g: Gen) else_owned(otherwise: ?Else) -> bool {
+    if let o = otherwise {
+        return match o {
+            Block(b) => g.block_owned(b)
+            If(x) => g.owned_or_inert(x)
+        }
+    }
+    return false
+}
+
+fn (g: Gen) arms_owned(arms: []Arm) -> bool {
+    if arms.len() == 0 {
+        return false
+    }
+    for arm in arms {
+        if !g.body_owned(arm.body) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (g: Gen) handler_owned(handler: OrHandler) -> bool {
+    return match handler {
+        Value(x) => g.owned_or_inert(x)
+        Block(b) => g.block_owned(b)
+    }
+}
+
+/// Whether `left ?? right` gives a new value whichever side it takes. The left
+/// side is always taken by the expression (a call gives a new value, a place is
+/// moved or copied); the right is owned only if it is new. A right side that
+/// gives no value (`?? panic(...)`) never produces the result.
+fn (g: Gen) qq_owned(left: Expr, right: Expr) -> bool {
+    return !c_has_value(g.info.final_ty(right)) || g.owned_or_inert(right)
+}
+
+/// Whether `e` is `left ?? right` where the right side is a place: the result
+/// is owned only when the left was taken, which a flag records.
+fn (g: Gen) qq_mixed(e: Expr) -> bool {
+    return match e.kind {
+        Binary(op, left, right) => op == "??" && c_has_value(g.info.final_ty(right)) && needs_drop(g.info, g.info.final_ty(e)) && !g.owned_or_inert(right)
         _ => false
     }
 }
@@ -740,7 +894,26 @@ fn (g: Gen) assign_drops(target: Expr, ty: Ty, op: str) -> bool {
     if g.cleanup_of(local.c_name).is_some() {
         return true
     }
-    return local.is_ptr && !local.c_name.starts_with("env->")
+    if local.c_name.starts_with("env->") {
+        return g.byref_owned.has(local.c_name)
+    }
+    return local.is_ptr
+}
+
+/// Whether a closure that points to the variable `name` may drop the value it
+/// holds when it assigns: the variable is an owned local of this function that
+/// is never moved (so it always holds a value), or a capture of this closure
+/// that is one.
+fn (g: Gen) capture_droppable(name: str) -> bool {
+    let local = g.lookup(name) ?? CLocal{ c_name: "", is_ptr: false }
+    if local.c_name == "" {
+        return false
+    }
+    if let i = g.cleanup_of(local.c_name) {
+        let c = g.cleanups[i].clone()
+        return c.key >= 0 && c.flag == "" && c.parts.len() == 0 && c.rest == ""
+    }
+    return local.is_ptr && g.byref_owned.has(local.c_name)
 }
 
 /// `a.b.c` as `["a", "b", "c"]`; empty for anything that is not a chain of
@@ -942,10 +1115,98 @@ fn (g: mut Gen) hold(c: str, t: Ty) -> str {
 /// reading does not move.
 fn (g: Gen) temp_root(e: Expr) -> bool {
     return match e.kind {
-        Field(base, field, field_span) => !g.info.variant_refs.has(e.id) && (g.owned_rvalue(base) || g.temp_root(base))
-        Index(base, index) => g.owned_rvalue(base) || g.temp_root(base)
+        Field(base, field, field_span) => !g.info.variant_refs.has(e.id) && (g.owned_rvalue(base) || g.temp_root(base) || g.qq_mixed(base))
+        Index(base, index) => g.owned_rvalue(base) || g.temp_root(base) || g.qq_mixed(base)
         _ => false
     }
+}
+
+/// Whether the fields of a value of this type can be moved out one by one: a
+/// struct without a `drop` method.
+fn (g: Gen) plain_struct(t: Ty) -> bool {
+    return match t {
+        Struct(name, args) => g.info.method(name, "drop").is_none()
+        _ => false
+    }
+}
+
+/// The new value `e` (`make().a.b`) reads a field of, when the chain is made of
+/// plain struct fields.
+fn (g: Gen) field_root(e: Expr, plain: bool) -> ?Expr {
+    match e.kind {
+        Field(base, field, field_span) => {
+            if g.info.variant_refs.has(e.id) || (plain && !g.plain_struct(g.info.ty(base))) {
+                return none
+            }
+            match base.kind {
+                Field(inner, inner_name, inner_span) => {
+                    return g.field_root(base, plain)
+                }
+                _ => {
+                    if g.owned_rvalue(base) {
+                        return base.clone()
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return none
+}
+
+/// The names of the fields a chain reads, outermost last.
+fn fields_below(e: Expr) -> []str {
+    match e.kind {
+        Field(base, field, field_span) => {
+            var names = fields_below(base)
+            names.push(field)
+            return names
+        }
+        _ => {
+            return []
+        }
+    }
+}
+
+/// A field (or a field of a field) read out of a temporary: `make().name`.
+/// A copy type is copied and the whole temporary dies with the statement. Any
+/// other is taken, and the rest of the temporary dies field by field; that is
+/// left out (it leaks) when a struct on the way has a `drop` method, which
+/// cannot be taken apart. None when there is nothing to destroy.
+fn (g: mut Gen) field_of_temp(e: Expr) -> ?str {
+    if !g.drops || g.temp_frames.len() == 0 {
+        return none
+    }
+    let field_ty = g.info.ty(e)
+    let is_copy_ty = g.info.is_copy(field_ty)
+    if let root = g.field_root(e, !is_copy_ty) {
+        let t = g.info.ty(root)
+        if !c_has_value(t) || !needs_drop(g.info, t) {
+            return none
+        }
+        let rc = g.expr(root)
+        let names = fields_below(e)
+        let name = g.fresh("t_tmp")
+        let flag = g.fresh("tf")
+        let moved = g.fresh("dp")
+        if is_copy_ty {
+            g.hoist("{c_type(t)} {name}; bool {flag} = false;")
+            g.cleanups.push(Cleanup{ key: -1, c_name: name, ty: t.clone(), flag: flag })
+            var read = ""
+            for n in names {
+                read += ".f_{n}"
+            }
+            return dup_expr(g.info, field_ty, "(({name} = {rc}, {flag} = true, {name}){read})")
+        }
+        g.hoist("{c_type(t)} {name}; bool {flag} = false; bool {moved} = true;")
+        g.cleanups.push(Cleanup{ key: -1, c_name: name, ty: t.clone(), flag: flag, parts: [PartFlag{ path: names.join("."), flag: moved }] })
+        var access = ""
+        for n in names {
+            access += ".f_{n}"
+        }
+        return "({name} = {rc}, {flag} = true, {moved} = false, {name}){access}"
+    }
+    return none
 }
 
 /// An operand that the code around it only reads: the temporary it makes, or
@@ -955,12 +1216,32 @@ fn (g: mut Gen) borrowed(e: Expr) -> str {
         return g.expr(e)
     }
     g.hold_chain = g.temp_root(e)
+    g.hold_qq = g.temp_frames.len() > 0 && !g.owned_rvalue(e) && g.qq_mixed(e)
     let c = g.expr(e)
     g.hold_chain = false
+    g.hold_qq = false
     if g.owned_rvalue(e) {
         return g.hold(c, g.info.final_ty(e))
     }
     return c
+}
+
+/// `left ?? right` where the right side is a place: the value of the left is
+/// kept in a temporary, which dies with the statement only if the left was the
+/// side taken.
+fn (g: mut Gen) qq_held(e: Expr, left: Expr, right: Expr) -> str {
+    let opt_ty = g.info.ty(left)
+    let result_ty = g.info.ty(e)
+    let lc = g.expr(left)
+    let rc = g.expr(right)
+    let t = g.fresh("t_opt")
+    let present = if same(g.info.final_ty(right), opt_ty) { t } else { "{t}.value" }
+    let name = g.fresh("t_tmp")
+    let flag = g.fresh("tf")
+    g.hoist("{c_type(result_ty)} {name}; bool {flag} = false;")
+    g.cleanups.push(Cleanup{ key: -1, c_name: name, ty: result_ty.clone(), flag: flag })
+    let held_left = "({name} = {present}, {flag} = true, {name})"
+    return "(\{ {c_type(opt_ty)} {t} = {lc}; {t}.some ? {held_left} : ({rc}); \})"
 }
 
 /// An argument the callee borrows: its temporary is held.

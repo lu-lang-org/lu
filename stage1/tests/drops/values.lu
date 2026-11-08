@@ -1,0 +1,107 @@
+// Values that come out of `if`, `match`, `or`, `try`, `??`, and the fields
+// read out of a temporary: whatever nobody takes dies with the statement.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn show(a: Guard) -> int {
+    print("show {a.name}")
+    return 1
+}
+
+fn bad() -> Guard! {
+    return error("bad")
+}
+
+fn good() -> Guard! {
+    return guard("fine")
+}
+
+fn maybe(some: bool, name: str) -> ?Guard {
+    if some {
+        return guard(name)
+    }
+    return none
+}
+
+enum Pick {
+    A(g: Guard)
+    B
+}
+
+fn pick(first: bool) -> Pick {
+    if first {
+        return Pick.A(guard("pick"))
+    }
+    return Pick.B
+}
+
+struct Pair {
+    a: Guard
+    n: int
+}
+
+struct Outer {
+    inner: Guard
+    label: str
+}
+
+fn mk(n: int) -> Pair {
+    return Pair{ a: guard("pair{n}"), n: n }
+}
+
+fn mko(n: int) -> Outer {
+    return Outer{ inner: guard("inner{n}"), label: "label{n}" }
+}
+
+fn main() {
+    let dflt = guard("dflt")
+    let c = true
+    print("-- if")
+    show(if c { guard("a") } else { guard("b") })
+    print("-- if, else branch")
+    show(if !c { guard("a") } else { guard("b") })
+    print("-- if, one branch is a place")
+    show(if !c { guard("p") } else { dflt })
+    print("-- match")
+    show(match pick(c) {
+        A(g) => guard("m1")
+        B => guard("m2")
+    })
+    print("-- or")
+    show(bad() or guard("fb"))
+    show(good() or guard("unused"))
+    print("-- try")
+    show(try { guard("t1") } catch e { guard("t2") })
+    print("-- field of an if")
+    let n = (if c { guard("fa") } else { guard("fb") }).name.len()
+    print("n {n}")
+    print("-- ?? with a call on the right")
+    show(maybe(true, "left") ?? guard("right"))
+    show(maybe(false, "left") ?? guard("right"))
+    print("-- ?? with a place on the right")
+    show(maybe(true, "l2") ?? dflt)
+    show(maybe(false, "l2") ?? dflt)
+    let k = (maybe(true, "l3") ?? dflt).name + "x"
+    print("k {k}")
+    print("-- field of a temporary")
+    let x = mk(1).n
+    print("x {x}")
+    let label = mko(2).label
+    print("label {label}")
+    let name = mko(3).inner.name
+    print("name {name}")
+    print("-- a place on the right is not ours to drop, a place on the left is taken")
+    let held = maybe(true, "held")
+    show(bad() or dflt)
+    show(held ?? guard("x"))
+    print("-- end")
+}

@@ -1,0 +1,113 @@
+// Handles are counted (SPEC §6, "Tasks and channels"): a copy of a channel,
+// `Mutex`, `Shared` or `Atomic` shares the block, and the last handle to die
+// destroys what is inside. A task's result dies with whichever side ends last;
+// what was moved into a task dies when the task ends. (The `sleep`s only wait
+// for a task that nobody waits for.)
+import "std/time"
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn keep(c: own chan[Guard]) -> int {
+    print("keep has a handle")
+    return 1
+}
+
+fn leftovers() {
+    print("-- channel leftovers")
+    let ch = chan[Guard](3)
+    ch <- guard("q1")
+    ch <- guard("q2")
+    if let taken = <-ch {
+        print("took {taken.name}")
+    }
+    keep(ch)
+    print("end of leftovers")
+}
+
+fn mutex_and_shared() {
+    print("-- mutex")
+    let m = Mutex(guard("m1"))
+    let alias = m
+    m.set(guard("m2"))
+    print("set done")
+    print("-- shared")
+    let s = Shared(guard("s1"))
+    let again = s
+    print(again.get().name)
+    print("end of mutex_and_shared")
+}
+
+fn waited() {
+    print("-- waited")
+    let t = spawn {
+        return guard("result")
+    }
+    let r = t.wait()
+    print("got {r.name}")
+}
+
+fn detached(done: chan[int]) {
+    spawn {
+        done <- 1
+        return guard("detached")
+    }
+}
+
+fn unwaited() {
+    print("-- unwaited")
+    let t = spawn {
+        return guard("unwaited")
+    }
+    time.sleep(200)
+    print("the handle dies now")
+}
+
+fn show(g: Guard) {
+    print("show {g.name}")
+}
+
+fn moved_in() {
+    print("-- moved into a task")
+    let g = guard("moved")
+    let t = spawn {
+        print("task has {g.name}")
+    }
+    t.wait()
+    print("after wait")
+    let h = guard("returned")
+    let u = spawn {
+        return h
+    }
+    let back = u.wait()
+    print("back {back.name}")
+    // `spawn f(x)` is a body that calls `f`: its captures die at its end too.
+    let k = guard("called")
+    let v = spawn show(k)
+    v.wait()
+    print("after the call")
+}
+
+fn main() {
+    leftovers()
+    mutex_and_shared()
+    waited()
+    print("-- detached")
+    let done = chan[int](1)
+    detached(done)
+    let _ = <-done
+    time.sleep(200)
+    print("main after the sleep")
+    unwaited()
+    moved_in()
+    print("-- end")
+}

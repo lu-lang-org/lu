@@ -16,6 +16,10 @@
 //!   `LU_ASAN_FLAGS` if set), which
 //!   must behave as in `golden.rs` too: it finds use-after-free and double
 //!   free once values are freed. Leak detection is off (`leaks.txt` does that).
+//! - `tsan` (opt-in with `LU_TSAN=1`): the programs that use tasks or handles,
+//!   built with ThreadSanitizer. On the Mac this was written on, even a program
+//!   that only returns from `main` crashes at start-up with it (the probe says
+//!   so), so it has never run here.
 //! - `gmalloc` (opt-in with `LU_GMALLOC=1`, macOS): the same programs run
 //!   with Guard Malloc injected, where AddressSanitizer is unusable.
 //! - `drop_order`: the programs of `stage1/tests/drops` have a `drop` method
@@ -56,19 +60,22 @@ fn check_sanitizers_start(flags: &str) {
     assert!(built.status.success(), "`{cc} {flags}` cannot build a program:\n{}", String::from_utf8_lossy(&built.stderr));
     let mut child = Command::new(&exe).env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0").stdout(std::process::Stdio::null()).spawn().unwrap();
     let started = std::time::Instant::now();
-    let finished = loop {
-        if child.try_wait().unwrap().is_some() {
-            break true;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
         }
         if started.elapsed() > std::time::Duration::from_secs(10) {
             let _ = child.kill();
             let _ = child.wait();
-            break false;
+            break None;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(finished, "a program built with `{flags}` hangs at start-up: the sanitizer runtime does not work with this toolchain (set LU_ASAN_FLAGS to try other flags)");
+    let Some(status) = status else {
+        panic!("a program built with `{flags}` hangs at start-up: the sanitizer runtime does not work with this toolchain (set LU_ASAN_FLAGS to try other flags)");
+    };
+    assert!(status.success(), "a program built with `{flags}` crashes at start-up ({status}): the sanitizer runtime does not work with this toolchain");
 }
 
 fn leaks_file() -> PathBuf {
@@ -268,6 +275,29 @@ fn asan() {
         c.env("LU_DROPS", "1")
             .env("LU_CFLAGS", &flags)
             .env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0");
+    });
+    let failures = failures_of(&outcomes);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Opt-in with `LU_TSAN=1`: the programs that use tasks, channels or handles,
+/// built with ThreadSanitizer (`LU_TSAN_FLAGS` replaces the flags), which finds
+/// the data races in the atomic counts and in what is destroyed on another
+/// thread. Like `asan`, it fails with a clear message where the sanitizer
+/// runtime does not start.
+#[test]
+fn tsan() {
+    if !std::env::var("LU_TSAN").is_ok_and(|v| v == "1") {
+        eprintln!("note: set LU_TSAN=1 to run the concurrency programs under ThreadSanitizer");
+        return;
+    }
+    let flags = std::env::var("LU_TSAN_FLAGS").unwrap_or_else(|_| "-fsanitize=thread -g".to_string());
+    check_sanitizers_start(&flags);
+    let uses_tasks = |source: &str| ["spawn", "chan[", "Mutex", "Shared", "Atomic", "scope {"].iter().any(|w| source.contains(w));
+    let programs: Vec<common::Program> = all_programs().into_iter().filter(|p| uses_tasks(&p.source())).collect();
+    assert!(!programs.is_empty(), "no concurrency programs found");
+    let outcomes = run_these(programs, &|c| {
+        c.env("LU_DROPS", "1").env("LU_CFLAGS", &flags).env("TSAN_OPTIONS", "halt_on_error=1");
     });
     let failures = failures_of(&outcomes);
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));

@@ -5,7 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::OnceLock;
 
 pub fn repo() -> PathBuf {
@@ -47,4 +47,120 @@ pub fn lu() -> &'static Path {
         }
         exe
     })
+}
+
+/// The `.lu` files of a directory under `tests`, sorted.
+pub fn cases(dir: &str) -> Vec<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
+        .map(|entry| entry.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "lu"))
+        .collect();
+    files.sort();
+    assert!(!files.is_empty(), "no test cases in {}", dir.display());
+    files
+}
+
+/// The value of a `// key: value` line among the leading comment lines.
+pub fn header(src: &str, key: &str) -> Option<String> {
+    src.lines()
+        .take_while(|l| l.starts_with("//"))
+        .find_map(|l| l.strip_prefix(&format!("// {key}: ")).map(|s| s.trim().to_string()))
+}
+
+pub fn name(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// A program of the golden suite: a single file, or a module (a directory in
+/// `tests/modules` with a `main.lu`, whose header comments apply, and an
+/// `expected.out`).
+pub struct Program {
+    /// What is given to `lu run`.
+    pub path: PathBuf,
+    /// The file with the header comments.
+    pub header_file: PathBuf,
+    /// The expected standard output.
+    pub out_file: PathBuf,
+    /// `run/hello.lu`, `modules/app`, `js/page.lu`: unique, and stable for lists.
+    pub id: String,
+}
+
+impl Program {
+    pub fn source(&self) -> String {
+        std::fs::read_to_string(&self.header_file).unwrap()
+    }
+
+    pub fn expected(&self) -> String {
+        std::fs::read_to_string(&self.out_file).unwrap_or_else(|_| panic!("missing {}", self.out_file.display()))
+    }
+
+    pub fn args(&self) -> Vec<String> {
+        header(&self.source(), "args").map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default()
+    }
+}
+
+/// Every program that runs natively: `tests/run`, then `tests/modules`. With
+/// `js`, also `tests/js` (the ones that only run in JavaScript).
+pub fn programs(js: bool) -> Vec<Program> {
+    let mut runs: Vec<Program> = cases("run")
+        .into_iter()
+        .map(|p| Program { id: format!("run/{}", name(&p)), header_file: p.clone(), out_file: p.with_extension("out"), path: p })
+        .collect();
+    if js {
+        runs.extend(cases("js").into_iter().map(|p| Program {
+            id: format!("js/{}", name(&p)),
+            header_file: p.clone(),
+            out_file: p.with_extension("out"),
+            path: p,
+        }));
+    }
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("modules");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&modules).unwrap().map(|e| e.unwrap().path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        runs.push(Program { id: format!("modules/{}", name(&dir)), header_file: dir.join("main.lu"), out_file: dir.join("expected.out"), path: dir });
+    }
+    runs
+}
+
+/// What is wrong with a run, judged by the header comments of its source:
+/// standard output (`expected`), the exit code and standard error. Empty when
+/// the run is as expected.
+pub fn problems(src: &str, expected: &str, output: &Output) -> Vec<String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut problems = Vec::new();
+    if stdout != expected {
+        problems.push(format!("stdout differs\n--- expected\n{expected}--- actual\n{stdout}"));
+    }
+    let expected_exit = header(src, "exit").map(|e| {
+        let (code, text) = e.split_once(' ').unwrap_or((&e, ""));
+        (code.parse::<i32>().expect("exit code"), text.to_string())
+    });
+    match (header(src, "panic"), expected_exit) {
+        (_, Some((code, message))) => {
+            if output.status.code() != Some(code) {
+                problems.push(format!("expected exit code {code}, got {:?}", output.status.code()));
+            }
+            if !stderr.contains(&message) {
+                problems.push(format!("stderr does not contain `{message}`:\n{stderr}"));
+            }
+        }
+        (Some(message), None) => {
+            if output.status.code() != Some(101) {
+                problems.push(format!("expected panic exit code 101, got {:?}", output.status.code()));
+            }
+            if !stderr.contains(&message) {
+                problems.push(format!("stderr does not contain `{message}`:\n{stderr}"));
+            }
+        }
+        (None, None) => {
+            if !output.status.success() {
+                problems.push(format!("exited with {:?}\n{stderr}", output.status.code()));
+            }
+        }
+    }
+    problems
 }

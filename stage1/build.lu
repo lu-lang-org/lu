@@ -135,6 +135,12 @@ fn build_binary(c: str, work: str, out: str) -> bool! {
     if is_clang(cc) {
         flags.push("-fbracket-depth=4096")
     }
+    // Extra flags from `LU_CFLAGS` (separated by spaces), such as sanitizers.
+    for flag in (os.env("LU_CFLAGS") ?? "").split(" ") {
+        if !flag.is_empty() {
+            flags.push(flag)
+        }
+    }
     flags.push("-o")
     flags.push(out)
     flags.push(c_path)

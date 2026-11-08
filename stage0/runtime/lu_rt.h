@@ -4,7 +4,9 @@
  * The generated file defines LU_FILES (the source paths) before this header.
  * A source location ("site") is the file index in the upper 32 bits and the
  * line number in the lower 32 bits.
- * Heap memory is never freed: Lu0 programs are short-lived (see SPEC §17).
+ * Heap memory is mostly never freed: Lu0 programs are short-lived (see SPEC §17).
+ * Every allocation goes through lu_alloc / lu_realloc / lu_free, which keep a
+ * count of the live ones (see "allocation accounting" below).
  */
 #include <dirent.h>
 #include <errno.h>
@@ -32,7 +34,12 @@ typedef struct {
 
 #define LU_STR(s, n) ((lu_str){(const uint8_t *)(s), (n)})
 
+/* Set before the process ends abnormally (a panic, os.exit, a deadlock): the
+ * leak report (LU_LEAKS=1) is then skipped, as the program never got to free. */
+static int lu_abnormal_exit = 0;
+
 __attribute__((noreturn)) static void lu_panic_raw(const uint8_t *msg, int64_t len, int64_t line) {
+    lu_abnormal_exit = 1;
     fflush(stdout);
     static const char *files[] = LU_FILES;
     fprintf(stderr, "panic: %.*s\n  at %s:%lld\n", (int)len, (const char *)msg, files[line >> 32],
@@ -48,13 +55,99 @@ __attribute__((noreturn)) static void lu_panic_str(lu_str msg, int64_t line) {
     lu_panic_raw(msg.ptr, msg.len, line);
 }
 
+/* ------------------------------------------------- allocation accounting */
+/*
+ * Each block has a 16-byte header (so the payload stays 16-byte aligned)
+ * holding a magic number and the payload size. `lu_live` counts the blocks
+ * allocated and not yet freed; it is atomic because tasks are threads.
+ *
+ * - lu_alloc(n) / lu_realloc(p, n) / lu_free(p) are the only way to get and
+ *   release memory that can reach a Lu value. lu_free(NULL) does nothing.
+ *   A pointer into the middle of a block (a string slice) must never be freed.
+ * - lu_realloc(NULL, n) is lu_alloc(n); a successful lu_realloc keeps the
+ *   count (the block is the same block, possibly moved).
+ * - With LU_LEAKS=1 in the environment, a program that ends normally prints
+ *   "lu: N allocations leaked" to stderr if N > 0. After a panic, os.exit or a
+ *   deadlock nothing is printed; if other tasks still run, the count is not
+ *   meaningful and "lu: leak check skipped (N tasks running)" is printed.
+ * - Freeing twice, or freeing what lu_alloc did not return, aborts with
+ *   "lu: invalid free" (the magic number is checked and cleared).
+ */
+
+#define LU_BLOCK_MAGIC 0x4c75426c6f636bULL /* "LuBlock" */
+#define LU_BLOCK_FREED 0x4c75467265656421ULL
+
+typedef struct {
+    uint64_t magic;
+    int64_t size;
+} lu_block;
+
+static int64_t lu_live = 0;
+
+static int64_t lu_live_count(void) { return __atomic_load_n(&lu_live, __ATOMIC_SEQ_CST); }
+
 static void *lu_alloc(int64_t size) {
-    void *p = malloc(size > 0 ? (size_t)size : 1);
-    if (!p) {
+    size_t n = size > 0 ? (size_t)size : 1;
+    lu_block *b = malloc(sizeof(lu_block) + n);
+    if (!b) {
+        lu_abnormal_exit = 1;
         fputs("fatal: out of memory\n", stderr);
         exit(LU_PANIC_EXIT);
     }
-    return p;
+    b->magic = LU_BLOCK_MAGIC;
+    b->size = (int64_t)n;
+    __atomic_add_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    return b + 1;
+}
+
+static lu_block *lu_block_of(void *p) {
+    lu_block *b = (lu_block *)p - 1;
+    if (b->magic != LU_BLOCK_MAGIC) {
+        lu_abnormal_exit = 1;
+        fflush(stdout);
+        fputs("lu: invalid free\n", stderr);
+        abort();
+    }
+    return b;
+}
+
+static void lu_free(void *p) {
+    if (!p) return;
+    lu_block *b = lu_block_of(p);
+    b->magic = LU_BLOCK_FREED;
+    __atomic_sub_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    free(b);
+}
+
+static void *lu_realloc(void *p, int64_t size) {
+    if (!p) return lu_alloc(size);
+    size_t n = size > 0 ? (size_t)size : 1;
+    lu_block *b = realloc(lu_block_of(p), sizeof(lu_block) + n);
+    if (!b) {
+        lu_abnormal_exit = 1;
+        fputs("fatal: out of memory\n", stderr);
+        exit(LU_PANIC_EXIT);
+    }
+    b->size = (int64_t)n;
+    return b + 1;
+}
+
+static int64_t lu_awake_tasks(void); /* defined with the tasks */
+
+static void lu_leaks_report(void) {
+    if (lu_abnormal_exit) return;
+    int64_t others = lu_awake_tasks();
+    if (others > 0) {
+        fprintf(stderr, "lu: leak check skipped (%lld tasks running)\n", (long long)others);
+        return;
+    }
+    int64_t n = lu_live_count();
+    if (n > 0) fprintf(stderr, "lu: %lld allocations leaked\n", (long long)n);
+}
+
+__attribute__((constructor)) static void lu_leaks_init(void) {
+    const char *v = getenv("LU_LEAKS");
+    if (v && strcmp(v, "1") == 0) atexit(lu_leaks_report);
 }
 
 /* ------------------------------------------------------------ integers */
@@ -339,9 +432,7 @@ static void lu_buf_put(lu_buf *b, const void *s, int64_t n) {
     if (b->len + n > b->cap) {
         int64_t cap = b->cap ? b->cap * 2 : 64;
         while (cap < b->len + n) cap *= 2;
-        uint8_t *p = lu_alloc(cap);
-        if (b->len > 0) memcpy(p, b->ptr, (size_t)b->len);
-        b->ptr = p;
+        b->ptr = lu_realloc(b->ptr, cap);
         b->cap = cap;
     }
     if (n > 0) memcpy(b->ptr + b->len, s, (size_t)n);
@@ -499,7 +590,12 @@ static char *lu_path_abs(lu_str path) {
         done.len--;
         struct stat st;
         if (lstat((const char *)done.ptr, &st) != 0 || !S_ISLNK(st.st_mode)) continue;
-        if (++links > 40) return "/\001too many symbolic links"; /* inside no directory */
+        if (++links > 40) {
+            lu_free(rest.ptr);
+            lu_free(done.ptr);
+            const char *loop = "/\001too many symbolic links"; /* inside no directory */
+            return lu_cstr(LU_STR(loop, (int64_t)strlen(loop)));
+        }
         char target[PATH_MAX];
         ssize_t t = readlink((const char *)done.ptr, target, sizeof target - 1);
         if (t < 0) continue;
@@ -510,9 +606,11 @@ static char *lu_path_abs(lu_str path) {
         lu_buf_put(&next, target, (int64_t)t);
         lu_buf_cstr(&next, "/");
         if (pos < rest.len) lu_buf_put(&next, rest.ptr + pos, rest.len - pos);
+        lu_free(rest.ptr);
         rest = next;
         pos = 0;
     }
+    lu_free(rest.ptr);
     if (done.len == 0) lu_buf_cstr(&done, "/");
     lu_buf_put(&done, "", 1);
     return (char *)done.ptr;
@@ -522,8 +620,10 @@ static bool lu_path_within(lu_str root, lu_str target) {
     char *r = lu_path_abs(root);
     char *t = lu_path_abs(target);
     size_t n = strlen(r);
-    if (n == 1) return true; /* "/" */
-    return strncmp(r, t, n) == 0 && (t[n] == 0 || t[n] == '/');
+    bool within = n == 1 /* "/" */ || (strncmp(r, t, n) == 0 && (t[n] == 0 || t[n] == '/'));
+    lu_free(r);
+    lu_free(t);
+    return within;
 }
 
 /* The innermost frame that does not allow `kind` on `value`; NULL if all do. */
@@ -577,7 +677,11 @@ static bool lu_fs_denied(const char *kind, lu_str path, lu_error *err) {
 
 static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
-    FILE *f = fopen(lu_cstr(path), "rb");
+    char *cpath = lu_cstr(path);
+    FILE *f = fopen(cpath, "rb");
+    int saved = errno;
+    lu_free(cpath);
+    errno = saved;
     if (!f) {
         *err = lu_error_from_errno("cannot read", path);
         return false;
@@ -588,19 +692,21 @@ static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
     while ((got = fread(buf + len, 1, (size_t)(cap - len), f)) > 0) {
         len += (int64_t)got;
         if (len == cap) {
-            uint8_t *bigger = lu_alloc(cap * 2);
-            memcpy(bigger, buf, (size_t)len);
-            buf = bigger;
+            buf = lu_realloc(buf, cap * 2);
             cap *= 2;
         }
     }
     bool failed = ferror(f);
+    saved = errno;
     fclose(f);
     if (failed) {
+        lu_free(buf);
+        errno = saved;
         *err = lu_error_from_errno("cannot read", path);
         return false;
     }
     if (!lu_utf8_valid(buf, len)) {
+        lu_free(buf);
         const char *reason = "the file is not valid UTF-8";
         int64_t n = path.len + (int64_t)strlen(reason) + 20;
         char *msg = lu_alloc(n);
@@ -614,7 +720,11 @@ static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
 
 static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
     if (lu_fs_denied("fs.write", path, err)) return false;
-    FILE *f = fopen(lu_cstr(path), "wb");
+    char *cpath = lu_cstr(path);
+    FILE *f = fopen(cpath, "wb");
+    int saved = errno;
+    lu_free(cpath);
+    errno = saved;
     if (!f) {
         *err = lu_error_from_errno("cannot write", path);
         return false;
@@ -628,7 +738,10 @@ static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
 static bool lu_fs_exists(lu_str path) {
     if (lu_caps_deny("fs.read", path)) return false;
     struct stat st;
-    return stat(lu_cstr(path), &st) == 0;
+    char *cpath = lu_cstr(path);
+    bool exists = stat(cpath, &st) == 0;
+    lu_free(cpath);
+    return exists;
 }
 
 static int lu_compare_str(const void *a, const void *b) {
@@ -642,7 +755,11 @@ static int lu_compare_str(const void *a, const void *b) {
 /* Entry names, without `.` and `..`, sorted so the result is deterministic. */
 static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
-    DIR *dir = opendir(lu_cstr(path));
+    char *cpath = lu_cstr(path);
+    DIR *dir = opendir(cpath);
+    int saved = errno;
+    lu_free(cpath);
+    errno = saved;
     if (!dir) {
         *err = lu_error_from_errno("cannot list", path);
         return false;
@@ -653,9 +770,7 @@ static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error
     while ((entry = readdir(dir)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
         if (n == cap) {
-            lu_str *bigger = lu_alloc(cap * 2 * (int64_t)sizeof(lu_str));
-            memcpy(bigger, items, (size_t)n * sizeof(lu_str));
-            items = bigger;
+            items = lu_realloc(items, cap * 2 * (int64_t)sizeof(lu_str));
             cap *= 2;
         }
         int64_t len = (int64_t)strlen(entry->d_name);
@@ -672,7 +787,9 @@ static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error
 
 static bool lu_os_env(lu_str name, lu_str *out) {
     if (lu_caps_deny("env", name)) return false;
-    const char *value = getenv(lu_cstr(name));
+    char *cname = lu_cstr(name);
+    const char *value = getenv(cname);
+    lu_free(cname);
     if (!value) return false;
     *out = (lu_str){(const uint8_t *)value, (int64_t)strlen(value)};
     return true;
@@ -682,10 +799,12 @@ __attribute__((noreturn)) static void lu_os_exit(int64_t code) {
     lu_caps *c = lu_caps_deny("exit", (lu_str){0});
     if (c) {
         lu_error e = lu_caps_error(c, "end the program with", LU_STR("os.exit", 7), "`exit`");
+        lu_abnormal_exit = 1;
         fflush(stdout);
         fprintf(stderr, "panic: %.*s\n", (int)e.message.len, (const char *)e.message.ptr);
         exit(LU_PANIC_EXIT);
     }
+    lu_abnormal_exit = 1;
     fflush(stdout);
     exit((int)code);
 }
@@ -743,6 +862,8 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
     pid_t pid;
     int rc = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
+    for (int64_t i = 0; i <= nargs; i++) lu_free(argv[i]);
+    lu_free(argv);
     if (rc != 0) {
         errno = rc;
         *err = lu_error_from_errno("cannot run", program);
@@ -767,14 +888,15 @@ static bool lu_io_read_line(lu_str *out) {
     int c;
     while ((c = getchar()) != EOF && c != '\n') {
         if (len == cap) {
-            uint8_t *bigger = lu_alloc(cap * 2);
-            memcpy(bigger, buf, (size_t)len);
-            buf = bigger;
+            buf = lu_realloc(buf, cap * 2);
             cap *= 2;
         }
         buf[len++] = (uint8_t)c;
     }
-    if (c == EOF && len == 0) return false;
+    if (c == EOF && len == 0) {
+        lu_free(buf);
+        return false;
+    }
     if (len > 0 && buf[len - 1] == '\r') len--;
     *out = (lu_str){buf, len};
     return true;
@@ -855,6 +977,7 @@ static void lu_wait(void) {
     lu_awake--;
     lu_asleep++;
     if (lu_awake == 0) {
+        lu_abnormal_exit = 1;
         fflush(stdout);
         fputs("fatal: all tasks are asleep: deadlock\n", stderr);
         exit(LU_PANIC_EXIT);
@@ -903,8 +1026,15 @@ typedef struct {
 static void *lu_task_boot_run(void *p) {
     lu_task_boot *boot = p;
     lu_caps_top = boot->caps;
-    return boot->run(boot->arg);
+    void *(*run)(void *) = boot->run;
+    void *arg = boot->arg;
+    lu_free(boot);
+    return run(arg);
 }
+
+/* The tasks other than the main thread that have not finished (running or
+ * waiting). Read without the lock: it is only used at exit. */
+static int64_t lu_awake_tasks(void) { return lu_awake - 1 + lu_asleep; }
 
 static void lu_task_start(void *(*run)(void *), void *arg) {
     lu_task_boot *boot = lu_alloc(sizeof *boot);
@@ -920,6 +1050,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     pthread_attr_setstacksize(&attr, (size_t)64 << 20); /* like the main thread's, for deep recursion */
     pthread_t thread;
     if (pthread_create(&thread, &attr, lu_task_boot_run, boot) != 0) {
+        lu_abnormal_exit = 1;
         fputs("fatal: cannot start a task\n", stderr);
         exit(LU_PANIC_EXIT);
     }
@@ -950,9 +1081,7 @@ typedef struct {
 static void lu_scope_add(lu_scope *s, bool *done) {
     if (s->len == s->cap) {
         int64_t cap = s->cap ? s->cap * 2 : 8;
-        bool **p = lu_alloc(cap * (int64_t)sizeof(bool *));
-        if (s->len > 0) memcpy(p, s->done, (size_t)s->len * sizeof(bool *));
-        s->done = p;
+        s->done = lu_realloc(s->done, cap * (int64_t)sizeof(bool *));
         s->cap = cap;
     }
     s->done[s->len++] = done;
@@ -964,6 +1093,9 @@ static void lu_scope_wait(lu_scope *s) {
         while (!*s->done[i]) lu_wait();
     }
     lu_unlock();
+    lu_free(s->done); /* every task is done: the list is not needed again */
+    s->done = NULL;
+    s->len = s->cap = 0;
 }
 
 /* ------------------------------------------------------------- channels */
@@ -1348,27 +1480,27 @@ static bool lu_jp_hex4(lu_jp *p, uint32_t *out) {
     return true;
 }
 
-static bool lu_jdec_s(lu_jp *p, lu_str *out) {
+/* The characters of a string into `b`; the caller frees `b` on failure. */
+static bool lu_jdec_s_into(lu_jp *p, lu_buf *b) {
     if (!lu_jp_eat(p, '"')) return lu_jp_fail(p, "expected a string");
-    lu_buf b = {0};
     for (;;) {
         if (p->pos >= p->len) return lu_jp_fail(p, "unterminated string");
         uint8_t c = p->s[p->pos++];
         if (c == '"') break;
         if (c < 0x20) return lu_jp_fail(p, "control character in a string");
         if (c != '\\') {
-            lu_buf_put(&b, &c, 1);
+            lu_buf_put(b, &c, 1);
             continue;
         }
         if (p->pos >= p->len) return lu_jp_fail(p, "unterminated string");
         uint8_t e = p->s[p->pos++];
         switch (e) {
-        case '"': case '\\': case '/': lu_buf_put(&b, &e, 1); break;
-        case 'n': lu_buf_cstr(&b, "\n"); break;
-        case 't': lu_buf_cstr(&b, "\t"); break;
-        case 'r': lu_buf_cstr(&b, "\r"); break;
-        case 'b': lu_buf_cstr(&b, "\b"); break;
-        case 'f': lu_buf_cstr(&b, "\f"); break;
+        case '"': case '\\': case '/': lu_buf_put(b, &e, 1); break;
+        case 'n': lu_buf_cstr(b, "\n"); break;
+        case 't': lu_buf_cstr(b, "\t"); break;
+        case 'r': lu_buf_cstr(b, "\r"); break;
+        case 'b': lu_buf_cstr(b, "\b"); break;
+        case 'f': lu_buf_cstr(b, "\f"); break;
         case 'u': {
             uint32_t cp;
             if (!lu_jp_hex4(p, &cp)) return false;
@@ -1381,11 +1513,20 @@ static bool lu_jdec_s(lu_jp *p, lu_str *out) {
                 if (low < 0xdc00 || low >= 0xe000) return lu_jp_fail(p, "unpaired surrogate in a string");
                 cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
             }
-            lu_put_utf8(&b, cp);
+            lu_put_utf8(b, cp);
             break;
         }
         default: return lu_jp_fail(p, "bad escape in string");
         }
+    }
+    return true;
+}
+
+static bool lu_jdec_s(lu_jp *p, lu_str *out) {
+    lu_buf b = {0};
+    if (!lu_jdec_s_into(p, &b)) {
+        lu_free(b.ptr);
+        return false;
     }
     *out = lu_buf_str(&b);
     return true;
@@ -1472,7 +1613,9 @@ static bool lu_jp_skip_at(lu_jp *p, int depth) {
     uint8_t c = p->s[p->pos];
     if (c == '"') {
         lu_str s;
-        return lu_jdec_s(p, &s);
+        if (!lu_jdec_s(p, &s)) return false;
+        lu_free((void *)s.ptr);
+        return true;
     }
     if (c == '{' || c == '[') {
         uint8_t close = c == '{' ? '}' : ']';
@@ -1481,7 +1624,9 @@ static bool lu_jp_skip_at(lu_jp *p, int depth) {
         for (;;) {
             if (c == '{') {
                 lu_str key;
-                if (!lu_jdec_s(p, &key) || !lu_jp_expect(p, ':', "expected `:`")) return false;
+                if (!lu_jdec_s(p, &key)) return false;
+                lu_free((void *)key.ptr);
+                if (!lu_jp_expect(p, ':', "expected `:`")) return false;
             }
             if (!lu_jp_skip_at(p, depth + 1)) return false;
             if (lu_jp_eat(p, close)) return true;
@@ -1534,9 +1679,16 @@ static char *lu_tmp_write(lu_str data) {
     char *path = lu_alloc((int64_t)strlen(dir) + 32);
     sprintf(path, "%s/lu-http-XXXXXX", dir);
     int fd = mkstemp(path);
-    if (fd < 0) return NULL;
+    if (fd < 0) {
+        lu_free(path);
+        return NULL;
+    }
     FILE *f = fdopen(fd, "wb");
-    if (!f) return NULL;
+    if (!f) {
+        close(fd);
+        lu_free(path);
+        return NULL;
+    }
     if (data.len > 0) fwrite(data.ptr, 1, (size_t)data.len, f);
     fclose(f);
     return path;
@@ -1571,6 +1723,7 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     for (int64_t i = 0; i < nheaders; i++) {
         if (memchr(headers[i].ptr, '\n', (size_t)headers[i].len) || memchr(headers[i].ptr, '\r', (size_t)headers[i].len)) {
             *err = lu_error_msg("a header cannot contain a line break: ", headers[i]);
+            lu_free(hb.ptr);
             return false;
         }
         lu_buf_raw(&hb, headers[i]);
@@ -1578,8 +1731,13 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     }
     char *hfile = lu_tmp_write(lu_buf_str(&hb));
     char *bfile = has_body ? lu_tmp_write(body) : NULL;
+    lu_free(hb.ptr);
     if (!hfile || (has_body && !bfile)) {
         *err = lu_error_msg("cannot create a temporary file for the request to ", url);
+        if (hfile) remove(hfile);
+        if (bfile) remove(bfile);
+        lu_free(hfile);
+        lu_free(bfile);
         return false;
     }
     /* -g: no {} or [] globs in the URL; only http and https; `--`: the URL
@@ -1592,12 +1750,14 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     lu_buf_cstr(&at, "@");
     lu_buf_cstr(&at, hfile);
     lu_shell_quote(&cmd, lu_buf_str(&at));
+    lu_free(at.ptr);
     if (bfile) {
         lu_buf_cstr(&cmd, " --data-binary ");
         lu_buf bat = {0};
         lu_buf_cstr(&bat, "@");
         lu_buf_cstr(&bat, bfile);
         lu_shell_quote(&cmd, lu_buf_str(&bat));
+        lu_free(bat.ptr);
     }
     lu_buf_cstr(&cmd, " -w '\\n%{http_code}' -- ");
     lu_shell_quote(&cmd, url);
@@ -1611,8 +1771,11 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
         while ((n = fread(chunk, 1, sizeof chunk, pipe)) > 0) lu_buf_put(&res, chunk, (int64_t)n);
     }
     int status = pipe ? pclose(pipe) : -1;
+    lu_free(cmd.ptr);
     remove(hfile);
+    lu_free(hfile);
     if (bfile) remove(bfile);
+    lu_free(bfile);
     lu_str text = lu_buf_str(&res);
     /* The last line is the status code. */
     int64_t nl = text.len;
@@ -1621,6 +1784,7 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     lu_str content = {text.ptr, nl > 0 ? nl - 1 : 0};
     if (status != 0) {
         *err = lu_error_msg("request failed: ", lu_str_trim(content));
+        lu_free(res.ptr);
         return false;
     }
     if (code.len != 3 || code.ptr[0] != '2') {
@@ -1632,6 +1796,7 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
         lu_buf_cstr(&m, ": ");
         lu_buf_raw(&m, content);
         *err = (lu_error){lu_buf_str(&m)};
+        lu_free(res.ptr);
         return false;
     }
     *out = content;
@@ -1701,6 +1866,7 @@ static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
     lu_buf_cstr(&url, "tcp://");
     lu_buf_raw(&url, addr);
     lu_caps *c = lu_caps_deny("net", lu_buf_str(&url));
+    lu_free(url.ptr);
     if (!c) return false;
     *err = lu_caps_error(c, what, addr, "`net(\"<host>\")`");
     return true;
@@ -1817,19 +1983,24 @@ static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out,
     for (;;) {
         uint8_t c;
         int64_t got;
-        if (!lu_sock_read_exact(fd, &c, 1, &got, err)) return false;
+        if (!lu_sock_read_exact(fd, &c, 1, &got, err)) {
+            lu_free(b.ptr);
+            return false;
+        }
         if (got == 0) {
             if (b.len == 0) {
                 *out = (lu_str){0};
                 return true;
             }
             *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+            lu_free(b.ptr);
             return false;
         }
         lu_buf_put(&b, &c, 1);
         if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) break;
         if (b.len > max) {
             *err = lu_error_msg("the message is too long", (lu_str){0});
+            lu_free(b.ptr);
             return false;
         }
     }
@@ -1844,9 +2015,13 @@ static bool lu_sock_read_n(int64_t fd, int64_t n, lu_str *out, lu_error *err) {
     }
     uint8_t *buf = lu_alloc(n);
     int64_t got;
-    if (!lu_sock_read_exact(fd, buf, n, &got, err)) return false;
+    if (!lu_sock_read_exact(fd, buf, n, &got, err)) {
+        lu_free(buf);
+        return false;
+    }
     if (got < n) {
         *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+        lu_free(buf);
         return false;
     }
     *out = (lu_str){buf, n};
@@ -1923,6 +2098,7 @@ static void lu_sha1(const uint8_t *data, size_t len, uint8_t out[20]) {
         }
         h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e;
     }
+    lu_free(m);
     for (int i = 0; i < 5; i++) {
         out[4 * i] = (uint8_t)(h[i] >> 24);
         out[4 * i + 1] = (uint8_t)(h[i] >> 16);
@@ -1949,6 +2125,7 @@ static lu_str lu_ws_accept_key(lu_str key) {
     lu_buf_cstr(&b, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
     uint8_t digest[20];
     lu_sha1(b.ptr, (size_t)b.len, digest);
+    lu_free(b.ptr);
     return lu_base64(digest, 20);
 }
 
@@ -1989,7 +2166,9 @@ static bool lu_ws_frame(int64_t fd, int opcode, lu_str payload, bool mask, lu_er
     int64_t start = b.len;
     lu_buf_put(&b, payload.ptr, payload.len);
     if (mask) for (int64_t i = 0; i < payload.len; i++) b.ptr[start + i] ^= key[i % 4];
-    return lu_sock_write(fd, lu_buf_str(&b), err);
+    bool ok = lu_sock_write(fd, lu_buf_str(&b), err);
+    lu_free(b.ptr);
+    return ok;
 }
 
 static bool lu_ws_send(int64_t fd, lu_str text, bool mask, lu_error *err) { return lu_ws_frame(fd, 1, text, mask, err); }
@@ -2001,8 +2180,8 @@ static void lu_ws_close(int64_t fd, bool mask) {
 
 /* The next message: false in `*some` once the peer closed. Answers pings,
  * and puts fragments together. */
-static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {
-    lu_buf msg = {0};
+static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err, lu_buf *msgp) {
+#define msg (*msgp)
     bool started = false; /* a fragmented message is going on */
     for (;;) {
         uint8_t h[2];
@@ -2052,21 +2231,31 @@ static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, l
             if (got < 4) { *some = false; return true; }
         }
         uint8_t *data = lu_alloc((int64_t)len);
-        if (!lu_sock_read_exact(fd, data, (int64_t)len, &got, err)) return false;
-        if (got < (int64_t)len) { *some = false; return true; }
+        if (!lu_sock_read_exact(fd, data, (int64_t)len, &got, err)) {
+            lu_free(data);
+            return false;
+        }
+        if (got < (int64_t)len) { lu_free(data); *some = false; return true; }
         if (masked) for (uint64_t i = 0; i < len; i++) data[i] ^= key[i % 4];
         lu_str payload = {data, (int64_t)len};
         if (opcode == 8) { /* close: answer it */
             lu_ws_frame(fd, 8, (lu_str){0}, mask_replies, err);
+            lu_free(data);
             *some = false;
             return true;
         }
         if (opcode == 9) { /* ping */
-            if (!lu_ws_frame(fd, 10, payload, mask_replies, err)) return false;
+            bool sent = lu_ws_frame(fd, 10, payload, mask_replies, err);
+            lu_free(data);
+            if (!sent) return false;
             continue;
         }
-        if (opcode == 10) continue; /* pong */
+        if (opcode == 10) { /* pong */
+            lu_free(data);
+            continue;
+        }
         lu_buf_put(&msg, payload.ptr, payload.len);
+        lu_free(data);
         started = true;
         if (fin) break;
     }
@@ -2078,4 +2267,13 @@ static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, l
     *some = true;
     *out = lu_buf_str(&msg);
     return true;
+}
+#undef msg
+
+/* The message is in a buffer that is freed unless it is handed out. */
+static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {
+    lu_buf msg = {0};
+    bool ok = lu_ws_recv_into(fd, mask_replies, some, out, err, &msg);
+    if (!(ok && *some)) lu_free(msg.ptr);
+    return ok;
 }

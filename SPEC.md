@@ -473,9 +473,11 @@ The rules are Rust's:
 ```lu
 let a = Guard("a")
 let b = Guard("b")
-let a = Guard("a2")        // shadows `a`; the first `a` lives on
-let _ = Guard("c")         // dropped here
-// end of scope: a2, b, a
+if ready {
+    let a = Guard("a2")    // shadows `a`; the outer `a` lives on
+    let _ = Guard("c")     // dropped here
+}                          // a2 is dropped here
+// end of scope: b, a
 ```
 
 `defer` statements run when the function returns, before its locals are dropped, so a deferred statement can still use them.

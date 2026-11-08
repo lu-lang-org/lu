@@ -16,6 +16,8 @@
 //!   `LU_ASAN_FLAGS` if set), which
 //!   must behave as in `golden.rs` too: it finds use-after-free and double
 //!   free once values are freed. Leak detection is off (`leaks.txt` does that).
+//! - `gmalloc` (opt-in with `LU_GMALLOC=1`, macOS): the same programs run
+//!   with Guard Malloc injected, where AddressSanitizer is unusable.
 //! - `runtime_counts_allocations`: a small C program checks the allocation
 //!   counter and the leak report of the runtime itself.
 
@@ -228,6 +230,68 @@ fn asan() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// Opt-in with `LU_GMALLOC=1` (macOS): the same programs run with Guard
+/// Malloc (`libgmalloc`), which puts every block next to an unmapped page, so
+/// a use after free or an overflow is a crash. Where AddressSanitizer does not
+/// work, this is the memory checker.
+#[test]
+fn gmalloc() {
+    if !std::env::var("LU_GMALLOC").is_ok_and(|v| v == "1") {
+        eprintln!("note: set LU_GMALLOC=1 to run the programs under Guard Malloc (macOS)");
+        return;
+    }
+    let library = "/usr/lib/libgmalloc.dylib";
+    if !cfg!(target_os = "macos") || !Path::new(library).exists() {
+        eprintln!("note: LU_GMALLOC=1 needs Guard Malloc ({library}), which exists on macOS only: skipped");
+        return;
+    }
+    // `lu run` builds the program and runs it, so the library must reach only
+    // the program: it is injected by a wrapper script in place of the program.
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("gmalloc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let outcomes = run_programs_injected(&dir, library);
+    let failures = failures_of(&outcomes);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// Builds each program of the suite (`lu build`) and runs it with `library`
+/// injected (`DYLD_INSERT_LIBRARIES`), a few at a time.
+fn run_programs_injected(dir: &Path, library: &str) -> Vec<Outcome> {
+    let programs = common::programs(false);
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(BTreeMap::new());
+    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                let Some(program) = programs.get(i) else { break };
+                let exe = dir.join(format!("p{i}"));
+                let built = Command::new(common::lu()).arg("build").arg(&program.path).arg("-o").arg(&exe).env("LU_DROPS", "1").output().unwrap();
+                let output = if built.status.success() {
+                    Command::new(&exe)
+                        .args(program.args())
+                        .env("LU_DROPS", "1")
+                        .env("DYLD_INSERT_LIBRARIES", library)
+                        .env("MALLOC_PROTECT_BEFORE", "0")
+                        .output()
+                        .unwrap()
+                } else {
+                    built
+                };
+                let outcome = Outcome {
+                    id: program.id.clone(),
+                    problems: common::problems(&program.source(), &program.expected(), &output),
+                    leak: Leak::Clean,
+                };
+                results.lock().unwrap().insert(program.id.clone(), outcome);
+            });
+        }
+    });
+    results.into_inner().unwrap().into_values().collect()
+}
+
 const RUNTIME_TEST: &str = r#"
 #define LU_FILES {"memory_test.c"}
 #include "RUNTIME_H"
@@ -266,16 +330,16 @@ int main(int argc, char **argv) {
         lu_buf buf = {0};
         for (int i = 0; i < 10000; i++) lu_buf_put(&buf, "x", 1);
         CHECK(lu_live_count() == 1, 10);
-        lu_free(buf.ptr);
+        lu_buf_free(&buf);
         CHECK(lu_live_count() == 0, 11);
 
         lu_str text;
         lu_error err;
         CHECK(lu_fs_read_file(LU_STR("RUNTIME_H", strlen("RUNTIME_H")), &text, &err), 12);
         CHECK(lu_live_count() == 1, 13); /* the content */
-        lu_free((void *)text.ptr);
+        lu_str_release(text);
         CHECK(!lu_fs_read_file(LU_STR("/no/such/file", 13), &text, &err), 14);
-        lu_free((void *)err.message.ptr);
+        lu_str_release(err.message);
         CHECK(lu_live_count() == 0, 15);
         CHECK(lu_fs_exists(LU_STR("/", 1)), 16);
         CHECK(lu_live_count() == 0, 17);
@@ -284,7 +348,7 @@ int main(int argc, char **argv) {
         int64_t count;
         CHECK(lu_fs_list_dir(LU_STR("/", 1), &names, &count, &err), 18);
         CHECK(lu_live_count() == count + 1, 19); /* the names and the array */
-        for (int64_t i = 0; i < count; i++) lu_free((void *)names[i].ptr);
+        for (int64_t i = 0; i < count; i++) lu_str_release(names[i]);
         lu_free(names);
         CHECK(lu_live_count() == 0, 20);
 
@@ -315,6 +379,102 @@ int main(int argc, char **argv) {
         CHECK(lu_live_count() == 1, 30); /* the task's flag: the scope and boot are released */
         lu_free(done);
         CHECK(lu_live_count() == 0, 31);
+        return 0;
+    }
+    if (!strcmp(mode, "strings")) {
+        /* new, retain, release: one counted block per heap string */
+        lu_str a = lu_str_new(5);
+        memcpy((uint8_t *)a.ptr, "hello", 5);
+        CHECK(a.buf && a.buf->rc == 1 && a.len == 5 && lu_live_count() == 1, 40);
+        lu_str b = lu_str_retain(a);
+        CHECK(b.buf == a.buf && a.buf->rc == 2 && lu_live_count() == 1, 41);
+        lu_str_release(b);
+        CHECK(a.buf->rc == 1 && lu_live_count() == 1, 42);
+        lu_str_release(a);
+        CHECK(lu_live_count() == 0, 43);
+
+        /* immortal strings: literals, "", bool_to_str; retain and release do nothing */
+        lu_str lit = LU_STR("literal", 7);
+        CHECK(lit.buf == NULL, 44);
+        lu_str_release(lu_str_retain(lit));
+        lu_str_release(lu_bool_to_str(true));
+        lu_str_release(lu_str_new(0));
+        CHECK(lu_live_count() == 0, 45);
+
+        /* producers hand out owned strings; the empty-operand fast paths share the buffer */
+        lu_str n = lu_int_to_str(42);
+        CHECK(n.buf && n.buf->rc == 1 && lu_str_eq(n, LU_STR("42", 2)), 46);
+        lu_str c = lu_str_concat(lit, n);
+        CHECK(c.buf && c.buf != n.buf && lu_str_eq(c, LU_STR("literal42", 9)), 47);
+        lu_str same = lu_str_concat(n, LU_STR("", 0));
+        CHECK(same.buf == n.buf && n.buf->rc == 2, 48);
+        lu_str_release(same);
+        lu_str again = lu_str_repeat(n, 1, 0);
+        CHECK(again.buf && again.buf != n.buf && n.buf->rc == 1 && lu_str_eq(again, n), 49);
+        lu_str none = lu_str_repeat(c, 0, 0);
+        CHECK(none.len == 0 && c.buf->rc == 1, 50);
+        lu_str_release(none);
+        lu_str_release(again);
+        lu_str_release(n);
+        CHECK(lu_live_count() == 1, 51); /* c */
+
+        /* a slice shares the bytes and keeps the buffer alive after the original is released */
+        lu_str part = lu_str_slice(c, 3, 9, 0);
+        CHECK(part.buf == c.buf && c.buf->rc == 2 && part.ptr == c.ptr + 3, 52);
+        lu_str tail = lu_str_concat(part, LU_STR("  ", 2));
+        lu_str padded = lu_str_concat(LU_STR("  ", 2), tail);
+        lu_str_release(tail);
+        CHECK(lu_live_count() == 2, 53);
+        lu_str trimmed = lu_str_trim(padded);
+        CHECK(trimmed.buf == padded.buf && padded.buf->rc == 2, 54);
+        lu_str_release(padded);
+        lu_str_release(c);
+        CHECK(lu_live_count() == 2, 55); /* part keeps c's buffer; trimmed keeps padded's */
+        CHECK(lu_str_eq(part, LU_STR("eral42", 6)) && lu_str_eq(trimmed, LU_STR("eral42", 6)), 56);
+        lu_str_release(trimmed);
+        lu_str_release(part);
+        CHECK(lu_live_count() == 0, 57);
+
+        /* a buffer handed over by lu_buf_str becomes a counted string */
+        lu_buf buf = {0};
+        lu_buf_cstr(&buf, "abc");
+        lu_str viewed = lu_buf_view(&buf);
+        CHECK(viewed.buf == NULL && viewed.len == 3, 58);
+        lu_str owned = lu_buf_str(&buf);
+        CHECK(owned.buf && owned.buf->rc == 1 && buf.ptr == NULL && lu_live_count() == 1, 59);
+        lu_str_release(owned);
+        CHECK(lu_live_count() == 0, 60);
+
+        /* JSON: raw text is a part of the input, a decoded string is new */
+        const char *json = "{\"k\": \"v\"}";
+        lu_str text = lu_str_new((int64_t)strlen(json));
+        memcpy((uint8_t *)text.ptr, json, strlen(json));
+        lu_jp jp = lu_jp_new(text);
+        lu_str raw;
+        CHECK(lu_jdec_raw(&jp, &raw) && raw.buf == text.buf && text.buf->rc == 2, 61);
+        lu_str_release(raw);
+        lu_str_release(text);
+        CHECK(lu_live_count() == 0, 62);
+        return 0;
+    }
+    if (!strcmp(mode, "uaf")) {
+        /* reads a string after its last release: garbage with LU_POISON=1 */
+        lu_str s = lu_str_new(4);
+        memcpy((uint8_t *)s.ptr, "live", 4);
+        lu_str_release(s);
+        printf("%s\n", s.ptr[0] == 0xDD && s.ptr[3] == 0xDD ? "poisoned" : "intact");
+        return 0;
+    }
+    if (!strcmp(mode, "double")) {
+        lu_str s = lu_str_new(4);
+        lu_str_release(s);
+        lu_str_release(s);
+        return 0;
+    }
+    if (!strcmp(mode, "double-free")) {
+        void *p = lu_alloc(8);
+        lu_free(p);
+        lu_free(p);
         return 0;
     }
     if (!strcmp(mode, "leak")) {
@@ -352,7 +512,7 @@ fn runtime_counts_allocations() {
 
     let run = |mode: &str, leaks: bool| -> Output {
         let mut command = Command::new(&exe);
-        command.arg(mode);
+        command.arg(mode).env_remove("LU_POISON");
         if leaks {
             command.env("LU_LEAKS", "1");
         } else {
@@ -368,6 +528,30 @@ fn runtime_counts_allocations() {
     // the runtime's temporaries are released
     let o = run("runtime", false);
     assert_eq!(o.status.code(), Some(0), "runtime: {}", stderr(&o));
+
+    // counted strings: new, retain, release, immortals, slices, buffers
+    let o = run("strings", false);
+    assert_eq!(o.status.code(), Some(0), "strings: {}", stderr(&o));
+    let o = run("strings", true);
+    assert_eq!(o.status.code(), Some(0), "strings (leaks): {}", stderr(&o));
+    assert_eq!(stderr(&o), "", "strings leak nothing");
+
+    // LU_POISON=1: a freed block is filled with 0xDD and kept, and freeing it again aborts
+    let poisoned = |mode: &str| -> Output { Command::new(&exe).arg(mode).env("LU_POISON", "1").output().unwrap() };
+    let o = poisoned("uaf");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "poisoned\n", "{}", stderr(&o));
+    let o = run("uaf", false);
+    assert_eq!(o.status.code(), Some(0));
+    for mode in ["double", "double-free"] {
+        let o = poisoned(mode);
+        assert!(!o.status.success() && o.status.code() != Some(0), "{mode} with LU_POISON=1 must abort");
+        assert!(stderr(&o).contains("lu: invalid free"), "{mode}: {}", stderr(&o));
+    }
+    let o = run("double-free", false);
+    assert!(stderr(&o).contains("lu: invalid free"), "double-free: {}", stderr(&o));
+    let o = Command::new(&exe).arg("strings").env("LU_POISON", "1").env("LU_LEAKS", "1").output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "strings under LU_POISON: {}", stderr(&o));
+    assert_eq!(stderr(&o), "", "poisoned blocks are not counted as live");
 
     // the report: only with LU_LEAKS=1, and only after a normal end
     let o = run("leak", true);

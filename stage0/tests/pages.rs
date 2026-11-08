@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-const LUC0: &str = env!("CARGO_BIN_EXE_luc0");
+mod common;
 
 /// The server, stopped when the test ends (also when it fails).
 struct Server(Child);
@@ -39,7 +39,7 @@ fn pages() {
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let work = std::env::temp_dir().join(format!("luc0-dom-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("lu-dom-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
     let mut cases: Vec<_> = std::fs::read_dir(root.join("dom"))
         .unwrap()
@@ -50,7 +50,7 @@ fn pages() {
     let mut failures = Vec::new();
     for case in cases {
         let script = work.join(case.with_extension("js").file_name().unwrap());
-        let build = Command::new(LUC0).args(["build", "--js"]).arg(&case).arg("-o").arg(&script).output().unwrap();
+        let build = Command::new(common::lu()).args(["build", "--js"]).arg(&case).arg("-o").arg(&script).output().unwrap();
         let name = case.file_name().unwrap().to_string_lossy().into_owned();
         if !build.status.success() {
             failures.push(format!("{name}: build failed:\n{}", String::from_utf8_lossy(&build.stderr)));
@@ -93,10 +93,10 @@ fn serve_and_browse(program: &str, addr: &str, steps: &str, expected: &str) {
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = root.join("tests").join("fullstack");
-    let work = std::env::temp_dir().join(format!("luc0-fullstack-{}-{}", std::process::id(), addr.replace([':', '.'], "-")));
+    let work = std::env::temp_dir().join(format!("lu-fullstack-{}-{}", std::process::id(), addr.replace([':', '.'], "-")));
     std::fs::create_dir_all(&work).unwrap();
     let exe = work.join("app");
-    let build = Command::new(LUC0).arg("build").arg(root.join(program)).arg("-o").arg(&exe).output().unwrap();
+    let build = Command::new(common::lu()).arg("build").arg(root.join(program)).arg("-o").arg(&exe).output().unwrap();
     assert!(build.status.success(), "build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
     let _server = Server(Command::new(&exe).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());

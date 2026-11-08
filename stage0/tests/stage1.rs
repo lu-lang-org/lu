@@ -23,15 +23,17 @@
 //!   itself.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
 //!   the same C.
+//! - Bootstrap seed: `bootstrap/lu.c` is the C of stage1; the system C
+//!   compiler turns it into `lu`, which builds a compiler that emits the
+//!   same seed.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LUC0: &str = env!("CARGO_BIN_EXE_luc0");
+mod common;
+use common::repo;
 
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
-}
+const LUC0: &str = env!("CARGO_BIN_EXE_luc0");
 
 /// Builds stage1 into a fresh temporary directory and returns the binary.
 fn build_stage1() -> PathBuf {
@@ -152,6 +154,8 @@ fn checkers_agree() {
 fn diagnostics(stderr: &str) -> String {
     let mut out = String::new();
     for line in stderr.lines() {
+        // luc0 names itself in two hints; `lu` says `lu`.
+        let line = &line.replace("`luc0 ", "`lu ");
         let t = line.trim_start_matches(|c: char| c == ' ' || c.is_ascii_digit());
         if line.starts_with("error") || line.starts_with("note: ") || line.ends_with(" found") {
             out.push_str(line);
@@ -279,15 +283,7 @@ fn rebuild(compiler: &Path, out: &Path) -> Vec<u8> {
     assert!(c.status.success(), "{} could not compile stage1:\n{}", compiler.display(), String::from_utf8_lossy(&c.stderr));
     let source = out.with_extension("c");
     std::fs::write(&source, &c.stdout).unwrap();
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let mut command = Command::new(&cc);
-    command.args(["-std=gnu11", "-O2", "-w", "-pthread"]);
-    let version = Command::new(&cc).arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    if version.contains("clang") {
-        command.arg("-fbracket-depth=4096");
-    }
-    let built = command.arg("-o").arg(out).arg(&source).output().unwrap();
-    assert!(built.status.success(), "the C of stage1 did not compile:\n{}", String::from_utf8_lossy(&built.stderr));
+    common::cc(&source, out);
     c.stdout
 }
 
@@ -532,4 +528,45 @@ fn caps_agree() {
     eprintln!("caps_agree: {compared} programs compared");
     assert!(compared > 25, "too few programs: {compared}");
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The seed as `compiler` emits it. The C names the source files, so it is
+/// always made from the repository root with the module spelled `stage1`.
+fn emit_seed(compiler: &Path) -> std::process::Output {
+    Command::new(compiler).arg("emit-c").arg("stage1").current_dir(repo()).output().unwrap()
+}
+
+/// `bootstrap/lu.c`: the C of stage1 with the runtimes and standard modules
+/// embedded, so a clean checkout builds `lu` with a C compiler alone.
+/// Regenerate with `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current`.
+#[test]
+fn bootstrap_is_current() {
+    let path = repo().join("bootstrap").join("lu.c");
+    let lu1 = build_stage1();
+    let c = emit_seed(&lu1);
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    assert!(c.status.success(), "lu1 could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
+    if std::env::var("LU_UPDATE_BOOTSTRAP").is_ok() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &c.stdout).unwrap();
+    }
+    let have = std::fs::read(&path).unwrap_or_default();
+    assert!(have == c.stdout, "bootstrap/lu.c is out of date: run `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current`");
+}
+
+/// The seed is a fixed point: `lu` built from it builds stage1 into a
+/// compiler that emits the seed again.
+#[test]
+fn bootstrap_seed_is_a_fixed_point() {
+    let seed = std::fs::read(repo().join("bootstrap").join("lu.c")).unwrap();
+    let lu = common::lu();
+    let dir = std::env::temp_dir().join(format!("lu-seed-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let again = dir.join("lu-again");
+    let built = Command::new(lu).arg("build").arg(repo().join("stage1")).arg("-o").arg(&again).output().unwrap();
+    assert!(built.status.success(), "lu (from the seed) could not build stage1:\n{}", String::from_utf8_lossy(&built.stderr));
+    let c = emit_seed(&again);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(c.status.success(), "the rebuilt lu could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
+    assert!(c.stdout == seed, "the compiler built from the seed emits another C than the seed: {}", first_difference(&seed, &c.stdout));
 }

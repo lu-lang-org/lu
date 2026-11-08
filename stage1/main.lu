@@ -258,7 +258,7 @@ fn compile(f: own Front) -> Checked {
     }
     let again = check_expanded(expanded.program, expanded.hints)
     if again.diags.len() > 0 {
-        io.eprint("internal error: the expansion of generics produced invalid code (this is a luc0 bug)")
+        io.eprint("internal error: the expansion of generics produced invalid code (this is a lu bug)")
         report(map, again.diags, true)
         os.exit(1)
     }
@@ -292,7 +292,7 @@ fn native_checks(c: Checked) {
 /// `runtime` is the text of `lu_rt.h` and `js_runtime` that of `lu_rt.js`.
 fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
     if !c.info.fns.has("main") && !c.info.fns.has("main__guard") {
-        io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `luc0 build --js`")
+        io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `lu build --js`")
         os.exit(1)
     }
     native_checks(c)

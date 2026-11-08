@@ -1115,7 +1115,7 @@ Printing, the clock, `sleep` and spawning tasks need no capability.
 - A function **without** `uses` is not limited, except when the model calls it as a tool: a function given to `ai.tool` runs with its capabilities, so without a `uses` clause it is pure (it cannot touch the network, the filesystem, the environment or processes). What a model can trigger is limited by default.
 - **At compile time**, the compiler follows the calls of every function with a `uses` clause and of every function given to `ai.tool` (to functions and methods, at any depth) and reports any standard library operation their capabilities do not cover, with where it happens. Calls through interfaces and function values cannot be followed: the runtime covers those.
 - **At run time**, a function with a `uses` clause always runs with its capabilities, however it is called. An operation outside them fails with an error that names the function and the capability to add (`os.env` gives `none` and `fs.exists` gives `false`). The limits also apply to the tasks it spawns and to everything it calls, including agents and models; a limited function called from another one has the capabilities both allow. A closure keeps the capabilities of the place where it was created, wherever it is later called (and also gets those of where it is called), and a `main` with a `uses` clause runs within it. Paths are resolved like the operating system does, one name at a time: a symbolic link (even to a file that does not exist yet) is followed before a later `..` applies.
-- `luc0 caps <module>` lists the capabilities of every function that declares them and of every function given to `ai.tool`.
+- `lu caps <module>` lists the capabilities of every function that declares them and of every function given to `ai.tool`.
 
 ### In stage0
 
@@ -1233,7 +1233,7 @@ fn main() -> ! {
 
 ### The browser
 
-A program can also run in the browser: `luc0` compiles it to JavaScript (one file, no dependencies, for browsers and Node). The browser part starts at `fn browser()`; it lives in the same module as the server, so both use the same types, and the compiler checks every message between them:
+A program can also run in the browser: `lu` compiles it to JavaScript (one file, no dependencies, for browsers and Node). The browser part starts at `fn browser()`; it lives in the same module as the server, so both use the same types, and the compiler checks every message between them:
 
 ```lu
 import "std/http"
@@ -1278,7 +1278,7 @@ fn browser() -> ! {
 }
 ```
 
-- **Building.** `luc0 build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `luc0 build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `luc0 run --js app.lu` runs it with Node, and `luc0 emit-js` prints it.
+- **Building.** `lu build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `lu build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `lu run --js app.lu` runs it with Node, and `lu emit-js` prints it.
 - **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: the browser has no `std/fs`, `os.run`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
 - **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int` is exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow`, and a larger literal is a compile error.
 - **Tasks** run on one thread, each until it waits (a channel, `select`, `wait`, `time.sleep`, a `Mutex` or I/O): `time.sleep(0)` lets the others run, and a task that never waits keeps them waiting. Channels, `select`, `scope` and deadlock detection behave as in native code. Recursion is limited by the JavaScript engine's stack (about 10,000 calls in Node).
@@ -1341,6 +1341,12 @@ A single `lu` binary, Go-style:
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu test` | Run `test fn` functions |
 | `lu fmt` | Canonical formatter (no configuration) |
+
+Built today: `run`, `build`, `check`, `caps`, `emit-c`, `emit-js`, and `lex` and `parse` (the token list and the syntax tree). `lu` is stage1 (§17): one binary with the C and JavaScript runtimes and the standard modules inside. It needs `cc` (or `$CC`) to build native programs and `node` to run JavaScript. A clean checkout builds it with a C compiler alone:
+
+```
+cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
+```
 
 ---
 
@@ -1425,8 +1431,8 @@ The Lu compiler will be written in Lu. Because no Lu compiler existed, it is boo
 | Stage | Written in | Role |
 |---|---|---|
 | **stage0** (`luc0`) | Rust | The first compiler. It started with the **Lu0** subset and grows into the full language (see the strategy below). Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
-| **stage1** | Lu | The compiler written in Lu0, compiled by stage0. It compiles Lu0 to C, so it compiles itself. |
-| **stage2** | Lu | stage1 compiling itself. Its output equals stage1's, so Lu is self-hosted for Lu0; stage0 is retired once stage1 compiles the whole language (M12). |
+| **stage1** (`lu`) | Lu | The compiler written in Lu, first compiled by stage0. It compiles the whole language to C, so it compiles itself. |
+| **stage2** | Lu | stage1 compiling itself. Its output equals stage1's: Lu is self-hosted. |
 
 **Strategy: the language first, self-hosting last.** The whole language is built in stage0 first, so Lu becomes usable for agents early and every feature is written once. stage1 is completed at the end, when it can be written in full Lu (with generics, interfaces and closures), which is far easier than in Lu0. Go followed the same path: its compiler was written in C until Go 1.5.
 
@@ -1449,7 +1455,7 @@ stage0 compiles one module: a `.lu` file, or a directory whose `.lu` files form 
 
 ### Building stage1
 
-stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. It is written in Lu0, and it compiles Lu0: every feature stage1 uses, stage1 must compile, so a small language makes self-hosting reachable first. The rest of the language comes after (M12), on a compiler that already builds itself.
+stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. It started in Lu0, so that a small language made self-hosting reachable first; it now compiles the whole language, and may use all of it (Lu0 is a subset, so nothing has to be rewritten).
 
 Each phase is verified by **differential testing** against stage0, and `cargo test` runs the comparisons (`stage0/tests/stage1.rs`):
 
@@ -1461,17 +1467,15 @@ Each phase is verified by **differential testing** against stage0, and `cargo te
 | C backend | `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for byte, for the Lu0 programs in `stage0/tests/run` and for stage1 | Done |
 | Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Done |
 
-Lu0 has no way to run another program, so `lu1` writes C and `cc` builds it, with the runtime header of stage0:
+`lu` builds programs by writing C and running `cc` (`os.run`). The runtimes are embedded in it (`stage1/runtime.lu`), so building needs no stage0 files:
 
 ```
-luc0 build stage1 -o lu1
-lu1 emit-c stage1 stage0/runtime/lu_rt.h > lu2.c
-cc -std=gnu11 -O2 -pthread lu2.c -o lu2       # stage1, built by itself
+lu build stage1 -o lu2        # stage1, built by itself
 ```
 
 ### Completing stage1 (M12)
 
-stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte. stage1 stays written in Lu0, so luc0 can always build it.
+stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte. stage1 stays buildable by luc0 while stage0 is kept.
 
 | Slice | Adds to stage1 | Status |
 |---|---|---|
@@ -1483,7 +1487,13 @@ stage1 grows to the whole language in slices, each verified like the phases abov
 | Concurrency | `spawn`, channels, `select`, `scope`, `Mutex`, `Shared`, `Atomic`, and `std/time`; what tasks capture, with the diagnostics of stage0's checker and ownership checker | Done |
 | The rest of the language | `uses`, the JSON built-ins, `ai.tool`, and the standard modules written in Lu (`std/http`, `std/ai`, `std/ui`), embedded in stage1 (`stage1/stdlib.lu`, generated), and `lu1 caps` | Done |
 | JavaScript | the browser backend (`stage1/jsgen.lu`): `lu1 emit-js`, and the browser part embedded by `emit-c`, the same JavaScript byte for byte as luc0 | Done |
-| Retirement | `lu`, built from stage1, replaces luc0: the runtimes and standard modules are embedded, and every test passes with it | Planned |
+| Retirement | `lu`, built from stage1, replaces luc0: the runtimes and standard modules are embedded, the seed `bootstrap/lu.c` builds it from a clean checkout, and the test suites run with it | Done |
+
+### The bootstrap seed
+
+`bootstrap/lu.c` is the C that `lu emit-c stage1` writes (from the repository root), runtimes and standard modules included. A clean checkout builds `lu` from it with a C compiler (the command in §13), with no Rust and no earlier `lu`. The seed is a fixed point: the `lu` it builds, given `build stage1`, emits the seed again. `cargo test` keeps it honest: `bootstrap_is_current` fails when stage1, a runtime or a standard module changed and the seed did not, and `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current` regenerates it (after the runtime and standard-module files, as their tests say).
+
+The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from the seed. stage0 is frozen: it stays as a reference for the differential tests (`stage1.rs`), is not extended, and is kept until M13 (destruction, in the self-hosted compiler) is done.
 
 ## 18. Implementation roadmap
 

@@ -1,4 +1,4 @@
-//! Golden tests for luc0.
+//! Golden tests for `lu`, the compiler built from the bootstrap seed.
 //!
 //! - `tests/run/*.lu` are compiled and run. Stdout must equal the matching
 //!   `.out` file. Leading comment lines can set expectations:
@@ -15,7 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const LUC0: &str = env!("CARGO_BIN_EXE_luc0");
+mod common;
 
 fn cases(dir: &str) -> Vec<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir);
@@ -81,7 +81,7 @@ fn run_all(js: bool) {
         let args: Vec<String> = header(&src, "args")
             .map(|a| a.split_whitespace().map(str::to_string).collect())
             .unwrap_or_default();
-        let mut command = Command::new(LUC0);
+        let mut command = Command::new(common::lu());
         command.arg("run");
         if js {
             command.arg("--js");
@@ -134,7 +134,7 @@ fn error_cases() {
     for path in cases("errors") {
         let src = std::fs::read_to_string(&path).unwrap();
         let expected = header(&src, "error").unwrap_or_else(|| panic!("{} has no `// error:` header", name(&path)));
-        let output = Command::new(LUC0).arg("check").arg(&path).output().unwrap();
+        let output = Command::new(common::lu()).arg("check").arg(&path).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             failures.push(format!("{}: compiled, but expected error `{expected}`", name(&path)));
@@ -147,7 +147,7 @@ fn error_cases() {
 
 #[test]
 fn rejects_non_lu_files() {
-    let output = Command::new(LUC0).args(["check", "main.txt"]).output().unwrap();
+    let output = Command::new(common::lu()).args(["check", "main.txt"]).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("is not a `.lu` file"));
 }

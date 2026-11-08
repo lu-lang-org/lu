@@ -1,0 +1,81 @@
+// Temporaries die at the end of the statement that made them, newest first:
+// the arguments of borrowed parameters, receivers, the parts of an
+// interpolation, and the operands of `+`.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn (g: Guard) label() -> str {
+    return g.name
+}
+
+fn show(a: Guard, b: Guard) -> int {
+    print("show {a.name} {b.name}")
+    return 1
+}
+
+fn take(a: own Guard, b: Guard) -> int {
+    print("take {a.name} {b.name}")
+    return 2
+}
+
+fn fails() -> int! {
+    return error("no")
+}
+
+fn through(flag: bool) -> int! {
+    let kept = guard("kept")
+    let n = show(guard("t1"), guard("t2")) + fails()?
+    print("not reached {n}")
+    return n
+}
+
+fn guarded(flag: bool) -> bool {
+    return flag && show(guard("g1"), guard("g2")) == 1
+}
+
+fn main() {
+    print("-- arguments")
+    let n = show(guard("a"), guard("b"))
+    print("after {n}")
+    print("-- own and borrowed")
+    let m = take(guard("c"), guard("d"))
+    print("after {m}")
+    print("-- receivers")
+    let text = guard("r").label() + guard("s").label()
+    print("text {text}")
+    print("-- interpolation")
+    print("x {guard("i").name} y {guard("j").label()}")
+    print("-- field of a temporary")
+    let len = guard("field").name.len()
+    print("len {len}")
+    print("-- discarded")
+    show(guard("e"), guard("f"))
+    print("-- nested")
+    let k = show(guard("outer1"), guard(guard("seed").label() + "-copy"))
+    print("k {k}")
+    print("-- the condition of an if")
+    if show(guard("c1"), guard("c2")) == 1 {
+        print("in the branch")
+    }
+    print("-- the condition of a loop")
+    var round = 0
+    for show(guard("w1"), guard("w2")) + round < 3 {
+        round += 1
+        print("round {round}")
+    }
+    print("-- not evaluated")
+    print(guarded(false))
+    print(guarded(true))
+    print("-- early exit")
+    print(through(true) or -1)
+    print("-- done")
+}

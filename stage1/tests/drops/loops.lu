@@ -1,0 +1,79 @@
+// A loop that owns its list drops the items it did not reach when it ends
+// early; a loop over a temporary list drops the list after the loop.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn guards(prefix: str, n: int) -> []Guard {
+    var out: []Guard = []
+    for i in 0..n {
+        out.push(guard("{prefix}{i}"))
+    }
+    return out
+}
+
+fn break_early() {
+    let items = guards("a", 4)
+    for g in own items {
+        print("see {g.name}")
+        if g.name == "a1" {
+            break
+        }
+    }
+    print("after break_early")
+}
+
+fn return_early() -> int {
+    let items = guards("b", 3)
+    let extra = guard("extra")
+    for g in own items {
+        if g.name == "b0" {
+            return 1
+        }
+    }
+    return 2
+}
+
+fn to_the_end() {
+    for g in own guards("c", 2) {
+        print("see {g.name}")
+    }
+    print("after to_the_end")
+}
+
+fn temporary_list() {
+    for g in guards("d", 2) {
+        print("see {g.name}")
+    }
+    print("after temporary_list")
+}
+
+fn temporary_list_break() {
+    for g in guards("e", 3) {
+        if g.name == "e1" {
+            break
+        }
+    }
+    print("after temporary_list_break")
+}
+
+fn main() {
+    print("-- break")
+    break_early()
+    print("-- return")
+    print(return_early())
+    print("-- to the end")
+    to_the_end()
+    print("-- temporary list")
+    temporary_list()
+    print("-- temporary list, break")
+    temporary_list_break()
+}

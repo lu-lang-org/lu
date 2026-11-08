@@ -1,0 +1,88 @@
+// A field moved out of a variable leaves the others to the variable: they are
+// dropped in declaration order when it goes out of scope, and a field moved on
+// some paths only is dropped on the others.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn eat(g: own Guard) {
+    print("eat {g.name}")
+}
+
+struct Trio {
+    first: Guard
+    second: Guard
+    third: Guard
+}
+
+struct Outer {
+    inner: Trio
+    tail: Guard
+}
+
+fn trio(prefix: str) -> Trio {
+    return Trio{ first: guard("{prefix}1"), second: guard("{prefix}2"), third: guard("{prefix}3") }
+}
+
+fn one_field() {
+    let t = trio("a")
+    eat(t.second)
+    print("end of one_field")
+}
+
+fn some_paths(flag: bool) {
+    let t = trio("b")
+    if flag {
+        eat(t.first)
+    }
+    print("end of some_paths")
+}
+
+fn nested() {
+    let o = Outer{ inner: trio("c"), tail: guard("tail") }
+    eat(o.inner.second)
+    print("end of nested")
+}
+
+fn reassigned() {
+    var t = trio("d")
+    eat(t.second)
+    t.second = guard("d2 again")
+    print("end of reassigned")
+}
+
+fn overwritten() {
+    var t = trio("e")
+    eat(t.first)
+    t = trio("f")
+    print("end of overwritten")
+}
+
+fn parameter(t: own Trio) {
+    eat(t.third)
+    print("end of parameter")
+}
+
+fn main() {
+    print("-- one field")
+    one_field()
+    print("-- some paths")
+    some_paths(true)
+    some_paths(false)
+    print("-- nested")
+    nested()
+    print("-- reassigned")
+    reassigned()
+    print("-- overwritten")
+    overwritten()
+    print("-- parameter")
+    parameter(trio("g"))
+}

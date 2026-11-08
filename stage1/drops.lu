@@ -369,12 +369,28 @@ fn (g: mut Gen) dup_function(t: Ty) {
 
 /// An owned local that is destroyed when it goes out of scope.
 struct Cleanup {
-    /// The variable, by the offset of its declaration (see `Place.key`).
+    /// The variable, by the offset of its declaration (see `Place.key`); -1
+    /// for what is not a variable (a temporary, a part of a value).
     key: int
-    /// The C variable.
+    /// The C variable, or the C place.
     c_name: str
     ty: Ty
     /// The C drop flag, or "" when the variable is never moved as a whole.
+    flag: str
+    /// C that runs after the drop: frees the box of a part of an enum.
+    after: str
+    /// The fields of the variable moved on their own, with their flags: what
+    /// is left of the variable is dropped field by field.
+    parts: []PartFlag
+    /// For the list a `for` loop owns: the C index of the first item it has
+    /// not reached. The items from there are dropped, then the buffer is freed.
+    rest: str
+}
+
+/// The flag of a field (`path` joined with `.`) that is moved out of a
+/// variable on its own.
+struct PartFlag {
+    path: str
     flag: str
 }
 
@@ -393,6 +409,22 @@ fn (g: mut Gen) plan_moves() {
         for p in site.moved {
             if p.path.len() == 0 {
                 g.flagged.set(p.key, true)
+            } else if p.path.len() == 1 && p.path[0] == PART {
+                // A binding moved a part out of the whole variable: the arm
+                // that does it takes the variable apart.
+                g.flagged.set(p.key, true)
+                g.part_moved.set(p.key, true)
+            } else if movable_path(p.path) {
+                var paths = g.part_paths.get(p.key) ?? []
+                let joined = p.path.join(".")
+                var known = false
+                for q in paths {
+                    known = known || q == joined
+                }
+                if !known {
+                    paths.push(joined)
+                    g.part_paths.set(p.key, paths)
+                }
             } else {
                 g.leaky.set(p.key, true)
             }
@@ -403,6 +435,16 @@ fn (g: mut Gen) plan_moves() {
             }
         }
     }
+}
+
+/// Whether a path is made of fields only: no match binding and no item.
+fn movable_path(path: []str) -> bool {
+    for part in path {
+        if part.starts_with("#") || part == "[]" {
+            return false
+        }
+    }
+    return true
 }
 
 /// `text ` for a prefix, or nothing for no text.
@@ -426,9 +468,23 @@ fn ends_flow(stmts: []Stmt) -> bool {
     }
 }
 
+/// Whether a string literal has interpolated parts: without them it is a
+/// constant, which is never counted or freed.
+fn has_code(segments: []StrSegment) -> bool {
+    for s in segments {
+        match s {
+            Code(x) => {
+                return true
+            }
+            Text(text) => {}
+        }
+    }
+    return false
+}
+
 /// Whether the value of an expression is certainly a new owned value (a
 /// result, a literal), as opposed to a place or something borrowed.
-fn owned_rvalue(e: Expr) -> bool {
+fn (g: Gen) owned_rvalue(e: Expr) -> bool {
     return match e.kind {
         Call(callee, callee_span, type_args, args) => true
         MethodCall(receiver, method, method_span, args) => true
@@ -436,7 +492,10 @@ fn owned_rvalue(e: Expr) -> bool {
         StructLit(name, type_args, fields) => true
         List(items) => true
         Map(entries) => true
-        Str(segments) => true
+        Str(segments) => has_code(segments)
+        Recv(channel) => true
+        // The text of a concatenation is new.
+        Binary(op, left, right) => (op == "+" && is_str(g.info.ty(left))) || (op == "??" && g.owned_rvalue(right))
         _ => false
     }
 }
@@ -476,7 +535,60 @@ fn (g: mut Gen) own_local(key: int, c_name: str, t: Ty) {
         flag = g.fresh("df")
         g.line("bool {flag} = true;")
     }
-    g.cleanups.push(Cleanup{ key: key, c_name: c_name, ty: t.clone(), flag: flag })
+    var parts: []PartFlag = []
+    for path in g.part_paths.get(key) ?? [] {
+        let part_flag = g.fresh("dp")
+        g.line("bool {part_flag} = true;")
+        parts.push(PartFlag{ path: path, flag: part_flag })
+    }
+    g.cleanups.push(Cleanup{ key: key, c_name: c_name, ty: t.clone(), flag: flag, parts: parts })
+}
+
+/// The statements that drop what is left of a struct whose fields in `parts`
+/// may have been moved out: the others are dropped in declaration order, and a
+/// moved one only if its flag is still set.
+fn (g: Gen) drop_fields(t: Ty, place: str, prefix: str, parts: []PartFlag) -> str {
+    var out: []str = []
+    var fields: []Field = []
+    match t {
+        Struct(name, args) => {
+            if let s = g.info.structs.get(name) {
+                fields = s.fields.clone()
+            }
+        }
+        _ => {}
+    }
+    for f in fields {
+        let path = if prefix == "" { f.name } else { prefix + "." + f.name }
+        let member = "{place}.f_{f.name}"
+        var below = false
+        var flag = ""
+        for p in parts {
+            if p.path == path {
+                flag = p.flag
+            } else if p.path.starts_with(path + ".") {
+                below = true
+            }
+        }
+        let inner = if below { g.drop_fields(f.ty, member, path, parts) } else { drop_stmt(g.info, f.ty, member) }
+        if inner == "" {
+            continue
+        }
+        if flag != "" {
+            out.push("if ({flag}) \{ {inner} \}")
+        } else {
+            out.push(inner)
+        }
+    }
+    return out.join(" ")
+}
+
+/// The statements that drop the whole value of a cleanup (not counting its flag).
+fn (g: Gen) drop_value(c: Cleanup) -> str {
+    if c.parts.len() > 0 {
+        return g.drop_fields(c.ty, c.c_name, "", c.parts)
+    }
+    return drop_stmt(g.info, c.ty, c.c_name)
 }
 
 /// The statements that destroy the cleanups above `mark`, newest first.
@@ -485,7 +597,21 @@ fn (g: Gen) drop_lines(mark: int) -> []str {
     var i = g.cleanups.len() - 1
     for i >= mark {
         let c = g.cleanups[i].clone()
-        let d = drop_stmt(g.info, c.ty, c.c_name)
+        var d = g.drop_value(c)
+        if c.rest != "" {
+            // The unreached items of a list a loop owns, then the buffer.
+            var item = Ty.Bad
+            match c.ty {
+                List(x) => {
+                    item = x.clone()
+                }
+                _ => {}
+            }
+            let each = drop_stmt(g.info, item, "{c.c_name}.ptr[t_j]")
+            d = "for (int64_t t_j = {c.rest}; t_j < {c.c_name}.len; t_j++) \{ {each} \} lu_free({c.c_name}.ptr);"
+        } else if d != "" {
+            d = d + c.after
+        }
         if d != "" {
             if c.flag != "" {
                 lines.push("if ({c.flag}) \{ {d} \}")
@@ -582,19 +708,88 @@ fn (g: Gen) assign_drops(target: Expr, ty: Ty, op: str) -> bool {
     return local.is_ptr && !local.c_name.starts_with("env->")
 }
 
-/// The flag of the whole variable `target` assigns, to set it again.
-fn (g: Gen) assign_flag(target: Expr) -> str {
-    match target.kind {
+/// `a.b.c` as `["a", "b", "c"]`; empty for anything that is not a chain of
+/// fields of a variable.
+fn field_chain(e: Expr) -> []str {
+    match e.kind {
         Ident(name) => {
-            if let local = g.lookup(name) {
-                if let i = g.cleanup_of(local.c_name) {
-                    return g.cleanups[i].flag
-                }
-            }
+            return [name]
         }
-        _ => {}
+        Field(base, field, field_span) => {
+            var chain = field_chain(base)
+            if chain.len() > 0 {
+                chain.push(field)
+            }
+            return chain
+        }
+        _ => {
+            return []
+        }
     }
-    return ""
+}
+
+/// What assigning to a place does with the flags: `guard` is the flag that
+/// says the place still holds a value (or ""), `reinit` sets the flags again,
+/// and `old` drops what the place holds.
+struct AssignPlan {
+    guard: str
+    reinit: str
+    old: str
+}
+
+fn (g: Gen) assign_plan(target: Expr, ty: Ty, place: str) -> AssignPlan {
+    var plan = AssignPlan{ old: drop_stmt(g.info, ty, place) }
+    let chain = field_chain(target)
+    if chain.len() == 0 {
+        return plan
+    }
+    let local = g.lookup(chain[0]) ?? CLocal{ c_name: "", is_ptr: false }
+    if local.c_name == "" {
+        return plan
+    }
+    let found = g.cleanup_of(local.c_name)
+    if found.is_none() {
+        return plan
+    }
+    let c = g.cleanups[found ?? 0].clone()
+    var path = ""
+    for k in 1..chain.len() {
+        path = if path == "" { chain[k] } else { path + "." + chain[k] }
+    }
+    var exact = ""
+    var below: []str = []
+    for p in c.parts {
+        if p.path == path {
+            exact = p.flag
+        } else if path == "" || p.path.starts_with(path + ".") {
+            below.push(p.flag)
+        }
+    }
+    var set: []str = []
+    if path == "" {
+        plan.guard = c.flag
+        plan.old = g.drop_value(c)
+        if c.flag != "" {
+            set.push(c.flag)
+        }
+    } else if exact != "" || below.len() > 0 {
+        plan.guard = exact
+        if below.len() > 0 {
+            plan.old = g.drop_fields(ty, place, path, c.parts)
+        }
+        if exact != "" {
+            set.push(exact)
+        }
+    }
+    for f in below {
+        set.push(f)
+    }
+    var lines = ""
+    for f in set {
+        lines += " {f} = true;"
+    }
+    plan.reinit = lines
+    return plan
 }
 
 /// What a use of an expression does with the places it reads, in the
@@ -607,11 +802,19 @@ fn (g: mut Gen) owned_use(e: Expr, c: str) -> str {
     let site = g.info.moves.get(e.id) ?? MoveSite{}
     var out = c
     for p in site.moved {
-        if p.path.len() == 0 {
-            if let i = g.find_cleanup(p.key) {
+        if let i = g.find_cleanup(p.key) {
+            if p.path.len() == 0 {
                 let flag = g.cleanups[i].flag
                 if flag != "" {
                     out = "({flag} = false, {out})"
+                }
+            } else {
+                // A field moved on its own.
+                let joined = p.path.join(".")
+                for part in g.cleanups[i].parts {
+                    if part.path == joined {
+                        out = "({part.flag} = false, {out})"
+                    }
                 }
             }
         }
@@ -620,4 +823,259 @@ fn (g: mut Gen) owned_use(e: Expr, c: str) -> str {
         out = dup_expr(g.info, g.info.ty(e), out)
     }
     return out
+}
+
+// ------------------------------------------------------------ temporaries
+//
+// A value a call makes and nobody takes (the argument of a `read` parameter,
+// a receiver, a part of an interpolation, an operand of `+`) is a temporary:
+// it dies at the end of the statement that made it, newest first. Each
+// statement keeps a frame. A temporary is declared at the start of the
+// statement, with a flag that says whether it was made (the code that makes it
+// may not run: `a && f(x())`), assigned where it is made, and is a cleanup like
+// a local, so `return`, `break`, `continue` and `?` drop the ones made so far.
+
+/// Where the temporaries of a statement are declared.
+copy struct TempFrame {
+    /// The height of the cleanup stack where the statement starts.
+    mark: int
+    /// The buffer the statement's lines go to, the position of the statement
+    /// in it, how many declarations went in, and the indentation.
+    buf: int
+    pos: int
+    count: int
+    indent: int
+}
+
+/// A statement starts.
+fn (g: mut Gen) begin_temps() {
+    if !g.drops {
+        return
+    }
+    let buf = g.bufs.len() - 1
+    g.temp_frames.push(TempFrame{ mark: g.cleanups.len(), buf: buf, pos: g.bufs[buf].len(), count: 0, indent: g.indent })
+}
+
+/// The statement ends: its temporaries die, unless the code jumped away
+/// before (`live` is false).
+fn (g: mut Gen) end_temps(live: bool) {
+    if !g.drops {
+        return
+    }
+    let frame = g.temp_frames.pop() ?? TempFrame{}
+    if live {
+        for l in g.drop_lines(frame.mark) {
+            g.line(l)
+        }
+    }
+    g.truncate_cleanups(frame.mark)
+}
+
+/// A declaration at the start of the innermost statement.
+fn (g: mut Gen) hoist(text: str) {
+    let top = g.temp_frames.len() - 1
+    let frame = g.temp_frames[top]
+    let at = frame.pos + frame.count
+    var tail: []str = []
+    for g.bufs[frame.buf].len() > at {
+        tail.push(g.bufs[frame.buf].pop() ?? "")
+    }
+    g.bufs[frame.buf].push("    ".repeat(frame.indent) + text + "\n")
+    var i = tail.len() - 1
+    for i >= 0 {
+        g.bufs[frame.buf].push(tail[i])
+        i -= 1
+    }
+    g.temp_frames[top].count += 1
+}
+
+/// The C expression `c`, a value of type `t` that nobody takes: it is kept in
+/// a temporary that dies with the statement. Outside a statement (a constant)
+/// it is not kept, which leaks it.
+fn (g: mut Gen) hold(c: str, t: Ty) -> str {
+    if !g.drops || g.temp_frames.len() == 0 || !c_has_value(t) || !needs_drop(g.info, t) {
+        return c
+    }
+    let name = g.fresh("t_tmp")
+    let flag = g.fresh("tf")
+    g.hoist("{c_type(t)} {name}; bool {flag} = false;")
+    g.cleanups.push(Cleanup{ key: -1, c_name: name, ty: t.clone(), flag: flag })
+    return "({name} = {c}, {flag} = true, {name})"
+}
+
+/// Whether `e` is a field or item of a temporary (`make().name`), which
+/// reading does not move.
+fn (g: Gen) temp_root(e: Expr) -> bool {
+    return match e.kind {
+        Field(base, field, field_span) => !g.info.variant_refs.has(e.id) && (g.owned_rvalue(base) || g.temp_root(base))
+        Index(base, index) => g.owned_rvalue(base) || g.temp_root(base)
+        _ => false
+    }
+}
+
+/// An operand that the code around it only reads: the temporary it makes, or
+/// the temporary a place of it is part of, dies with the statement.
+fn (g: mut Gen) borrowed(e: Expr) -> str {
+    if !g.drops {
+        return g.expr(e)
+    }
+    g.hold_chain = g.temp_root(e)
+    let c = g.expr(e)
+    g.hold_chain = false
+    if g.owned_rvalue(e) {
+        return g.hold(c, g.info.final_ty(e))
+    }
+    return c
+}
+
+/// An argument the callee borrows: its temporary is held.
+fn (g: Gen) arg_held(e: Expr) -> bool {
+    return g.drops && (g.info.arg_modes.get(e.id) ?? Mode.Read) == Mode.Read
+}
+
+/// The text of an integer or boolean in a string: the integer's text is new.
+fn (g: mut Gen) as_str_held(e: Expr, c: str) -> str {
+    let t = g.info.ty(e)
+    if is_int(t) {
+        return g.hold("lu_int_to_str({c})", Ty.Str)
+    }
+    return g.as_str(e, c)
+}
+
+// -------------------------------------------------- temporary scrutinees
+//
+// The arms of a `match` on a temporary own its parts. An arm that binds the
+// payload of a variant takes it apart: each binding is a local of the arm, the
+// parts it does not bind are dropped after them, and the box of a recursive
+// variant is freed. Any other arm (a wildcard, a literal, a variant whose
+// payload is not bound, or a value with a `drop` method, which cannot be taken
+// apart) drops the whole value at its end.
+
+/// Declares what the pattern binds out of the temporary `s` and arranges for
+/// all of it to be dropped at the end of the arm.
+fn (g: mut Gen) bind_owned(p: Pattern, enum_name: str, s: str, scrut_ty: Ty) {
+    match p.kind {
+        Variant(name, has_bindings, bindings) => {
+            if has_bindings && g.info.method(enum_name, "drop").is_none() {
+                g.take_apart(name, enum_name, s, bindings)
+                return
+            }
+        }
+        _ => {}
+    }
+    g.bind_pattern(p, enum_name, s)
+    g.cleanups.push(Cleanup{ key: -1, c_name: s, ty: scrut_ty.clone() })
+}
+
+fn (g: mut Gen) take_apart(name: str, enum_name: str, s: str, bindings: []Binding) {
+    var fields: []Field = []
+    var boxed: []bool = []
+    if let info = g.info.enums.get(enum_name) {
+        for v in info.variants {
+            if v.name == name {
+                fields = v.fields.clone()
+                boxed = v.boxed.clone()
+            }
+        }
+    }
+    // The parts nobody binds go first: they are dropped last.
+    for i in 0..fields.len() {
+        let bound = i < bindings.len() && bindings[i].name != "_"
+        if bound {
+            continue
+        }
+        let member = "{s}.u.v_{name}.f_{fields[i].name}"
+        if boxed[i] {
+            g.cleanups.push(Cleanup{ key: -1, c_name: "(*{member})", ty: fields[i].ty.clone(), after: " lu_free({member});" })
+        } else if needs_drop(g.info, fields[i].ty) {
+            g.cleanups.push(Cleanup{ key: -1, c_name: member, ty: fields[i].ty.clone() })
+        }
+    }
+    for i in 0..fields.len() {
+        if i >= bindings.len() || bindings[i].name == "_" {
+            continue
+        }
+        let member = "{s}.u.v_{name}.f_{fields[i].name}"
+        let c_name = g.declare(bindings[i].name, false)
+        if boxed[i] {
+            g.line("{c_type(fields[i].ty)} {c_name} = *{member}; lu_free({member});")
+        } else {
+            g.line("{c_type(fields[i].ty)} {c_name} = {member};")
+        }
+        g.own_local(bindings[i].span.start, c_name, fields[i].ty)
+    }
+}
+
+/// An error that no name takes is dropped at the end of its handler.
+fn (g: mut Gen) own_error(place: str, t: Ty) {
+    if g.drops && needs_drop(g.info, t) {
+        g.cleanups.push(Cleanup{ key: -1, c_name: place, ty: t.clone() })
+    }
+}
+
+// --------------------------------------------- places taken apart by an arm
+//
+// `match tree { Node(l, v, r) => consume(l) ... }` on a variable the function
+// owns: when the arm moves a binding out, the variable is gone as a whole. The
+// arm takes it apart: the variable's flag is cleared, the bindings become the
+// arm's locals (with their own flags) and the parts nobody binds are dropped
+// at the end of the arm. An arm that moves nothing leaves the variable alone.
+// Only a whole variable is handled; a field of one (`match p.kind`) and
+// anything under a `drop` method keeps leaking what an arm moves.
+
+/// The cleanup of the variable `scrutinee` names, when some arm takes it apart.
+fn (g: Gen) taken_apart(scrutinee: Expr) -> ?int {
+    if !g.drops {
+        return none
+    }
+    match scrutinee.kind {
+        Ident(name) => {
+            if g.info.fn_refs.has(scrutinee.id) {
+                return none
+            }
+            if let local = g.lookup(name) {
+                if let i = g.cleanup_of(local.c_name) {
+                    if g.cleanups[i].flag != "" && g.part_moved.has(g.cleanups[i].key) {
+                        return i
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return none
+}
+
+/// Whether the binding is moved somewhere, or has a field moved out.
+fn (g: Gen) binding_moves(b: Binding) -> bool {
+    return b.name != "_" && (g.flagged.has(b.span.start) || g.leaky.has(b.span.start) || g.part_paths.has(b.span.start))
+}
+
+/// The pattern of an arm of a `match` on a variable: the arm takes the
+/// variable apart if it moves a binding out. False when it does not.
+fn (g: mut Gen) bind_taken(scrutinee: Expr, p: Pattern, enum_name: str, s: str) -> bool {
+    if !g.drops {
+        return false
+    }
+    match p.kind {
+        Variant(name, has_bindings, bindings) => {
+            if !has_bindings || g.info.method(enum_name, "drop").is_some() {
+                return false
+            }
+            var moves = false
+            for b in bindings {
+                moves = moves || g.binding_moves(b)
+            }
+            if !moves {
+                return false
+            }
+            if let i = g.taken_apart(scrutinee) {
+                g.line("{g.cleanups[i].flag} = false;")
+                g.take_apart(name, enum_name, s, bindings)
+                return true
+            }
+        }
+        _ => {}
+    }
+    return false
 }

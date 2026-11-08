@@ -74,8 +74,19 @@ struct Gen {
     /// drop flag, and those that are never dropped.
     flagged: map[int]bool
     leaky: map[int]bool
+    /// The variables an arm of a `match` or `if let` takes apart, moving a
+    /// binding out; and the field paths (joined with `.`) of a variable that
+    /// are moved on their own, each of which has a flag.
+    part_moved: map[int]bool
+    part_paths: map[int][]str
     /// The `own` parameters of the function whose prototype was just made.
     param_owned: []OwnedParam
+    /// The statements being generated, innermost last: where the temporaries
+    /// of each are declared and how far the cleanup stack stood (see `drops.lu`).
+    temp_frames: []TempFrame
+    /// The place chain (`a().b[i]`) being generated is read, not moved, so its
+    /// temporary root is held and dropped with the statement.
+    hold_chain: bool
 }
 
 /// The C of a checked program. `runtime` is the text of `lu_rt.h`, and
@@ -819,6 +830,9 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         g.line("    if (!r.ok) \{")
         g.line("        fflush(stdout);")
         g.line("        fprintf(stderr, \"error: %.*s\\n\", (int)r.err.message.len, (const char *)r.err.message.ptr);")
+        if g.drops {
+            g.line("        lu_str_release(r.err.message);")
+        }
         g.line("        return 1;")
         g.line("    \}")
     } else {
@@ -1501,6 +1515,10 @@ fn (g: mut Gen) stmts(stmts: []Stmt) {
 }
 
 fn (g: mut Gen) stmt(s: Stmt) {
+    // The temporaries of the statement die at its end (see `drops.lu`).
+    g.begin_temps()
+    let depth = g.temp_frames.len()
+    var flows = false
     match s {
         Let(name, name_span, mutable, ty, value) => {
             let value_c = g.expr(value)
@@ -1511,7 +1529,7 @@ fn (g: mut Gen) stmt(s: Stmt) {
                 t = g.info.final_ty(value)
             }
             if name == "_" || !c_has_value(t) {
-                if name == "_" && g.drops && c_has_value(t) && needs_drop(g.info, t) && owned_rvalue(value) {
+                if name == "_" && g.drops && c_has_value(t) && needs_drop(g.info, t) && g.owned_rvalue(value) {
                     // `_` binds nothing: the value dies at once.
                     let tmp = g.fresh("t_drop")
                     g.line("\{ {c_type(t)} {tmp} = {value_c}; {drop_stmt(g.info, t, tmp)} \}")
@@ -1521,6 +1539,8 @@ fn (g: mut Gen) stmt(s: Stmt) {
             } else {
                 let c_name = g.declare(name, false)
                 g.line("{c_type(t)} {c_name} = {value_c};")
+                // The temporaries die before the variable starts to live.
+                g.end_temps(true)
                 g.own_local(name_span.start, c_name, t)
             }
         }
@@ -1533,9 +1553,10 @@ fn (g: mut Gen) stmt(s: Stmt) {
         Return(value, span) => {
             // Everything the function owns is dropped on the way out, after
             // the value is computed.
-            let drops = g.exit_drops(0)
+            flows = true
             if let v = value {
                 let c = g.expr(v)
+                let drops = g.exit_drops(0)
                 if c_has_value(g.info.final_ty(v)) {
                     if drops == "" {
                         g.line("return {c};")
@@ -1546,21 +1567,29 @@ fn (g: mut Gen) stmt(s: Stmt) {
                 } else {
                     g.line("{c};")
                 }
-            } else if is_unit_result(g.current_ret) {
-                g.line("{spaced(drops)}return {g.ok_unit()};")
             } else {
-                g.line("{spaced(drops)}return;")
+                let drops = g.exit_drops(0)
+                if is_unit_result(g.current_ret) {
+                    g.line("{spaced(drops)}return {g.ok_unit()};")
+                } else {
+                    g.line("{spaced(drops)}return;")
+                }
             }
         }
         Break(span) => {
+            flows = true
             g.line("{spaced(g.loop_drops())}break;")
         }
         Continue(span) => {
+            flows = true
             g.line("{spaced(g.loop_drops())}continue;")
         }
         For(kind, body) => {
             g.for_stmt(kind, body)
         }
+    }
+    if g.temp_frames.len() == depth {
+        g.end_temps(!flows)
     }
 }
 
@@ -1583,16 +1612,12 @@ fn combine(op: str, target_ty: Ty, current: str, v: str, line: int) -> str {
 
 fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
     let line = g.src_line(value.span.start)
-    let value_c = g.expr(value)
+    // `x = v` takes the value; `x += v` only reads it.
+    let value_c = if op == "=" { g.expr(value) } else { g.borrowed(value) }
     let target_ty = g.info.ty(target)
     // The old value dies after the new one is computed; a variable that was
     // moved holds a value again.
     let drops_old = g.assign_drops(target, target_ty, op)
-    let flag = g.assign_flag(target)
-    var reinit = ""
-    if flag != "" {
-        reinit = " {flag} = true;"
-    }
     if contains_index(target) {
         // Evaluate the value, then the place, exactly once each.
         let tv = g.fresh("t_value")
@@ -1603,22 +1628,29 @@ fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
         let pt = c_type(target_ty)
         if drops_old {
             let tn = g.fresh("t_new")
-            g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; {pt} {tn} = {rhs}; {drop_stmt(g.info, target_ty, "*{tp}")} *{tp} = {tn};{reinit} \}")
+            g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; {pt} {tn} = {rhs}; {drop_stmt(g.info, target_ty, "*{tp}")} *{tp} = {tn}; \}")
         } else {
             g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; *{tp} = {rhs}; \}")
         }
     } else {
         let place = g.place(target)
         let rhs = combine(op, target_ty, place, value_c, line)
+        var plan = AssignPlan{}
+        if g.drops && op == "=" {
+            plan = g.assign_plan(target, target_ty, place)
+        }
         if drops_old {
             let tn = g.fresh("t_new")
-            var drop = drop_stmt(g.info, target_ty, place)
-            if flag != "" {
-                drop = "if ({flag}) \{ {drop} \}"
+            var drop = plan.old
+            if plan.old == "" {
+                drop = drop_stmt(g.info, target_ty, place)
             }
-            g.line("\{ {c_type(target_ty)} {tn} = {rhs}; {drop} {place} = {tn};{reinit} \}")
+            if plan.guard != "" {
+                drop = "if ({plan.guard}) \{ {drop} \}"
+            }
+            g.line("\{ {c_type(target_ty)} {tn} = {rhs}; {drop} {place} = {tn};{plan.reinit} \}")
         } else {
-            g.line("{place} = {rhs};{reinit}")
+            g.line("{place} = {rhs};{plan.reinit}")
         }
     }
 }
@@ -1654,7 +1686,7 @@ fn (g: mut Gen) discard(e: Expr) {
             let c = g.expr(e)
             let ty = g.info.final_ty(e)
             if c_has_value(ty) {
-                if g.drops && needs_drop(g.info, ty) && owned_rvalue(e) {
+                if g.drops && needs_drop(g.info, ty) && g.owned_rvalue(e) {
                     // The result is owned by no one: it dies at once.
                     let tmp = g.fresh("t_drop")
                     g.line("\{ {c_type(ty)} {tmp} = {c}; {drop_stmt(g.info, ty, tmp)} \}")
@@ -1674,6 +1706,11 @@ fn (g: mut Gen) discard(e: Expr) {
 fn (g: mut Gen) open_if(e: Expr) -> bool {
     match e.kind {
         If(binding, cond, then, otherwise) => {
+            // The condition of a plain `if` is an expression of its own: its
+            // temporaries die before the branch runs.
+            if binding.is_none() {
+                g.begin_temps()
+            }
             let cond_c = g.expr(cond)
             if let b = binding {
                 let opt_ty = g.info.ty(cond)
@@ -1690,11 +1727,39 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.line("{c_type(opt_ty)} {t} = {cond_c};")
                 g.line("if ({t}.some) \{")
                 g.scopes.push({})
+                // The binding owns the value of a temporary.
+                let owns = g.drops && g.owned_rvalue(cond) && needs_drop(g.info, inner)
                 if b.name != "_" {
                     let c_name = g.declare(b.name, false)
                     g.line("    {c_type(inner)} {c_name} = {t}.value;")
+                    if owns {
+                        g.indent += 1
+                        g.own_local(b.span.start, c_name, inner)
+                        g.indent -= 1
+                    } else if g.drops && g.binding_moves(b) {
+                        // The branch takes the variable apart.
+                        if let i = g.taken_apart(cond) {
+                            g.line("    {g.cleanups[i].flag} = false;")
+                            g.indent += 1
+                            g.own_local(b.span.start, c_name, inner)
+                            g.indent -= 1
+                        }
+                    }
+                } else if owns {
+                    g.cleanups.push(Cleanup{ key: -1, c_name: "{t}.value", ty: inner.clone() })
                 }
                 return true
+            }
+            if g.drops {
+                let frame = g.temp_frames[g.temp_frames.len() - 1]
+                if g.cleanups.len() > frame.mark {
+                    let made = g.fresh("t_cond")
+                    g.line("bool {made} = {cond_c};")
+                    g.end_temps(true)
+                    g.line("if ({made}) \{")
+                    return false
+                }
+                g.end_temps(true)
             }
             g.line("if ({cond_c}) \{")
             return false
@@ -1719,9 +1784,11 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
                 g.line("if ({cond_c}) \{")
                 g.indent = saved
             }
+            let mark = g.cleanups.len()
             let is_let = if is_else_if { false } else { g.open_if(e) }
             g.block(then)
             if is_let {
+                g.end_iteration(mark, then.stmts)
                 g.scopes.pop()
             }
             if let o = otherwise {
@@ -1736,8 +1803,9 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
                             If(nb, nc, nt, no) => nb.is_some()
                             _ => false
                         }
-                        if nested_let {
-                            // An `if let` needs its own block for the temporary.
+                        if nested_let || g.drops {
+                            // An `if let` needs its own block for the temporary,
+                            // and so does a condition with temporaries.
                             g.line("\} else \{")
                             g.indent += 1
                             g.if_stmt(x, false)
@@ -1780,6 +1848,24 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             g.line("\}")
         }
         Cond(cond) => {
+            if g.drops && has_effects(cond) {
+                // The temporaries of the condition die every time it has been
+                // evaluated, before the body runs.
+                g.line("for (;;) \{")
+                g.indent += 1
+                g.begin_temps()
+                let c = g.expr(cond)
+                let made = g.fresh("t_cond")
+                g.line("bool {made} = {c};")
+                g.end_temps(true)
+                g.line("if (!{made}) break;")
+                g.indent -= 1
+                g.loops.push(g.cleanups.len())
+                g.block(body)
+                g.loops.pop()
+                g.line("\}")
+                return
+            }
             let c = g.expr(cond)
             g.line("while ({c}) \{")
             g.loops.push(g.cleanups.len())
@@ -1850,13 +1936,24 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 }
                 _ => {}
             }
-            let iter_c = g.expr(iter)
+            // A list that is a temporary dies with the statement.
+            let iter_c = if owned { g.expr(iter) } else { g.borrowed(iter) }
             let t_list = g.fresh("t_list")
             let t_i = g.fresh("t_i")
             g.line("\{")
             g.indent += 1
             g.line("{c_type(list_ty)} {t_list} = {iter_c};")
-            g.line("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) \{")
+            let owns_list = owned && g.drops
+            let list_mark = g.cleanups.len()
+            if owns_list {
+                // The loop owns the list: whatever it has not reached when it
+                // ends, early or not, is dropped, and then the buffer is freed.
+                g.line("int64_t {t_i} = 0;")
+                g.cleanups.push(Cleanup{ key: -1, c_name: t_list, ty: list_ty.clone(), rest: "{t_i} + 1" })
+                g.line("for (; {t_i} < {t_list}.len; {t_i}++) \{")
+            } else {
+                g.line("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) \{")
+            }
             g.scopes.push({})
             let x = g.declare(name, false)
             g.line("    {c_type(item)} {x} = {t_list}.ptr[{t_i}];")
@@ -1873,9 +1970,8 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             g.loops.pop()
             g.scopes.pop()
             g.line("\}")
-            if owned && g.drops {
-                // The items it did not reach are not dropped; the buffer is.
-                g.line("lu_free({t_list}.ptr);")
+            if owns_list {
+                g.end_scope(list_mark, [])
             }
             g.indent -= 1
             g.line("\}")
@@ -1886,11 +1982,16 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
 // ----------------------------------------------------------- expressions
 
 /// Generates operands in source order, with a prelude of temporaries when
-/// some operand has effects.
-fn (g: mut Gen) sequenced(operands: []Expr) -> Seq {
+/// some operand has effects. `held[i]` says that operand `i` is only read: a
+/// temporary it makes dies with the statement.
+fn (g: mut Gen) sequenced(operands: []Expr, held: []bool) -> Seq {
     var generated: []str = []
-    for e in operands {
-        generated.push(g.expr(e))
+    for i in 0..operands.len() {
+        if i < held.len() && held[i] {
+            generated.push(g.borrowed(operands[i]))
+        } else {
+            generated.push(g.expr(operands[i]))
+        }
     }
     var effects = false
     for e in operands {
@@ -1932,7 +2033,7 @@ fn (g: mut Gen) call_operands(operands: []Operand) -> Seq {
                 let place = g.place(o.e)
                 prelude.push("{ty} *{tmp} = &{place}; ")
             } else {
-                let value = g.expr(o.e)
+                let value = if o.held { g.borrowed(o.e) } else { g.expr(o.e) }
                 prelude.push("{ty} {tmp} = {value}; ")
             }
             cs.push(tmp)
@@ -1940,12 +2041,14 @@ fn (g: mut Gen) call_operands(operands: []Operand) -> Seq {
         return Seq{ prelude: prelude.join(""), cs: cs }
     }
     var by_value: []Expr = []
+    var held: []bool = []
     for o in operands {
         if !o.is_mut {
             by_value.push(o.e.clone())
+            held.push(o.held)
         }
     }
-    let seq = g.sequenced(by_value)
+    let seq = g.sequenced(by_value, held)
     var cs: []str = []
     var next = 0
     for o in operands {
@@ -2023,6 +2126,9 @@ fn (g: mut Gen) box_value(e: Expr, c: str, coercion: Coercion) -> str {
 
 fn (g: mut Gen) raw_expr(e: Expr) -> str {
     let line = g.src_line(e.span.start)
+    // Whether `e` is a place of a temporary that is only read (see `borrowed`).
+    let hold_root = g.hold_chain
+    g.hold_chain = false
     match e.kind {
         Int(v) => {
             return int_literal(v)
@@ -2043,7 +2149,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 operands.push(entry.key.clone())
                 operands.push(entry.value.clone())
             }
-            let seq = g.sequenced(operands)
+            let seq = g.sequenced(operands, [])
             let t = g.fresh("t_map")
             var body = ["(\{ {seq.prelude}{m} {t} = \{0\}; "]
             var i = 0
@@ -2075,7 +2181,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 }
                 _ => {}
             }
-            let seq = g.sequenced(items)
+            let seq = g.sequenced(items, [])
             let t = g.fresh("t_items")
             let l = c_type(list_ty)
             return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
@@ -2190,11 +2296,14 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 }
                 return "{ctor_name(r.enum_name, variant)}()"
             }
+            if hold_root {
+                return "({g.borrowed(base)}).f_{field}"
+            }
             return "({g.expr(base)}).f_{field}"
         }
         Index(base, index) => {
             let list = c_type(g.info.ty(base))
-            let seq = g.sequenced([base.clone(), index.clone()])
+            let seq = g.sequenced([base.clone(), index.clone()], [hold_root, hold_root])
             return wrap(seq.prelude, "{list}_get({seq.cs[0]}, {seq.cs[1]}, {line})")
         }
         MethodCall(receiver, method, method_span, args) => {
@@ -2205,7 +2314,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             for f in fields {
                 values.push(f.value.clone())
             }
-            let seq = g.sequenced(values)
+            let seq = g.sequenced(values, [])
             var inits: []str = []
             for i in 0..fields.len() {
                 inits.push(".f_{fields[i].name} = {seq.cs[i]}")
@@ -2245,7 +2354,7 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
         match g.info.ty(receiver) {
             List(item) => {
                 let result = g.info.ty(e)
-                let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone() }, Operand{ is_mut: false, e: args[0].e.clone() }])
+                let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone(), held: g.drops }, Operand{ is_mut: false, e: args[0].e.clone() }])
                 let body = g.list_loop(item, "map", result, seq.cs)
                 return wrap(seq.prelude, body)
             }
@@ -2267,7 +2376,7 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
         }
         var operands: []Operand = []
         for a in args {
-            operands.push(Operand{ is_mut: false, e: a.e.clone() })
+            operands.push(Operand{ is_mut: false, e: a.e.clone(), held: g.arg_held(a.e) })
         }
         let seq = g.call_operands(operands)
         let body = g.module_call(module, method, seq.cs)
@@ -2296,9 +2405,9 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
     } else if let m = builtin_method(recv_ty, method) {
         recv_mode = m.recv_mode
     }
-    var operands: []Operand = [Operand{ is_mut: recv_mode == Mode.Mut, e: receiver.clone() }]
+    var operands: []Operand = [Operand{ is_mut: recv_mode == Mode.Mut, e: receiver.clone(), held: g.drops && recv_mode == Mode.Read }]
     for a in args {
-        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
     let seq = g.call_operands(operands)
     var body = ""
@@ -2317,7 +2426,7 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
 fn (g: mut Gen) dynamic_call(iface: str, receiver: Expr, method: str, args: []Arg) -> str {
     var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone() }]
     for a in args {
-        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
     let seq = g.call_operands(operands)
     let t = g.fresh("t_dyn")
@@ -2445,7 +2554,7 @@ fn (g: mut Gen) value_call(fn_ty: Ty, value: str, args: []Arg) -> str {
     let head = "{c_type(fn_ty)} {t} = {value}; "
     var operands: []Operand = []
     for a in args {
-        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
     let seq = g.call_operands(operands)
     var call_args = ["{t}.env"]
@@ -2507,6 +2616,8 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     let saved_task_scopes = g.task_scopes.clone()
     let saved_cleanups = g.cleanups.clone()
     let saved_loops = g.loops.clone()
+    let saved_frames = g.temp_frames.clone()
+    g.temp_frames = []
     g.indent = 0
     g.scopes = []
     g.current_ret = info.ret.clone()
@@ -2570,6 +2681,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     g.task_scopes = saved_task_scopes
     g.cleanups = saved_cleanups
     g.loops = saved_loops
+    g.temp_frames = saved_frames
 
     // The value.
     let fn_c = c_type(fn_ty)
@@ -2669,8 +2781,8 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
                 g.line("lu_chan *{tc} = {c}; {c_type(item)} {tv} = {v};")
                 cases.push("\{true, {tc}, &{tv}, NULL\}")
                 chosen.push(arm.clone())
-                items.push(Ty.Bad)
-                values.push("")
+                items.push(item.clone())
+                values.push(tv)
                 flags.push("")
             }
             After(ms) => {
@@ -2691,6 +2803,20 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
         g.line("lu_case *{tcases} = NULL;")
     }
     g.line("int64_t {k} = lu_select({tcases}, {n}, {timeout}, {line});")
+    if g.drops {
+        // A value to send that was not sent is dropped.
+        for i in 0..chosen.len() {
+            match chosen[i].kind {
+                Send(channel, value) => {
+                    let d = drop_stmt(g.info, items[i], values[i])
+                    if d != "" {
+                        g.line("if ({k} != {i}) \{ {d} \}")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     // An `if` chain, not a `switch`: `break` in a body leaves the enclosing loop.
     for i in 0..chosen.len() {
         let head = if i == 0 { "" } else { "else " }
@@ -2700,13 +2826,19 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
         let mark = g.cleanups.len()
         match chosen[i].kind {
             Recv(binding, channel) => {
+                var bound = false
                 if let b = binding {
                     if b.name != "_" {
+                        bound = true
                         let opt = c_type(Ty.Optional(items[i].clone()))
                         let x = g.declare(b.name, false)
                         g.line("{opt} {x} = {flags[i]} ? ({opt})\{true, {values[i]}\} : ({opt})\{0\};")
                         g.own_local(b.span.start, x, Ty.Optional(items[i].clone()))
                     }
+                }
+                if !bound && g.drops && needs_drop(g.info, items[i]) {
+                    // What was received and not named dies with the arm.
+                    g.cleanups.push(Cleanup{ key: -1, c_name: values[i], ty: items[i].clone(), flag: flags[i] })
                 }
             }
             _ => {}
@@ -2739,7 +2871,7 @@ fn arm_stmts(body: ArmBody) -> []Stmt {
 fn (g: mut Gen) arm_body(body: ArmBody) {
     match body {
         Expr(x) => {
-            g.discard(x)
+            g.discard_stmt(x)
         }
         Block(b) => {
             g.indent -= 1
@@ -2851,7 +2983,7 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
         return "(\{ {c_type(opt_ty)} {t} = {lc}; {t}.some ? {present} : ({rc}); \})"
     }
     let operand_ty = g.info.ty(left)
-    let seq = g.sequenced([left.clone(), right.clone()])
+    let seq = g.sequenced([left.clone(), right.clone()], [true, true])
     let a = seq.cs[0]
     let b = seq.cs[1]
     var body = ""
@@ -2911,7 +3043,11 @@ fn (g: mut Gen) string(segments: []StrSegment) -> str {
             _ => {}
         }
     }
-    let seq = g.sequenced(exprs)
+    var held: []bool = []
+    for x in exprs {
+        held.push(true)
+    }
+    let seq = g.sequenced(exprs, held)
     var parts: []str = []
     var next = 0
     for s in segments {
@@ -2920,7 +3056,7 @@ fn (g: mut Gen) string(segments: []StrSegment) -> str {
                 parts.push(str_literal(text))
             }
             Code(x) => {
-                parts.push(g.as_str(exprs[next], seq.cs[next]))
+                parts.push(g.as_str_held(exprs[next], seq.cs[next]))
                 next += 1
             }
         }
@@ -2931,8 +3067,8 @@ fn (g: mut Gen) string(segments: []StrSegment) -> str {
 
 fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
     if callee == "print" {
-        let c = g.expr(args[0].e)
-        return "lu_print({g.as_str(args[0].e, c)})"
+        let c = g.borrowed(args[0].e)
+        return "lu_print({g.as_str_held(args[0].e, c)})"
     }
     if callee == "panic" {
         return "lu_panic_str({g.expr(args[0].e)}, {line})"
@@ -2945,7 +3081,7 @@ fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
     }
     var operands: []Operand = []
     for a in args {
-        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
     let seq = g.call_operands(operands)
     return wrap(seq.prelude, "lu_fn_{callee}({seq.cs.join(", ")})")
@@ -2971,9 +3107,11 @@ fn (g: mut Gen) if_expr(e: Expr) -> str {
 fn (g: mut Gen) if_value_chain(e: Expr, tmp: str) {
     match e.kind {
         If(binding, cond, then, otherwise) => {
+            let mark = g.cleanups.len()
             let is_let = g.open_if(e)
             g.value_block(then, tmp)
             if is_let {
+                g.end_iteration(mark, then.stmts)
                 g.scopes.pop()
             }
             if let o = otherwise {
@@ -3029,12 +3167,21 @@ fn (g: mut Gen) value_block(b: Block, tmp: str) {
 }
 
 fn (g: mut Gen) assign_value(e: Expr, tmp: str) {
+    g.begin_temps()
     if c_has_value(g.info.final_ty(e)) {
         let c = g.expr(e)
         g.line("{tmp} = {c};")
     } else {
         g.discard(e)
     }
+    g.end_temps(true)
+}
+
+/// An expression used as a statement of its own (the body of an arm).
+fn (g: mut Gen) discard_stmt(e: Expr) {
+    g.begin_temps()
+    g.discard(e)
+    g.end_temps(true)
 }
 
 /// The C statements that hand an error of type `from` to the enclosing
@@ -3137,27 +3284,42 @@ fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
             let target = tmp ?? ""
             if target != "" && c_has_value(inner) {
                 g.line("    {target} = {t}.value;")
+            } else if g.drops && c_has_value(inner) {
+                // The value is not used: it dies at once.
+                let d = drop_stmt(g.info, inner, "{t}.value")
+                if d != "" {
+                    g.line("    {d}")
+                }
             }
             g.line("\} else \{")
             g.indent += 1
             g.scopes.push({})
             match handler {
                 Value(fallback) => {
+                    // Nobody takes the error: it dies after the fallback.
+                    let mark = g.cleanups.len()
+                    g.own_error("{t}.err", err_ty)
                     if target != "" {
                         g.assign_value(fallback, target)
                     } else {
-                        g.discard(fallback)
+                        g.discard_stmt(fallback)
                     }
+                    g.end_scope(mark, [])
                 }
                 Block(block) => {
                     // The error belongs to the handler.
                     let mark = g.cleanups.len()
+                    var bound = false
                     if let b = binding {
                         if b.name != "_" {
+                            bound = true
                             let c_name = g.declare(b.name, false)
                             g.line("{c_type(err_ty)} {c_name} = {t}.err;")
                             g.own_local(b.span.start, c_name, err_ty)
                         }
+                    }
+                    if !bound {
+                        g.own_error("{t}.err", err_ty)
                     }
                     if target != "" {
                         g.value_block(block, target)
@@ -3225,6 +3387,8 @@ fn (g: mut Gen) try_lines(e: Expr, tmp: ?str) {
                 let c_name = g.declare(binding.name, false)
                 g.line("{c_type(err_ty)} {c_name} = {err};")
                 g.own_local(binding.span.start, c_name, err_ty)
+            } else {
+                g.own_error(err, err_ty)
             }
             if target != "" {
                 g.value_block(handler, target)
@@ -3340,6 +3504,8 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
             let scrut_c = g.expr(scrutinee)
             let s = g.fresh("t_scrut")
             g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
+            // The arms own what a temporary scrutinee holds.
+            let owns = g.drops && g.owned_rvalue(scrutinee) && needs_drop(g.info, scrut_ty)
             let target = tmp ?? ""
             let enum_name = type_name(scrut_ty) ?? ""
             var ends_with_wildcard = false
@@ -3365,13 +3531,18 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
                 g.line(opener)
                 g.indent += 1
                 g.scopes.push({})
-                g.bind_pattern(arms[i].pattern, enum_name, s)
+                let mark = g.cleanups.len()
+                if owns {
+                    g.bind_owned(arms[i].pattern, enum_name, s, scrut_ty)
+                } else if !g.bind_taken(scrutinee, arms[i].pattern, enum_name, s) {
+                    g.bind_pattern(arms[i].pattern, enum_name, s)
+                }
                 match arms[i].body {
                     Expr(x) => {
                         if target != "" {
                             g.assign_value(x, target)
                         } else {
-                            g.discard(x)
+                            g.discard_stmt(x)
                         }
                     }
                     Block(b) => {
@@ -3385,6 +3556,7 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
                         }
                     }
                 }
+                g.end_scope(mark, arm_stmts(arms[i].body))
                 g.scopes.pop()
                 g.indent -= 1
                 if ends_with_wildcard {

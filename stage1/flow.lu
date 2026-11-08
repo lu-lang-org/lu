@@ -6,6 +6,8 @@
 struct Operand {
     is_mut: bool
     e: Expr
+    /// The value is borrowed by the call: a temporary dies with the statement.
+    held: bool
 }
 
 /// The path of a place: `p.pos.x` is `["p", "pos", "x"]`; an index is

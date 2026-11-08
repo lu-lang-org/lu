@@ -299,17 +299,28 @@ fn gmalloc() {
 }
 
 /// Builds each program of the suite (`lu build`) and runs it with `library`
-/// injected (`DYLD_INSERT_LIBRARIES`), a few at a time.
+/// injected (`DYLD_INSERT_LIBRARIES`), a few at a time. The programs that
+/// serve HTTP go last, one at a time: Guard Malloc makes everything slow, and
+/// they wait a fixed time for their server to listen (`time.sleep(100)`) and
+/// poll with timeouts, so a busy machine (other programs building and running
+/// at once) can make them see a server that is not ready yet. That is the
+/// harness's timing, not a memory error: alone they pass.
 fn run_programs_injected(dir: &Path, library: &str) -> Vec<Outcome> {
-    let programs = all_programs();
+    let (servers, others): (Vec<_>, Vec<_>) = all_programs().into_iter().enumerate().partition(|(_, p)| p.source().contains("http.serve"));
+    let mut outcomes = run_injected_batch(dir, library, others, true);
+    outcomes.extend(run_injected_batch(dir, library, servers, false));
+    outcomes
+}
+
+fn run_injected_batch(dir: &Path, library: &str, programs: Vec<(usize, common::Program)>, parallel: bool) -> Vec<Outcome> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(BTreeMap::new());
-    let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
+    let workers = if parallel { std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4) } else { 1 };
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::SeqCst);
-                let Some(program) = programs.get(i) else { break };
+                let k = next.fetch_add(1, Ordering::SeqCst);
+                let Some((i, program)) = programs.get(k) else { break };
                 let exe = dir.join(format!("p{i}"));
                 let built = Command::new(common::lu()).arg("build").arg(&program.path).arg("-o").arg(&exe).env("LU_DROPS", "1").output().unwrap();
                 let output = if built.status.success() {

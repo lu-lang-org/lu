@@ -1,0 +1,133 @@
+// A `match` or `if let` on a temporary owns its parts: the bindings die at the
+// end of their arm, the parts nobody binds after them, and a wildcard arm drops
+// the whole value. On a variable, an arm that moves a binding out takes the
+// variable apart; an arm that does not leaves it alone.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+enum Shape {
+    Circle(g: Guard)
+    Pair(a: Guard, b: Guard)
+    Tagged(g: Guard, n: int)
+    Empty
+}
+
+fn make(kind: int) -> Shape {
+    if kind == 0 {
+        return Shape.Circle(guard("circle"))
+    }
+    if kind == 1 {
+        return Shape.Pair(guard("left"), guard("right"))
+    }
+    if kind == 2 {
+        return Shape.Tagged(guard("tag"), 7)
+    }
+    return Shape.Empty
+}
+
+fn describe(kind: int) {
+    match make(kind) {
+        Circle(g) => print("circle {g.name}")
+        Pair(a, _) => print("pair {a.name}")
+        Tagged(g, n) => print("tagged {g.name} {n}")
+        Empty => print("empty")
+    }
+    print("after match")
+}
+
+fn other(kind: int) {
+    match make(kind) {
+        Circle(g) => print("circle {g.name}")
+        _ => print("something else")
+    }
+    print("after other")
+}
+
+fn maybe(flag: bool) -> ?Guard {
+    if flag {
+        return guard("maybe")
+    }
+    return none
+}
+
+enum Tree {
+    Leaf
+    Node(left: Tree, value: Guard, right: Tree)
+}
+
+fn node(l: own Tree, name: str, r: own Tree) -> Tree {
+    return Tree.Node(l, guard(name), r)
+}
+
+fn eat(g: own Guard) {
+    print("eat {g.name}")
+}
+
+fn split(t: own Tree) {
+    match t {
+        Node(l, v, r) => {
+            eat(v)
+            print("moved the value")
+        }
+        Leaf => print("leaf")
+    }
+    print("end of split")
+}
+
+fn peek(t: own Tree) {
+    match t {
+        Node(l, v, r) => print("peek {v.name}")
+        Leaf => print("leaf")
+    }
+    print("end of peek")
+}
+
+fn take_some(flag: bool) {
+    let o = maybe(flag)
+    if let g = o {
+        eat(g)
+    }
+    print("end of take_some")
+}
+
+fn main() {
+    print("-- match on a temporary")
+    describe(0)
+    describe(1)
+    describe(2)
+    describe(3)
+    print("-- a wildcard arm")
+    other(0)
+    other(1)
+    print("-- if let on a temporary")
+    if let g = maybe(true) {
+        print("got {g.name}")
+    }
+    print("after if let")
+    if let _ = maybe(true) {
+        print("ignored")
+    }
+    print("after ignored")
+    if let g = maybe(false) {
+        print("not reached")
+    } else {
+        print("none")
+    }
+    print("-- an arm that moves takes the variable apart")
+    split(node(node(Tree.Leaf, "a", Tree.Leaf), "root", node(Tree.Leaf, "c", Tree.Leaf)))
+    split(Tree.Leaf)
+    print("-- an arm that does not move")
+    peek(node(node(Tree.Leaf, "x", Tree.Leaf), "y", Tree.Leaf))
+    print("-- if let moves")
+    take_some(true)
+    take_some(false)
+}

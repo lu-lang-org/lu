@@ -1,0 +1,31 @@
+// A value that `select` does not send is dropped when the case is decided; a
+// value received and not named dies with its arm.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn main() {
+    print("-- not sent")
+    let nobody = chan[Guard]()
+    let ready = chan[int](1)
+    ready <- 5
+    select {
+        nobody <- guard("unsent") => print("sent")
+        n = <-ready => print("got {n ?? 0}")
+    }
+    print("-- received, not named")
+    let full = chan[Guard](1)
+    full <- guard("received")
+    select {
+        <-full => print("took one")
+    }
+    print("-- done")
+}

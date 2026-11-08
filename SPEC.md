@@ -112,7 +112,7 @@ Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrappin
 | `chan[T]` | Channel handle (see §9) |
 | `Task[T]` | Handle to a spawned task |
 | `Shared[T]` | Atomically reference-counted, immutable shared value |
-| `Weak[T]` | Non-owning handle to a `Shared[T]` |
+| `Weak[T]` | Non-owning handle to a `Shared[T]` (planned, not implemented yet) |
 | `Mutex[T]`, `Atomic[T]` | Synchronized interior mutability |
 
 ### Lists
@@ -144,7 +144,7 @@ A list cannot be modified while a `for` loop iterates over it.
 
 ### Strings
 
-`str` is an immutable sequence of UTF-8 bytes. Indexing is explicit about bytes:
+`str` is an immutable sequence of UTF-8 bytes, a copy type backed by an atomically reference-counted buffer (§6, "Destruction"). Copying a string, or taking a `slice` of it, shares the buffer and only bumps a count; literals are immortal. Indexing is explicit about bytes:
 
 | Method | Result | Notes |
 |---|---|---|
@@ -186,8 +186,8 @@ The literal `{k: v, ...}` builds a map; `{}` is an empty map and needs a known t
 
 ### Copy, move and handle types
 
-- **Copy types** are duplicated on assignment: primitives, `str` and `Error` (both immutable), function values, enums without payloads, arrays/tuples of copy types, structs declared with `copy struct` whose fields are all copy, and optionals and results of copy types. A type parameter is a copy type when its bounds make it one (`Eq`, `Ordered` and `Hash` are only met by copy types).
-- **Handle types** (`chan[T]`, `Task[T]`, `Shared[T]`, `Weak[T]`) are duplicated on assignment by bumping an atomic reference count. Cheap, documented, never surprising.
+- **Copy types** are duplicated on assignment: primitives, `str`, `Error` and `Json` (immutable, backed by reference-counted buffers), function values, enums without payloads, arrays/tuples of copy types, structs declared with `copy struct` whose fields are all copy, and optionals and results of copy types. A type parameter is a copy type when its bounds make it one (`Eq`, `Ordered` and `Hash` are only met by copy types).
+- **Handle types** (`chan[T]`, `Task[T]`, `Shared[T]`, and `Weak[T]` once it exists) are duplicated on assignment by bumping an atomic reference count. Cheap, documented, never surprising. A `Task` is the exception: it cannot be cloned (§9).
 - **Everything else moves.** Assignment transfers ownership; the source becomes unusable. Explicit duplication is `.clone()`.
 
 ---
@@ -411,7 +411,7 @@ A function-typed parameter is a **borrow** (rule 2): it can be called, passed on
 
 ### Heap allocation and recursive types
 
-Values live inline by default. `str`, `[]T` and `map[K]V` own heap buffers. Recursive fields are boxed automatically by the compiler:
+Values live inline by default. `str` (a shared, reference-counted buffer), `[]T` and `map[K]V` (owned buffers) hold heap data. Recursive fields are boxed automatically by the compiler:
 
 ```lu
 enum Tree {
@@ -422,17 +422,107 @@ enum Tree {
 
 ### Shared ownership
 
-When data genuinely needs multiple owners, use `Shared[T]`. Its contents are immutable. To mutate shared state, wrap it: `Shared[Mutex[T]]`. Cycles of `Shared` leak; break them with `Weak[T]`. For graphs, the recommended pattern is an arena: `[]Node` addressed by `int` indices.
+When data genuinely needs multiple owners, use `Shared[T]`. Its contents are immutable. To mutate shared state, wrap it: `Shared[Mutex[T]]`. Cycles of `Shared` leak (see "Destruction" below); `Weak[T]` is planned to break them but is not implemented yet. For graphs, the recommended pattern is an arena: `[]Node` addressed by `int` indices.
 
 ### Destruction
 
-Values are destroyed at the end of their owner's scope, in reverse declaration order. A type can define cleanup with a `drop` method:
+Destruction is deterministic: a value is destroyed when its owner goes out of scope (or is overwritten), never later and never by a collector. Destroying a value runs its `drop` method, if the type has one, and then destroys its fields.
 
 ```lu
+struct File { fd: int }
+
 fn (f: mut File) drop() {
-    f.close()
+    close_fd(f.fd)
+}
+
+fn main() {
+    let a = open("a")
+    let b = open("b")
+    print("working")
+}                          // b is dropped first, then a
+```
+
+#### Which values are dropped
+
+| Type | When it dies |
+|---|---|
+| Move types (structs, enums, `[]T`, `map[K]V`, ...) | At the end of the owner's scope, unless moved out first. |
+| Copy types with heap data: `str`, `Error`, `Json`, function values whose environment is shared, handles | When their **last copy** dies. Copying is a count bump; the buffer is freed when the count reaches zero. |
+| Copy types without heap data (`int`, `bool`, plain `copy struct`...) | Never: they cost nothing. |
+
+Strings, `Error` and `Json` are copy types backed by an atomically reference-counted buffer. Literals are immortal (never counted or freed). Slices of a string share its buffer. A handle (`chan`, `Shared`, `Mutex`, `Task`) frees what it refers to when its last handle dies.
+
+A `copy struct` cannot define `drop`: it can be duplicated freely, so there would be no single moment to run it.
+
+#### Drop order
+
+The rules are Rust's:
+
+| Value | Dropped |
+|---|---|
+| Locals | In reverse declaration order, at the end of their scope. A shadowed binding lives to the end of its scope. |
+| `own` parameters | After the callee's locals. |
+| A type with `drop` | Its `drop` runs **before** its fields are dropped. |
+| Fields | In declaration order. |
+| List and map items | In order (map items in insertion order). |
+| Temporaries | At the end of the statement, newest first. |
+| A `match` or `if let` scrutinee temporary | At the end of the whole `match` / `if let`. |
+| `let _ = e` | Immediately: `_` binds nothing. |
+| Assignment `x = e` | The old value of `x` is dropped after `e` is evaluated. |
+
+```lu
+let a = Guard("a")
+let b = Guard("b")
+let a = Guard("a2")        // shadows `a`; the first `a` lives on
+let _ = Guard("c")         // dropped here
+// end of scope: a2, b, a
+```
+
+`defer` statements run when the function returns, before its locals are dropped, so a deferred statement can still use them.
+
+Drops run at **every** way out of a scope: the end of a block, `return`, `break`, `continue`, a `?`, and the handlers of `or` and `catch`. A value that was moved on some paths only is dropped only on the paths where it was not moved (the compiler keeps a drop flag for it).
+
+```lu
+fn run(job: Job, cond: bool) -> int! {
+    let conn = connect()?       // dropped on every exit below
+    if cond {
+        queue.push(job)         // `job` moved here: not dropped on this path
+        return 1
+    }
+    return 2                    // `job` is dropped here, then `conn`
 }
 ```
+
+#### The `drop` method
+
+```lu
+fn (x: mut T) drop() { ... }
+```
+
+- The signature is exactly this: a `mut` receiver, no parameters, no result. It cannot be fallible (`!`) and has no `uses`.
+- It is never called explicitly, and cannot be listed in an interface.
+- A type with `drop` cannot have fields moved out of it, nor be destructured by move. To end a value early, move it into a function that does nothing: `fn discard(x: own T) {}`.
+- It runs with the capabilities of the place where the value is dropped. *(Open question in §16: how this interacts with `uses` checking.)*
+
+#### What is not dropped
+
+- **Panics abort the program** (§8): no unwinding, no drops.
+- `os.exit` runs no drops.
+- Tasks still running when `main` returns are not dropped, and neither are the values they own.
+
+#### Cycles
+
+Values reachable only from each other are never freed. Cycles of handles (`Shared`, `Mutex`, channels, closures that capture a handle to themselves) leak, and so does their `drop`. This is documented behavior, not a checked error. `Weak[T]`, which will break such cycles, is not implemented yet; until then, use an arena of indices.
+
+#### Tasks and channels
+
+- Dropping a `Task` handle **detaches** the task. Its result is dropped by whichever side finishes last: the task if no one is waiting, otherwise the code that calls `wait()`.
+- Values left in a channel are dropped when its last handle dies.
+- Values moved into a task are dropped by the task when it ends.
+
+#### The browser
+
+JavaScript has no deterministic destruction. A type with a `drop` method that the browser part reaches is a compile error there. Types without `drop` are fine: the JavaScript engine reclaims them.
 
 ---
 
@@ -742,7 +832,7 @@ Otherwise `err` has the general `Error` type, and every typed error is converted
 
 ### Panics
 
-`panic(msg)` is for bugs, not for expected failures. A panic terminates the current task. A panic in `main`'s task aborts the program.
+`panic(msg)` is for bugs, not for expected failures. A panic **aborts the program** with a message and a non-zero exit code, whichever task it happens in. There is no unwinding: no `drop` runs and nothing can catch it (§6, "Destruction"). Panics local to a task are an open question (§16).
 
 ---
 
@@ -753,7 +843,7 @@ Otherwise `err` has the general `Error` type, and every typed error is converted
 - Tasks are lightweight green threads, scheduled M:N over OS threads with work stealing.
 - Blocking operations (I/O, channel ops, `sleep`) park the task, not the OS thread.
 - There is no `async`/`await`. Any function can be called from any task.
-- **stage0** runs each task on its own OS thread, with the same semantics (only the cost differs), and a panic in any task aborts the program.
+- **stage0** runs each task on its own OS thread, with the same semantics (only the cost differs), and a panic in any task aborts the program, as everywhere.
 
 ### spawn
 
@@ -770,7 +860,7 @@ let result = t.wait()         // Task[T].wait() -> T
 - `spawn f(a, b)` is short for `spawn { return f(a, b) }`: the variables in the arguments are moved into the task, which evaluates them.
 - The variables a task uses are **moved** into it (copy types are copied), so the task owns them and may modify them; the spawning code cannot use them afterwards.
 - `t.wait()` blocks until the task finishes and returns its result. It consumes the handle: a task is waited for at most once, and a `Task` cannot be cloned.
-- If a `Task` handle is dropped, the task keeps running detached. When `main` returns, the program ends, with any tasks still running.
+- If a `Task` handle is dropped, the task keeps running detached, and its result is dropped by whichever side finishes last. When `main` returns, the program ends, with any tasks still running (they, and what they own, are not dropped).
 
 **Rule:** anything that crosses into a spawned task is moved, copied, or handle-copied. Borrowing a local variable from a detached task is a compile error:
 
@@ -791,7 +881,7 @@ for j in jobs { }             // receive until closed
 jobs.close()
 ```
 
-- A channel is a handle: copying it gives another handle to the same channel.
+- A channel is a handle: copying it gives another handle to the same channel. Values still in it are dropped with its last handle.
 - A send on an unbuffered channel waits until a receiver takes the value; on a buffered one, until there is room. Sending on a closed channel panics.
 - Received values (and the items of `for j in jobs`) are owned by the receiver.
 
@@ -833,7 +923,7 @@ fn sum_parallel(nums: []int) -> int {
 - A `scope` cannot be left early: `return`, `break`, `continue` and a `?` that would leave it are errors inside it (inside a `try` within the scope, `?` is fine).
 - A variable that a task of the scope borrows cannot be moved until the scope ends. Calling a borrowed function (a function-typed parameter) counts as modifying it, since the closure behind it may modify what it borrows.
 
-If a task inside a `scope` panics, the remaining tasks are joined and the first panic is re-raised from the `scope`.
+A panic inside a `scope`, as anywhere, aborts the program: the remaining tasks are not joined.
 
 ### Shared mutable state
 
@@ -1279,7 +1369,7 @@ fn browser() -> ! {
 ```
 
 - **Building.** `lu build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `lu build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `lu run --js app.lu` runs it with Node, and `lu emit-js` prints it.
-- **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: the browser has no `std/fs`, `os.run`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
+- **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: a type with a `drop` method (JavaScript has no deterministic destruction), and in the browser no `std/fs`, `os.run`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
 - **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int` is exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow`, and a larger literal is a compile error.
 - **Tasks** run on one thread, each until it waits (a channel, `select`, `wait`, `time.sleep`, a `Mutex` or I/O): `time.sleep(0)` lets the others run, and a task that never waits keeps them waiting. Channels, `select`, `scope` and deadlock detection behave as in native code. Recursion is limited by the JavaScript engine's stack (about 10,000 calls in Node).
 - **I/O.** `http.get` and `http.post` use `fetch` (a URL may be relative to the page), `http.connect_ws` and `http.events` the browser's connections. Redirects are not followed, on either side. `print` and `io.eprint` write to the console. In the browser, `os.args()` is empty, `os.env` gives `none`, `io.read_line()` gives `none`, and `os.exit` stops the program. Capabilities are checked as in native code.
@@ -1357,9 +1447,12 @@ Being honest about the cost of "no lifetimes":
 | Pattern | Rust | Lu |
 |---|---|---|
 | Struct holding a reference | `struct Parser<'a> { src: &'a str }` | Not allowed. Own the data, or store an index/offset. |
-| Parent pointers in a tree | `Weak<RefCell<Node>>` | Arena + `int` ids, or `Weak[T]`. |
+| Parent pointers in a tree | `Weak<RefCell<Node>>` | Arena + `int` ids (`Weak[T]` is planned). |
 | Lazy borrowing iterators | `iter().map().filter()` | Open question (§16). v0.1 offers `for` loops and eager `map`/`filter`. |
-| Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. |
+| Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. A `str` slice shares its buffer instead. |
+| Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
+| Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; `Weak[T]` is planned. |
+| Panics | Unwinding runs `drop` | A panic aborts: no drops run. |
 
 ---
 
@@ -1419,6 +1512,7 @@ fn main() -> ! {
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
 - Cancellation of tasks inside `scope` (cooperative tokens?).
+- **Destruction:** `Weak[T]` to break handle cycles; panics local to a task (catching them at `spawn` / `scope`, which needs unwinding and drops); how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run.
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
 
@@ -1440,7 +1534,7 @@ The Lu compiler will be written in Lu. Because no Lu compiler existed, it is boo
 
 Lu0 is the smallest subset of Lu that is comfortable for writing a compiler. Every valid Lu0 program is a valid Lu program with the same behavior.
 
-stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. Values are copied in the generated C (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits, but not for long-running programs such as an agent server. Destruction comes with M13, in the self-hosted compiler.
+stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. In stage0's generated C, values are copied (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits, but not for long-running programs such as an agent server. Destruction (§6) comes with M13, in the self-hosted compiler; once it lands, the C `lu` writes stops copying moved values and is no longer identical to stage0's.
 
 | Slice | Adds | Status |
 |---|---|---|
@@ -1475,7 +1569,7 @@ lu build stage1 -o lu2        # stage1, built by itself
 
 ### Completing stage1 (M12)
 
-stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte. stage1 stays buildable by luc0 while stage0 is kept.
+stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte (until M13, which changes the generated C). stage1 stays buildable by luc0 while stage0 is kept.
 
 | Slice | Adds to stage1 | Status |
 |---|---|---|
@@ -1512,5 +1606,5 @@ The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from 
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
 | M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
 | M12 | stage1 compiles the whole language; stage0 is retired (§17, "Completing stage1") | Done |
-| M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code must stop copying moved values, or two copies would free the same buffer | Planned |
+| M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code must stop copying moved values, or two copies would free the same buffer; strings get an atomic reference count, and the C is no longer identical to stage0's. Panics abort without drops | Planned |
 | M14 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

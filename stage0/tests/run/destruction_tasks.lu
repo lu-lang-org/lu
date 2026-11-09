@@ -2,8 +2,8 @@
 // Destruction next to tasks, channels, closures and `scope`: what moves into
 // a task is not destroyed by the code that spawned it, a copy of a string a
 // task shares is counted, and the owned values received from a channel are
-// destroyed by the receiver. Tasks, channels and mutexes themselves are not
-// freed yet, so this program is listed in tests/leaks.txt.
+// destroyed by the receiver. Tasks, channels and mutexes are freed with their
+// last handle.
 import "std/time"
 
 struct Job {

@@ -1,21 +1,17 @@
-//! Memory tests for `lu` (milestone M13: destruction).
+//! Memory tests for `lu` (milestone M13: destruction). Every program frees
+//! what it owns, so the checks here are about not leaking and not freeing twice.
 //!
-//! - `leak_ratchet`: every program of the golden suite (`tests/run`,
-//!   `tests/modules`) runs with `LU_DROPS=1 LU_LEAKS=1`. The program must
-//!   behave as in `golden.rs` (same output, same exit), and the runtime says
-//!   on standard error how many allocations were still alive at exit. The
-//!   programs that leak are listed in `tests/leaks.txt` (one name per line,
-//!   `run/x.lu` or `modules/x`, with an optional `# comment`), and the list
-//!   can only shrink: a program that leaks and is not listed fails, and so
-//!   does a listed one that no longer leaks (the failure says which line to
-//!   delete). `LU_UPDATE_LEAKS=1` rewrites the list from the current results.
-//!   A program that ends with tasks still running cannot be judged and is
-//!   reported as skipped.
+//! - `no_leaks`: every program of the golden suite (`tests/run`,
+//!   `tests/modules`, `stage1/tests/drops`) runs with `LU_LEAKS=1 LU_POISON=1`.
+//!   The program must behave as in `golden.rs` (same output, same exit), and the
+//!   runtime says on standard error how many allocations were still alive at
+//!   exit: none may be. A program that ends with tasks still running cannot be
+//!   judged and is reported as skipped.
 //! - `asan` (opt-in with `LU_ASAN=1`): the same programs built with
 //!   AddressSanitizer and UndefinedBehaviorSanitizer (`LU_CFLAGS`, replaced by
 //!   `LU_ASAN_FLAGS` if set), which
 //!   must behave as in `golden.rs` too: it finds use-after-free and double
-//!   free once values are freed. Leak detection is off (`leaks.txt` does that).
+//!   free. Leak detection is off (`no_leaks` does that).
 //! - `tsan` (opt-in with `LU_TSAN=1`): the programs that use tasks or handles,
 //!   built with ThreadSanitizer. On the Mac this was written on, even a program
 //!   that only returns from `main` crashes at start-up with it (the probe says
@@ -24,9 +20,7 @@
 //!   with Guard Malloc injected, where AddressSanitizer is unusable.
 //! - `drop_order`: the programs of `stage1/tests/drops` have a `drop` method
 //!   that prints, so their output is the order in which values die (SPEC §6,
-//!   "Drop order"). They only mean something with destruction on, so they are
-//!   not part of the golden suite (which runs with it off, and in JavaScript);
-//!   asan and gmalloc run them too.
+//!   "Drop order"). They are part of the golden suite too.
 //! - `runtime_counts_allocations`: a small C program checks the allocation
 //!   counter and the leak report of the runtime itself.
 
@@ -78,10 +72,6 @@ fn check_sanitizers_start(flags: &str) {
     assert!(status.success(), "a program built with `{flags}` crashes at start-up ({status}): the sanitizer runtime does not work with this toolchain");
 }
 
-fn leaks_file() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("leaks.txt")
-}
-
 #[derive(Debug, PartialEq)]
 enum Leak {
     /// Nothing was left alive.
@@ -117,26 +107,7 @@ struct Outcome {
 
 /// The drop-order programs: `stage1/tests/drops/*.lu`, each with an `.out`.
 fn drop_programs() -> Vec<common::Program> {
-    let dir = common::repo().join("stage1").join("tests").join("drops");
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "lu"))
-        .collect();
-    files.sort();
-    assert!(!files.is_empty(), "no programs in {}", dir.display());
-    files
-        .into_iter()
-        .map(|p| common::Program { id: format!("drops/{}", common::name(&p)), header_file: p.clone(), out_file: p.with_extension("out"), path: p })
-        .collect()
-}
-
-/// The golden suite and the drop-order programs: for the checkers of memory
-/// errors, which have no leak list.
-fn all_programs() -> Vec<common::Program> {
-    let mut programs = common::programs(false);
-    programs.extend(drop_programs());
-    programs
+    common::programs(false).into_iter().filter(|p| p.id.starts_with("drops/")).collect()
 }
 
 /// Runs every program of the golden suite with `configure` applied to the
@@ -174,81 +145,22 @@ fn failures_of(outcomes: &[Outcome]) -> Vec<String> {
     outcomes.iter().filter(|o| !o.problems.is_empty()).map(|o| format!("{}:\n{}", o.id, o.problems.join("\n"))).collect()
 }
 
-/// The names in `leaks.txt`, each with the comment after it.
-fn read_leaks() -> BTreeMap<String, String> {
-    let text = std::fs::read_to_string(leaks_file()).unwrap_or_default();
-    let mut names = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (name, comment) = match line.split_once('#') {
-            Some((name, comment)) => (name.trim(), comment.trim()),
-            None => (line, ""),
-        };
-        names.insert(name.to_string(), comment.to_string());
-    }
-    names
-}
-
-fn write_leaks(names: &BTreeMap<String, String>) {
-    let mut text = String::from(
-        "# Programs of tests/run and tests/modules that leak memory at exit (see tests/memory.rs).\n\
-         # The list can only shrink: when a program stops leaking, delete its line.\n\
-         # One name per line, with an optional `# comment`. Rewrite with LU_UPDATE_LEAKS=1.\n",
-    );
-    for (name, comment) in names {
-        text.push_str(name);
-        if !comment.is_empty() {
-            text.push_str(&format!("  # {comment}"));
-        }
-        text.push('\n');
-    }
-    std::fs::write(leaks_file(), text).unwrap();
-}
-
 #[test]
-fn leak_ratchet() {
+fn no_leaks() {
     let outcomes = run_programs(&|c| {
-        c.env("LU_DROPS", "1").env("LU_LEAKS", "1").env("LU_POISON", "1");
+        c.env("LU_LEAKS", "1").env("LU_POISON", "1");
     });
     let mut failures = failures_of(&outcomes);
-    let listed = read_leaks();
-
-    if std::env::var("LU_UPDATE_LEAKS").is_ok_and(|v| v == "1") {
-        let mut names = BTreeMap::new();
-        for o in outcomes.iter().filter(|o| o.leak != Leak::Clean && o.leak != Leak::Skipped) {
-            names.insert(o.id.clone(), listed.get(&o.id).cloned().unwrap_or_default());
-        }
-        write_leaks(&names);
-        eprintln!("note: wrote {} ({} of {} programs leak)", leaks_file().display(), names.len(), outcomes.len());
-        assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
-        return;
-    }
-
     let skipped: Vec<&str> = outcomes.iter().filter(|o| o.leak == Leak::Skipped).map(|o| o.id.as_str()).collect();
     if !skipped.is_empty() {
         eprintln!("note: not judged, tasks still running at exit: {}", skipped.join(", "));
     }
     for o in &outcomes {
-        let is_listed = listed.contains_key(&o.id);
-        match &o.leak {
-            Leak::Leaks(n) if !is_listed => failures.push(format!(
-                "{}: leaks {n} allocations. Fix the leak, or (while M13 is under way) add `{}` to tests/leaks.txt",
-                o.id, o.id
-            )),
-            Leak::Clean if is_listed => {
-                failures.push(format!("{}: no longer leaks. Delete the line `{}` from tests/leaks.txt", o.id, o.id));
-            }
-            _ => {}
+        if let Leak::Leaks(n) = o.leak {
+            failures.push(format!("{}: leaks {n} allocations", o.id));
         }
     }
-    for name in listed.keys() {
-        if !outcomes.iter().any(|o| &o.id == name) {
-            failures.push(format!("tests/leaks.txt lists `{name}`, which is not a program of the suite: delete the line"));
-        }
-    }
+    assert!(outcomes.len() > 50, "too few programs: {}", outcomes.len());
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
@@ -257,7 +169,7 @@ fn leak_ratchet() {
 #[test]
 fn drop_order() {
     let outcomes = run_these(drop_programs(), &|c| {
-        c.env("LU_DROPS", "1").env("LU_POISON", "1").env("LU_LEAKS", "1");
+        c.env("LU_POISON", "1").env("LU_LEAKS", "1");
     });
     let mut failures = failures_of(&outcomes);
     for o in &outcomes {
@@ -276,10 +188,8 @@ fn asan() {
     }
     let flags = asan_flags();
     check_sanitizers_start(&flags);
-    let outcomes = run_these(all_programs(), &|c| {
-        c.env("LU_DROPS", "1")
-            .env("LU_CFLAGS", &flags)
-            .env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0");
+    let outcomes = run_these(common::programs(false), &|c| {
+        c.env("LU_CFLAGS", &flags).env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0");
     });
     let failures = failures_of(&outcomes);
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
@@ -299,10 +209,10 @@ fn tsan() {
     let flags = std::env::var("LU_TSAN_FLAGS").unwrap_or_else(|_| "-fsanitize=thread -g".to_string());
     check_sanitizers_start(&flags);
     let uses_tasks = |source: &str| ["spawn", "chan[", "Mutex", "Shared", "Atomic", "scope {"].iter().any(|w| source.contains(w));
-    let programs: Vec<common::Program> = all_programs().into_iter().filter(|p| uses_tasks(&p.source())).collect();
+    let programs: Vec<common::Program> = common::programs(false).into_iter().filter(|p| uses_tasks(&p.source())).collect();
     assert!(!programs.is_empty(), "no concurrency programs found");
     let outcomes = run_these(programs, &|c| {
-        c.env("LU_DROPS", "1").env("LU_CFLAGS", &flags).env("TSAN_OPTIONS", "halt_on_error=1");
+        c.env("LU_CFLAGS", &flags).env("TSAN_OPTIONS", "halt_on_error=1");
     });
     let failures = failures_of(&outcomes);
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
@@ -341,7 +251,7 @@ fn gmalloc() {
 /// at once) can make them see a server that is not ready yet. That is the
 /// harness's timing, not a memory error: alone they pass.
 fn run_programs_injected(dir: &Path, library: &str) -> Vec<Outcome> {
-    let (servers, others): (Vec<_>, Vec<_>) = all_programs().into_iter().enumerate().partition(|(_, p)| p.source().contains("http.serve"));
+    let (servers, others): (Vec<_>, Vec<_>) = common::programs(false).into_iter().enumerate().partition(|(_, p)| p.source().contains("http.serve"));
     let mut outcomes = run_injected_batch(dir, library, others, true);
     outcomes.extend(run_injected_batch(dir, library, servers, false));
     outcomes
@@ -357,11 +267,10 @@ fn run_injected_batch(dir: &Path, library: &str, programs: Vec<(usize, common::P
                 let k = next.fetch_add(1, Ordering::SeqCst);
                 let Some((i, program)) = programs.get(k) else { break };
                 let exe = dir.join(format!("p{i}"));
-                let built = Command::new(common::lu()).arg("build").arg(&program.path).arg("-o").arg(&exe).env("LU_DROPS", "1").output().unwrap();
+                let built = Command::new(common::lu()).arg("build").arg(&program.path).arg("-o").arg(&exe).output().unwrap();
                 let output = if built.status.success() {
                     Command::new(&exe)
                         .args(program.args())
-                        .env("LU_DROPS", "1")
                         .env("DYLD_INSERT_LIBRARIES", library)
                         .env("MALLOC_PROTECT_BEFORE", "0")
                         .output()

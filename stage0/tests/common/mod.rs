@@ -106,8 +106,10 @@ impl Program {
     }
 }
 
-/// Every program that runs natively: `tests/run`, then `tests/modules`. With
-/// `js`, also `tests/js` (the ones that only run in JavaScript).
+/// Every program that runs natively: `tests/run`, then `tests/modules`, then
+/// the drop-order programs of `stage1/tests/drops` (their `drop` methods
+/// print, so they cannot run in the browser). With `js`, `tests/js` (the ones
+/// that only run in JavaScript) are added and the drop-order programs left out.
 pub fn programs(js: bool) -> Vec<Program> {
     let mut runs: Vec<Program> = cases("run")
         .into_iter()
@@ -126,6 +128,17 @@ pub fn programs(js: bool) -> Vec<Program> {
     dirs.sort();
     for dir in dirs {
         runs.push(Program { id: format!("modules/{}", name(&dir)), header_file: dir.join("main.lu"), out_file: dir.join("expected.out"), path: dir });
+    }
+    if !js {
+        let drops = repo().join("stage1").join("tests").join("drops");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&drops)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", drops.display()))
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "lu"))
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "no programs in {}", drops.display());
+        runs.extend(files.into_iter().map(|p| Program { id: format!("drops/{}", name(&p)), header_file: p.clone(), out_file: p.with_extension("out"), path: p }));
     }
     runs
 }

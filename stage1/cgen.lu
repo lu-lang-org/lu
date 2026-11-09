@@ -61,10 +61,6 @@ struct Gen {
     fn_ref_thunks: map[str]bool
     /// The `lu_scope` variables of the enclosing `scope` blocks (outside closures).
     task_scopes: []str
-    /// Destruction is on (`LU_DROPS=1`): drop and duplicate functions are
-    /// generated, strings are counted when copied, and the containers free
-    /// what they replace. Off, the C is the same as luc0's.
-    drops: bool
     /// The owned locals in scope, in declaration order (see `drops.lu`).
     cleanups: []Cleanup
     /// For each enclosing loop: the height of the cleanup stack where its
@@ -101,12 +97,10 @@ struct Gen {
 
 /// The C of a checked program. `runtime` is the text of `lu_rt.h`, and
 /// `script` the browser part as JavaScript, for `http.script()` (empty when
-/// the program has none). With `drops`, values are destroyed (see `drops.lu`).
-fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str, script: str, drops: bool) -> str {
-    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit, drops: drops }
-    if drops {
-        g.plan_moves()
-    }
+/// the program has none). Values are destroyed (see `drops.lu`).
+fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str, script: str) -> str {
+    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit }
+    g.plan_moves()
     var paths: []str = []
     for file in map.files {
         var starts = [0]
@@ -745,9 +739,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         let c = c_type(t)
         g.line("static {c} lu_clone_{type_key(t)}({c} v);")
     }
-    if g.drops {
-        g.drop_prototypes(clone_types)
-    }
+    g.drop_prototypes(clone_types)
     for t in composites {
         match t {
             List(item) => {
@@ -815,9 +807,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         }
     }
     g.line("")
-    if g.drops {
-        g.drop_functions(clone_types)
-    }
+    g.drop_functions(clone_types)
     g.method_tables()
 
     for item in program.items {
@@ -840,9 +830,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         g.line("    if (!r.ok) \{")
         g.line("        fflush(stdout);")
         g.line("        fprintf(stderr, \"error: %.*s\\n\", (int)r.err.message.len, (const char *)r.err.message.ptr);")
-        if g.drops {
-            g.line("        lu_str_release(r.err.message);")
-        }
+        g.line("        lu_str_release(r.err.message);")
         g.line("        return 1;")
         g.line("    \}")
     } else {
@@ -860,28 +848,26 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
             Handle(kind, inner) => {
                 let c = c_type(t)
                 let value = c_type(inner)
-                // With destruction on, a handle block starts with its count.
-                let rc = if g.drops { "int64_t rc; " } else { "" }
+                // A handle block starts with its count.
+                let rc = "int64_t rc; "
                 if kind == HandleKind.Task {
                     let body = c_type(Ty.Fn([], inner.clone()))
                     let has = c_has_value(inner)
                     let result = if has { " {value} result;" } else { "" }
                     // `taken`: `wait()` moved the result out.
-                    let taken = if g.drops && has { " bool taken;" } else { "" }
+                    let taken = if has { " bool taken;" } else { "" }
                     // `scoped`, `fin`: a `scope` waits for `fin`, set when the thread has
                     // released its count and so dropped anything it was the last to hold.
-                    let scoped = if g.drops { " bool scoped; bool fin;" } else { "" }
+                    let scoped = " bool scoped; bool fin;"
                     g.line("struct {c}_s \{ {rc}bool done;{taken}{scoped} {body} body;{result} \};")
                     var run = if has { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
                     var finish = "lu_task_finish(&t->done);"
-                    if g.drops {
-                        // The environment is the task's own: its captures were dropped
-                        // by the body, and the block dies with the task. The thread gives
-                        // up its count last.
-                        g.line("static void lu_taskrel_{type_key(t)}(void *p);")
-                        run += " lu_free(t->body.env);"
-                        finish = "lu_task_finish_then(&t->done, t->scoped ? &t->fin : NULL, lu_taskrel_{type_key(t)}, t);"
-                    }
+                    // The environment is the task's own: its captures were dropped
+                    // by the body, and the block dies with the task. The thread gives
+                    // up its count last.
+                    g.line("static void lu_taskrel_{type_key(t)}(void *p);")
+                    run += " lu_free(t->body.env);"
+                    finish = "lu_task_finish_then(&t->done, t->scoped ? &t->fin : NULL, lu_taskrel_{type_key(t)}, t);"
                     g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} {finish} return NULL; \}")
                 } else if kind == HandleKind.Mutex {
                     g.line("struct {c}_s \{ {rc}lu_lock_t mu; {value} value; \};")
@@ -995,9 +981,7 @@ fn (g: mut Gen) interface_definition(name: str) {
         }
     }
     g.line("    void *(*clone)(void *self);")
-    if g.drops {
-        g.line("    void (*drop)(void *self);")
-    }
+    g.line("    void (*drop)(void *self);")
     g.line("\};")
     g.line("struct Lu_{name} \{ void *data; const lu_vt_{name} *vt; \};")
 }
@@ -1072,12 +1056,10 @@ fn (g: mut Gen) method_tables() {
         let copied = g.clone_c(source, "*({s} *)self")
         g.line("static void *{clone}(void *self) \{ {s} *p = lu_alloc(sizeof *p); *p = {copied}; return p; \}")
         entries.push(clone)
-        if g.drops {
-            // Destroys the boxed value and frees the box.
-            let drop = thunk_name(iface_name, source, "drop")
-            g.line("static void {drop}(void *self) \{ {drop_stmt(g.info, source, "*({s} *)self")} lu_free(self); \}")
-            entries.push(drop)
-        }
+        // Destroys the boxed value and frees the box.
+        let drop = thunk_name(iface_name, source, "drop")
+        g.line("static void {drop}(void *self) \{ {drop_stmt(g.info, source, "*({s} *)self")} lu_free(self); \}")
+        entries.push(drop)
         g.line("static const lu_vt_{iface_name} {table} = \{ {entries.join(", ")} \};")
     }
     g.line("")
@@ -1132,10 +1114,8 @@ fn (g: mut Gen) list_helpers(list: Ty, item: Ty) {
     g.raw("        int64_t cap = l->cap ? l->cap * 2 : 4;")
     g.raw("        {e} *p = lu_alloc(cap * (int64_t)sizeof({e}));")
     g.raw("        if (l->len > 0) memcpy(p, l->ptr, (size_t)l->len * sizeof({e}));")
-    if g.drops {
-        // The items moved to the new buffer; the old one is not needed.
-        g.raw("        lu_free(l->ptr);")
-    }
+    // The items moved to the new buffer; the old one is not needed.
+    g.raw("        lu_free(l->ptr);")
     g.raw("        l->ptr = p; l->cap = cap;")
     g.raw("    \}")
     g.raw("    l->ptr[l->len++] = v;")
@@ -1280,24 +1260,18 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     g.raw("    \}")
     g.raw("    int64_t *slots = lu_alloc(nslots * (int64_t)sizeof(int64_t));")
     g.raw("    memset(slots, 0, (size_t)nslots * sizeof(int64_t));")
-    if g.drops {
-        // The live entries moved to the new arrays.
-        g.raw("    lu_free(m->keys); lu_free(m->vals); lu_free(m->alive); lu_free(m->slots);")
-    }
+    // The live entries moved to the new arrays.
+    g.raw("    lu_free(m->keys); lu_free(m->vals); lu_free(m->alive); lu_free(m->slots);")
     g.raw("    m->keys = keys; m->vals = vals; m->alive = alive; m->n = n; m->cap = cap; m->len = n;")
     g.raw("    m->slots = slots; m->nslots = nslots;")
     g.raw("    for (int64_t i = 0; i < n; i++) m->slots[{m}_slot(m, keys[i])] = i + 1;")
     g.raw("\}")
     g.raw("static void {m}_set({m} *m, {k} key, {v} value) \{")
     g.raw("    int64_t found = {m}_find(m, key);")
-    if g.drops {
-        // The old value dies; the map keeps its own key, so the new one is not needed.
-        let old = drop_stmt(g.info, value, "m->vals[found]")
-        let spare = drop_stmt(g.info, key, "key")
-        g.raw("    if (found >= 0) \{ {old} {spare} m->vals[found] = value; return; \}")
-    } else {
-        g.raw("    if (found >= 0) \{ m->vals[found] = value; return; \}")
-    }
+    // The old value dies; the map keeps its own key, so the new one is not needed.
+    let old = drop_stmt(g.info, value, "m->vals[found]")
+    let spare = drop_stmt(g.info, key, "key")
+    g.raw("    if (found >= 0) \{ {old} {spare} m->vals[found] = value; return; \}")
     g.raw("    if ((m->n + 1) * 4 > m->nslots * 3) {m}_rebuild(m, m->len + 1);")
     g.raw("    if (m->n == m->cap) \{")
     g.raw("        int64_t cap = m->cap * 2;")
@@ -1307,9 +1281,7 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     g.raw("        memcpy(keys, m->keys, (size_t)m->n * sizeof({k}));")
     g.raw("        memcpy(vals, m->vals, (size_t)m->n * sizeof({v}));")
     g.raw("        memcpy(alive, m->alive, (size_t)m->n);")
-    if g.drops {
-        g.raw("        lu_free(m->keys); lu_free(m->vals); lu_free(m->alive);")
-    }
+    g.raw("        lu_free(m->keys); lu_free(m->vals); lu_free(m->alive);")
     g.raw("        m->keys = keys; m->vals = vals; m->alive = alive; m->cap = cap;")
     g.raw("    \}")
     g.raw("    m->keys[m->n] = key; m->vals[m->n] = value; m->alive[m->n] = true;")
@@ -1332,12 +1304,10 @@ fn (g: mut Gen) map_helpers(map_ty: Ty, key: Ty, value: Ty) {
     g.raw("    int64_t s = m->slots[slot];")
     g.raw("    if (s <= 0) return r;")
     g.raw("    r.some = true; r.value = m->vals[s - 1];")
-    if g.drops {
-        // The value goes to the caller; the key, which stays behind, dies.
-        let gone = drop_stmt(g.info, key, "m->keys[s - 1]")
-        if gone != "" {
-            g.raw("    {gone}")
-        }
+    // The value goes to the caller; the key, which stays behind, dies.
+    let gone = drop_stmt(g.info, key, "m->keys[s - 1]")
+    if gone != "" {
+        g.raw("    {gone}")
     }
     g.raw("    m->alive[s - 1] = false; m->slots[slot] = -1; m->len--;")
     g.raw("    return r;")
@@ -1366,40 +1336,10 @@ fn (g: mut Gen) std_helpers() {
 
 fn (g: mut Gen) string_split() {
     let list = c_type(Ty.List(Ty.Str))
-    if g.drops {
-        // Owned strings: the joined text is a new counted string, and each
-        // part of a split shares the buffer of the source and counts it.
-        g.raw("static lu_str lu_str_list_join({list} parts, lu_str sep) \{")
-        g.raw("    return lu_str_join_sep(parts.len, parts.ptr, sep);")
-        g.raw("\}")
-        g.raw("static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) \{")
-        g.raw("    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);")
-        g.raw("    {list} out = \{0\};")
-        g.raw("    int64_t start = 0;")
-        g.raw("    for (int64_t i = 0; i + sep.len <= s.len;) \{")
-        g.raw("        if (memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) \{")
-        g.raw("            {list}_push(&out, lu_str_part(s, start, i - start));")
-        g.raw("            i += sep.len;")
-        g.raw("            start = i;")
-        g.raw("        \} else \{")
-        g.raw("            i++;")
-        g.raw("        \}")
-        g.raw("    \}")
-        g.raw("    {list}_push(&out, lu_str_part(s, start, s.len - start));")
-        g.raw("    return out;")
-        g.raw("\}")
-        return
-    }
+    // Owned strings: the joined text is a new counted string, and each
+    // part of a split shares the buffer of the source and counts it.
     g.raw("static lu_str lu_str_list_join({list} parts, lu_str sep) \{")
-    g.raw("    int64_t total = 0;")
-    g.raw("    for (int64_t i = 0; i < parts.len; i++) total += parts.ptr[i].len + (i > 0 ? sep.len : 0);")
-    g.raw("    uint8_t *buf = lu_alloc(total);")
-    g.raw("    int64_t at = 0;")
-    g.raw("    for (int64_t i = 0; i < parts.len; i++) \{")
-    g.raw("        if (i > 0 && sep.len > 0) \{ memcpy(buf + at, sep.ptr, (size_t)sep.len); at += sep.len; \}")
-    g.raw("        if (parts.ptr[i].len > 0) \{ memcpy(buf + at, parts.ptr[i].ptr, (size_t)parts.ptr[i].len); at += parts.ptr[i].len; \}")
-    g.raw("    \}")
-    g.raw("    return (lu_str)\{buf, total\};")
+    g.raw("    return lu_str_join_sep(parts.len, parts.ptr, sep);")
     g.raw("\}")
     g.raw("static {list} lu_str_split(lu_str s, lu_str sep, int64_t line) \{")
     g.raw("    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);")
@@ -1407,14 +1347,14 @@ fn (g: mut Gen) string_split() {
     g.raw("    int64_t start = 0;")
     g.raw("    for (int64_t i = 0; i + sep.len <= s.len;) \{")
     g.raw("        if (memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) \{")
-    g.raw("            {list}_push(&out, (lu_str)\{s.ptr + start, i - start\});")
+    g.raw("            {list}_push(&out, lu_str_part(s, start, i - start));")
     g.raw("            i += sep.len;")
     g.raw("            start = i;")
     g.raw("        \} else \{")
     g.raw("            i++;")
     g.raw("        \}")
     g.raw("    \}")
-    g.raw("    {list}_push(&out, (lu_str)\{s.len > 0 ? s.ptr + start : s.ptr, s.len - start\});")
+    g.raw("    {list}_push(&out, lu_str_part(s, start, s.len - start));")
     g.raw("    return out;")
     g.raw("\}")
 }
@@ -1480,7 +1420,7 @@ fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
     for i in 0..names.len() {
         let is_ptr = modes[i] == Mode.Mut
         let local = if declare_params { g.declare(names[i], is_ptr) } else { "l_{names[i]}" }
-        if declare_params && g.drops && modes[i] == Mode.Own {
+        if declare_params && modes[i] == Mode.Own {
             g.param_owned.push(OwnedParam{ key: keys[i], c_name: local, ty: types[i].clone() })
         }
         let star = if is_ptr { " *" } else { " " }
@@ -1565,7 +1505,7 @@ fn (g: mut Gen) stmt(s: Stmt) {
                 t = g.info.final_ty(value)
             }
             if name == "_" || !c_has_value(t) {
-                if name == "_" && g.drops && c_has_value(t) && needs_drop(g.info, t) && g.owned_rvalue(value) {
+                if name == "_" && c_has_value(t) && needs_drop(g.info, t) && g.owned_rvalue(value) {
                     // `_` binds nothing: the value dies at once.
                     let tmp = g.fresh("t_drop")
                     g.line("\{ {c_type(t)} {tmp} = {value_c}; {drop_stmt(g.info, t, tmp)} \}")
@@ -1600,13 +1540,11 @@ fn (g: mut Gen) stmt(s: Stmt) {
                         let t = g.fresh("t_ret")
                         g.line("\{ {c_type(g.info.final_ty(v))} {t} = {c}; {drops} return {t}; \}")
                     }
-                } else if g.drops {
+                } else {
                     // A call with no value: what the function owns still dies, and
                     // the function ends.
                     let leave = if c_has_value(g.current_ret) { "" } else { " return;" }
                     g.line("{c}; {drops}{leave}")
-                } else {
-                    g.line("{c};")
                 }
             } else {
                 let drops = g.exit_drops(0)
@@ -1677,7 +1615,7 @@ fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
         let place = g.place(target)
         let rhs = combine(op, target_ty, place, value_c, line)
         var plan = AssignPlan{}
-        if g.drops && op == "=" {
+        if op == "=" {
             plan = g.assign_plan(target, target_ty, place)
         }
         if drops_old {
@@ -1700,7 +1638,7 @@ fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
 fn (g: mut Gen) discard(e: Expr) {
     match e.kind {
         If(binding, cond, then, otherwise) => {
-            g.if_stmt(e, false)
+            g.if_stmt(e)
         }
         Or(value, binding, handler) => {
             g.line("\{")
@@ -1727,7 +1665,7 @@ fn (g: mut Gen) discard(e: Expr) {
             let c = g.expr(e)
             let ty = g.info.final_ty(e)
             if c_has_value(ty) {
-                if g.drops && needs_drop(g.info, ty) && g.owned_rvalue(e) {
+                if needs_drop(g.info, ty) && g.owned_rvalue(e) {
                     // The result is owned by no one: it dies at once.
                     let tmp = g.fresh("t_drop")
                     g.line("\{ {c_type(ty)} {tmp} = {c}; {drop_stmt(g.info, ty, tmp)} \}")
@@ -1768,10 +1706,10 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.indent += 1
                 g.line("{c_type(opt_ty)} {t} = {cond_c};")
                 g.line("if ({t}.some) \{")
-                g.let_else = if g.drops { g.drop_lines(base) } else { [] }
+                g.let_else = g.drop_lines(base)
                 g.scopes.push({})
                 // The binding owns the value of a temporary.
-                let owns = g.drops && g.owned_rvalue(cond) && needs_drop(g.info, inner)
+                let owns = g.owned_rvalue(cond) && needs_drop(g.info, inner)
                 if b.name != "_" {
                     let c_name = g.declare(b.name, false)
                     g.line("    {c_type(inner)} {c_name} = {t}.value;")
@@ -1779,7 +1717,7 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                         g.indent += 1
                         g.own_local(b.span.start, c_name, inner)
                         g.indent -= 1
-                    } else if g.drops && g.binding_moves(b) {
+                    } else if g.binding_moves(b) {
                         // The branch takes the variable apart.
                         if let i = g.taken_apart(cond) {
                             g.line("    {g.cleanups[i].flag} = false;")
@@ -1793,17 +1731,15 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 }
                 return true
             }
-            if g.drops {
-                let frame = g.temp_frames[g.temp_frames.len() - 1]
-                if g.cleanups.len() > frame.mark {
-                    let made = g.fresh("t_cond")
-                    g.line("bool {made} = {cond_c};")
-                    g.end_temps(true)
-                    g.line("if ({made}) \{")
-                    return false
-                }
+            let frame = g.temp_frames[g.temp_frames.len() - 1]
+            if g.cleanups.len() > frame.mark {
+                let made = g.fresh("t_cond")
+                g.line("bool {made} = {cond_c};")
                 g.end_temps(true)
+                g.line("if ({made}) \{")
+                return false
             }
+            g.end_temps(true)
             g.line("if ({cond_c}) \{")
             return false
         }
@@ -1813,22 +1749,11 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
     }
 }
 
-fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
+fn (g: mut Gen) if_stmt(e: Expr) {
     match e.kind {
         If(binding, cond, then, otherwise) => {
-            if is_else_if {
-                // Continues the line opened by the previous `} else`.
-                let top = g.bufs.len() - 1
-                let last = g.bufs[top].len() - 1
-                g.bufs[top][last] = trim_newlines(g.bufs[top][last]) + " "
-                let saved = g.indent
-                g.indent = 0
-                let cond_c = g.expr(cond)
-                g.line("if ({cond_c}) \{")
-                g.indent = saved
-            }
             let mark = g.cleanups.len()
-            let is_let = if is_else_if { false } else { g.open_if(e) }
+            let is_let = g.open_if(e)
             let else_drops = if is_let { g.let_else.clone() } else { [] }
             g.block(then)
             if is_let {
@@ -1848,25 +1773,16 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
                         g.line("\}")
                     }
                     If(x) => {
-                        let nested_let = match x.kind {
-                            If(nb, nc, nt, no) => nb.is_some()
-                            _ => false
+                        // An `if let` needs its own block for the temporary, and so
+                        // does a condition with temporaries.
+                        g.line("\} else \{")
+                        g.indent += 1
+                        for l in else_drops {
+                            g.line(l)
                         }
-                        if nested_let || g.drops {
-                            // An `if let` needs its own block for the temporary,
-                            // and so does a condition with temporaries.
-                            g.line("\} else \{")
-                            g.indent += 1
-                            for l in else_drops {
-                                g.line(l)
-                            }
-                            g.if_stmt(x, false)
-                            g.indent -= 1
-                            g.line("\}")
-                        } else {
-                            g.line("\} else")
-                            g.if_stmt(x, true)
-                        }
+                        g.if_stmt(x)
+                        g.indent -= 1
+                        g.line("\}")
                     }
                 }
             } else if else_drops.len() > 0 {
@@ -1889,15 +1805,6 @@ fn (g: mut Gen) if_stmt(e: Expr, is_else_if: bool) {
     }
 }
 
-/// The text without its trailing line breaks.
-fn trim_newlines(text: str) -> str {
-    var end = text.len()
-    for end > 0 && text.byte(end - 1) == 10 {
-        end -= 1
-    }
-    return text.slice(0, end)
-}
-
 fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
     match kind {
         Infinite => {
@@ -1908,7 +1815,7 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             g.line("\}")
         }
         Cond(cond) => {
-            if g.drops && has_effects(cond) {
+            if has_effects(cond) {
                 // The temporaries of the condition die every time it has been
                 // evaluated, before the body runs.
                 g.line("for (;;) \{")
@@ -2004,7 +1911,7 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             g.line("\{")
             g.indent += 1
             g.line("{c_type(list_ty)} {t_list} = {iter_c};")
-            let owns_list = owned && g.drops
+            let owns_list = owned
             let list_mark = g.cleanups.len()
             if owns_list {
                 // The loop owns the list: whatever it has not reached when it
@@ -2144,9 +2051,7 @@ fn (g: mut Gen) place(e: Expr) -> str {
 
 fn (g: mut Gen) expr(e: Expr) -> str {
     var c = g.raw_expr(e)
-    if g.drops {
-        c = g.owned_use(e, c)
-    }
+    c = g.owned_use(e, c)
     if let coercion = g.info.coercions.get(e.id) {
         return match coercion {
             Some(opt) => "(({c_type(opt)})\{true, {c}\})"
@@ -2273,7 +2178,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 cap_c = g.expr(x)
             }
             let item_ty = g.resolve(item)
-            if g.drops && c_has_value(item_ty) && needs_drop(g.info, item_ty) {
+            if c_has_value(item_ty) && needs_drop(g.info, item_ty) {
                 // The values left in the buffer are destroyed with the channel.
                 return "lu_chan_new2({cap_c}, sizeof({c_type(item_ty)}), lu_chdrop_{type_key(g.info.ty(e))}, {line})"
             }
@@ -2350,17 +2255,11 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 let caps = g.expr(args[1].e)
                 let t = g.fresh("t_fn")
                 let l = g.fresh("t_caps")
-                if g.drops {
-                    // The frame owns the list of capabilities, which nobody else holds.
-                    return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push_own({t}, {l}.ptr, {l}.len); \})"
-                }
-                return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push({t}, {l}.ptr, {l}.len); \})"
+                // The frame owns the list of capabilities, which nobody else holds.
+                return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push_own({t}, {l}.ptr, {l}.len); \})"
             }
             if callee == "ai__caps_pop" {
-                if g.drops {
-                    return "lu_caps_pop_free()"
-                }
-                return "lu_caps_pop()"
+                return "lu_caps_pop_free()"
             }
             if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !g.info.fns.has(callee) {
                 return g.handle_new(e, args)
@@ -2436,7 +2335,7 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
         match g.info.ty(receiver) {
             List(item) => {
                 let result = g.info.ty(e)
-                let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone(), held: g.drops }, Operand{ is_mut: false, e: args[0].e.clone() }])
+                let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone(), held: true }, Operand{ is_mut: false, e: args[0].e.clone() }])
                 let body = g.list_loop(item, "map", result, seq.cs)
                 return wrap(seq.prelude, body)
             }
@@ -2487,7 +2386,7 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
     } else if let m = builtin_method(recv_ty, method) {
         recv_mode = m.recv_mode
     }
-    var operands: []Operand = [Operand{ is_mut: recv_mode == Mode.Mut, e: receiver.clone(), held: g.drops && recv_mode == Mode.Read }]
+    var operands: []Operand = [Operand{ is_mut: recv_mode == Mode.Mut, e: receiver.clone(), held: recv_mode == Mode.Read }]
     for a in args {
         operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
@@ -2514,7 +2413,7 @@ fn (g: mut Gen) dynamic_call(iface: str, receiver: Expr, method: str, args: []Ar
             }
         }
     }
-    var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone(), held: g.drops && read_receiver }]
+    var operands: []Operand = [Operand{ is_mut: false, e: receiver.clone(), held: read_receiver }]
     for a in args {
         operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
@@ -2576,11 +2475,11 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
             return if method == "is_some" { "({r}).some" } else { "(!({r}).some)" }
         }
         ErrorT => {
-            return if g.drops { "lu_str_retain(({r}).message)" } else { "({r}).message" }
+            return "lu_str_retain(({r}).message)"
         }
         Json => {
             // `text()`: another owned reference to the same text.
-            return if g.drops { "lu_str_retain({r})" } else { r }
+            return "lu_str_retain({r})"
         }
         Map(key, value) => {
             return match method {
@@ -2644,7 +2543,7 @@ fn (g: mut Gen) value_call(fn_ty: Ty, value: str, args: []Arg) -> str {
     // The call keeps the function value it started with alive: an argument may
     // assign the variable it came from, which drops the old environment.
     var receiver = value
-    if g.drops && needs_dup(g.info, fn_ty) {
+    if needs_dup(g.info, fn_ty) {
         receiver = g.hold(dup_expr(g.info, fn_ty, value), fn_ty)
     }
     let head = "{c_type(fn_ty)} {t} = {receiver}; "
@@ -2701,17 +2600,15 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         let star = if info.by_ref[i] { " *" } else { " " }
         fields.push("{c_type(info.captures[i].ty)}{star}c{i};")
     }
-    // With destruction on, the environment starts with its count (see `lu_envh`).
-    let header = if g.drops { "lu_envh h; " } else { "" }
+    // The environment starts with its count (see `lu_envh`).
+    let header = "lu_envh h; "
     g.lifted.push("struct {env} \{ {header}lu_caps *caps; {fields.join(" ")} \};\n")
 
     // The function, generated with fresh state; nested closures land in `lifted` first.
     var owned_refs: map[str]bool = {}
-    if g.drops {
-        for i in 0..info.captures.len() {
-            if info.by_ref[i] && g.capture_droppable(info.captures[i].name) {
-                owned_refs.set("env->c{i}", true)
-            }
+    for i in 0..info.captures.len() {
+        if info.by_ref[i] && g.capture_droppable(info.captures[i].name) {
+            owned_refs.set("env->c{i}", true)
         }
     }
     let saved_byref = g.byref_owned.clone()
@@ -2745,7 +2642,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         let p = info.params[i].clone()
         let local = g.declare(p.name, p.mode == Mode.Mut)
         params.push(c_param(p.mode, p.ty, local))
-        if g.drops && p.mode == Mode.Own && i < closure.params.len() {
+        if p.mode == Mode.Own && i < closure.params.len() {
             owned.push(OwnedParam{ key: closure.params[i].span.start, c_name: local, ty: p.ty.clone() })
         }
     }
@@ -2758,7 +2655,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     }
     g.param_owned = owned
     g.own_params()
-    if g.drops && info.task {
+    if info.task {
         // What moved into the task, and the copies it took, are the body's: they
         // die when it ends (or when it moves them away).
         let site = g.info.moves.get(e.id) ?? MoveSite{}
@@ -2787,8 +2684,8 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     let ret = c_type(info.ret)
     let keep = if c_has_value(info.ret) { "{ret} t_r = " } else { "" }
     let give = if c_has_value(info.ret) { "return t_r; " } else { "" }
-    // The frames entered for the call die with it when destruction is on.
-    let restore = if g.drops { "lu_caps_leave(t_saved);" } else { "lu_caps_top = t_saved;" }
+    // The frames entered for the call die with it.
+    let restore = "lu_caps_leave(t_saved);"
     g.line("static {ret} {fn_name}({wrapper_params.join(", ")}) \{ lu_caps *t_saved = lu_caps_top; lu_caps_enter(((struct {env} *)env_)->caps); {keep}{call}; {restore} {give}\}")
     let function = g.bufs.pop() ?? []
     for piece in function {
@@ -2818,26 +2715,24 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         // or what a task of a `scope` borrows.
         let t = g.fresh("t_env")
         var init = "struct {env} *{t} = lu_alloc(sizeof *{t}); {t}->caps = lu_caps_top; "
-        if g.drops {
-            if info.task {
-                // A task's environment is not counted: its own thread frees it, and
-                // the body drops what was moved or copied into it.
-                init += "{t}->h = (lu_envh)\{0, NULL\}; "
-            } else {
-                // The copies of a closure share it; the last one destroys the captures.
-                var drops: []str = []
-                for i in 0..names.len() {
-                    if !info.by_ref[i] {
-                        let d = drop_stmt(g.info, info.captures[i].ty, "e->c{i}")
-                        if d != "" {
-                            drops.push(d)
-                        }
+        if info.task {
+            // A task's environment is not counted: its own thread frees it, and
+            // the body drops what was moved or copied into it.
+            init += "{t}->h = (lu_envh)\{0, NULL\}; "
+        } else {
+            // The copies of a closure share it; the last one destroys the captures.
+            var drops: []str = []
+            for i in 0..names.len() {
+                if !info.by_ref[i] {
+                    let d = drop_stmt(g.info, info.captures[i].ty, "e->c{i}")
+                    if d != "" {
+                        drops.push(d)
                     }
                 }
-                // It also holds a count of the capability frames it was created under.
-                g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} lu_caps_release(e->caps); \}\n")
-                init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; {t}->caps = lu_caps_retain({t}->caps); "
             }
+            // It also holds a count of the capability frames it was created under.
+            g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} lu_caps_release(e->caps); \}\n")
+            init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; {t}->caps = lu_caps_retain({t}->caps); "
         }
         for i in 0..names.len() {
             var value = ""
@@ -2853,10 +2748,8 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
         return "(\{ {init}({fn_c})\{{t}, {fn_name}\}; \})"
     }
     var inits = ["lu_caps_top"]
-    if g.drops {
-        // A count of 0: on the stack, never counted.
-        inits = ["\{0, NULL\}", "lu_caps_top"]
-    }
+    // A count of 0: on the stack, never counted.
+    inits = ["\{0, NULL\}", "lu_caps_top"]
     for i in 0..names.len() {
         inits.push(if ptrs[i] { names[i] } else { "&{names[i]}" })
     }
@@ -2880,26 +2773,20 @@ fn (g: mut Gen) spawn_task(e: Expr, closure: Closure) -> str {
     let task = c_type(task_ty)
     var join = ""
     var count = ""
-    if g.drops {
-        // The handle and the thread each hold a count, and so does a `scope`
-        // until it has seen the task end.
-        var counts = 2
-        if g.task_scopes.len() > 0 {
-            counts = 3
-        }
-        let scoped = if g.task_scopes.len() > 0 { "true" } else { "false" }
-        count = "{t}->rc = {counts}; {t}->taken = false; {t}->scoped = {scoped}; {t}->fin = false; "
-        if !c_has_value(result) {
-            count = "{t}->rc = {counts}; {t}->scoped = {scoped}; {t}->fin = false; "
-        }
+    // The handle and the thread each hold a count, and so does a `scope`
+    // until it has seen the task end.
+    var counts = 2
+    if g.task_scopes.len() > 0 {
+        counts = 3
+    }
+    let scoped = if g.task_scopes.len() > 0 { "true" } else { "false" }
+    count = "{t}->rc = {counts}; {t}->taken = false; {t}->scoped = {scoped}; {t}->fin = false; "
+    if !c_has_value(result) {
+        count = "{t}->rc = {counts}; {t}->scoped = {scoped}; {t}->fin = false; "
     }
     if g.task_scopes.len() > 0 {
         let scope_c = g.task_scopes[g.task_scopes.len() - 1]
-        if g.drops {
-            join = "lu_scope_add2(&{scope_c}, &{t}->fin, {t}, lu_taskrel_{type_key(task_ty)}); "
-        } else {
-            join = "lu_scope_add(&{scope_c}, &{t}->done); "
-        }
+        join = "lu_scope_add2(&{scope_c}, &{t}->fin, {t}, lu_taskrel_{type_key(task_ty)}); "
     }
     return "(\{ {c_type(body_ty)} t_body = {body}; {task} {t} = lu_alloc(sizeof *{t}); {count}{t}->done = false; {t}->body = t_body; {join}lu_task_start(lu_run_{type_key(task_ty)}, {t}); {t}; \})"
 }
@@ -2968,18 +2855,16 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
         g.line("lu_case *{tcases} = NULL;")
     }
     g.line("int64_t {k} = lu_select({tcases}, {n}, {timeout}, {line});")
-    if g.drops {
-        // A value to send that was not sent is dropped.
-        for i in 0..chosen.len() {
-            match chosen[i].kind {
-                Send(channel, value) => {
-                    let d = drop_stmt(g.info, items[i], values[i])
-                    if d != "" {
-                        g.line("if ({k} != {i}) \{ {d} \}")
-                    }
+    // A value to send that was not sent is dropped.
+    for i in 0..chosen.len() {
+        match chosen[i].kind {
+            Send(channel, value) => {
+                let d = drop_stmt(g.info, items[i], values[i])
+                if d != "" {
+                    g.line("if ({k} != {i}) \{ {d} \}")
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     // An `if` chain, not a `switch`: `break` in a body leaves the enclosing loop.
@@ -3001,7 +2886,7 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
                         g.own_local(b.span.start, x, Ty.Optional(items[i].clone()))
                     }
                 }
-                if !bound && g.drops && needs_drop(g.info, items[i]) {
+                if !bound && needs_drop(g.info, items[i]) {
                     // What was received and not named dies with the arm.
                     g.cleanups.push(Cleanup{ key: -1, c_name: values[i], ty: items[i].clone(), flag: flags[i] })
                 }
@@ -3055,7 +2940,7 @@ fn (g: mut Gen) handle_new(e: Expr, args: []Arg) -> str {
     if is_handle(ty, HandleKind.Atomic) {
         return "lu_atomic_new({value})"
     }
-    let count = if g.drops { "{t}->rc = 1; " } else { "" }
+    let count = "{t}->rc = 1; "
     if is_handle(ty, HandleKind.Mutex) {
         return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {count}lu_mutex_init(&{t}->mu); {t}->value = {value}; {t}; \})"
     }
@@ -3073,17 +2958,11 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
     }
     if kind == HandleKind.Task {
         // `wait()` takes the result and gives up the handle.
-        if g.drops {
-            let release = "lu_drop_{type_key(recv_ty)}(&{t});"
-            if c_has_value(inner) {
-                return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {value} t_v = {t}->result; {t}->taken = true; {release} t_v; \})"
-            }
-            return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {release} \})"
-        }
+        let release = "lu_drop_{type_key(recv_ty)}(&{t});"
         if c_has_value(inner) {
-            return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {t}->result; \})"
+            return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {value} t_v = {t}->result; {t}->taken = true; {release} t_v; \})"
         }
-        return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); \})"
+        return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {release} \})"
     }
     if kind == HandleKind.Mutex {
         if method == "get" {
@@ -3092,11 +2971,9 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
         }
         // The value it held dies, after the lock is released: a `drop` method
         // may be slow, or use the same mutex.
-        if g.drops {
-            let gone = drop_stmt(g.info, inner, "t_o")
-            if gone != "" {
-                return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {value} t_o = {t}->value; {t}->value = t_v; lu_mutex_unlock(&{t}->mu); {gone} \})"
-            }
+        let gone = drop_stmt(g.info, inner, "t_o")
+        if gone != "" {
+            return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {value} t_o = {t}->value; {t}->value = t_v; lu_mutex_unlock(&{t}->mu); {gone} \})"
         }
         return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
     }
@@ -3466,7 +3343,7 @@ fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
             let target = tmp ?? ""
             if target != "" && c_has_value(inner) {
                 g.line("    {target} = {t}.value;")
-            } else if g.drops && c_has_value(inner) {
+            } else if c_has_value(inner) {
                 // The value is not used: it dies at once.
                 let d = drop_stmt(g.info, inner, "{t}.value")
                 if d != "" {
@@ -3612,11 +3489,9 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         let l = c_type(str_list)
         let r = c_type(fallible(str_list.clone()))
         let n = g.fresh("t_count")
-        if g.drops {
-            // The list copies the names; the runtime's array is freed.
-            let res = g.fresh("t_res")
-            return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
-        }
+        // The list copies the names; the runtime's array is freed.
+        let res = g.fresh("t_res")
+        return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
         return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; \})"
     }
     if key == "os.args" {
@@ -3692,7 +3567,7 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
             let s = g.fresh("t_scrut")
             g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
             // The arms own what a temporary scrutinee holds.
-            let owns = g.drops && g.owned_rvalue(scrutinee) && needs_drop(g.info, scrut_ty)
+            let owns = g.owned_rvalue(scrutinee) && needs_drop(g.info, scrut_ty)
             let target = tmp ?? ""
             let enum_name = type_name(scrut_ty) ?? ""
             var ends_with_wildcard = false

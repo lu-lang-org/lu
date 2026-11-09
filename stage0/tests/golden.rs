@@ -8,7 +8,9 @@
 //!   - `// js: no, <reason>`: the program does not run in JavaScript.
 //!   Every other one is also compiled to JavaScript and run with Node (when
 //!   it is installed), and must give the same results. `tests/js/*.lu` run
-//!   only in JavaScript.
+//!   only in JavaScript. The programs of `stage1/tests/drops` (their `drop`
+//!   methods print, so their output is the order in which values die) run
+//!   natively only.
 //! - `tests/errors/*.lu` must fail to compile. The first line is
 //!   `// error: <text>`, and `<text>` must appear in the compiler output.
 

@@ -2,9 +2,6 @@
 // that owns something, and the duplicate function of every copy type that
 // has heap data. They are the counterpart of the clone functions.
 //
-// All of it is generated only when destruction is on (`LU_DROPS=1`, see
-// `Gen.drops`); without it the C is the same as luc0's.
-//
 // - `lu_drop_<key>(T *v)` destroys what `*v` owns, never `v` itself: the
 //   `drop` method of the type, if it has one, runs first; then the fields in
 //   declaration order, the payload of an enum (and the box of a recursive
@@ -201,7 +198,7 @@ fn has_dup_fn(info: Info, t: Ty) -> bool {
     return !is_counted(t) && !has_bad(t) && needs_dup(info, t)
 }
 
-/// A deep copy of `c`. With destruction on, the strings it holds are counted
+/// A deep copy of `c`. The strings it holds are counted
 /// once more, since the copy owns them.
 fn (g: Gen) clone_c(t: Ty, c: str) -> str {
     if needs_clone_fn(t) {
@@ -213,13 +210,9 @@ fn (g: Gen) clone_c(t: Ty, c: str) -> str {
     return c
 }
 
-/// Another owned copy of a value of a copy type: the value itself unless
-/// destruction is on.
+/// Another owned copy of a value of a copy type.
 fn (g: Gen) copy_c(t: Ty, c: str) -> str {
-    if g.drops {
-        return dup_expr(g.info, t, c)
-    }
-    return c
+    return dup_expr(g.info, t, c)
 }
 
 /// Whether `clone_c` does more than copy the bytes of the value.
@@ -230,7 +223,7 @@ fn (g: Gen) clone_needed(t: Ty) -> bool {
 /// Whether a copy of the value is made by `dup_expr` alone, with no clone
 /// function: a counted string or a function value.
 fn (g: Gen) inline_dup(t: Ty) -> bool {
-    return g.drops && !needs_clone_fn(t) && needs_dup(g.info, t)
+    return !needs_clone_fn(t) && needs_dup(g.info, t)
 }
 
 /// Declarations of the drop and duplicate functions, before the helpers that
@@ -716,7 +709,7 @@ fn (g: Gen) cleanup_of(c_name: str) -> ?int {
 /// A local that owns a value of type `t` and has just been declared in C: it
 /// is destroyed at the end of its scope, unless moved.
 fn (g: mut Gen) own_local(key: int, c_name: str, t: Ty) {
-    if !g.drops || !needs_drop(g.info, t) || g.leaky.has(key) {
+    if !needs_drop(g.info, t) || g.leaky.has(key) {
         return
     }
     var flag = ""
@@ -815,9 +808,6 @@ fn (g: Gen) drop_lines(mark: int) -> []str {
 
 /// The drops of a jump out to `mark`, as one line of C ("" for none).
 fn (g: Gen) exit_drops(mark: int) -> str {
-    if !g.drops {
-        return ""
-    }
     return g.drop_lines(mark).join(" ")
 }
 
@@ -838,9 +828,6 @@ fn (g: mut Gen) truncate_cleanups(mark: int) {
 /// The end of a scope that opened at `mark`: its locals are dropped (unless
 /// the code before it jumped away) and leave the stack.
 fn (g: mut Gen) end_scope(mark: int, stmts: []Stmt) {
-    if !g.drops {
-        return
-    }
     if !ends_flow(stmts) {
         for l in g.drop_lines(mark) {
             g.line(l)
@@ -880,7 +867,7 @@ fn place_root(e: Expr) -> ?str {
 /// local the function owns, or to a `mut` parameter. A captured variable, a
 /// loop variable or a binding is left alone.
 fn (g: Gen) assign_drops(target: Expr, ty: Ty, op: str) -> bool {
-    if !g.drops || !needs_drop(g.info, ty) || (op != "=" && !is_str(ty)) {
+    if !needs_drop(g.info, ty) || (op != "=" && !is_str(ty)) {
         return false
     }
     let root = place_root(target) ?? ""
@@ -1057,9 +1044,6 @@ copy struct TempFrame {
 
 /// A statement starts.
 fn (g: mut Gen) begin_temps() {
-    if !g.drops {
-        return
-    }
     let buf = g.bufs.len() - 1
     g.temp_frames.push(TempFrame{ mark: g.cleanups.len(), buf: buf, pos: g.bufs[buf].len(), count: 0, indent: g.indent })
 }
@@ -1067,9 +1051,6 @@ fn (g: mut Gen) begin_temps() {
 /// The statement ends: its temporaries die, unless the code jumped away
 /// before (`live` is false).
 fn (g: mut Gen) end_temps(live: bool) {
-    if !g.drops {
-        return
-    }
     let frame = g.temp_frames.pop() ?? TempFrame{}
     if live {
         for l in g.drop_lines(frame.mark) {
@@ -1101,7 +1082,7 @@ fn (g: mut Gen) hoist(text: str) {
 /// a temporary that dies with the statement. Outside a statement (a constant)
 /// it is not kept, which leaks it.
 fn (g: mut Gen) hold(c: str, t: Ty) -> str {
-    if !g.drops || g.temp_frames.len() == 0 || !c_has_value(t) || !needs_drop(g.info, t) {
+    if g.temp_frames.len() == 0 || !c_has_value(t) || !needs_drop(g.info, t) {
         return c
     }
     let name = g.fresh("t_tmp")
@@ -1174,7 +1155,7 @@ fn fields_below(e: Expr) -> []str {
 /// left out (it leaks) when a struct on the way has a `drop` method, which
 /// cannot be taken apart. None when there is nothing to destroy.
 fn (g: mut Gen) field_of_temp(e: Expr) -> ?str {
-    if !g.drops || g.temp_frames.len() == 0 {
+    if g.temp_frames.len() == 0 {
         return none
     }
     let field_ty = g.info.ty(e)
@@ -1212,9 +1193,6 @@ fn (g: mut Gen) field_of_temp(e: Expr) -> ?str {
 /// An operand that the code around it only reads: the temporary it makes, or
 /// the temporary a place of it is part of, dies with the statement.
 fn (g: mut Gen) borrowed(e: Expr) -> str {
-    if !g.drops {
-        return g.expr(e)
-    }
     g.hold_chain = g.temp_root(e)
     g.hold_qq = g.temp_frames.len() > 0 && !g.owned_rvalue(e) && g.qq_mixed(e)
     let c = g.expr(e)
@@ -1246,7 +1224,7 @@ fn (g: mut Gen) qq_held(e: Expr, left: Expr, right: Expr) -> str {
 
 /// An argument the callee borrows: its temporary is held.
 fn (g: Gen) arg_held(e: Expr) -> bool {
-    return g.drops && (g.info.arg_modes.get(e.id) ?? Mode.Read) == Mode.Read
+    return (g.info.arg_modes.get(e.id) ?? Mode.Read) == Mode.Read
 }
 
 /// The text of an integer or boolean in a string: the integer's text is new.
@@ -1324,7 +1302,7 @@ fn (g: mut Gen) take_apart(name: str, enum_name: str, s: str, bindings: []Bindin
 
 /// An error that no name takes is dropped at the end of its handler.
 fn (g: mut Gen) own_error(place: str, t: Ty) {
-    if g.drops && needs_drop(g.info, t) {
+    if needs_drop(g.info, t) {
         g.cleanups.push(Cleanup{ key: -1, c_name: place, ty: t.clone() })
     }
 }
@@ -1341,9 +1319,6 @@ fn (g: mut Gen) own_error(place: str, t: Ty) {
 
 /// The cleanup of the variable `scrutinee` names, when some arm takes it apart.
 fn (g: Gen) taken_apart(scrutinee: Expr) -> ?int {
-    if !g.drops {
-        return none
-    }
     match scrutinee.kind {
         Ident(name) => {
             if g.info.fn_refs.has(scrutinee.id) {
@@ -1370,9 +1345,6 @@ fn (g: Gen) binding_moves(b: Binding) -> bool {
 /// The pattern of an arm of a `match` on a variable: the arm takes the
 /// variable apart if it moves a binding out. False when it does not.
 fn (g: mut Gen) bind_taken(scrutinee: Expr, p: Pattern, enum_name: str, s: str) -> bool {
-    if !g.drops {
-        return false
-    }
     match p.kind {
         Variant(name, has_bindings, bindings) => {
             if !has_bindings || g.info.method(enum_name, "drop").is_some() {

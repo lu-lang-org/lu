@@ -81,7 +81,7 @@ fn main() -> ! {
         "moves" => {
             // Hidden: the snapshot tests of the ownership pass over the expanded program.
             let f = front(one_path(args))?
-            let checked = compile_with(f, true)
+            let checked = compile(f)
             io.write(show_moves(checked))
         }
         "parse" => {
@@ -242,19 +242,11 @@ fn front(path: str) -> Front! {
     return Front{ map: map, program: expanded, limited: tools.limited }
 }
 
-/// Whether destruction is on: `LU_DROPS=1`. Off, the C is the same as luc0's.
-fn drops_on() -> bool {
-    return (os.env("LU_DROPS") ?? "") == "1"
-}
-
 /// Checks a program like luc0: as written, then its generic expansion,
 /// which is checked again. Reports the errors and exits if there are any.
-/// With destruction on, the moves of the expanded program are recorded too.
+/// The moves of the expanded program are recorded too: the C backend needs
+/// them to drop values.
 fn compile(f: own Front) -> Checked {
-    return compile_with(f, drops_on())
-}
-
-fn compile_with(f: own Front, record: bool) -> Checked {
     let map = f.map
     let program = f.program
     let result = check(program)
@@ -279,17 +271,15 @@ fn compile_with(f: own Front, record: bool) -> Checked {
         os.exit(1)
     }
     var info = again.info
-    if record {
-        // The program was checked, so this finds nothing unless the pass over
-        // the expansion disagrees with the one over the generic program.
-        let recorded = record_moves(expanded.program, info.clone())
-        if recorded.diags.len() > 0 {
-            io.eprint("internal error: the ownership pass rejected the expansion of generics (this is a lu bug)")
-            report(map, recorded.diags, true)
-            os.exit(1)
-        }
-        info.moves = recorded.moves
+    // The program was checked, so this finds nothing unless the pass over
+    // the expansion disagrees with the one over the generic program.
+    let recorded = record_moves(expanded.program, info.clone())
+    if recorded.diags.len() > 0 {
+        io.eprint("internal error: the ownership pass rejected the expansion of generics (this is a lu bug)")
+        report(map, recorded.diags, true)
+        os.exit(1)
     }
+    info.moves = recorded.moves
     return Checked{ map: map, program: expanded.program, info: info }
 }
 
@@ -328,7 +318,7 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    return generate_c(c.program, c.info.clone(), c.map, runtime, script, drops_on())
+    return generate_c(c.program, c.info.clone(), c.map, runtime, script)
 }
 
 /// The entry of a side: `name`, or `name__guard` when it has a `uses` clause.

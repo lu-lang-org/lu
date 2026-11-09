@@ -10,9 +10,10 @@
 //!   `tests/js`, the pages and stage1 itself, and rejects the cases of
 //!   `stage0/tests/errors` with the same diagnostics as luc0: message,
 //!   location, help and note (lu1 prints no source snippets). It skips nothing.
-//! - C backend: `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for
-//!   byte, for those programs and for stage1 (with the browser part of the
-//!   programs that have one).
+//! - C backend: `lu1 emit-c` compiles those programs and stage1 (with the
+//!   browser part of the programs that have one), and refuses the programs
+//!   without `main` with the diagnostics of luc0. Its C is no longer luc0's
+//!   (it frees memory); what the built programs do is compared instead.
 //! - JavaScript backend: `lu1 emit-js` writes the same JavaScript as
 //!   `luc0 emit-js`, byte for byte, for every program luc0 compiles to
 //!   JavaScript, and rejects the others with the same diagnostics.
@@ -23,8 +24,8 @@
 //!   itself.
 //! - Self-hosting: the compiler built from lu1's C builds stage1 again into
 //!   the same C.
-//! - Destruction: `lu` with `LU_DROPS=1` builds stage1 into a compiler that
-//!   frees memory, which emits the same C as `lu` (also with `LU_POISON=1`).
+//! - Destruction: the compiler `lu` builds frees its memory: on its own source
+//!   it leaks nothing, and runs the same under `LU_POISON=1`.
 //! - Bootstrap seed: `bootstrap/lu.c` is the C of stage1; the system C
 //!   compiler turns it into `lu`, which builds a compiler that emits the
 //!   same seed.
@@ -213,45 +214,79 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
     format!("line {}\n  luc0: {}\n  lu1:  {}", first + 1, e.lines().nth(first).unwrap_or("<end>"), a.lines().nth(first).unwrap_or("<end>"))
 }
 
+/// The C backend still agrees with luc0 on what to refuse (a program without
+/// `main`, with the same diagnostics), and compiles every other program. The C
+/// itself differs from luc0's since M13: `lu` generates the drops.
 #[test]
-fn backends_agree() {
+fn c_backend_accepts_and_refuses_like_luc0() {
     let lu1 = build_stage1();
     let programs = valid_programs();
     let mut failures = Vec::new();
-    let mut compared = 0;
+    let mut compiled = 0;
     let mut with_browser = 0;
     let mut rejected = 0;
     for program in &programs {
-        let expected = Command::new(LUC0).arg("emit-c").arg(program).output().unwrap();
+        let reference = Command::new(LUC0).arg("emit-c").arg(program).output().unwrap();
         let actual = emit_c(&lu1, program);
-        if !expected.status.success() {
+        if !reference.status.success() {
             // Both refuse it, for the same reason.
             rejected += 1;
-            let (want, got) = (String::from_utf8_lossy(&expected.stderr), String::from_utf8_lossy(&actual.stderr));
+            let (want, got) = (String::from_utf8_lossy(&reference.stderr), String::from_utf8_lossy(&actual.stderr));
             if actual.status.success() || diagnostics(&want) != diagnostics(&got) {
                 failures.push(format!("{}: luc0 refuses it:\n{want}\nlu1:\n{got}", program.display()));
             }
             continue;
         }
-        compared += 1;
+        compiled += 1;
         if std::fs::read_to_string(program).is_ok_and(|src| src.contains("fn browser(")) {
             with_browser += 1;
         }
-        if !actual.status.success() || expected.stdout != actual.stdout {
+        if !actual.status.success() || actual.stdout.is_empty() {
+            failures.push(format!("{}: lu1 cannot compile it:\n{}", program.display(), String::from_utf8_lossy(&actual.stderr)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
+    eprintln!("c_backend_accepts_and_refuses_like_luc0: {compiled} programs compiled ({with_browser} with a browser part), {rejected} refused by both");
+    assert!(compiled > 25, "too few programs: {compiled}");
+    assert!(with_browser >= 2, "too few programs with a browser part: {with_browser}");
+    assert!(rejected >= 1, "no program without `main` was refused");
+    assert!(failures.is_empty(), "{} of {} programs differ:\n{}", failures.len(), programs.len(), failures.join("\n"));
+}
+
+/// What the binaries do, luc0's and `lu`'s: the same standard output and exit
+/// code for the programs that have no `.out` of their own (the golden suite
+/// covers the rest), namely the examples that run by themselves.
+#[test]
+fn behaviors_agree() {
+    let lu1 = build_stage1();
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for program in valid_programs() {
+        let Ok(src) = std::fs::read_to_string(&program) else { continue };
+        if program.with_extension("out").exists() || !src.contains("fn main(") || src.contains("http.serve") {
+            continue;
+        }
+        if !program.starts_with(repo().join("examples")) {
+            continue;
+        }
+        let run = |compiler: &Path| Command::new(compiler).arg("run").arg(&program).arg("a").arg("b").current_dir(repo()).output().unwrap();
+        let (want, got) = (run(Path::new(LUC0)), run(&lu1));
+        compared += 1;
+        if want.stdout != got.stdout || want.status.code() != got.status.code() {
             failures.push(format!(
-                "{}: the C differs at {}\n{}",
+                "{}: luc0 gives {:?} {:?}, lu1 gives {:?} {:?}\n{}",
                 program.display(),
-                first_difference(&expected.stdout, &actual.stdout),
-                String::from_utf8_lossy(&actual.stderr)
+                want.status.code(),
+                String::from_utf8_lossy(&want.stdout),
+                got.status.code(),
+                String::from_utf8_lossy(&got.stdout),
+                String::from_utf8_lossy(&got.stderr)
             ));
         }
     }
     let _ = std::fs::remove_dir_all(lu1.parent().unwrap());
-    eprintln!("backends_agree: {compared} programs compared ({with_browser} with a browser part), {rejected} refused by both");
-    assert!(compared > 25, "too few programs: {compared}");
-    assert!(with_browser >= 2, "too few programs with a browser part: {with_browser}");
-    assert!(rejected >= 1, "no program without `main` was refused");
-    assert!(failures.is_empty(), "{} of {} programs differ:\n{}", failures.len(), programs.len(), failures.join("\n"));
+    assert!(compared >= 1, "no program to compare");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
 /// The JavaScript of every program luc0 compiles to JavaScript, byte for
@@ -361,61 +396,40 @@ fn stage1_builds_itself() {
     assert!(c2 == c3, "lu2 emits different C for stage1 than lu1: not a fixed point");
 }
 
-/// Destruction (M13): `lu` with `LU_DROPS=1` builds stage1 into lu2, the first
-/// compiler that frees memory. With destruction off, lu2 must emit the same C
-/// as `lu` for stage1 and for every program, and again with `LU_POISON=1`,
-/// which turns a use after free or a double free into garbage or an abort.
+/// Destruction (M13): the compiler built from the seed frees what it owns. On
+/// its own source and on a program that imports the standard modules written in
+/// Lu it leaks nothing, and on every valid program it emits the same C under
+/// `LU_POISON=1` (which turns a use after free or a double free into garbage
+/// or an abort) as without.
 #[test]
-fn stage1_builds_itself_with_drops() {
+fn compiler_frees_its_memory() {
     let lu = common::lu();
-    let dir = std::env::temp_dir().join(format!("lu-drops-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let lu2 = dir.join("lu2");
-    let built = Command::new(lu)
-        .arg("build")
-        .arg(repo().join("stage1"))
-        .arg("-o")
-        .arg(&lu2)
-        .env("LU_DROPS", "1")
-        .output()
-        .unwrap();
-    assert!(built.status.success(), "lu could not build stage1 with LU_DROPS=1:\n{}", String::from_utf8_lossy(&built.stderr));
     let mut failures = Vec::new();
-    // The compiler that frees memory leaks none on its own source, nor on a
-    // program that imports the standard modules written in Lu.
     for (command, target) in [("emit-c", repo().join("stage1")), ("caps", repo().join("stage0").join("tests").join("run").join("agents.lu"))] {
-        let run = Command::new(&lu2).arg(command).arg(&target).current_dir(repo()).env_remove("LU_DROPS").env("LU_LEAKS", "1").output().unwrap();
+        let run = Command::new(lu).arg(command).arg(&target).current_dir(repo()).env("LU_LEAKS", "1").output().unwrap();
         let stderr = String::from_utf8_lossy(&run.stderr);
         if !run.status.success() || stderr.contains("leaked") {
-            failures.push(format!("lu2 {command} {}: {}", target.display(), stderr.lines().find(|l| l.contains("leaked")).unwrap_or("failed")));
+            failures.push(format!("lu {command} {}: {}", target.display(), stderr.lines().find(|l| l.contains("leaked")).unwrap_or("failed")));
         }
     }
     let mut compared = 0;
     for program in &valid_programs() {
         let expected = emit_c(lu, program);
-        for poison in [false, true] {
-            let mut command = Command::new(&lu2);
-            command.arg("emit-c").arg(program).env_remove("LU_DROPS");
-            if poison {
-                command.env("LU_POISON", "1");
-            }
-            let actual = command.output().unwrap();
-            compared += 1;
-            if actual.status.code() != expected.status.code() || actual.stdout != expected.stdout {
-                failures.push(format!(
-                    "{} (poison: {poison}): exit {:?}, expected {:?}; the C differs at {}\n{}",
-                    program.display(),
-                    actual.status.code(),
-                    expected.status.code(),
-                    first_difference(&expected.stdout, &actual.stdout),
-                    String::from_utf8_lossy(&actual.stderr)
-                ));
-            }
+        let actual = Command::new(lu).arg("emit-c").arg(program).env("LU_POISON", "1").env("LU_LEAKS", "1").output().unwrap();
+        compared += 1;
+        let stderr = String::from_utf8_lossy(&actual.stderr);
+        if actual.status.code() != expected.status.code() || actual.stdout != expected.stdout || stderr.contains("leaked") {
+            failures.push(format!(
+                "{}: exit {:?}, expected {:?}; the C differs at {}\n{stderr}",
+                program.display(),
+                actual.status.code(),
+                expected.status.code(),
+                first_difference(&expected.stdout, &actual.stdout),
+            ));
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
-    eprintln!("stage1_builds_itself_with_drops: {compared} runs compared");
-    assert!(compared > 50, "too few runs: {compared}");
+    eprintln!("compiler_frees_its_memory: {compared} runs compared");
+    assert!(compared > 25, "too few runs: {compared}");
     assert!(failures.is_empty(), "{} runs differ:\n{}", failures.len(), failures.join("\n"));
 }
 

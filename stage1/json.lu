@@ -198,7 +198,7 @@ fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
         let s = g.fresh("t_text")
         let p = g.fresh("t_jp")
         // The Json value is another owned reference to the text.
-        let value = if g.drops { "lu_str_retain({s})" } else { s }
+        let value = "lu_str_retain({s})"
         return "(\{ lu_str {s} = {arg}; lu_jp {p} = lu_jp_new({s}); bool t_ok = lu_jp_skip(&{p}) && lu_jp_end(&{p}); t_ok ? (({r})\{.ok = true, .value = {value}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\}); \})"
     }
     if op == JsonOp.OutputSchema {
@@ -210,7 +210,7 @@ fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
     }
     if op == JsonOp.Output {
         if same(ty, Ty.Str) {
-            let value = if g.drops { "lu_str_retain({arg})" } else { arg }
+            let value = "lu_str_retain({arg})"
             return "(({c_type(fallible(Ty.Str))})\{.ok = true, .value = {value}\})"
         }
         return g.json_decode(ty, "lu_json_unfence({arg})", true)
@@ -228,15 +228,12 @@ fn (g: mut Gen) json_decode(ty: Ty, text: str, owned: bool) -> str {
     let t = g.fresh("t_text")
     let check = g.fresh("t_jp")
     let key = type_key(ty)
-    if g.drops {
-        // A decoder that fails leaves nothing alive, but one that succeeds
-        // before the end of the text (`lu_jp_end`) has built a value nobody takes.
-        let res = g.fresh("t_res")
-        let gone = drop_stmt(g.info, ty, v)
-        let free_text = if owned { " lu_str_release({t});" } else { "" }
-        return "(\{ lu_str {t} = {text}; lu_jp {check} = lu_jp_new({t}); lu_jp {p} = lu_jp_new({t}); {c_type(ty)} {v}; bool t_ok = lu_jp_skip(&{check}) && lu_jp_end(&{check}); if (!t_ok) {p} = {check}; else \{ t_ok = lu_jdec_{key}(&{p}, &{v}); if (t_ok && !lu_jp_end(&{p})) \{ {gone} t_ok = false; \} \} {r} {res} = t_ok ? (({r})\{.ok = true, .value = {v}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\});{free_text} {res}; \})"
-    }
-    return "(\{ lu_str {t} = {text}; lu_jp {check} = lu_jp_new({t}); lu_jp {p} = lu_jp_new({t}); {c_type(ty)} {v}; bool t_ok = lu_jp_skip(&{check}) && lu_jp_end(&{check}); if (!t_ok) {p} = {check}; else t_ok = lu_jdec_{key}(&{p}, &{v}) && lu_jp_end(&{p}); t_ok ? (({r})\{.ok = true, .value = {v}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\}); \})"
+    // A decoder that fails leaves nothing alive, but one that succeeds
+    // before the end of the text (`lu_jp_end`) has built a value nobody takes.
+    let res = g.fresh("t_res")
+    let gone = drop_stmt(g.info, ty, v)
+    let free_text = if owned { " lu_str_release({t});" } else { "" }
+    return "(\{ lu_str {t} = {text}; lu_jp {check} = lu_jp_new({t}); lu_jp {p} = lu_jp_new({t}); {c_type(ty)} {v}; bool t_ok = lu_jp_skip(&{check}) && lu_jp_end(&{check}); if (!t_ok) {p} = {check}; else \{ t_ok = lu_jdec_{key}(&{p}, &{v}); if (t_ok && !lu_jp_end(&{p})) \{ {gone} t_ok = false; \} \} {r} {res} = t_ok ? (({r})\{.ok = true, .value = {v}\}) : (({r})\{.ok = false, .err = lu_jp_error(&{p})\});{free_text} {res}; \})"
 }
 
 /// Encoders and decoders for every type a JSON built-in converts.
@@ -279,12 +276,9 @@ fn (g: mut Gen) json_codecs() {
             List(item) => {
                 let ik = type_key(item)
                 enc = "lu_buf_cstr(b, \"[\"); for (int64_t i = 0; i < v.len; i++) \{ if (i > 0) lu_buf_cstr(b, \",\"); lu_jenc_{ik}(b, v.ptr[i]); \} lu_buf_cstr(b, \"]\");"
-                dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '[', \"expected a list\")) return false; if (!lu_jp_eat(p, ']')) for (;;) \{ {c_type(item)} x; if (!lu_jdec_{ik}(p, &x)) return lu_jp_wrap(p, \"a list item\", (lu_str)\{0\}); {c}_push(&r, x); if (lu_jp_eat(p, ']')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `]`\")) return false; \} *out = r; return true;"
-                if g.drops {
-                    // A failed decoder leaves nothing alive: the items read so far die.
-                    let d = drop_stmt(g.info, t, "r")
-                    dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '[', \"expected a list\")) return false; if (!lu_jp_eat(p, ']')) for (;;) \{ {c_type(item)} x; if (!lu_jdec_{ik}(p, &x)) \{ {d} return lu_jp_wrap(p, \"a list item\", (lu_str)\{0\}); \} {c}_push(&r, x); if (lu_jp_eat(p, ']')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `]`\")) \{ {d} return false; \} \} *out = r; return true;"
-                }
+                // A failed decoder leaves nothing alive: the items read so far die.
+                let d = drop_stmt(g.info, t, "r")
+                dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '[', \"expected a list\")) return false; if (!lu_jp_eat(p, ']')) for (;;) \{ {c_type(item)} x; if (!lu_jdec_{ik}(p, &x)) \{ {d} return lu_jp_wrap(p, \"a list item\", (lu_str)\{0\}); \} {c}_push(&r, x); if (lu_jp_eat(p, ']')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `]`\")) \{ {d} return false; \} \} *out = r; return true;"
             }
             Optional(inner) => {
                 let ik = type_key(inner)
@@ -294,11 +288,8 @@ fn (g: mut Gen) json_codecs() {
             Map(key, value) => {
                 let vk = type_key(value)
                 enc = "bool first = true; lu_buf_cstr(b, \"\{\"); for (int64_t i = 0; i < v.n; i++) \{ if (!v.alive[i]) continue; if (!first) lu_buf_cstr(b, \",\"); first = false; lu_jenc_s(b, v.keys[i]); lu_buf_cstr(b, \":\"); lu_jenc_{vk}(b, v.vals[i]); \} lu_buf_cstr(b, \"\}\");"
-                dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; {c_type(value)} x; if (!lu_jdec_s(p, &k) || !lu_jp_expect(p, ':', \"expected `:`\")) return false; if (!lu_jdec_{vk}(p, &x)) return lu_jp_wrap(p, \"key\", k); {c}_set(&r, k, x); if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) return false; \} *out = r; return true;"
-                if g.drops {
-                    let d = drop_stmt(g.info, t, "r")
-                    dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; {c_type(value)} x; if (!lu_jdec_s(p, &k)) \{ {d} return false; \} if (!lu_jp_expect(p, ':', \"expected `:`\")) \{ lu_str_release(k); {d} return false; \} if (!lu_jdec_{vk}(p, &x)) \{ lu_jp_wrap(p, \"key\", k); lu_str_release(k); {d} return false; \} {c}_set(&r, k, x); if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) \{ {d} return false; \} \} *out = r; return true;"
-                }
+                let d = drop_stmt(g.info, t, "r")
+                dec = "{c} r = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; {c_type(value)} x; if (!lu_jdec_s(p, &k)) \{ {d} return false; \} if (!lu_jp_expect(p, ':', \"expected `:`\")) \{ lu_str_release(k); {d} return false; \} if (!lu_jdec_{vk}(p, &x)) \{ lu_jp_wrap(p, \"key\", k); lu_str_release(k); {d} return false; \} {c}_set(&r, k, x); if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) \{ {d} return false; \} \} *out = r; return true;"
             }
             Enum(name, args) => {
                 enc = "switch (v.tag) \{"
@@ -308,19 +299,13 @@ fn (g: mut Gen) json_codecs() {
                     for v in info.variants {
                         let lit = c_string(v.name)
                         enc += " case {tag(name, v.name)}: lu_buf_cstr(b, \"\\\"{lit}\\\"\"); break;"
-                        if g.drops {
-                            dec += " if (s.len == {v.name.len()} && memcmp(s.ptr, \"{lit}\", {v.name.len()}) == 0) \{ lu_str_release(s); *out = {ctor_name(name, v.name)}(); return true; \}"
-                        } else {
-                            dec += " if (s.len == {v.name.len()} && memcmp(s.ptr, \"{lit}\", {v.name.len()}) == 0) \{ *out = {ctor_name(name, v.name)}(); return true; \}"
-                        }
+                        dec += " if (s.len == {v.name.len()} && memcmp(s.ptr, \"{lit}\", {v.name.len()}) == 0) \{ lu_str_release(s); *out = {ctor_name(name, v.name)}(); return true; \}"
                         names.push("`{v.name}`")
                     }
                 }
                 enc += " \}"
                 let listed = c_string(names.join(", "))
-                if g.drops {
-                    dec += " lu_str_release(s);"
-                }
+                dec += " lu_str_release(s);"
                 dec += " return lu_jp_fail(p, \"expected one of {listed}\");"
             }
             Struct(name, args) => {
@@ -329,17 +314,13 @@ fn (g: mut Gen) json_codecs() {
                     enc = "bool first = true; lu_buf_cstr(b, \"\{\");"
                     // What a failed decoder gives back: the fields read so far.
                     var clean = ""
-                    if g.drops {
-                        for i in 0..s.fields.len() {
-                            let d = drop_stmt(g.info, s.fields[i].ty, "r.f_{s.fields[i].name}")
-                            if d != "" {
-                                clean += " if (seen[{i}]) \{ {d} \}"
-                            }
+                    for i in 0..s.fields.len() {
+                        let d = drop_stmt(g.info, s.fields[i].ty, "r.f_{s.fields[i].name}")
+                        if d != "" {
+                            clean += " if (seen[{i}]) \{ {d} \}"
                         }
-                        dec = "{c} r = \{0\}; bool seen[{count}] = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; if (!lu_jdec_s(p, &k)) \{{clean} return false; \} if (!lu_jp_expect(p, ':', \"expected `:`\")) \{ lu_str_release(k);{clean} return false; \}"
-                    } else {
-                        dec = "{c} r = \{0\}; bool seen[{count}] = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; if (!lu_jdec_s(p, &k) || !lu_jp_expect(p, ':', \"expected `:`\")) return false;"
                     }
+                    dec = "{c} r = \{0\}; bool seen[{count}] = \{0\}; if (!lu_jp_expect(p, '\{', \"expected an object\")) return false; if (!lu_jp_eat(p, '\}')) for (;;) \{ lu_str k; if (!lu_jdec_s(p, &k)) \{{clean} return false; \} if (!lu_jp_expect(p, ':', \"expected `:`\")) \{ lu_str_release(k);{clean} return false; \}"
                     var missing = ""
                     for i in 0..s.fields.len() {
                         let field = s.fields[i].name
@@ -371,31 +352,19 @@ fn (g: mut Gen) json_codecs() {
                         }
                         let otherwise = if i == 0 { "" } else { "else " }
                         let ckey = c_string(key)
-                        if g.drops {
-                            // Decoded on the side: a failure leaves the field untouched, and a
-                            // key that comes twice replaces (and so destroys) the first value.
-                            let old_value = drop_stmt(g.info, fty, "r.f_{field}")
-                            let replaced = if old_value == "" { "" } else { "if (seen[{i}]) \{ {old_value} \} " }
-                            dec += " {otherwise}if (k.len == {key.len()} && memcmp(k.ptr, \"{ckey}\", {key.len()}) == 0) \{ {c_type(fty)} x; if (!lu_jdec_{fk}(p, &x)) \{ lu_jp_wrap(p, \"field\", LU_STR(\"{ckey}\", {key.len()})); lu_str_release(k);{clean} return false; \} {replaced}r.f_{field} = x; seen[{i}] = true; \}"
-                        } else {
-                            dec += " {otherwise}if (k.len == {key.len()} && memcmp(k.ptr, \"{ckey}\", {key.len()}) == 0) \{ if (!lu_jdec_{fk}(p, &r.f_{field})) return lu_jp_wrap(p, \"field\", LU_STR(\"{ckey}\", {key.len()})); seen[{i}] = true; \}"
-                        }
+                        // Decoded on the side: a failure leaves the field untouched, and a
+                        // key that comes twice replaces (and so destroys) the first value.
+                        let old_value = drop_stmt(g.info, fty, "r.f_{field}")
+                        let replaced = if old_value == "" { "" } else { "if (seen[{i}]) \{ {old_value} \} " }
+                        dec += " {otherwise}if (k.len == {key.len()} && memcmp(k.ptr, \"{ckey}\", {key.len()}) == 0) \{ {c_type(fty)} x; if (!lu_jdec_{fk}(p, &x)) \{ lu_jp_wrap(p, \"field\", LU_STR(\"{ckey}\", {key.len()})); lu_str_release(k);{clean} return false; \} {replaced}r.f_{field} = x; seen[{i}] = true; \}"
                         // Optional fields, lists and maps may be missing.
                         if !may_miss {
-                            if g.drops {
-                                missing += " if (!seen[{i}]) \{{clean} return lu_jp_fail(p, \"missing field `{ckey}`\"); \}"
-                            } else {
-                                missing += " if (!seen[{i}]) return lu_jp_fail(p, \"missing field `{ckey}`\");"
-                            }
+                            missing += " if (!seen[{i}]) \{{clean} return lu_jp_fail(p, \"missing field `{ckey}`\"); \}"
                         }
                     }
                     enc += " lu_buf_cstr(b, \"\}\");"
                     let otherwise = if s.fields.len() == 0 { "" } else { "else " }
-                    if g.drops {
-                        dec += " {otherwise}\{ if (!lu_jp_skip(p)) \{ lu_str_release(k);{clean} return false; \} \} lu_str_release(k); if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) \{{clean} return false; \} \}{missing} *out = r; return true;"
-                    } else {
-                        dec += " {otherwise}\{ if (!lu_jp_skip(p)) return false; \} if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) return false; \}{missing} *out = r; return true;"
-                    }
+                    dec += " {otherwise}\{ if (!lu_jp_skip(p)) \{ lu_str_release(k);{clean} return false; \} \} lu_str_release(k); if (lu_jp_eat(p, '\}')) break; if (!lu_jp_expect(p, ',', \"expected `,` or `\}`\")) \{{clean} return false; \} \}{missing} *out = r; return true;"
                 }
             }
             _ => {}

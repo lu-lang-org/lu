@@ -522,6 +522,7 @@ Values reachable only from each other are never freed. Cycles of handles (`Share
 - Dropping a `Task` handle **detaches** the task. Its result is dropped by whichever side finishes last: the task if no one is waiting, otherwise the code that calls `wait()`.
 - Values left in a channel are dropped when its last handle dies.
 - Values moved into a task are dropped by the task when it ends.
+- A `scope` ends only after its tasks have dropped what they own, so a `drop` method that blocks on something only code after the scope can provide (for example an unbuffered send) keeps the scope from ending.
 
 #### The browser
 
@@ -846,7 +847,7 @@ Otherwise `err` has the general `Error` type, and every typed error is converted
 - Tasks are lightweight green threads, scheduled M:N over OS threads with work stealing.
 - Blocking operations (I/O, channel ops, `sleep`) park the task, not the OS thread.
 - There is no `async`/`await`. Any function can be called from any task.
-- **stage0** runs each task on its own OS thread, with the same semantics (only the cost differs), and a panic in any task aborts the program, as everywhere.
+- Each task runs on its own OS thread, with the same semantics (only the cost differs), and a panic in any task aborts the program, as everywhere.
 
 ### spawn
 
@@ -1140,7 +1141,7 @@ for event in researcher().stream("Explain fusion simply") {
 }
 ```
 
-The channel closes after `done`. An `Event` is a JSON type, so a server can send each one as it is (`to_json(event)`). In stage0, `text` arrives once per model turn, not token by token.
+The channel closes after `done`. An `Event` is a JSON type, so a server can send each one as it is (`to_json(event)`). Today, `text` arrives once per model turn, not token by token.
 
 ### Human in the loop
 
@@ -1210,11 +1211,11 @@ Printing, the clock, `sleep` and spawning tasks need no capability.
 - **At run time**, a function with a `uses` clause always runs with its capabilities, however it is called. An operation outside them fails with an error that names the function and the capability to add (`os.env` gives `none` and `fs.exists` gives `false`). The limits also apply to the tasks it spawns and to everything it calls, including agents and models; a limited function called from another one has the capabilities both allow. A closure keeps the capabilities of the place where it was created, wherever it is later called (and also gets those of where it is called), and a `main` with a `uses` clause runs within it. Paths are resolved like the operating system does, one name at a time: a symbolic link (even to a file that does not exist yet) is followed before a later `..` applies.
 - `lu caps <module>` lists the capabilities of every function that declares them and of every function given to `ai.tool`.
 
-### In stage0
+### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
 - **Not yet:** `chat()` and `Conversation`, streaming token by token, a timeout for an `ask` or an approval, and `test fn`.
-- `std/ai` is written in Lu (`stage0/std/ai.lu`). The provider-neutral types are:
+- `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu
 struct ToolCall { id: str, name: str, input: Json }
@@ -1321,7 +1322,7 @@ fn main() -> ! {
 - `Response`: `status`, `headers`, `body`, and optionally `events` (server-sent events) or `websocket`.
 - `WebSocket`: `send(text) -> !`, `receive() -> ?str!` (`none` once closed; pings are answered), `close()`.
 - `http.serve_n(addr, count, handler) -> !` serves `count` connections, waits for them to finish and returns, closing the listener: a server that ends, for tests and one-shot tools.
-- stage0 serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
+- `std/http` serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
 - Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
 - A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
 
@@ -1512,8 +1513,8 @@ fn main() -> ! {
 ## 16. Open questions
 
 - **Agents:** multi-agent handoff (an agent used as another agent's tool?), token and cost budgets, tracing format.
-- **Human in the loop:** how a pending approval is persisted while waiting for a human (it only lives in memory in stage0), and timeouts for unanswered approvals.
-- **Full stack:** keyed lists in `ui.render` (stage0 matches children by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
+- **Human in the loop:** how a pending approval is persisted while waiting for a human (today it only lives in memory), and timeouts for unanswered approvals.
+- **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
@@ -1526,80 +1527,56 @@ fn main() -> ! {
 
 ## 17. Bootstrapping
 
-The Lu compiler will be written in Lu. Because no Lu compiler existed, it is bootstrapped in stages:
+Lu is self-hosted: `lu`, the compiler, is written in Lu (`stage1/`). It was bootstrapped in stages:
 
 | Stage | Written in | Role |
 |---|---|---|
-| **stage0** (`luc0`) | Rust | The first compiler. It started with the **Lu0** subset and grows into the full language (see the strategy below). Emits C, which `cc` turns into a native binary. Lives in `stage0/`. |
-| **stage1** (`lu`) | Lu | The compiler written in Lu, first compiled by stage0. It compiles the whole language to C, so it compiles itself. |
-| **stage2** | Lu | stage1 compiling itself. Its output equals stage1's: Lu is self-hosted. |
+| **stage0** (`luc0`) | Rust | The first compiler, for the **Lu0** subset and then the full language. **Retired**: it lived in `stage0/` up to commit `a287419` and is in git history. |
+| **stage1** (`lu`) | Lu | The compiler. It compiles the whole language to C, so it compiles itself. |
 
-**Strategy: the language first, self-hosting last.** The whole language is built in stage0 first, so Lu becomes usable for agents early and every feature is written once. stage1 is completed at the end, when it can be written in full Lu (with generics, interfaces and closures), which is far easier than in Lu0. Go followed the same path: its compiler was written in C until Go 1.5.
+The strategy was the language first, self-hosting last (Go did the same until 1.5): the language was built in stage0, then stage1 was written in full Lu and checked against stage0 by differential tests, until `lu` could replace it.
 
 ### The Lu0 subset
 
-Lu0 is the smallest subset of Lu that is comfortable for writing a compiler. Every valid Lu0 program is a valid Lu program with the same behavior.
+Lu0 was the smallest subset of Lu that is comfortable for writing a compiler: `fn`, `let`/`var`/`const`, `int`/`bool`/`str`, `if`/`for`, structs, enums and `match`, methods, `[]T`, `map[K]V`, `?T`, `T!` with `error(...)`, `?`, `or`, `try`/`catch`, and `std/fs`, `std/os`, `std/io`. Every valid Lu0 program is a valid Lu program with the same behavior. stage1 started in Lu0; it now uses the whole language.
 
-stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. In stage0's generated C, values are copied (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits, but not for long-running programs such as an agent server. Destruction (§6) came with M13, in the self-hosted compiler: the C that `lu` writes moves values instead of copying them and frees them, so it is no longer identical to stage0's.
+### Layout
 
-| Slice | Adds | Status |
-|---|---|---|
-| S1 | `fn`, `let`/`var`/`const`, `int`/`bool`/`str`, arithmetic with overflow checks, `if`/`else` (statement and expression), `for` (range, condition, infinite), `break`/`continue`, `struct` literals and fields, `mut`/`own` parameters, `print`, `panic`, string interpolation | Done |
-| S2 | `enum` + `match` (variant, literal and `_` patterns), recursive enums (boxed automatically), methods (receiver syntax) | Done |
-| S3 | `[]T` lists (literals, indexing, `push`/`pop`), `for x in list`, string methods, `?T` with `none`, `if let` and `??`, `clone()` | Done |
-| S4 | `map[K]V`, `T!` with `error(...)`, `?`, `or` and `try`/`catch`, `fn main() -> !`, `import` of `std/fs`, `std/os` and `std/io` | Done |
+| Path | Contents |
+|---|---|
+| `stage1/` | the compiler, in Lu. `runtime.lu` and `stdlib.lu` are generated (below) |
+| `runtime/` | `lu_rt.h` and `lu_rt.js`, the C and JavaScript runtimes |
+| `std/` | the standard modules written in Lu (`http`, `ai`, `ui`) |
+| `bootstrap/lu.c` | the seed: the C of stage1, runtimes and standard modules included |
+| `examples/` | example programs |
+| `tests/` | the test harness (a Rust crate without dependencies) and its data |
 
-Not in Lu0: generics, interfaces, closures, typed errors (`T!E`), concurrency, `Shared`, `defer`, `unsafe`. In Lu0, `Error` is a built-in type with a `message()` method, created with `error(message)`.
+The runtimes and standard modules are embedded in `lu` through the generated `stage1/runtime.lu` and `stage1/stdlib.lu`, so building programs needs no other files.
 
-stage0 compiles one module: a `.lu` file, or a directory whose `.lu` files form one module. In Lu0, `import`s apply to the whole module.
-
-### Building stage1
-
-stage1 lives in `stage1/` and is built with `luc0 build stage1 -o lu1`. It started in Lu0, so that a small language made self-hosting reachable first; it now compiles the whole language, and may use all of it (Lu0 is a subset, so nothing has to be rewritten).
-
-Each phase is verified by **differential testing** against stage0, and `cargo test` runs the comparisons (`stage0/tests/stage1.rs`):
-
-| stage1 phase | Compared with stage0 | Status |
-|---|---|---|
-| Lexer | `lu1 lex` and `luc0 lex` print the same tokens for every `.lu` file in the repository | Done |
-| Parser | `lu1 parse` and `luc0 parse` print the same syntax tree (or the same error) for every `.lu` file; the parser covers the whole language | Done |
-| Type checker | `lu1 check` accepts the Lu0 programs `luc0` accepts, and rejects the Lu0 error cases with the same message (the ownership checks come with M12) | Done |
-| C backend | `lu1 emit-c` wrote the same C as `luc0 emit-c`, byte for byte, for the Lu0 programs in `stage0/tests/run` and for stage1, until M13 made `lu`'s C free memory; now the tests compare what the built programs do, and what each compiler refuses | Done |
-| Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Done |
-
-`lu` builds programs by writing C and running `cc` (`os.run`). The runtimes are embedded in it (`stage1/runtime.lu`), so building needs no stage0 files:
+### Building and testing
 
 ```
-lu build stage1 -o lu2        # stage1, built by itself
+cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu     # a clean checkout needs only a C compiler
+lu build stage1 -o lu2                                # stage1, built by itself
+cd tests && cargo test                                # the test suites
 ```
 
-### Completing stage1 (M12)
+The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` tests another one):
 
-stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte (until M13, which changed the generated C). stage1 stays buildable by luc0 while stage0 is kept.
-
-| Slice | Adds to stage1 | Status |
-|---|---|---|
-| Ownership | moves and borrows, with the same diagnostics and notes as stage0's `ownership.rs` (what closures and tasks capture comes with them) | Done |
-| Typed errors | `T!E`, and `try`/`catch` with typed errors (interfaces as errors come with interfaces) | Done |
-| Closures | function values and closures, and the list methods that take one (what tasks capture comes with concurrency, below) | Done |
-| Generics | generic functions, structs and enums with the built-in bounds, expanded like stage0 (`stage1/mono.lu`) | Done |
-| Interfaces | interfaces as bounds and as values, and as error types (`T!I`), expanded and dispatched through method tables like stage0 | Done |
-| Concurrency | `spawn`, channels, `select`, `scope`, `Mutex`, `Shared`, `Atomic`, and `std/time`; what tasks capture, with the diagnostics of stage0's checker and ownership checker | Done |
-| The rest of the language | `uses`, the JSON built-ins, `ai.tool`, and the standard modules written in Lu (`std/http`, `std/ai`, `std/ui`), embedded in stage1 (`stage1/stdlib.lu`, generated), and `lu1 caps` | Done |
-| JavaScript | the browser backend (`stage1/jsgen.lu`): `lu1 emit-js`, and the browser part embedded by `emit-c`, the same JavaScript byte for byte as luc0 | Done |
-| Retirement | `lu`, built from stage1, replaces luc0: the runtimes and standard modules are embedded, the seed `bootstrap/lu.c` builds it from a clean checkout, and the test suites run with it | Done |
+- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`), and the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics).
+- `pages`: pages and full-stack programs against a small DOM, with Node.
+- `memory`: no leaks, drop order, `LU_POISON`, and `LU_GMALLOC=1` on macOS.
+- `stage1`: valid programs are accepted; snapshots of `lex`, `parse`, `caps` and `emit-js` (`tests/snapshots`, `LU_UPDATE_SNAPSHOTS=1`) and of `moves` (`tests/moves`, `LU_UPDATE_MOVES=1`); the driver; the compiler frees its memory; and the generated files and the seed are current.
 
 ### The bootstrap seed
 
-`bootstrap/lu.c` is the C that `lu emit-c stage1` writes (from the repository root), runtimes and standard modules included. A clean checkout builds `lu` from it with a C compiler (the command in §13), with no Rust and no earlier `lu`. The seed is a fixed point: the `lu` it builds, given `build stage1`, emits the seed again. `cargo test` keeps it honest: `bootstrap_is_current` fails when stage1, a runtime or a standard module changed and the seed did not, and `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current` regenerates it (after the runtime and standard-module files, as their tests say).
-
-The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from the seed. stage0 is frozen: it stays as a reference for the differential tests (`stage1.rs`: lexer, parser, checker, diagnostics, JavaScript, capabilities, and the behavior of built programs) and is not extended. M13 is done, so the C `lu` writes is no longer identical to its C.
+`bootstrap/lu.c` is the C that `lu emit-c stage1` writes (from the repository root), runtimes and standard modules included. The seed is a fixed point: the `lu` it builds, given `build stage1`, emits the seed again. `bootstrap_is_current` fails when stage1, a runtime or a standard module changed and the seed did not. To regenerate, run `LU_UPDATE_STDLIB=1` and `LU_UPDATE_RUNTIME=1` (`cargo test stdlib_is_current runtime_is_current`) first, then emit the seed with the current `lu` (`lu emit-c stage1 > bootstrap/lu.c`, from the root), and repeat with the `lu` built from it until the seed stops changing (`LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current` does one round).
 
 ## 18. Implementation roadmap
 
 | Milestone | Scope | Status |
 |---|---|---|
-| M0 | stage0: Lu0 slices S1–S4; stage1 lexer | Done |
+| M0 | stage0 (the first compiler, since retired): Lu0 slices S1–S4; stage1 lexer | Done |
 | M1 | Generics: functions, structs and enums, monomorphised | Done |
 | M2 | Interfaces: structural, as bounds (static dispatch) and as values (dynamic dispatch) | Done |
 | M3 | Closures, with captures inferred as borrows or moves | Done |
@@ -1611,6 +1588,6 @@ The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from 
 | M9 | Agent server: `std/http` with SSE and WebSockets, human-in-the-loop approvals | Done |
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
 | M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
-| M12 | stage1 compiles the whole language; stage0 is retired (§17, "Completing stage1") | Done |
+| M12 | stage1 compiles the whole language and replaces stage0 (§17) | Done |
 | M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code moves values instead of copying them; strings, handles and closure environments are reference counted. Panics abort without drops. Every program of the test suite, and the compiler on its own source, ends with nothing alive | Done |
 | M14 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

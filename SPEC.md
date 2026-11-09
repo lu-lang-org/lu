@@ -466,6 +466,7 @@ The rules are Rust's:
 | Fields | In declaration order. |
 | List and map items | In order (map items in insertion order). |
 | Temporaries | At the end of the statement, newest first. |
+| Temporaries of an `if` or `while` condition | Right after the condition is evaluated, before the body runs (every iteration, for `while`), as in Rust. |
 | A `match` or `if let` scrutinee temporary | At the end of the whole `match` / `if let`. |
 | `let _ = e` | Immediately: `_` binds nothing. |
 | Assignment `x = e` | The old value of `x` is dropped after `e` is evaluated. |
@@ -1319,6 +1320,7 @@ fn main() -> ! {
 - `Request`: `method`, `path` (without the query), `query` (decoded), `headers` (names in lower case), `body`, and `socket` (the connection).
 - `Response`: `status`, `headers`, `body`, and optionally `events` (server-sent events) or `websocket`.
 - `WebSocket`: `send(text) -> !`, `receive() -> ?str!` (`none` once closed; pings are answered), `close()`.
+- `http.serve_n(addr, count, handler) -> !` serves `count` connections, waits for them to finish and returns, closing the listener: a server that ends, for tests and one-shot tools.
 - stage0 serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
 - Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
 - A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
@@ -1440,6 +1442,8 @@ Built today: `run`, `build`, `check`, `caps`, `emit-c`, `emit-js`, and `lex` and
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
 
+Debugging memory: native programs read two environment variables at run time. `LU_LEAKS=1` prints `lu: N allocations leaked` on standard error when the program ends normally (`LU_LEAKS=2` also prints the call stacks that allocated the leaked blocks; build with `LU_CFLAGS="-O0 -g"` for readable frames). `LU_POISON=1` fills freed blocks with `0xDD` and keeps them, so a use after free reads garbage and a double free aborts with `lu: invalid free`.
+
 ---
 
 ## 14. Known tradeoffs
@@ -1536,7 +1540,7 @@ The Lu compiler will be written in Lu. Because no Lu compiler existed, it is boo
 
 Lu0 is the smallest subset of Lu that is comfortable for writing a compiler. Every valid Lu0 program is a valid Lu program with the same behavior.
 
-stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. In stage0's generated C, values are copied (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits, but not for long-running programs such as an agent server. Destruction (§6) comes with M13, in the self-hosted compiler; once it lands, the C `lu` writes stops copying moved values and is no longer identical to stage0's.
+stage0 does **not** run the ownership checker: it trusts that programs are valid Lu. In stage0's generated C, values are copied (indistinguishable from a move in a valid program), `mut` parameters become pointers, and heap memory is never freed — acceptable for a compiler that runs and exits, but not for long-running programs such as an agent server. Destruction (§6) came with M13, in the self-hosted compiler: the C that `lu` writes moves values instead of copying them and frees them, so it is no longer identical to stage0's.
 
 | Slice | Adds | Status |
 |---|---|---|
@@ -1560,7 +1564,7 @@ Each phase is verified by **differential testing** against stage0, and `cargo te
 | Lexer | `lu1 lex` and `luc0 lex` print the same tokens for every `.lu` file in the repository | Done |
 | Parser | `lu1 parse` and `luc0 parse` print the same syntax tree (or the same error) for every `.lu` file; the parser covers the whole language | Done |
 | Type checker | `lu1 check` accepts the Lu0 programs `luc0` accepts, and rejects the Lu0 error cases with the same message (the ownership checks come with M12) | Done |
-| C backend | `lu1 emit-c` writes the same C as `luc0 emit-c`, byte for byte, for the Lu0 programs in `stage0/tests/run` and for stage1 | Done |
+| C backend | `lu1 emit-c` wrote the same C as `luc0 emit-c`, byte for byte, for the Lu0 programs in `stage0/tests/run` and for stage1, until M13 made `lu`'s C free memory; now the tests compare what the built programs do, and what each compiler refuses | Done |
 | Self-compilation | `lu1` builds stage1 into `lu2`; `lu2` builds it again, and the C both produce is the same: Lu is self-hosted | Done |
 
 `lu` builds programs by writing C and running `cc` (`os.run`). The runtimes are embedded in it (`stage1/runtime.lu`), so building needs no stage0 files:
@@ -1571,7 +1575,7 @@ lu build stage1 -o lu2        # stage1, built by itself
 
 ### Completing stage1 (M12)
 
-stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte (until M13, which changes the generated C). stage1 stays buildable by luc0 while stage0 is kept.
+stage1 grows to the whole language in slices, each verified like the phases above: the same diagnostics as luc0, and the same C byte for byte (until M13, which changed the generated C). stage1 stays buildable by luc0 while stage0 is kept.
 
 | Slice | Adds to stage1 | Status |
 |---|---|---|
@@ -1589,7 +1593,7 @@ stage1 grows to the whole language in slices, each verified like the phases abov
 
 `bootstrap/lu.c` is the C that `lu emit-c stage1` writes (from the repository root), runtimes and standard modules included. A clean checkout builds `lu` from it with a C compiler (the command in §13), with no Rust and no earlier `lu`. The seed is a fixed point: the `lu` it builds, given `build stage1`, emits the seed again. `cargo test` keeps it honest: `bootstrap_is_current` fails when stage1, a runtime or a standard module changed and the seed did not, and `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current` regenerates it (after the runtime and standard-module files, as their tests say).
 
-The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from the seed. stage0 is frozen: it stays as a reference for the differential tests (`stage1.rs`), is not extended, and is kept until M13 (destruction, in the self-hosted compiler) is done.
+The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from the seed. stage0 is frozen: it stays as a reference for the differential tests (`stage1.rs`: lexer, parser, checker, diagnostics, JavaScript, capabilities, and the behavior of built programs) and is not extended. M13 is done, so the C `lu` writes is no longer identical to its C.
 
 ## 18. Implementation roadmap
 
@@ -1608,5 +1612,5 @@ The test suites (`golden.rs`, `pages.rs`) run programs with the `lu` built from 
 | M10 | JavaScript backend for agent UIs, with types shared between server and UI | Done |
 | M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
 | M12 | stage1 compiles the whole language; stage0 is retired (§17, "Completing stage1") | Done |
-| M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code must stop copying moved values, or two copies would free the same buffer; strings get an atomic reference count, and the C is no longer identical to stage0's. Panics abort without drops | Planned |
+| M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code moves values instead of copying them; strings, handles and closure environments are reference counted. Panics abort without drops. Every program of the test suite, and the compiler on its own source, ends with nothing alive | Done |
 | M14 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |

@@ -1,4 +1,4 @@
-// The `build` and `run` commands, like luc0's: the program as C (or as
+// The `build` and `run` commands, the program as C (or as
 // JavaScript), then the system C compiler (or Node), started with `os.run`
 // in a temporary directory.
 
@@ -168,7 +168,7 @@ fn is_clang(cc: str) -> bool {
 fn make_work_dir() -> str! {
     var tmp = os.env("TMPDIR") ?? ""
     if tmp.len() == 0 {
-        tmp = "/tmp" // an empty TMPDIR counts as unset, as in luc0
+        tmp = "/tmp" // an empty TMPDIR counts as unset
     }
     for tmp.len() > 1 && tmp.ends_with("/") {
         tmp = tmp.slice(0, tmp.len() - 1)

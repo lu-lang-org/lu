@@ -1,0 +1,463 @@
+//! Tests of `lu`, the Lu compiler, built from the bootstrap seed
+//! (`bootstrap/lu.c`). Run from this directory, so the paths in messages are
+//! relative to the repository root only when a test says so.
+//!
+//! - Valid programs: `lu check` accepts the programs of `tests/run`, `js`,
+//!   `dom`, `fullstack`, the examples and the compiler itself; `lu emit-c`
+//!   compiles the ones with a `main` and refuses the others.
+//! - Snapshots (`tests/snapshots/*.txt`, rewritten with
+//!   `LU_UPDATE_SNAPSHOTS=1`): the tokens (`lex`), syntax trees (`parse`),
+//!   capabilities (`caps`) and JavaScript (`emit-js`, without the runtime) of
+//!   a corpus of programs, errors included. `tests/moves/*.out` are the
+//!   ownership snapshots (`LU_UPDATE_MOVES=1`).
+//! - Runtimes and standard modules: `stage1/runtime.lu` embeds `runtime/lu_rt.h`
+//!   and `lu_rt.js`, and `stage1/stdlib.lu` the modules in `std`, so `emit-c`
+//!   and `emit-js` need no other files.
+//! - Driver: `lu run` and `lu build` build and run programs, and `lu build
+//!   stage1` makes a compiler that emits the same C.
+//! - Destruction: the compiler frees its memory: on its own source it leaks
+//!   nothing, and runs the same under `LU_POISON=1`.
+//! - Bootstrap seed: `bootstrap/lu.c` is the C of stage1; the system C
+//!   compiler turns it into `lu`, which builds a compiler that emits the
+//!   same seed.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+mod common;
+use common::{lu, repo};
+
+/// The directory of this crate: the test data lives in it.
+fn tests() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+/// A fresh temporary directory.
+fn scratch(label: &str) -> PathBuf {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("lu-{label}-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn lu_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            lu_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "lu") {
+            out.push(path);
+        }
+    }
+}
+
+/// The programs `lu` must accept: valid Lu, with and without a browser part.
+fn valid_programs() -> Vec<PathBuf> {
+    let tests = tests();
+    let mut programs = Vec::new();
+    lu_files(&tests.join("run"), &mut programs);
+    lu_files(&tests.join("js"), &mut programs);
+    lu_files(&tests.join("dom"), &mut programs);
+    programs.push(tests.join("fullstack").join("app.lu"));
+    lu_files(&repo().join("examples"), &mut programs);
+    programs.sort();
+    programs.push(repo().join("stage1"));
+    programs
+}
+
+/// The source of a program: the file, or the `main.lu` of a directory.
+fn source_of(program: &Path) -> String {
+    let file = if program.is_dir() { program.join("main.lu") } else { program.to_path_buf() };
+    std::fs::read_to_string(&file).unwrap_or_default()
+}
+
+#[test]
+fn valid_programs_are_accepted() {
+    let mut failures = Vec::new();
+    let (mut checked, mut compiled, mut refused) = (0, 0, 0);
+    for program in &valid_programs() {
+        let out = Command::new(lu()).arg("check").arg(program).output().unwrap();
+        checked += 1;
+        if !out.status.success() {
+            failures.push(format!("{}: `lu check` rejects it:\n{}", program.display(), String::from_utf8_lossy(&out.stderr)));
+            continue;
+        }
+        let has_main = source_of(program).contains("fn main(");
+        let c = emit_c(program);
+        if has_main {
+            compiled += 1;
+            if !c.status.success() || c.stdout.is_empty() {
+                failures.push(format!("{}: `lu emit-c` cannot compile it:\n{}", program.display(), String::from_utf8_lossy(&c.stderr)));
+            }
+        } else {
+            refused += 1;
+            if c.status.success() || !String::from_utf8_lossy(&c.stderr).contains("has no `main`") {
+                failures.push(format!("{}: has no `main`, but `lu emit-c` does not refuse it", program.display()));
+            }
+        }
+    }
+    eprintln!("valid_programs_are_accepted: {checked} checked, {compiled} compiled, {refused} without `main` refused");
+    assert!(checked > 25 && compiled > 25 && refused >= 1, "too few programs: {checked} checked, {compiled} compiled, {refused} refused");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `lu emit-c`, with the runtimes it embeds.
+fn emit_c(module: &Path) -> std::process::Output {
+    Command::new(lu()).arg("emit-c").arg(module).output().unwrap()
+}
+
+/// The first line where two outputs differ, for messages.
+fn first_difference(expected: &[u8], actual: &[u8]) -> String {
+    let (e, a) = (String::from_utf8_lossy(expected), String::from_utf8_lossy(actual));
+    let first = e.lines().zip(a.lines()).position(|(x, y)| x != y).unwrap_or(e.lines().count().min(a.lines().count()));
+    format!("line {}\n  expected: {}\n  actual:   {}", first + 1, e.lines().nth(first).unwrap_or("<end>"), a.lines().nth(first).unwrap_or("<end>"))
+}
+
+/// What `lu <command>` prints for each program: one section per program, with
+/// its exit code, standard output and standard error. Paths are relative to
+/// the repository, which is also where the commands run. The JavaScript
+/// runtime is left out of `emit-js`.
+fn snapshot_text(command: &str, programs: &[PathBuf]) -> String {
+    let runtime = std::fs::read_to_string(repo().join("runtime").join("lu_rt.js")).unwrap();
+    let mut text = String::new();
+    for program in programs {
+        let relative = program.strip_prefix(repo()).unwrap_or(program);
+        let out = Command::new(lu()).arg(command).arg(relative).current_dir(repo()).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).replacen(&runtime, "<lu_rt.js>\n", 1);
+        text.push_str(&format!("=== {} (exit {})\n{stdout}", relative.display(), out.status.code().unwrap_or(-1)));
+        if !stdout.is_empty() && !stdout.ends_with('\n') {
+            text.push('\n');
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !stderr.is_empty() {
+            text.push_str(&format!("--- stderr\n{stderr}"));
+        }
+    }
+    text
+}
+
+/// Compares `lu <command>` on `programs` with `tests/snapshots/<name>.txt`.
+fn snapshot(name: &str, command: &str, mut programs: Vec<PathBuf>) {
+    programs.sort();
+    programs.dedup();
+    assert!(programs.len() >= 10, "too few programs for the {name} snapshot: {}", programs.len());
+    let actual = snapshot_text(command, &programs);
+    let path = tests().join("snapshots").join(format!("{name}.txt"));
+    if std::env::var("LU_UPDATE_SNAPSHOTS").is_ok() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &actual).unwrap();
+    }
+    let expected = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        actual == expected,
+        "tests/snapshots/{name}.txt is out of date; first difference at {}\nrewrite it with `LU_UPDATE_SNAPSHOTS=1 cargo test --test stage1`",
+        first_difference(expected.as_bytes(), actual.as_bytes())
+    );
+}
+
+fn files_in(dir: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    lu_files(&tests().join(dir), &mut files);
+    files
+}
+
+#[test]
+fn lex_snapshot() {
+    snapshot("lex", "lex", files_in("lex"));
+}
+
+#[test]
+fn parse_snapshot() {
+    let mut programs = files_in("parse");
+    for valid in ["run/enums.lu", "run/arithmetic.lu", "run/generics.lu", "js/int_range.lu", "dom/controls.lu", "fullstack/app.lu"] {
+        programs.push(tests().join(valid));
+    }
+    snapshot("parse", "parse", programs);
+}
+
+#[test]
+fn caps_snapshot() {
+    let mut programs = files_in("run");
+    programs.extend(files_in("js"));
+    snapshot("caps", "caps", programs);
+}
+
+/// The JavaScript of the programs that have a browser part or run in
+/// JavaScript, the modules, and the diagnostics `emit-js` gives for the error
+/// cases (the ones about the browser among them).
+#[test]
+fn emit_js_snapshot() {
+    let mut programs = valid_programs();
+    programs.pop(); // the compiler itself
+    programs.extend(files_in("errors"));
+    for entry in std::fs::read_dir(tests().join("modules")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            programs.push(path);
+        }
+    }
+    snapshot("emit-js", "emit-js", programs);
+}
+
+/// The ownership pass over the expanded program: `lu moves` prints what each
+/// expression moves, copies (and so duplicates) and hands to a task, and the
+/// output matches `tests/moves/*.out`. Rewrite them with `LU_UPDATE_MOVES=1`.
+#[test]
+fn moves_snapshots() {
+    let files = files_in("moves");
+    assert!(files.len() >= 2, "too few cases in tests/moves");
+    let mut failures = Vec::new();
+    for file in &files {
+        let out = Command::new(lu()).arg("moves").arg(file).output().unwrap();
+        let actual = String::from_utf8_lossy(&out.stdout).into_owned();
+        let expected_file = file.with_extension("out");
+        if std::env::var("LU_UPDATE_MOVES").is_ok() {
+            std::fs::write(&expected_file, &actual).unwrap();
+            continue;
+        }
+        let expected = std::fs::read_to_string(&expected_file).unwrap_or_default();
+        if !out.status.success() || actual != expected {
+            failures.push(format!(
+                "{}: exit {:?}\n--- expected\n{expected}--- actual\n{actual}{}",
+                file.display(),
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Destruction (M13): the compiler built from the seed frees what it owns. On
+/// its own source and on a program that imports the standard modules written in
+/// Lu it leaks nothing, and on every valid program it emits the same C under
+/// `LU_POISON=1` (which turns a use after free or a double free into garbage
+/// or an abort) as without.
+#[test]
+fn compiler_frees_its_memory() {
+    let mut failures = Vec::new();
+    for (command, target) in [("emit-c", repo().join("stage1")), ("caps", tests().join("run").join("agents.lu"))] {
+        let run = Command::new(lu()).arg(command).arg(&target).current_dir(repo()).env("LU_LEAKS", "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        if !run.status.success() || stderr.contains("leaked") {
+            failures.push(format!("lu {command} {}: {}", target.display(), stderr.lines().find(|l| l.contains("leaked")).unwrap_or("failed")));
+        }
+    }
+    let mut compared = 0;
+    for program in &valid_programs() {
+        let expected = emit_c(program);
+        let actual = Command::new(lu()).arg("emit-c").arg(program).env("LU_POISON", "1").env("LU_LEAKS", "1").output().unwrap();
+        compared += 1;
+        let stderr = String::from_utf8_lossy(&actual.stderr);
+        if actual.status.code() != expected.status.code() || actual.stdout != expected.stdout || stderr.contains("leaked") {
+            failures.push(format!(
+                "{}: exit {:?}, expected {:?}; the C differs at {}\n{stderr}",
+                program.display(),
+                actual.status.code(),
+                expected.status.code(),
+                first_difference(&expected.stdout, &actual.stdout),
+            ));
+        }
+    }
+    eprintln!("compiler_frees_its_memory: {compared} runs compared");
+    assert!(compared > 25, "too few runs: {compared}");
+    assert!(failures.is_empty(), "{} runs differ:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The driver: `lu run` and `lu build` build and run programs, and `lu build
+/// stage1` makes a compiler that emits the same C as the one that built it.
+#[test]
+fn driver_builds_and_runs() {
+    let dir = scratch("driver");
+    let tests = tests();
+
+    // `lu run` gives the program's output and exit code, and passes arguments.
+    let mut failures = Vec::new();
+    for name in ["arithmetic", "control_flow", "enums", "os_run", "caps_process", "std_io", "errors"] {
+        let program = tests.join("run").join(format!("{name}.lu"));
+        let src = std::fs::read_to_string(&program).unwrap();
+        let expected = std::fs::read_to_string(program.with_extension("out")).unwrap();
+        let args: Vec<String> = src
+            .lines()
+            .find_map(|l| l.strip_prefix("// args: "))
+            .map(|a| a.split_whitespace().map(str::to_string).collect())
+            .unwrap_or_default();
+        let code: i32 = src
+            .lines()
+            .find_map(|l| l.strip_prefix("// exit: "))
+            .map(|e| e.split_whitespace().next().unwrap().parse().unwrap())
+            .unwrap_or(0);
+        let out = Command::new(lu()).arg("run").arg(&program).args(&args).current_dir(&tests).output().unwrap();
+        if String::from_utf8_lossy(&out.stdout) != expected || out.status.code() != Some(code) {
+            failures.push(format!(
+                "lu run {name}: exit {:?} (want {code})\n{}\n{}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    // `lu build` writes a binary, named after the module by default.
+    let program = tests.join("run").join("arithmetic.lu");
+    let built = Command::new(lu()).arg("build").arg(&program).current_dir(&dir).output().unwrap();
+    assert!(built.status.success(), "lu build failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(dir.join("arithmetic")).output().unwrap();
+    if ran.stdout != std::fs::read(program.with_extension("out")).unwrap() {
+        failures.push("the binary `lu build` wrote prints something else".to_string());
+    }
+
+    // The same through JavaScript, when Node is there.
+    if Command::new("node").arg("--version").output().is_ok() {
+        let out = Command::new(lu()).arg("run").arg("--js").arg(&program).output().unwrap();
+        if out.stdout != std::fs::read(program.with_extension("out")).unwrap() || !out.status.success() {
+            failures.push(format!("lu run --js differs:\n{}", String::from_utf8_lossy(&out.stderr)));
+        }
+        let js = Command::new(lu()).arg("build").arg("--js").arg(&program).current_dir(&dir).output().unwrap();
+        let want = Command::new(lu()).arg("emit-js").arg(&program).output().unwrap();
+        if !js.status.success() || std::fs::read(dir.join("arithmetic.js")).unwrap() != want.stdout {
+            failures.push("lu build --js writes other JavaScript than lu emit-js".to_string());
+        }
+    }
+
+    // Errors: the diagnostics, an exit code of 1, and no output file.
+    let bad = tests.join("errors").join("caps_process.lu");
+    let out = Command::new(lu()).arg("build").arg(&bad).arg("-o").arg(dir.join("bad")).output().unwrap();
+    if out.status.code() != Some(1) || dir.join("bad").exists() || !String::from_utf8_lossy(&out.stderr).contains("may run programs") {
+        failures.push(format!("lu build of a program with errors: {:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+    }
+    let out = Command::new(lu()).arg("build").arg(&program).arg("-o").arg(&dir).output().unwrap();
+    if out.status.code() != Some(1) || !String::from_utf8_lossy(&out.stderr).contains("is a directory") {
+        failures.push("lu build -o <directory> does not refuse".to_string());
+    }
+
+    // Self-build: lu2 = `lu build stage1`; it emits the same C as lu.
+    let lu2 = dir.join("lu2");
+    let built = Command::new(lu()).arg("build").arg(repo().join("stage1")).arg("-o").arg(&lu2).output().unwrap();
+    assert!(built.status.success(), "lu build stage1 failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    let c1 = emit_c(&repo().join("stage1")).stdout;
+    let c2 = Command::new(&lu2).arg("emit-c").arg(repo().join("stage1")).output().unwrap().stdout;
+    if c1 != c2 {
+        failures.push("the compiler `lu build stage1` makes emits other C than lu".to_string());
+    }
+    // And it builds and runs programs too.
+    let out = Command::new(&lu2).arg("run").arg(&program).output().unwrap();
+    if out.stdout != std::fs::read(program.with_extension("out")).unwrap() {
+        failures.push("lu2 run differs".to_string());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// A Lu string literal for arbitrary text.
+fn lu_literal(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `stage1/stdlib.lu`: the standard modules written in Lu (`std`), as
+/// constants, since Lu0 cannot embed files. Regenerate with
+/// `LU_UPDATE_STDLIB=1 cargo test stdlib_is_current`.
+fn render_stdlib() -> String {
+    let mut out = String::from(
+        "// Generated from `std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
+    );
+    let modules = ["http", "ai", "ui"];
+    for m in modules {
+        let src = std::fs::read_to_string(repo().join("std").join(format!("{m}.lu"))).unwrap();
+        out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));
+    }
+    out.push_str("/// The source of a standard module written in Lu, by import path.\nfn std_source(module: str) -> ?str {\n    return match module {\n");
+    for m in modules {
+        out.push_str(&format!("        \"std/{m}\" => STD_{}\n", m.to_uppercase()));
+    }
+    out.push_str("        _ => none\n    }\n}\n");
+    out
+}
+
+#[test]
+fn stdlib_is_current() {
+    let path = repo().join("stage1").join("stdlib.lu");
+    let want = render_stdlib();
+    if std::env::var("LU_UPDATE_STDLIB").is_ok() {
+        std::fs::write(&path, &want).unwrap();
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(have == want, "stage1/stdlib.lu is out of date: run `LU_UPDATE_STDLIB=1 cargo test stdlib_is_current`");
+}
+
+/// `stage1/runtime.lu`: the C and JavaScript runtimes (`runtime`) as
+/// constants, for the same reason. Regenerate with
+/// `LU_UPDATE_RUNTIME=1 cargo test runtime_is_current`.
+fn render_runtime() -> String {
+    let read = |name: &str| std::fs::read_to_string(repo().join("runtime").join(name)).unwrap();
+    format!(
+        "// Generated from `runtime/lu_rt.h` and `lu_rt.js` by `cargo test runtime_is_current`\n// with `LU_UPDATE_RUNTIME=1`. Do not edit.\n\n/// The C runtime, the start of every program's C.\nconst RUNTIME_C = {}\n\n/// The JavaScript runtime, the start of every program's JavaScript.\nconst RUNTIME_JS = {}\n",
+        lu_literal(&read("lu_rt.h")),
+        lu_literal(&read("lu_rt.js"))
+    )
+}
+
+#[test]
+fn runtime_is_current() {
+    let path = repo().join("stage1").join("runtime.lu");
+    let want = render_runtime();
+    if std::env::var("LU_UPDATE_RUNTIME").is_ok() {
+        std::fs::write(&path, &want).unwrap();
+    }
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(have == want, "stage1/runtime.lu is out of date: run `LU_UPDATE_RUNTIME=1 cargo test runtime_is_current`");
+}
+
+/// The seed as `compiler` emits it. The C names the source files, so it is
+/// always made from the repository root with the module spelled `stage1`.
+fn emit_seed(compiler: &Path) -> std::process::Output {
+    Command::new(compiler).arg("emit-c").arg("stage1").current_dir(repo()).output().unwrap()
+}
+
+/// `bootstrap/lu.c`: the C of stage1 with the runtimes and standard modules
+/// embedded, so a clean checkout builds `lu` with a C compiler alone.
+/// Regenerate with `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current`.
+#[test]
+fn bootstrap_is_current() {
+    let path = repo().join("bootstrap").join("lu.c");
+    let c = emit_seed(lu());
+    assert!(c.status.success(), "lu could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
+    if std::env::var("LU_UPDATE_BOOTSTRAP").is_ok() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &c.stdout).unwrap();
+    }
+    let have = std::fs::read(&path).unwrap_or_default();
+    assert!(have == c.stdout, "bootstrap/lu.c is out of date: run `LU_UPDATE_BOOTSTRAP=1 cargo test bootstrap_is_current`");
+}
+
+/// The seed is a fixed point: `lu` built from it builds stage1 into a
+/// compiler that emits the seed again.
+#[test]
+fn bootstrap_seed_is_a_fixed_point() {
+    let seed = std::fs::read(repo().join("bootstrap").join("lu.c")).unwrap();
+    let lu = common::lu();
+    let dir = std::env::temp_dir().join(format!("lu-seed-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let again = dir.join("lu-again");
+    let built = Command::new(lu).arg("build").arg(repo().join("stage1")).arg("-o").arg(&again).output().unwrap();
+    assert!(built.status.success(), "lu (from the seed) could not build stage1:\n{}", String::from_utf8_lossy(&built.stderr));
+    let c = emit_seed(&again);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(c.status.success(), "the rebuilt lu could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
+    assert!(c.stdout == seed, "the compiler built from the seed emits another C than the seed: {}", first_difference(&seed, &c.stdout));
+}

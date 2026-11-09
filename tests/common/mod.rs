@@ -56,7 +56,7 @@ pub fn lu() -> &'static Path {
 
 /// The `.lu` files of a directory under `tests`, sorted.
 pub fn cases(dir: &str) -> Vec<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(dir);
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(dir);
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .map(|entry| entry.unwrap().path())
@@ -79,7 +79,7 @@ pub fn name(path: &Path) -> String {
 }
 
 /// A program of the golden suite: a single file, or a module (a directory in
-/// `tests/modules` with a `main.lu`, whose header comments apply, and an
+/// `modules` with a `main.lu`, whose header comments apply, and an
 /// `expected.out`).
 pub struct Program {
     /// What is given to `lu run`.
@@ -106,9 +106,9 @@ impl Program {
     }
 }
 
-/// Every program that runs natively: `tests/run`, then `tests/modules`, then
-/// the drop-order programs of `stage1/tests/drops` (their `drop` methods
-/// print, so they cannot run in the browser). With `js`, `tests/js` (the ones
+/// Every program that runs natively: `run`, then `modules`, then
+/// the drop-order programs of `drops` (their `drop` methods
+/// print, so they cannot run in the browser). With `js`, `js` (the ones
 /// that only run in JavaScript) are added and the drop-order programs left out.
 pub fn programs(js: bool) -> Vec<Program> {
     let mut runs: Vec<Program> = cases("run")
@@ -123,14 +123,14 @@ pub fn programs(js: bool) -> Vec<Program> {
             path: p,
         }));
     }
-    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("modules");
+    let modules = Path::new(env!("CARGO_MANIFEST_DIR")).join("modules");
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(&modules).unwrap().map(|e| e.unwrap().path()).collect();
     dirs.sort();
     for dir in dirs {
         runs.push(Program { id: format!("modules/{}", name(&dir)), header_file: dir.join("main.lu"), out_file: dir.join("expected.out"), path: dir });
     }
     if !js {
-        let drops = repo().join("stage1").join("tests").join("drops");
+        let drops = Path::new(env!("CARGO_MANIFEST_DIR")).join("drops");
         let mut files: Vec<PathBuf> = std::fs::read_dir(&drops)
             .unwrap_or_else(|e| panic!("cannot read {}: {e}", drops.display()))
             .map(|entry| entry.unwrap().path())

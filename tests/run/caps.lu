@@ -11,12 +11,12 @@ fn read(path: str) -> str {
     return "read {text.len() > 0}"
 }
 
-fn inside(path: str) -> str uses fs.read("tests/run") {
+fn inside(path: str) -> str uses fs.read("run") {
     return read(path)
 }
 
 fn outside(path: str) -> str uses fs.read("tests") {
-    // `inside` only allows tests/run: its limits add to these.
+    // `inside` only allows run: its limits add to these.
     return inside(path)
 }
 
@@ -63,10 +63,10 @@ fn (m: Caller) complete(request: ModelRequest) -> ModelResponse! {
 }
 
 fn main() -> ! {
-    print(inside("tests/run/caps.lu"))
+    print(inside("run/caps.lu"))
     print(inside("../SPEC.md"))
-    print(inside("tests/run/../../Cargo.toml"))
-    print(outside("tests/errors/caps_static.lu"))
+    print(inside("run/../Cargo.toml"))
+    print(outside("errors/caps_static.lu"))
     print(read("../SPEC.md"))
     print(variables())
     print(fetch())

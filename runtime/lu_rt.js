@@ -1,4 +1,4 @@
-// Lu runtime for JavaScript, embedded into every program luc0 compiles to
+// Lu runtime for JavaScript, embedded into every program lu compiles to
 // JavaScript. It runs in browsers and in Node.
 //
 // Values: `int` is a number (exact up to 2^53 - 1), `str` a string whose

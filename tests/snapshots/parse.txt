@@ -1,0 +1,1962 @@
+=== tests/dom/controls.lu (exit 0)
+import "std/ui" @161-176
+enum Msg @183-186
+  variant Add @193-196
+  variant Reset @201-206
+  variant Toggle @211-226
+    field on @218-225
+      type str @222-225
+  variant Key @231-244
+    field key @235-243
+      type str @240-243
+  variant Typed @249-265
+    field text @255-264
+      type str @261-264
+struct State @276-281
+  field count @288-298
+    type int @295-298
+  field on @303-311
+    type bool @307-311
+  field keys @316-327
+    list @322-327
+      type str @324-327
+  field text @332-341
+    type str @338-341
+fn view @348-352
+  param s read @353-361
+    type State @356-361
+  param msgs read @363-378
+    app chan @369-378
+      type Msg @374-377
+  ret
+    type View @383-387
+  block @388-1447
+    var items @398-403
+      list @405-411
+        type View @407-411
+      list @414-416
+    for
+      range i @425-426
+        int 0 @430-431
+        field count @435-440 @433-440
+          ident s @433-434
+      block @441-503
+        method push @457-461 @451-497
+          ident items @451-456
+          arg
+            method el @465-467 @462-496
+              ident ui @462-464
+              arg
+                str @468-472
+                  text "li"
+              arg
+                list @474-495
+                  method text @478-482 @475-494
+                    ident ui @475-477
+                    arg
+                      str @483-493
+                        text "item "
+                        ident i @490-491
+    var children @512-520
+      list @523-1058
+        method on @584-586 @533-627
+          method attr @566-570 @533-583
+            method el @536-538 @533-565
+              ident ui @533-535
+              arg
+                str @539-547
+                  text "button"
+              arg
+                list @549-564
+                  method text @553-557 @550-563
+                    ident ui @550-552
+                    arg
+                      str @558-562
+                        text "+1"
+            arg
+              str @571-575
+                text "id"
+            arg
+              str @577-582
+                text "add"
+          arg
+            str @587-594
+              text "click"
+          arg
+            closure @596-626
+              cparam v read @599-605
+                type str @602-605
+              block @607-626
+                send @609-624
+                  ident msgs @609-613
+                  field Add @621-624 @617-624
+                    ident Msg @617-620
+        method on @693-695 @637-738
+          method attr @673-677 @637-692
+            method el @640-642 @637-672
+              ident ui @637-639
+              arg
+                str @643-651
+                  text "button"
+              arg
+                list @653-671
+                  method text @657-661 @654-670
+                    ident ui @654-656
+                    arg
+                      str @662-669
+                        text "reset"
+            arg
+              str @678-682
+                text "id"
+            arg
+              str @684-691
+                text "reset"
+          arg
+            str @696-703
+              text "click"
+          arg
+            closure @705-737
+              cparam v read @708-714
+                type str @711-714
+              block @716-737
+                send @718-735
+                  ident msgs @718-722
+                  field Reset @730-735 @726-735
+                    ident Msg @726-729
+        method on @809-811 @748-859
+          method attr @784-788 @748-808
+            method attr @767-771 @748-783
+              method el @751-753 @748-766
+                ident ui @748-750
+                arg
+                  str @754-761
+                    text "input"
+                arg
+                  list @763-765
+              arg
+                str @772-776
+                  text "id"
+              arg
+                str @778-782
+                  text "on"
+            arg
+              str @789-795
+                text "type"
+            arg
+              str @797-807
+                text "checkbox"
+          arg
+            str @812-820
+              text "change"
+          arg
+            closure @822-858
+              cparam v read @825-831
+                type str @828-831
+              block @833-858
+                send @835-856
+                  ident msgs @835-839
+                  method Toggle @847-853 @843-856
+                    ident Msg @843-846
+                    arg
+                      ident v @854-855
+        method on @956-958 @869-1004
+          method on @907-909 @869-955
+            method attr @888-892 @869-906
+              method el @872-874 @869-887
+                ident ui @869-871
+                arg
+                  str @875-882
+                    text "input"
+                arg
+                  list @884-886
+              arg
+                str @893-897
+                  text "id"
+              arg
+                str @899-905
+                  text "keys"
+            arg
+              str @910-919
+                text "keydown"
+            arg
+              closure @921-954
+                cparam k read @924-930
+                  type str @927-930
+                block @932-954
+                  send @934-952
+                    ident msgs @934-938
+                    method Key @946-949 @942-952
+                      ident Msg @942-945
+                      arg
+                        ident k @950-951
+          arg
+            str @959-966
+              text "input"
+          arg
+            closure @968-1003
+              cparam t read @971-977
+                type str @974-977
+              block @979-1003
+                send @981-1001
+                  ident msgs @981-985
+                  method Typed @993-998 @989-1001
+                    ident Msg @989-992
+                    arg
+                      ident t @999-1000
+        method attr @1033-1037 @1014-1051
+          method el @1017-1019 @1014-1032
+            ident ui @1014-1016
+            arg
+              str @1020-1024
+                text "ul"
+            arg
+              ident items @1026-1031
+          arg
+            str @1038-1042
+              text "id"
+          arg
+            str @1044-1050
+              text "list"
+    if @1063-1217
+      field on @1068-1070 @1066-1070
+        ident s @1066-1067
+      block @1071-1149
+        method push @1090-1094 @1081-1143
+          ident children @1081-1089
+          arg
+            method attr @1123-1127 @1095-1142
+              method el @1098-1100 @1095-1122
+                ident ui @1095-1097
+                arg
+                  str @1101-1104
+                    text "p"
+                arg
+                  list @1106-1121
+                    method text @1110-1114 @1107-1120
+                      ident ui @1107-1109
+                      arg
+                        str @1115-1119
+                          text "on"
+              arg
+                str @1128-1135
+                  text "class"
+              arg
+                str @1137-1141
+                  text "on"
+      block @1155-1217
+        method push @1174-1178 @1165-1211
+          ident children @1165-1173
+          arg
+            method el @1182-1184 @1179-1210
+              ident ui @1179-1181
+              arg
+                str @1185-1191
+                  text "span"
+              arg
+                list @1193-1209
+                  method text @1197-1201 @1194-1208
+                    ident ui @1194-1196
+                    arg
+                      str @1202-1207
+                        text "off"
+    method push @1231-1235 @1222-1319
+      ident children @1222-1230
+      arg
+        method attr @1301-1305 @1236-1318
+          method el @1239-1241 @1236-1300
+            ident ui @1236-1238
+            arg
+              str @1242-1245
+                text "p"
+            arg
+              list @1247-1299
+                method text @1251-1255 @1248-1298
+                  ident ui @1248-1250
+                  arg
+                    str @1256-1297
+                      text "keys: "
+                      method join @1271-1275 @1264-1280
+                        field keys @1266-1270 @1264-1270
+                          ident s @1264-1265
+                        arg
+                          str @1276-1279
+                            text ","
+                      text " text: "
+                      field text @1291-1295 @1289-1295
+                        ident s @1289-1290
+          arg
+            str @1306-1310
+              text "id"
+          arg
+            str @1312-1317
+              text "log"
+    var root @1328-1332
+      method el @1338-1340 @1335-1357
+        ident ui @1335-1337
+        arg
+          str @1341-1346
+            text "div"
+        arg
+          ident children @1348-1356
+    if @1362-1429
+      binary > @1365-1376
+        field count @1367-1372 @1365-1372
+          ident s @1365-1366
+        int 1 @1375-1376
+      block @1377-1429
+        assign =
+          ident root @1387-1391
+          method attr @1399-1403 @1394-1423
+            ident root @1394-1398
+            arg
+              str @1404-1415
+                text "data-many"
+            arg
+              str @1417-1422
+                text "yes"
+    return @1434-1445
+      ident root @1441-1445
+fn browser @1452-1459
+  block @1462-1904
+    let msgs @1472-1476
+      chan @1479-1492
+        type Msg @1484-1487
+        int 16 @1489-1491
+    var s @1501-1502
+      struct State @1505-1553
+        init count @1512-1520
+          int 0 @1519-1520
+        init on @1522-1531
+          bool false @1526-1531
+        init keys @1533-1541
+          list @1539-1541
+        init text @1543-1551
+          str @1549-1551
+            text ""
+    method render @1561-1567 @1558-1590
+      ident ui @1558-1560
+      arg
+        str @1568-1574
+          text "#app"
+      arg
+        call view @1576-1580 @1576-1589
+          arg
+            ident s @1581-1582
+          arg
+            ident msgs @1584-1588
+    for
+      each msg @1599-1602
+        ident msgs @1606-1610
+      block @1611-1902
+        match @1621-1855
+          ident msg @1627-1630
+          arm
+            pattern variant Add @1645-1648
+            block @1652-1668
+              assign +=
+                field count @1656-1661 @1654-1661
+                  ident s @1654-1655
+                int 1 @1665-1666
+          arm
+            pattern variant Reset @1681-1686
+            block @1690-1705
+              assign =
+                field count @1694-1699 @1692-1699
+                  ident s @1692-1693
+                int 0 @1702-1703
+          arm
+            pattern variant Toggle() @1718-1728
+              binding on @1725-1727
+            block @1732-1755
+              assign =
+                field on @1736-1738 @1734-1738
+                  ident s @1734-1735
+                binary == @1741-1753
+                  ident on @1741-1743
+                  str @1747-1753
+                    text "true"
+          arm
+            pattern variant Key() @1768-1776
+              binding key @1772-1775
+            block @1780-1800
+              method push @1789-1793 @1782-1798
+                field keys @1784-1788 @1782-1788
+                  ident s @1782-1783
+                arg
+                  ident key @1794-1797
+          arm
+            pattern variant Typed() @1813-1824
+              binding text @1819-1823
+            block @1828-1845
+              assign =
+                field text @1832-1836 @1830-1836
+                  ident s @1830-1831
+                ident text @1839-1843
+        method render @1867-1873 @1864-1896
+          ident ui @1864-1866
+          arg
+            str @1874-1880
+              text "#app"
+          arg
+            call view @1882-1886 @1882-1895
+              arg
+                ident s @1887-1888
+              arg
+                ident msgs @1890-1894
+=== tests/fullstack/app.lu (exit 0)
+import "std/http" @157-174
+import "std/ui" @175-190
+struct Count @199-204
+  field text @211-220
+    type str @217-220
+  field words @225-235
+    type int @232-235
+struct Note @246-250
+  field n @257-263
+    type int @260-263
+  field text @268-277
+    type str @274-277
+fn main @362-366
+  ret
+    result @372-373
+  block @374-419
+    propagate @380-417
+      method serve @385-390 @380-416
+        ident http @380-384
+        arg
+          str @391-408
+            text "127.0.0.1:18960"
+        arg
+          ident route @410-415
+fn route @424-429
+  param req read @430-442
+    type Request @435-442
+  ret
+    type Response @447-455
+  block @456-1415
+    if @462-604
+      binary == @465-480
+        field path @469-473 @465-473
+          ident req @465-468
+        str @477-480
+          text "/"
+      block @481-604
+        return @491-598
+          method html @503-507 @498-598
+            ident http @498-502
+            arg
+              str @508-597
+                text "<!doctype html><title>Lu</title><div id=\"app\"></div><script src=\"/app.js\"></script>"
+    if @609-670
+      binary == @612-633
+        field path @616-620 @612-620
+          ident req @612-615
+        str @624-633
+          text "/app.js"
+      block @634-670
+        return @644-664
+          method script @656-662 @651-664
+            ident http @651-655
+    if @675-790
+      binary == @678-698
+        field path @682-686 @678-686
+          ident req @678-681
+        str @690-698
+          text "/count"
+      block @699-790
+        return @709-784
+          method json @721-725 @716-784
+            ident http @716-720
+            arg
+              struct Count @726-783
+                init text @733-747
+                  field body @743-747 @739-747
+                    ident req @739-742
+                init words @749-781
+                  method len @776-779 @756-781
+                    method split @765-770 @756-775
+                      field body @760-764 @756-764
+                        ident req @756-759
+                      arg
+                        str @771-774
+                          text " "
+    if @795-1112
+      binary == @798-818
+        field path @802-806 @798-806
+          ident req @798-801
+        str @810-818
+          text "/notes"
+      block @819-1112
+        let events @833-839
+          chan @842-854
+            type str @847-850
+            int 4 @852-853
+        spawn @863-1074
+          block @869-1074
+            for
+              range i @887-888
+                int 1 @892-893
+                int 4 @895-896
+              block @897-978
+                send @915-964
+                  ident events @915-921
+                  call to_json @925-932 @925-964
+                    arg
+                      struct Note @933-963
+                        init n @939-943
+                          ident i @942-943
+                        init text @945-961
+                          str @951-961
+                            text "note "
+                            ident i @958-959
+            send @991-1037
+              ident events @991-997
+              method event @1006-1011 @1001-1037
+                ident http @1001-1005
+                arg
+                  str @1012-1018
+                    text "done"
+                arg
+                  str @1020-1036
+                    text "no more\nnotes"
+            method close @1057-1062 @1050-1064
+              ident events @1050-1056
+        return @1083-1106
+          method sse @1095-1098 @1090-1106
+            ident http @1090-1094
+            arg
+              ident events @1099-1105
+    if @1117-1374
+      binary == @1120-1137
+        field path @1124-1128 @1120-1128
+          ident req @1120-1123
+        str @1132-1137
+          text "/ws"
+      block @1138-1374
+        return @1148-1368
+          method upgrade @1160-1167 @1155-1368
+            ident http @1155-1159
+            arg
+              ident req @1168-1171
+            arg
+              closure @1173-1367
+                cparam ws read @1176-1189
+                  type WebSocket @1180-1189
+                block @1191-1367
+                  let message @1209-1216
+                    or @1219-1249
+                      method receive @1222-1229 @1219-1231
+                        ident ws @1219-1221
+                      binding err @1235-1238
+                      block @1239-1249
+                        return @1241-1247
+                  if @1262-1357
+                    binding text @1269-1273
+                    ident message @1276-1283
+                    block @1284-1357
+                      or @1302-1343
+                        method send @1305-1309 @1302-1325
+                          ident ws @1302-1304
+                          arg
+                            str @1310-1324
+                              text "echo: "
+                              ident text @1318-1322
+                        binding err @1329-1332
+                        block @1333-1343
+                          return @1335-1341
+    return @1379-1413
+      method text @1391-1395 @1386-1413
+        ident http @1386-1390
+        arg
+          int 404 @1396-1399
+        arg
+          str @1401-1412
+            text "not found"
+struct State @1502-1507
+  field words @1514-1524
+    type str @1521-1524
+  field notes @1529-1541
+    list @1536-1541
+      type str @1538-1541
+  field echo @1546-1555
+    type str @1552-1555
+enum Msg @1564-1567
+  variant Typed @1574-1590
+    field text @1580-1589
+      type str @1586-1589
+  variant Stream @1595-1601
+  variant Echo @1606-1610
+fn view @1617-1621
+  param state read @1622-1634
+    type State @1629-1634
+  param msgs read @1636-1651
+    app chan @1642-1651
+      type Msg @1647-1650
+  ret
+    type View @1656-1660
+  block @1661-2288
+    var notes @1671-1676
+      list @1678-1684
+        type View @1680-1684
+      list @1687-1689
+    for
+      each n @1698-1699
+        field notes @1709-1714 @1703-1714
+          ident state @1703-1708
+      block @1715-1768
+        method push @1731-1735 @1725-1762
+          ident notes @1725-1730
+          arg
+            method el @1739-1741 @1736-1761
+              ident ui @1736-1738
+              arg
+                str @1742-1746
+                  text "li"
+              arg
+                list @1748-1760
+                  method text @1752-1756 @1749-1759
+                    ident ui @1749-1751
+                    arg
+                      ident n @1757-1758
+    return @1773-2286
+      method el @1783-1785 @1780-2286
+        ident ui @1780-1782
+        arg
+          str @1786-1792
+            text "main"
+        arg
+          list @1794-2285
+            method on @1842-1844 @1804-1897
+              method attr @1823-1827 @1804-1841
+                method el @1807-1809 @1804-1822
+                  ident ui @1804-1806
+                  arg
+                    str @1810-1817
+                      text "input"
+                  arg
+                    list @1819-1821
+                arg
+                  str @1828-1832
+                    text "id"
+                arg
+                  str @1834-1840
+                    text "text"
+              arg
+                str @1845-1853
+                  text "change"
+              arg
+                closure @1855-1896
+                  cparam text read @1858-1867
+                    type str @1864-1867
+                  block @1869-1896
+                    send @1871-1894
+                      ident msgs @1871-1875
+                      method Typed @1883-1888 @1879-1894
+                        ident Msg @1879-1882
+                        arg
+                          ident text @1889-1893
+            method attr @1942-1946 @1907-1961
+              method el @1910-1912 @1907-1941
+                ident ui @1907-1909
+                arg
+                  str @1913-1916
+                    text "p"
+                arg
+                  list @1918-1940
+                    method text @1922-1926 @1919-1939
+                      ident ui @1919-1921
+                      arg
+                        field words @1933-1938 @1927-1938
+                          ident state @1927-1932
+              arg
+                str @1947-1951
+                  text "id"
+              arg
+                str @1953-1960
+                  text "words"
+            method on @2029-2031 @1971-2075
+              method attr @2008-2012 @1971-2028
+                method el @1974-1976 @1971-2007
+                  ident ui @1971-1973
+                  arg
+                    str @1977-1985
+                      text "button"
+                  arg
+                    list @1987-2006
+                      method text @1991-1995 @1988-2005
+                        ident ui @1988-1990
+                        arg
+                          str @1996-2004
+                            text "Stream"
+                arg
+                  str @2013-2017
+                    text "id"
+                arg
+                  str @2019-2027
+                    text "stream"
+              arg
+                str @2032-2039
+                  text "click"
+              arg
+                closure @2041-2074
+                  cparam v read @2044-2050
+                    type str @2047-2050
+                  block @2052-2074
+                    send @2054-2072
+                      ident msgs @2054-2058
+                      field Stream @2066-2072 @2062-2072
+                        ident Msg @2062-2065
+            method el @2088-2090 @2085-2103
+              ident ui @2085-2087
+              arg
+                str @2091-2095
+                  text "ul"
+              arg
+                ident notes @2097-2102
+            method on @2167-2169 @2113-2211
+              method attr @2148-2152 @2113-2166
+                method el @2116-2118 @2113-2147
+                  ident ui @2113-2115
+                  arg
+                    str @2119-2127
+                      text "button"
+                  arg
+                    list @2129-2146
+                      method text @2133-2137 @2130-2145
+                        ident ui @2130-2132
+                        arg
+                          str @2138-2144
+                            text "Echo"
+                arg
+                  str @2153-2157
+                    text "id"
+                arg
+                  str @2159-2165
+                    text "echo"
+              arg
+                str @2170-2177
+                  text "click"
+              arg
+                closure @2179-2210
+                  cparam v read @2182-2188
+                    type str @2185-2188
+                  block @2190-2210
+                    send @2192-2208
+                      ident msgs @2192-2196
+                      field Echo @2204-2208 @2200-2208
+                        ident Msg @2200-2203
+            method attr @2255-2259 @2221-2278
+              method el @2224-2226 @2221-2254
+                ident ui @2221-2223
+                arg
+                  str @2227-2230
+                    text "p"
+                arg
+                  list @2232-2253
+                    method text @2236-2240 @2233-2252
+                      ident ui @2233-2235
+                      arg
+                        field echo @2247-2251 @2241-2251
+                          ident state @2241-2246
+              arg
+                str @2260-2264
+                  text "id"
+              arg
+                str @2266-2277
+                  text "echo-text"
+fn browser @2293-2300
+  ret
+    result @2306-2307
+  block @2308-3467
+    let msgs @2318-2322
+      chan @2325-2338
+        type Msg @2330-2333
+        int 16 @2335-2337
+    var state @2347-2352
+      struct State @2355-2405
+        init words @2362-2382
+          str @2369-2382
+            text "nothing yet"
+        init notes @2384-2393
+          list @2391-2393
+        init echo @2395-2403
+          str @2401-2403
+            text ""
+    method render @2413-2419 @2410-2446
+      ident ui @2410-2412
+      arg
+        str @2420-2426
+          text "#app"
+      arg
+        call view @2428-2432 @2428-2445
+          arg
+            ident state @2433-2438
+          arg
+            ident msgs @2440-2444
+    for
+      each msg @2455-2458
+        ident msgs @2462-2466
+      block @2467-3465
+        match @2477-3414
+          ident msg @2483-2486
+          arm
+            pattern variant Typed() @2501-2512
+              binding text @2507-2511
+            block @2516-2705
+              let reply @2538-2543
+                propagate @2546-2621
+                  call from_json @2546-2555 @2546-2620
+                    type Count @2556-2561
+                    arg
+                      propagate @2563-2619
+                        method post @2568-2572 @2563-2618
+                          ident http @2563-2567
+                          arg
+                            str @2573-2581
+                              text "/count"
+                          arg
+                            list @2583-2611
+                              str @2584-2610
+                                text "content-type: text/plain"
+                          arg
+                            ident text @2613-2617
+              assign =
+                field words @2644-2649 @2638-2649
+                  ident state @2638-2643
+                str @2652-2691
+                  field words @2660-2665 @2654-2665
+                    ident reply @2654-2659
+                  text " words in `"
+                  field text @2684-2688 @2678-2688
+                    ident reply @2678-2683
+                  text "`"
+          arm
+            pattern variant Stream @2718-2724
+            block @2728-3184
+              for
+                each e @2750-2751
+                  propagate @2755-2777
+                    method events @2760-2766 @2755-2776
+                      ident http @2755-2759
+                      arg
+                        str @2767-2775
+                          text "/notes"
+                block @2778-3170
+                  if @2800-3095
+                    method starts_with @2805-2816 @2803-2824
+                      ident e @2803-2804
+                      arg
+                        call chr @2817-2820 @2817-2823
+                          arg
+                            int 1 @2821-2822
+                    block @2825-2945
+                      method push @2863-2867 @2851-2923
+                        field notes @2857-2862 @2851-2862
+                          ident state @2851-2856
+                        arg
+                          str @2868-2922
+                            text "named: "
+                            method join @2909-2913 @2877-2920
+                              method split @2897-2902 @2877-2908
+                                method slice @2879-2884 @2877-2896
+                                  ident e @2877-2878
+                                  arg
+                                    int 1 @2885-2886
+                                  arg
+                                    method len @2890-2893 @2888-2895
+                                      ident e @2888-2889
+                                arg
+                                  str @2903-2907
+                                    text "\n"
+                              arg
+                                str @2914-2919
+                                  text " / "
+                    block @2951-3095
+                      let note @2981-2985
+                        propagate @2988-3007
+                          call from_json @2988-2997 @2988-3006
+                            type Note @2998-3002
+                            arg
+                              ident e @3004-3005
+                      method push @3044-3048 @3032-3073
+                        field notes @3038-3043 @3032-3043
+                          ident state @3032-3037
+                        arg
+                          str @3049-3072
+                            field n @3056-3057 @3051-3057
+                              ident note @3051-3055
+                            text ": "
+                            field text @3066-3070 @3061-3070
+                              ident note @3061-3065
+                  method render @3119-3125 @3116-3152
+                    ident ui @3116-3118
+                    arg
+                      str @3126-3132
+                        text "#app"
+                    arg
+                      call view @3134-3138 @3134-3151
+                        arg
+                          ident state @3139-3144
+                        arg
+                          ident msgs @3146-3150
+          arm
+            pattern variant Echo @3197-3201
+            block @3205-3404
+              let ws @3227-3229
+                propagate @3232-3275
+                  method connect_ws @3237-3247 @3232-3274
+                    ident http @3232-3236
+                    arg
+                      str @3248-3273
+                        text "ws://127.0.0.1:18960/ws"
+              propagate @3292-3308
+                method send @3295-3299 @3292-3307
+                  ident ws @3292-3294
+                  arg
+                    str @3300-3306
+                      text "ping"
+              assign =
+                field echo @3331-3335 @3325-3335
+                  ident state @3325-3330
+                binary ?? @3338-3363
+                  propagate @3338-3351
+                    method receive @3341-3348 @3338-3350
+                      ident ws @3338-3340
+                  str @3355-3363
+                    text "closed"
+              method close @3383-3388 @3380-3390
+                ident ws @3380-3382
+        method render @3426-3432 @3423-3459
+          ident ui @3423-3425
+          arg
+            str @3433-3439
+              text "#app"
+          arg
+            call view @3441-3445 @3441-3458
+              arg
+                ident state @3446-3451
+              arg
+                ident msgs @3453-3457
+=== tests/js/int_range.lu (exit 0)
+fn main @105-109
+  block @112-433
+    let max @122-125
+      int 9007199254740991 @128-144
+    call print @149-154 @149-159
+      arg
+        ident max @155-158
+    call print @164-169 @164-175
+      arg
+        unary - @170-174
+          ident max @171-174
+    call print @180-185 @180-198
+      arg
+        binary + @186-197
+          binary - @186-193
+            ident max @186-189
+            int 1 @192-193
+          int 1 @196-197
+    call print @203-208 @203-259
+      arg
+        str @209-258
+          binary / @211-218
+            ident max @211-214
+            int 2 @217-218
+          text " "
+          binary % @221-229
+            ident max @221-224
+            int 10 @227-229
+          text " "
+          binary / @232-238
+            int -7 @232-234
+            int 2 @237-238
+          text " "
+          binary % @241-247
+            int -7 @241-243
+            int 2 @246-247
+          text " "
+          binary / @250-256
+            int 7 @250-251
+            int -2 @254-256
+    call print @264-269 @264-306
+      arg
+        binary ?? @270-305
+          method parse_int @289-298 @270-300
+            str @270-288
+              text "9007199254740991"
+          int 0 @304-305
+    call print @311-316 @311-353
+      arg
+        binary ?? @317-352
+          method parse_int @336-345 @317-347
+            str @317-335
+              text "9007199254740992"
+          int 0 @351-352
+    var n @362-363
+      binary - @366-373
+        ident max @366-369
+        int 2 @372-373
+    for
+      range i @382-383
+        int 0 @387-388
+        int 3 @390-391
+      block @392-431
+        assign +=
+          ident n @402-403
+          int 1 @407-408
+        call print @417-422 @417-425
+          arg
+            ident n @423-424
+=== tests/parse/err_big_int.lu (exit 0)
+error 20 39 integer literal is too large for `int`
+=== tests/parse/err_call_expr.lu (exit 0)
+error 15 16 calling an expression is not supported in Lu0 yet
+=== tests/parse/err_capability.lu (exit 0)
+error 12 13 expected a capability, such as `net("host")`, found integer `1`
+=== tests/parse/err_chan_types.lu (exit 0)
+error 20 24 `chan` takes one type: `chan[T]()`
+=== tests/parse/err_defer.lu (exit 0)
+error 12 17 `defer` is not supported in Lu0 yet
+=== tests/parse/err_enum_field_colon.lu (exit 0)
+error 14 15 expected `:` after the variant field name, found `)`
+=== tests/parse/err_enum_sep.lu (exit 0)
+error 11 12 expected `,` or a new line after the variant, found identifier `B`
+=== tests/parse/err_eof.lu (exit 0)
+error 12 12 expected `}` to close the block, found end of file
+=== tests/parse/err_expect_paren.lu (exit 0)
+error 9 10 expected parameter name, found `{`
+=== tests/parse/err_expression.lu (exit 0)
+error 20 21 expected an expression, found `)`
+=== tests/parse/err_fixed_array.lu (exit 0)
+error 9 10 fixed-size arrays is not supported in Lu0 yet
+=== tests/parse/err_for_mut.lu (exit 0)
+error 16 19 `for mut` loops is not supported in Lu0 yet
+=== tests/parse/err_import_end.lu (exit 0)
+error 16 17 expected a new line or `;` after the statement, found identifier `x`
+=== tests/parse/err_import_interp.lu (exit 0)
+error 7 16 an import path cannot use interpolation
+=== tests/parse/err_import_path.lu (exit 0)
+error 7 9 expected a module path such as `"std/fs"`, found identifier `fs`
+=== tests/parse/err_interface_newline.lu (exit 0)
+error 21 23 expected a new line after the interface method, found `fn`
+=== tests/parse/err_interface_own.lu (exit 0)
+error 17 20 `own` receivers in interfaces is not supported in Lu0 yet
+=== tests/parse/err_interp_extra.lu (exit 0)
+error 22 23 expected `}` to close the interpolation, found identifier `b`
+=== tests/parse/err_interp_lex.lu (exit 0)
+error 22 23 unexpected character `&`
+=== tests/parse/err_item.lu (exit 0)
+error 0 3 expected `fn`, `struct`, `enum`, `interface` or `const`, found `let`
+=== tests/parse/err_map_entry.lu (exit 0)
+error 26 27 expected `,` or `}` after the map entry, found integer `3`
+=== tests/parse/err_match_arm.lu (exit 0)
+error 29 30 expected a new line or `,` after the match arm, found identifier `b`
+=== tests/parse/err_nested_optional.lu (exit 0)
+error 8 10 nested optional types are not supported
+=== tests/parse/err_pattern_big.lu (exit 0)
+error 22 41 integer literal is too large for `int`
+=== tests/parse/err_pattern_dot.lu (exit 0)
+error 22 23 patterns use the variant name alone
+=== tests/parse/err_pattern_interp.lu (exit 0)
+error 22 27 string patterns cannot use interpolation
+=== tests/parse/err_pattern_literal.lu (exit 0)
+error 24 25 nested patterns is not supported in Lu0 yet
+=== tests/parse/err_pattern_minus.lu (exit 0)
+error 23 24 expected an integer after `-` in a pattern, found identifier `a`
+=== tests/parse/err_pattern_nested.lu (exit 0)
+error 25 26 expected `)` to close the pattern, found `(`
+=== tests/parse/err_pattern_other.lu (exit 0)
+error 22 23 expected a pattern (a variant, a literal or `_`), found `[`
+=== tests/parse/err_select_case.lu (exit 0)
+error 23 25 expected `<-` in a select case: `msg = <-ch`, `ch <- value` or `after(ms)`, found `=>`
+=== tests/parse/err_slice.lu (exit 0)
+error 15 17 slicing with `[a..b]` is not supported in Lu0 yet
+=== tests/parse/err_spawn.lu (exit 0)
+error 18 19 `spawn` takes a block or a call
+=== tests/parse/err_statement_end.lu (exit 0)
+error 14 15 expected a new line or `;` after the statement, found identifier `b`
+=== tests/parse/err_struct_copy.lu (exit 0)
+error 5 9 expected `struct` after `copy`, found `enum`
+=== tests/parse/err_struct_field.lu (exit 0)
+error 18 19 expected `,` or a new line after the field, found identifier `b`
+=== tests/parse/err_struct_lit.lu (exit 0)
+error 28 29 expected `,` or `}` after the field value, found identifier `b`
+=== tests/parse/err_test_fn.lu (exit 0)
+error 0 4 `test fn` is not supported in Lu0 yet
+=== tests/parse/err_tuple.lu (exit 0)
+error 22 23 tuples is not supported in Lu0 yet
+=== tests/parse/err_tuple_destructure.lu (exit 0)
+error 16 17 tuple destructuring is not supported in Lu0 yet
+=== tests/parse/err_tuple_type.lu (exit 0)
+error 8 9 tuple types is not supported in Lu0 yet
+=== tests/parse/err_type.lu (exit 0)
+error 8 9 expected a type, found integer `1`
+=== tests/parse/err_type_alias.lu (exit 0)
+error 0 4 `type` aliases is not supported in Lu0 yet
+=== tests/parse/err_unsafe.lu (exit 0)
+error 12 18 `unsafe` is not supported in Lu0 yet
+=== tests/parse/err_uses_close.lu (exit 0)
+error 20 21 expected `)` to close the capability, found `{`
+=== tests/parse/err_uses_interp.lu (exit 0)
+error 16 21 a capability takes a plain string, without interpolation
+=== tests/parse/err_uses_string.lu (exit 0)
+error 16 20 expected a string, such as `"*.example.org"`, found identifier `host`
+=== tests/parse/ok_closures.lu (exit 0)
+fn main @3-7
+  block @10-165
+    let f @20-21
+      closure @24-71
+        cparam x read @27-33
+          type int @30-33
+        cparam y read @35-36
+        cparam z mut @38-50
+          list @45-50
+            type str @47-50
+        ret
+          type int @55-58
+        block @59-71
+          return @61-69
+            ident x @68-69
+    let g @80-81
+      closure @84-91
+        block @89-91
+    spawn @96-106
+      block @102-106
+        return @102-106
+          call f @102-103 @102-106
+            arg
+              int 1 @104-105
+    spawn @111-126
+      block @117-126
+        return @117-126
+          method run @121-124 @117-126
+            ident obj @117-120
+    spawn @131-149
+      block @137-149
+        call print @139-144 @139-147
+          arg
+            int 1 @145-146
+    scope @154-163
+      block @160-163
+=== tests/parse/ok_docs.lu (exit 0)
+fn f @61-62
+  doc "one\ntwo\n\n  three"
+  block @65-67
+fn g @82-83
+  block @86-88
+struct S @110-111
+  doc "field"
+  field a @132-138
+    doc "a"
+    type int @135-138
+=== tests/parse/ok_headers.lu (exit 0)
+fn main @3-7
+  block @10-135
+    if @16-28
+      ident Ready @19-24
+      block @25-28
+    for
+      each x @37-38
+        ident Items @42-47
+      block @48-51
+    for
+      range i @60-61
+        int 0 @65-66
+        ident Count @68-73
+      block @74-77
+    match @82-103
+      ident Kind @88-92
+      arm
+        pattern _ @95-96
+        int 1 @100-101
+    if @108-133
+      binary == @112-129
+        field a @123-124 @112-124
+          struct S @112-121
+            init a @115-119
+              int 1 @118-119
+        int 1 @128-129
+      block @130-133
+=== tests/parse/ok_negative.lu (exit 0)
+fn main @3-7
+  block @10-152
+    let a @20-21
+      int -9223372036854775808 @24-44
+    let b @53-54
+      unary - @57-61
+        field y @60-61 @58-61
+          ident x @58-59
+    let c @70-71
+      unary - @74-83
+        method max @77-80 @75-83
+          int 1 @75-76
+          arg
+            int 2 @81-82
+    let d @92-93
+      unary ! @96-99
+        unary - @97-99
+          ident a @98-99
+    match @104-150
+      ident a @110-111
+      arm
+        pattern int -5 @122-124
+        int 1 @128-129
+      arm
+        pattern _ @138-139
+        int 2 @143-144
+=== tests/parse/ok_or.lu (exit 0)
+fn main @3-7
+  block @10-132
+    let a @20-21
+      or @24-39
+        call read @24-28 @24-30
+        binary + @34-39
+          int 0 @34-35
+          int 1 @38-39
+    let b @48-49
+      or @52-76
+        call read @52-56 @52-58
+        binding err @62-65
+        block @66-76
+          return @68-74
+    if @81-106
+      or @84-102
+        call read @84-88 @84-90
+        ident Fallback @94-102
+      block @103-106
+    let c @115-116
+      or @119-130
+        or @119-125
+          ident x @119-120
+          ident y @124-125
+        ident z @129-130
+=== tests/parse/ok_select.lu (exit 0)
+fn main @3-7
+  block @10-165
+    select @16-132
+      case @33-56
+        receive
+          binding msg @33-36
+          ident a @41-42
+        call print @46-51 @46-56
+          arg
+            ident msg @52-55
+      case @65-74
+        receive
+          ident b @67-68
+        block @72-74
+      case @83-99
+        send
+          ident c @83-84
+          int 1 @88-89
+        block @93-99
+          return @93-99
+      case @108-126
+        after
+          int 10 @114-116
+        block @121-126
+          break @121-126
+    let x @141-142
+      recv @145-151
+        recv @147-151
+          ident ch @149-151
+    send @156-163
+      ident ch @156-158
+      ident v @162-163
+=== tests/parse/ok_speculation.lu (exit 0)
+error 147 148 expected `]` to close the index, found `,`
+=== tests/parse/ok_types.lu (exit 0)
+fn f @3-4
+  param a read @5-21
+    map @8-21
+      type str @12-15
+      list @16-21
+        type int @18-21
+  param b read @23-35
+    optional @26-35
+      app Stack @27-35
+        type T @33-34
+  param c read @37-69
+    fntype @40-69
+      ptype mut
+        type int @47-50
+      ptype own
+        type str @56-59
+      ret
+        result @64-69
+          type bool @64-68
+  param d read @71-83
+    app chan @74-83
+      type int @79-82
+  param e read @85-93
+    result @88-93
+      type int @88-91
+      error
+        type E @92-93
+  param g read @95-104
+    result @98-104
+      list @98-103
+        type str @100-103
+  ret
+    result @109-111
+      error
+        type E @110-111
+  block @112-114
+fn h @118-119
+  ret
+    result @125-126
+  block @127-129
+fn k @133-134
+  tparam T @135-136
+    type Ordered @138-145
+    type Eq @148-150
+  tparam U @152-153
+  param x read @155-159
+    type T @158-159
+  ret
+    type T @164-165
+  block @166-178
+    return @168-176
+      ident x @175-176
+=== tests/run/arithmetic.lu (exit 0)
+fn main @3-7
+  block @10-350
+    call print @16-21 @16-32
+      arg
+        binary + @22-31
+          int 1 @22-23
+          binary * @26-31
+            int 2 @26-27
+            int 3 @30-31
+    call print @37-42 @37-55
+      arg
+        binary * @44-54
+          binary + @44-49
+            int 1 @44-45
+            int 2 @48-49
+          int 3 @53-54
+    call print @60-65 @60-72
+      arg
+        binary / @66-71
+          int 7 @66-67
+          int 2 @70-71
+    call print @77-82 @77-90
+      arg
+        binary / @83-89
+          int -7 @83-85
+          int 2 @88-89
+    call print @95-100 @95-107
+      arg
+        binary % @101-106
+          int 7 @101-102
+          int 3 @105-106
+    call print @112-117 @112-125
+      arg
+        binary % @118-124
+          int -7 @118-120
+          int 3 @123-124
+    call print @130-135 @130-146
+      arg
+        unary - @136-144
+          binary - @138-144
+            int 3 @138-139
+            int 10 @142-144
+    call print @151-156 @151-170
+      arg
+        binary + @157-169
+          int 255 @157-161
+          int 1000 @164-169
+    var n @180-181
+      int 10 @184-186
+    assign +=
+      ident n @191-192
+      int 5 @196-197
+    assign -=
+      ident n @202-203
+      int 3 @207-208
+    assign *=
+      ident n @213-214
+      int 2 @218-219
+    assign /=
+      ident n @224-225
+      int 4 @229-230
+    assign %=
+      ident n @235-236
+      int 4 @240-241
+    call print @246-251 @246-254
+      arg
+        ident n @252-253
+    call print @260-265 @260-282
+      arg
+        binary && @266-281
+          binary < @266-271
+            int 3 @266-267
+            int 4 @270-271
+          binary <= @275-281
+            int 4 @275-276
+            int 4 @280-281
+    call print @287-292 @287-309
+      arg
+        binary || @293-308
+          binary > @293-298
+            int 5 @293-294
+            int 6 @297-298
+          binary >= @302-308
+            int 6 @302-303
+            int 7 @307-308
+    call print @314-319 @314-330
+      arg
+        unary ! @320-328
+          binary == @322-328
+            int 1 @322-323
+            int 1 @327-328
+    call print @335-340 @335-348
+      arg
+        binary != @341-347
+          int 1 @341-342
+          int 2 @346-347
+=== tests/run/enums.lu (exit 0)
+enum Shape @5-10
+  variant Empty @17-22
+  variant Circle @27-46
+    field radius @34-45
+      type int @42-45
+  variant Rect @51-71
+    field w @56-62
+      type int @59-62
+    field h @64-70
+      type int @67-70
+fn area @78-82
+  param s read @83-91
+    type Shape @86-91
+  ret
+    type int @96-99
+  block @100-208
+    return @106-206
+      match @113-206
+        ident s @119-120
+        arm
+          pattern variant Empty @131-136
+          int 0 @140-141
+        arm
+          pattern variant Circle() @150-159
+            binding r @157-158
+          binary * @163-172
+            binary * @163-168
+              int 3 @163-164
+              ident r @167-168
+            ident r @171-172
+        arm
+          pattern variant Rect() @181-191
+            binding w @186-187
+            binding h @189-190
+          binary * @195-200
+            ident w @195-196
+            ident h @199-200
+fn describe @213-221
+  param s read @222-230
+    type Shape @225-230
+  ret
+    type str @235-238
+  block @239-470
+    return @245-468
+      match @252-468
+        ident s @258-259
+        arm
+          pattern variant Empty @270-275
+          str @279-286
+            text "empty"
+        arm
+          pattern variant Circle() @295-304
+            binding _ @302-303
+          str @308-316
+            text "circle"
+        arm
+          pattern variant Rect() @325-335
+            binding w @330-331
+            binding h @333-334
+          block @339-462
+            if @353-452
+              binary == @356-362
+                ident w @356-357
+                ident h @361-362
+              block @363-403
+                str @381-389
+                  text "square"
+              block @409-452
+                str @427-438
+                  text "rectangle"
+enum Color @477-482
+  variant Red @489-492
+  variant Green @497-502
+  variant Blue @507-511
+fn main @518-522
+  block @525-934
+    let circle @535-541
+      method Circle @550-556 @544-559
+        ident Shape @544-549
+        arg
+          int 2 @557-558
+    call print @564-569 @564-588
+      arg
+        call area @570-574 @570-587
+          arg
+            field Empty @581-586 @575-586
+              ident Shape @575-580
+    call print @593-598 @593-612
+      arg
+        call area @599-603 @599-611
+          arg
+            ident circle @604-610
+    call print @617-622 @617-646
+      arg
+        call area @623-627 @623-645
+          arg
+            method Rect @634-638 @628-644
+              ident Shape @628-633
+              arg
+                int 3 @639-640
+              arg
+                int 4 @642-643
+    call print @651-656 @651-684
+      arg
+        call describe @657-665 @657-683
+          arg
+            method Rect @672-676 @666-682
+              ident Shape @666-671
+              arg
+                int 5 @677-678
+              arg
+                int 5 @680-681
+    call print @689-694 @689-722
+      arg
+        call describe @695-703 @695-721
+          arg
+            method Rect @710-714 @704-720
+              ident Shape @704-709
+              arg
+                int 5 @715-716
+              arg
+                int 6 @718-719
+    call print @727-732 @727-759
+      arg
+        call describe @733-741 @733-758
+          arg
+            method Circle @748-754 @742-757
+              ident Shape @742-747
+              arg
+                int 1 @755-756
+    var c @769-770
+      field Red @779-782 @773-782
+        ident Color @773-778
+    call print @787-792 @787-808
+      arg
+        binary == @793-807
+          ident c @793-794
+          field Red @804-807 @798-807
+            ident Color @798-803
+    assign =
+      ident c @813-814
+      field Blue @823-827 @817-827
+        ident Color @817-822
+    call print @832-837 @832-854
+      arg
+        binary != @838-853
+          ident c @838-839
+          field Blue @849-853 @843-853
+            ident Color @843-848
+    match @859-932
+      ident c @865-866
+      arm
+        pattern variant Red @877-880
+        call print @884-889 @884-896
+          arg
+            str @890-895
+              text "red"
+      arm
+        pattern _ @905-906
+        call print @910-915 @910-926
+          arg
+            str @916-925
+              text "not red"
+=== tests/run/generics.lu (exit 0)
+fn max @3-6
+  tparam T @7-8
+    type Ordered @10-17
+  param a read @19-23
+    type T @22-23
+  param b read @25-29
+    type T @28-29
+  ret
+    type T @34-35
+  block @36-76
+    return @42-74
+      if @49-74
+        binary > @52-57
+          ident a @52-53
+          ident b @56-57
+        block @58-63
+          ident a @60-61
+        block @69-74
+          ident b @71-72
+fn first @81-86
+  tparam T @87-88
+  param items read @90-100
+    list @97-100
+      type T @99-100
+  ret
+    optional @105-107
+      type T @106-107
+  block @108-191
+    if @114-161
+      method is_empty @123-131 @117-133
+        ident items @117-122
+      block @134-161
+        return @144-155
+          none @151-155
+    return @166-189
+      method clone @182-187 @173-189
+        index @173-181
+          ident items @173-178
+          int 0 @179-180
+struct Stack @200-205
+  tparam T @206-207
+  field items @215-225
+    list @222-225
+      type T @224-225
+fn push @250-254
+  receiver
+    param s mut @233-248
+      app Stack @240-248
+        type T @246-247
+  param item own @255-266
+    type T @265-266
+  block @268-294
+    method push @282-286 @274-292
+      field items @276-281 @274-281
+        ident s @274-275
+      arg
+        ident item @287-291
+fn pop @317-320
+  receiver
+    param s mut @300-315
+      app Stack @307-315
+        type T @313-314
+  ret
+    optional @326-328
+      type T @327-328
+  block @329-357
+    return @335-355
+      method pop @350-353 @342-355
+        field items @344-349 @342-349
+          ident s @342-343
+fn size @376-380
+  receiver
+    param s read @363-374
+      app Stack @366-374
+        type T @372-373
+  ret
+    type int @386-389
+  block @390-418
+    return @396-416
+      method len @411-414 @403-416
+        field items @405-410 @403-410
+          ident s @403-404
+enum Tree @425-429
+  tparam T @430-431
+  variant Leaf @439-443
+  variant Node @448-493
+    field left @453-466
+      app Tree @459-466
+        type T @464-465
+    field value @468-476
+      type T @475-476
+    field right @478-492
+      app Tree @485-492
+        type T @490-491
+fn insert @500-506
+  tparam T @507-508
+    type Ordered @510-517
+  param t own @519-533
+    app Tree @526-533
+      type T @531-532
+  param v read @535-539
+    type T @538-539
+  ret
+    app Tree @544-551
+      type T @549-550
+  block @552-740
+    return @558-738
+      match @565-738
+        ident t @571-572
+        arm
+          pattern variant Leaf @583-587
+          method Node @596-600 @591-625
+            ident Tree @591-595
+            arg
+              field Leaf @606-610 @601-610
+                ident Tree @601-605
+            arg
+              ident v @612-613
+            arg
+              field Leaf @620-624 @615-624
+                ident Tree @615-619
+        arm
+          pattern variant Node() @634-647
+            binding l @639-640
+            binding x @642-643
+            binding r @645-646
+          if @651-732
+            binary < @654-659
+              ident v @654-655
+              ident x @658-659
+            block @660-693
+              method Node @667-671 @662-691
+                ident Tree @662-666
+                arg
+                  call insert @672-678 @672-684
+                    arg
+                      ident l @679-680
+                    arg
+                      ident v @682-683
+                arg
+                  ident x @686-687
+                arg
+                  ident r @689-690
+            block @699-732
+              method Node @706-710 @701-730
+                ident Tree @701-705
+                arg
+                  ident l @711-712
+                arg
+                  ident x @714-715
+                arg
+                  call insert @717-723 @717-729
+                    arg
+                      ident r @724-725
+                    arg
+                      ident v @727-728
+fn walk @745-749
+  tparam T @750-751
+  param t read @753-763
+    app Tree @756-763
+      type T @761-762
+  param out mut @765-777
+    list @774-777
+      type T @776-777
+  block @779-948
+    match @785-946
+      ident t @791-792
+      arm
+        pattern variant Leaf @803-807
+        block @811-813
+      arm
+        pattern variant Node() @822-835
+          binding l @827-828
+          binding x @830-831
+          binding r @833-834
+        block @839-940
+          call walk @853-857 @853-869
+            arg
+              ident l @858-859
+            arg mut
+              ident out @865-868
+          method push @886-890 @882-901
+            ident out @882-885
+            arg
+              method clone @893-898 @891-900
+                ident x @891-892
+          call walk @914-918 @914-930
+            arg
+              ident r @919-920
+            arg mut
+              ident out @926-929
+struct Pair @957-961
+  tparam A @962-963
+  tparam B @965-966
+  field first @974-982
+    type A @981-982
+  field second @987-996
+    type B @995-996
+fn swap @1003-1007
+  tparam A @1008-1009
+  tparam B @1011-1012
+  param p read @1014-1027
+    app Pair @1017-1027
+      type A @1022-1023
+      type B @1025-1026
+  ret
+    app Pair @1032-1042
+      type B @1037-1038
+      type A @1040-1041
+  block @1043-1114
+    return @1049-1112
+      struct Pair @1056-1112
+        init first @1062-1085
+          method clone @1078-1083 @1069-1085
+            field second @1071-1077 @1069-1077
+              ident p @1069-1070
+        init second @1087-1110
+          method clone @1103-1108 @1095-1110
+            field first @1097-1102 @1095-1102
+              ident p @1095-1096
+fn main @1119-1123
+  block @1126-1895
+    call print @1132-1137 @1132-1148
+      arg
+        call max @1138-1141 @1138-1147
+          arg
+            int 3 @1142-1143
+          arg
+            int 7 @1145-1146
+    call print @1153-1158 @1153-1175
+      arg
+        call max @1159-1162 @1159-1174
+          type int @1163-1166
+          arg
+            int 10 @1168-1170
+          arg
+            int 2 @1172-1173
+    call print @1180-1185 @1180-1214
+      arg
+        binary ?? @1186-1213
+          call first @1186-1191 @1186-1203
+            arg
+              list @1192-1202
+                str @1193-1196
+                  text "a"
+                str @1198-1201
+                  text "b"
+          str @1207-1213
+            text "none"
+    let empty @1223-1228
+      list @1230-1235
+        type int @1232-1235
+      list @1238-1240
+    call print @1245-1250 @1245-1270
+      arg
+        binary ?? @1251-1269
+          call first @1251-1256 @1251-1263
+            arg
+              ident empty @1257-1262
+          int -1 @1267-1269
+    var s @1280-1281
+      app Stack @1283-1293
+        type str @1289-1292
+      struct Stack @1296-1303
+    method push @1310-1314 @1308-1319
+      ident s @1308-1309
+      arg
+        str @1315-1318
+          text "x"
+    method push @1326-1330 @1324-1335
+      ident s @1324-1325
+      arg
+        str @1331-1334
+          text "y"
+    call print @1340-1345 @1340-1355
+      arg
+        method size @1348-1352 @1346-1354
+          ident s @1346-1347
+    call print @1360-1365 @1360-1381
+      arg
+        binary ?? @1366-1380
+          method pop @1368-1371 @1366-1373
+            ident s @1366-1367
+          str @1377-1380
+            text "?"
+    var nums @1391-1395
+      struct Stack @1398-1410
+        type int @1404-1407
+    method push @1420-1424 @1415-1428
+      ident nums @1415-1419
+      arg
+        int 42 @1425-1427
+    call print @1433-1438 @1433-1451
+      arg
+        method size @1444-1448 @1439-1450
+          ident nums @1439-1443
+    var t @1461-1462
+      app Tree @1464-1473
+        type int @1469-1472
+      field Leaf @1481-1485 @1476-1485
+        ident Tree @1476-1480
+    for
+      each v @1494-1495
+        list @1499-1517
+          int 5 @1500-1501
+          int 2 @1503-1504
+          int 8 @1506-1507
+          int 1 @1509-1510
+          int 9 @1512-1513
+          int 3 @1515-1516
+      block @1518-1550
+        assign =
+          ident t @1528-1529
+          call insert @1532-1538 @1532-1544
+            arg
+              ident t @1539-1540
+            arg
+              ident v @1542-1543
+    var sorted @1559-1565
+      list @1567-1572
+        type int @1569-1572
+      list @1575-1577
+    call walk @1582-1586 @1582-1601
+      arg
+        ident t @1587-1588
+      arg mut
+        ident sorted @1594-1600
+    var line @1610-1614
+      str @1617-1619
+        text ""
+    for
+      each v @1628-1629
+        ident sorted @1633-1639
+      block @1640-1670
+        assign +=
+          ident line @1650-1654
+          str @1658-1664
+            ident v @1660-1661
+            text " "
+    call print @1675-1680 @1675-1686
+      arg
+        ident line @1681-1685
+    let p @1696-1697
+      call swap @1700-1704 @1700-1737
+        arg
+          struct Pair @1705-1736
+            init first @1711-1719
+              int 1 @1718-1719
+            init second @1721-1734
+              str @1729-1734
+                text "one"
+    call print @1742-1747 @1742-1771
+      arg
+        str @1748-1770
+          field first @1752-1757 @1750-1757
+            ident p @1750-1751
+          text " "
+          field second @1762-1768 @1760-1768
+            ident p @1760-1761
+    let leaf @1780-1784
+      field Leaf @1797-1801 @1787-1801
+        typepath Tree @1787-1796
+          type str @1792-1795
+    match @1806-1893
+      ident leaf @1812-1816
+      arm
+        pattern variant Leaf @1827-1831
+        call print @1835-1840 @1835-1848
+          arg
+            str @1841-1847
+              text "leaf"
+      arm
+        pattern variant Node() @1857-1870
+          binding _ @1862-1863
+          binding _ @1865-1866
+          binding _ @1868-1869
+        call print @1874-1879 @1874-1887
+          arg
+            str @1880-1886
+              text "node"

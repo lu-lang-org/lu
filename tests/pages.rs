@@ -38,7 +38,7 @@ fn pages() {
     if !has_node() {
         return;
     }
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let work = std::env::temp_dir().join(format!("lu-dom-{}", std::process::id()));
     std::fs::create_dir_all(&work).unwrap();
     let mut cases: Vec<_> = std::fs::read_dir(root.join("dom"))
@@ -77,7 +77,7 @@ fn pages() {
 
 #[test]
 fn page_and_server() {
-    serve_and_browse("tests/fullstack/app.lu", "127.0.0.1:18960", "steps.txt", "expected.out");
+    serve_and_browse("fullstack/app.lu", "127.0.0.1:18960", "steps.txt", "expected.out");
 }
 
 #[test]
@@ -85,14 +85,14 @@ fn agent_with_approvals() {
     serve_and_browse("../examples/agent_ui.lu", "127.0.0.1:18961", "agent_ui.steps", "agent_ui.out");
 }
 
-/// Builds and starts the program at `program` (relative to stage0), which
+/// Builds and starts the program at `program` (relative to `tests`), which
 /// listens on `addr`, and runs its page with `steps`, comparing with `expected`.
 fn serve_and_browse(program: &str, addr: &str, steps: &str, expected: &str) {
     if !has_node() {
         return;
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = root.join("tests").join("fullstack");
+    let dir = root.join("fullstack");
     let work = std::env::temp_dir().join(format!("lu-fullstack-{}-{}", std::process::id(), addr.replace([':', '.'], "-")));
     std::fs::create_dir_all(&work).unwrap();
     let exe = work.join("app");

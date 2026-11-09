@@ -114,8 +114,7 @@ fn one_path(args: []str) -> str {
     return args[1]
 }
 
-/// One line per token: `<Kind> <start> <end>[ <payload>]`, the same format
-/// as `luc0 lex`, so the two lexers can be compared.
+/// One line per token: `<Kind> <start> <end>[ <payload>]`.
 fn print_tokens(result: LexResult) {
     if let d = result.error {
         print("error {d.start} {d.end} {d.message}")
@@ -242,7 +241,7 @@ fn front(path: str) -> Front! {
     return Front{ map: map, program: expanded, limited: tools.limited }
 }
 
-/// Checks a program like luc0: as written, then its generic expansion,
+/// Checks a program as written, then its generic expansion,
 /// which is checked again. Reports the errors and exits if there are any.
 /// The moves of the expanded program are recorded too: the C backend needs
 /// them to drop values.
@@ -283,7 +282,7 @@ fn compile(f: own Front) -> Checked {
     return Checked{ map: map, program: expanded.program, info: info }
 }
 
-/// What `luc0 check` does after checking: what each side cannot do. A
+/// What `lu check` does after checking: what each side cannot do. A
 /// program with a `main` is checked as native code (and its browser part, if
 /// any, as JavaScript); one with only `browser` as JavaScript.
 fn check_sides(c: Checked) {
@@ -383,7 +382,7 @@ fn browser_js(c: Checked, runtime: str) -> str {
     return ""
 }
 
-/// Prints diagnostics like luc0: the message, where it is, and a hint.
+/// Prints diagnostics: the message, where it is, and a hint.
 /// A syntax error is reported alone, without a count.
 fn report(map: SourceMap, diags: []Diagnostic, count: bool) {
     for d in diags {

@@ -2,7 +2,7 @@
 //! what it owns, so the checks here are about not leaking and not freeing twice.
 //!
 //! - `no_leaks`: every program of the golden suite (`tests/run`,
-//!   `tests/modules`, `stage1/tests/drops`) runs with `LU_LEAKS=1 LU_POISON=1`.
+//!   `tests/modules`, `tests/drops`) runs with `LU_LEAKS=1 LU_POISON=1`.
 //!   The program must behave as in `golden.rs` (same output, same exit), and the
 //!   runtime says on standard error how many allocations were still alive at
 //!   exit: none may be. A program that ends with tasks still running cannot be
@@ -18,14 +18,14 @@
 //!   so), so it has never run here.
 //! - `gmalloc` (opt-in with `LU_GMALLOC=1`, macOS): the same programs run
 //!   with Guard Malloc injected, where AddressSanitizer is unusable.
-//! - `drop_order`: the programs of `stage1/tests/drops` have a `drop` method
+//! - `drop_order`: the programs of `tests/drops` have a `drop` method
 //!   that prints, so their output is the order in which values die (SPEC §6,
 //!   "Drop order"). They are part of the golden suite too.
 //! - `runtime_counts_allocations`: a small C program checks the allocation
 //!   counter and the leak report of the runtime itself.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -105,7 +105,7 @@ struct Outcome {
     leak: Leak,
 }
 
-/// The drop-order programs: `stage1/tests/drops/*.lu`, each with an `.out`.
+/// The drop-order programs: `tests/drops/*.lu`, each with an `.out`.
 fn drop_programs() -> Vec<common::Program> {
     common::programs(false).into_iter().filter(|p| p.id.starts_with("drops/")).collect()
 }
@@ -502,7 +502,7 @@ int main(int argc, char **argv) {
 fn runtime_counts_allocations() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("memory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let runtime = common::repo().join("stage0").join("runtime").join("lu_rt.h");
+    let runtime = common::repo().join("runtime").join("lu_rt.h");
     let source = dir.join("memory_test.c");
     std::fs::write(&source, RUNTIME_TEST.replace("RUNTIME_H", &runtime.to_string_lossy())).unwrap();
     let exe = dir.join("memory_test");

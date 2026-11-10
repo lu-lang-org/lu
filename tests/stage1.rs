@@ -10,8 +10,8 @@
 //!   capabilities (`caps`) and JavaScript (`emit-js`, without the runtime) of
 //!   a corpus of programs, errors included. `tests/moves/*.out` are the
 //!   ownership snapshots (`LU_UPDATE_MOVES=1`).
-//! - Runtimes and standard modules: `stage1/runtime.lu` embeds `runtime/lu_rt.h`
-//!   and `lu_rt.js`, and `stage1/stdlib.lu` the modules in `std`, so `emit-c`
+//! - Runtimes and standard modules: `stage1/runtime.lu` embeds `runtime/lu_rt.h`,
+//!   `lu_rt.js` and `lu_wasi.js`, and `stage1/stdlib.lu` the modules in `std`, so `emit-c`
 //!   and `emit-js` need no other files.
 //! - Driver: `lu run` and `lu build` build and run programs, and `lu build
 //!   stage1` makes a compiler that emits the same C.
@@ -400,15 +400,16 @@ fn stdlib_is_current() {
     assert!(have == want, "stage1/stdlib.lu is out of date: run `LU_UPDATE_STDLIB=1 cargo test stdlib_is_current`");
 }
 
-/// `stage1/runtime.lu`: the C and JavaScript runtimes (`runtime`) as
-/// constants, for the same reason. Regenerate with
+/// `stage1/runtime.lu`: the C and JavaScript runtimes and the WebAssembly
+/// runner (`runtime`) as constants, for the same reason. Regenerate with
 /// `LU_UPDATE_RUNTIME=1 cargo test runtime_is_current`.
 fn render_runtime() -> String {
     let read = |name: &str| std::fs::read_to_string(repo().join("runtime").join(name)).unwrap();
     format!(
-        "// Generated from `runtime/lu_rt.h` and `lu_rt.js` by `cargo test runtime_is_current`\n// with `LU_UPDATE_RUNTIME=1`. Do not edit.\n\n/// The C runtime, the start of every program's C.\nconst RUNTIME_C = {}\n\n/// The JavaScript runtime, the start of every program's JavaScript.\nconst RUNTIME_JS = {}\n",
+        "// Generated from `runtime/lu_rt.h`, `lu_rt.js` and `lu_wasi.js` by `cargo test runtime_is_current`\n// with `LU_UPDATE_RUNTIME=1`. Do not edit.\n\n/// The C runtime, the start of every program's C.\nconst RUNTIME_C = {}\n\n/// The JavaScript runtime, the start of every program's JavaScript.\nconst RUNTIME_JS = {}\n\n/// The Node script that runs a WebAssembly module (`lu run --wasm` without wasmtime).\nconst RUNTIME_WASI = {}\n",
         lu_literal(&read("lu_rt.h")),
-        lu_literal(&read("lu_rt.js"))
+        lu_literal(&read("lu_rt.js")),
+        lu_literal(&read("lu_wasi.js"))
     )
 }
 

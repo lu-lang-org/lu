@@ -1431,6 +1431,7 @@ A single `lu` binary, Go-style:
 | `lu run file.lu [args]` | Compile and run, passing the arguments; the exit code is the program's |
 | `lu build module [-o out]` | Build a native binary (named after the module by default) |
 | `lu run --js`, `lu build --js` | Compile to JavaScript (the browser part) and run it with Node, or write it |
+| `lu run --wasm`, `lu build --wasm [-o out.wasm]` | Compile to WebAssembly (wasm32-wasip1) and run it with wasmtime (or Node's WASI), or write the `.wasm` |
 | `lu check module` | Check for errors only |
 | `lu caps module` | List what each function with `uses` and each tool may touch |
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
@@ -1442,6 +1443,8 @@ Built today: `run`, `build`, `check`, `caps`, `emit-c`, `emit-js`, and `lex` and
 ```
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
+
+WebAssembly: `--wasm` takes the same C as the native build and compiles it with a clang that has a `wasm32` target and the WASI sysroot (and `wasm-ld`, from LLVM's `lld`); on macOS, `brew install llvm lld wasi-libc`. `LU_WASM_CC` names the clang (default: Homebrew's LLVM, then `clang` in `PATH`) and `LU_WASI_SYSROOT` the sysroot (default: `/opt/homebrew/share/wasi-sysroot`, then `/usr/local/share` and `/usr/share`); `LU_CFLAGS` is added as for native builds. The module has a 64 MiB stack and memory that grows. `lu run --wasm` passes the arguments and the environment, lets the program use the current directory, `/tmp` and `$TMPDIR`, and exits with the program's code; it runs `wasmtime` when it is installed and Node's WASI otherwise. For now a WebAssembly program runs on one thread: `spawn` (tasks), `os.run`, HTTP requests, `http.serve` and other sockets build but panic at run time with "... is not available in WebAssembly" (later they become compile-time errors, and tasks come back with a cooperative scheduler). The rest (strings, collections, closures, JSON, files, destruction) works as natively.
 
 Debugging memory: native programs read two environment variables at run time. `LU_LEAKS=1` prints `lu: N allocations leaked` on standard error when the program ends normally (`LU_LEAKS=2` also prints the call stacks that allocated the leaked blocks; build with `LU_CFLAGS="-O0 -g"` for readable frames). `LU_POISON=1` fills freed blocks with `0xDD` and keeps them, so a use after free reads garbage and a double free aborts with `lu: invalid free`.
 

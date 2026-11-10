@@ -1,18 +1,24 @@
 // The `build` and `run` commands, the program as C (or as
 // JavaScript), then the system C compiler (or Node), started with `os.run`
-// in a temporary directory.
+// in a temporary directory. With `--wasm` the C goes to a clang that targets
+// WebAssembly (wasm32-wasip1) and the module runs in wasmtime or Node.
 
 import "std/fs"
 import "std/io"
 import "std/os"
 import "std/time"
 
-/// `lu build <module> [-o out]` and `lu build --js <module> [-o out.js]`.
+/// `lu build <module> [-o out]`, `lu build --js <module> [-o out.js]` and
+/// `lu build --wasm <module> [-o out.wasm]`.
 fn build_command(args: []str) -> ! {
     var js = false
+    var wasm = false
     var at = 1
     if args.len() > 1 && args[1] == "--js" {
         js = true
+        at = 2
+    } else if args.len() > 1 && args[1] == "--wasm" {
+        wasm = true
         at = 2
     }
     if args.len() <= at {
@@ -35,6 +41,23 @@ fn build_command(args: []str) -> ! {
         }
         return
     }
+    if wasm {
+        let c = compile_to_c(module)?
+        let target = out ?? wasm_name(default_output(module))
+        if is_dir(target) {
+            return error("`{target}` is a directory; choose the output with `-o <file>`")
+        }
+        let work = make_work_dir()?
+        let built = build_wasm(c, work, target) or err {
+            remove_dir(work)
+            return error(err.message())
+        }
+        remove_dir(work)
+        if !built {
+            os.exit(1)
+        }
+        return
+    }
     let c = compile_to_c(module)?
     let target = out ?? default_output(module)
     if is_dir(target) {
@@ -51,13 +74,17 @@ fn build_command(args: []str) -> ! {
     }
 }
 
-/// `lu run <module> [args...]` and `lu run --js <module> [args...]`: the
-/// exit code is the program's.
+/// `lu run <module> [args...]`, `lu run --js <module> [args...]` and
+/// `lu run --wasm <module> [args...]`: the exit code is the program's.
 fn run_command(args: []str) -> ! {
     var js = false
+    var wasm = false
     var at = 1
     if args.len() > 1 && args[1] == "--js" {
         js = true
+        at = 2
+    } else if args.len() > 1 && args[1] == "--wasm" {
+        wasm = true
         at = 2
     }
     if args.len() <= at {
@@ -72,6 +99,10 @@ fn run_command(args: []str) -> ! {
     }
     if js {
         run_js(module, program_args)?
+        return
+    }
+    if wasm {
+        run_wasm(module, program_args)?
         return
     }
     let c = compile_to_c(module)?
@@ -115,6 +146,58 @@ fn run_js(module: str, program_args: []str) -> ! {
     os.exit(code)
 }
 
+/// Builds the module for WebAssembly and runs it, with wasmtime when it is
+/// installed and with Node's WASI otherwise (the runner `lu_wasi.js` is written
+/// next to the module). The program may use the files of the current directory,
+/// `/tmp` and `TMPDIR`, and sees the environment.
+fn run_wasm(module: str, program_args: []str) -> ! {
+    let c = compile_to_c(module)?
+    let work = make_work_dir()?
+    let exe = "{work}/program.wasm"
+    let built = build_wasm(c, work, exe) or err {
+        remove_dir(work)
+        return error(err.message())
+    }
+    if !built {
+        remove_dir(work)
+        os.exit(1)
+    }
+    var runner = "node"
+    var run_args: []str = []
+    if has_command("wasmtime") {
+        runner = "wasmtime"
+        // wasmtime's own limit on the native stack that wasm calls use is 512 KiB; deep recursion needs more.
+        run_args = ["run", "-S", "inherit-env", "-W", "max-wasm-stack=67108864", "--dir", "."]
+        if is_dir("/tmp") {
+            run_args.push("--dir")
+            run_args.push("/tmp")
+        }
+        if let tmp = os.env("TMPDIR") {
+            if tmp != "/tmp" && tmp != "" && is_dir(tmp) {
+                run_args.push("--dir")
+                run_args.push(tmp)
+            }
+        }
+        run_args.push(exe)
+    } else {
+        let script = "{work}/lu_wasi.js"
+        fs.write_file(script, RUNTIME_WASI) or err {
+            remove_dir(work)
+            return error("cannot write the WebAssembly runner: {err.message()}")
+        }
+        run_args = ["--no-warnings", script, exe]
+    }
+    for a in program_args {
+        run_args.push(a)
+    }
+    let code = os.run(runner, run_args) or err {
+        remove_dir(work)
+        return error("running WebAssembly needs wasmtime or Node (`{runner}`): {err.message()}")
+    }
+    remove_dir(work)
+    os.exit(code)
+}
+
 /// Parses, checks and generates C for a module (a file or a directory).
 fn compile_to_c(module: str) -> str! {
     let f = front(module)?
@@ -152,6 +235,99 @@ fn build_binary(c: str, work: str, out: str) -> bool! {
         return false
     }
     return true
+}
+
+/// Compiles `c` into the WebAssembly module `out` (wasm32-wasip1) with clang
+/// and the WASI sysroot. `false` if the C did not compile; the compiler has
+/// said why.
+fn build_wasm(c: str, work: str, out: str) -> bool! {
+    let c_path = "{work}/program.c"
+    fs.write_file(c_path, c) or err {
+        return error("cannot write C file: {err.message()}")
+    }
+    let cc = wasm_compiler()?
+    let sysroot = wasi_sysroot()?
+    // 64 MiB of stack, like the native programs, and memory that grows as needed.
+    var flags: []str = ["--target=wasm32-wasip1", "--sysroot={sysroot}", "-std=gnu11", "-O2", "-w", "-fbracket-depth=4096", "-Wl,-z,stack-size=67108864"]
+    for flag in (os.env("LU_CFLAGS") ?? "").split(" ") {
+        if !flag.is_empty() {
+            flags.push(flag)
+        }
+    }
+    flags.push("-o")
+    flags.push(out)
+    flags.push(c_path)
+    let code = os.run(cc, flags) or err {
+        return error("cannot run the C compiler `{cc}`: {err.message()}")
+    }
+    if code != 0 {
+        io.eprint("error: the C compiler could not build the WebAssembly module (see its messages above; check `wasm-ld`, the WASI sysroot and `LU_CFLAGS`)")
+        return false
+    }
+    return true
+}
+
+/// The clang for WebAssembly: `LU_WASM_CC`, or the first of Homebrew's LLVM
+/// and `clang` that has a wasm32 target (Apple's clang has none). It also
+/// needs `wasm-ld`, in `PATH` or next to the compiler.
+fn wasm_compiler() -> str! {
+    var cc = ""
+    if let given = os.env("LU_WASM_CC") {
+        cc = given
+    } else {
+        for candidate in ["/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang", "clang"] {
+            if cc == "" && has_wasm_target(candidate) {
+                cc = candidate
+            }
+        }
+    }
+    if cc == "" {
+        return error("no C compiler with a WebAssembly target found: install LLVM (`brew install llvm`) or set `LU_WASM_CC`")
+    }
+    if !has_wasm_ld(cc) {
+        return error("`wasm-ld` not found (in PATH or next to `{cc}`): install lld (`brew install lld`)")
+    }
+    return cc
+}
+
+/// Whether the linker for WebAssembly is in `PATH` or in the compiler's directory.
+fn has_wasm_ld(cc: str) -> bool {
+    let code = os.run("sh", ["-c", "command -v wasm-ld >/dev/null 2>&1 || [ -x \"$(dirname \"$0\")/wasm-ld\" ]", cc]) or err {
+        return false
+    }
+    return code == 0
+}
+
+/// Whether the compiler lists wasm32 among its targets.
+fn has_wasm_target(cc: str) -> bool {
+    let code = os.run("sh", ["-c", "\"$0\" --print-targets 2>/dev/null | grep -q wasm32", cc]) or err {
+        return false
+    }
+    return code == 0
+}
+
+/// The WASI sysroot: `LU_WASI_SYSROOT`, or the first of the usual places.
+fn wasi_sysroot() -> str! {
+    if let dir = os.env("LU_WASI_SYSROOT") {
+        if !is_dir(dir) {
+            return error("`LU_WASI_SYSROOT` is `{dir}`, which is not a directory")
+        }
+        return dir
+    }
+    for dir in ["/opt/homebrew/share/wasi-sysroot", "/usr/local/share/wasi-sysroot", "/usr/share/wasi-sysroot"] {
+        if is_dir(dir) {
+            return dir
+        }
+    }
+    return error("no WASI sysroot found: install `wasi-libc` (`brew install wasi-libc`) or set `LU_WASI_SYSROOT`")
+}
+
+/// Whether `name` is a command in `PATH`.
+fn has_command(name: str) -> bool {
+    let code = os.run("sh", ["-c", "command -v \"$0\" >/dev/null 2>&1", name]) or err {
+        return false
+    }
+    return code == 0
 }
 
 /// Whether the C compiler is clang. `os.run` gives only the exit code, so
@@ -237,4 +413,9 @@ fn stem(name: str) -> str {
 /// `name` with the extension `.js` instead of its own.
 fn js_name(name: str) -> str {
     return "{stem(name)}.js"
+}
+
+/// `name` with the extension `.wasm` instead of its own.
+fn wasm_name(name: str) -> str {
+    return "{stem(name)}.wasm"
 }

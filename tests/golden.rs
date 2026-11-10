@@ -6,8 +6,11 @@
 //!   - `// exit: <code> <text>`: the program exits with `<code>` and `<text>` on stderr.
 //!   - `// args: a b c`: arguments passed to the program.
 //!   - `// js: no, <reason>`: the program does not run in JavaScript.
-//!   Every other one is also compiled to JavaScript and run with Node (when
-//!   it is installed), and must give the same results. `tests/js/*.lu` run
+//!   - `// wasm: no, <reason>`: the program does not run in WebAssembly.
+//!   Every other one is also compiled to WebAssembly and run with wasmtime or
+//!   Node (when clang with a wasm32 target and the WASI sysroot are there),
+//!   and to JavaScript and run with Node (when it is installed), and must
+//!   give the same results. `tests/js/*.lu` run
 //!   only in JavaScript. The programs of `tests/drops` (their `drop`
 //!   methods print, so their output is the order in which values die) run
 //!   natively only.
@@ -20,7 +23,7 @@ mod common;
 
 #[test]
 fn run_cases() {
-    run_all(false);
+    run_all(None);
 }
 
 #[test]
@@ -29,20 +32,52 @@ fn run_cases_in_javascript() {
         eprintln!("note: Node is not installed; the JavaScript cases did not run");
         return;
     }
-    run_all(true);
+    run_all(Some("js"));
 }
 
-fn run_all(js: bool) {
+#[test]
+fn run_cases_in_wasm() {
+    if let Some(why) = wasm_unavailable() {
+        eprintln!("note: {why}; the WebAssembly cases did not run");
+        return;
+    }
+    run_all(Some("wasm"));
+}
+
+/// Why `lu run --wasm` cannot work here (no clang with a wasm32 target, no WASI
+/// sysroot, no wasmtime or Node), or `None` when it can.
+fn wasm_unavailable() -> Option<String> {
+    let runs = |program: &str| Command::new(program).arg("--version").output().is_ok();
+    if !runs("wasmtime") && !runs("node") {
+        return Some("neither wasmtime nor Node is installed".to_string());
+    }
+    let hello = common::cases("run").into_iter().find(|p| common::name(p) == "hello.lu").unwrap();
+    let probe = std::env::temp_dir().join(format!("lu-wasm-probe-{}.wasm", std::process::id()));
+    let out = Command::new(common::lu()).arg("build").arg("--wasm").arg(&hello).arg("-o").arg(&probe).output().unwrap();
+    let _ = std::fs::remove_file(&probe);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("no C compiler with a WebAssembly target") || stderr.contains("no WASI sysroot") || stderr.contains("`LU_WASI_SYSROOT`") || stderr.contains("`wasm-ld` not found") {
+        return Some(stderr.lines().next().unwrap_or("").trim_start_matches("error: ").to_string());
+    }
+    assert!(out.status.success(), "lu build --wasm failed:\n{stderr}");
+    None
+}
+
+/// Runs every program with `lu run` (natively, or with the flag `js` or `wasm`
+/// that names a target), skipping those whose header says `// <target>: no`.
+fn run_all(target: Option<&str>) {
     let mut failures = Vec::new();
-    for program in common::programs(js) {
+    for program in common::programs(target == Some("js")) {
         let src = program.source();
-        if js && common::header(&src, "js").is_some() {
-            continue;
+        if let Some(target) = target {
+            if common::header(&src, target).is_some() {
+                continue;
+            }
         }
         let mut command = Command::new(common::lu());
         command.arg("run");
-        if js {
-            command.arg("--js");
+        if let Some(target) = target {
+            command.arg(format!("--{target}"));
         }
         let output = command.arg(&program.path).args(program.args()).output().unwrap();
         let problems = common::problems(&src, &program.expected(), &output);

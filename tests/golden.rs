@@ -16,6 +16,9 @@
 //!   natively only.
 //! - `tests/errors/*.lu` must fail to compile. The first line is
 //!   `// error: <text>`, and `<text>` must appear in the compiler output.
+//! - `tests/wasm_errors/*.lu` are fine natively but must fail with `lu check
+//!   --wasm` (and `lu build --wasm`): `// error: <text>` as above, and
+//!   `// at: <line>:<column>`, where the (first) error is: they come in source order.
 
 use std::process::Command;
 
@@ -38,7 +41,7 @@ fn run_cases_in_javascript() {
 #[test]
 fn run_cases_in_wasm() {
     if let Some(why) = wasm_unavailable() {
-        eprintln!("note: {why}; the WebAssembly cases did not run");
+        common::wasm_skip(&why, "the WebAssembly cases");
         return;
     }
     run_all(Some("wasm"));
@@ -47,8 +50,7 @@ fn run_cases_in_wasm() {
 /// Why `lu run --wasm` cannot work here (no clang with a wasm32 target, no WASI
 /// sysroot, no wasmtime or Node), or `None` when it can.
 fn wasm_unavailable() -> Option<String> {
-    let runs = |program: &str| Command::new(program).arg("--version").output().is_ok();
-    if !runs("wasmtime") && !runs("node") {
+    if common::wasm_runners().is_empty() {
         return Some("neither wasmtime nor Node is installed".to_string());
     }
     let hello = common::cases("run").into_iter().find(|p| common::name(p) == "hello.lu").unwrap();
@@ -56,8 +58,8 @@ fn wasm_unavailable() -> Option<String> {
     let out = Command::new(common::lu()).arg("build").arg("--wasm").arg(&hello).arg("-o").arg(&probe).output().unwrap();
     let _ = std::fs::remove_file(&probe);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    if stderr.contains("no C compiler with a WebAssembly target") || stderr.contains("no WASI sysroot") || stderr.contains("`LU_WASI_SYSROOT`") || stderr.contains("`wasm-ld` not found") {
-        return Some(stderr.lines().next().unwrap_or("").trim_start_matches("error: ").to_string());
+    if let Some(why) = common::wasm_toolchain_missing(&stderr) {
+        return Some(why);
     }
     assert!(out.status.success(), "lu build --wasm failed:\n{stderr}");
     None
@@ -100,6 +102,45 @@ fn error_cases() {
             failures.push(format!("{}: compiled, but expected error `{expected}`", common::name(&path)));
         } else if !stderr.contains(&expected) {
             failures.push(format!("{}: expected `{expected}`, got:\n{stderr}", common::name(&path)));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// `tests/wasm_errors/*.lu` are programs that run natively but cannot be
+/// WebAssembly. `lu check --wasm` refuses them with the `// error:` text, at
+/// the line and column of the `// at: <line>:<column>` header, and so does
+/// `lu build --wasm`, before it needs a C compiler (the one given here does
+/// not exist), so none of this needs the WebAssembly toolchain.
+#[test]
+fn wasm_error_cases() {
+    let mut failures = Vec::new();
+    for path in common::cases("wasm_errors") {
+        let src = std::fs::read_to_string(&path).unwrap();
+        let name = common::name(&path);
+        let expected = common::header(&src, "error").unwrap_or_else(|| panic!("{name} has no `// error:` header"));
+        let at = common::header(&src, "at").unwrap_or_else(|| panic!("{name} has no `// at:` header"));
+        // Natively it is fine.
+        let native = Command::new(common::lu()).arg("check").arg(&path).output().unwrap();
+        if !native.status.success() {
+            failures.push(format!("{name}: `lu check` refuses it too:\n{}", String::from_utf8_lossy(&native.stderr)));
+        }
+        let checked = Command::new(common::lu()).args(["check", "--wasm"]).arg(&path).output().unwrap();
+        let built = Command::new(common::lu())
+            .args(["build", "--wasm"])
+            .arg(&path)
+            .arg("-o")
+            .arg(std::env::temp_dir().join(format!("lu-wasm-error-{}.wasm", std::process::id())))
+            .env("LU_WASM_CC", "/nonexistent/clang")
+            .output()
+            .unwrap();
+        for (command, output) in [("check --wasm", checked), ("build --wasm", built)] {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if output.status.success() {
+                failures.push(format!("{name}: `lu {command}` accepted it, but expected error `{expected}`"));
+            } else if !stderr.contains(&expected) || !stderr.lines().find(|l| l.contains("-->")).is_some_and(|l| l.ends_with(&format!("{name}:{at}"))) {
+                failures.push(format!("{name}: `lu {command}` expected `{expected}` at {at}, got:\n{stderr}"));
+            }
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));

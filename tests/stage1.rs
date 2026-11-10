@@ -462,3 +462,80 @@ fn bootstrap_seed_is_a_fixed_point() {
     assert!(c.status.success(), "the rebuilt lu could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
     assert!(c.stdout == seed, "the compiler built from the seed emits another C than the seed: {}", first_difference(&seed, &c.stdout));
 }
+
+/// The files for WebAssembly (`*_wasm.lu`) are checked with the native `lu`
+/// alone, so a mismatch between `build_wasm.lu` and `build_native.lu` shows
+/// everywhere, toolchain or not. A directory with only files of the other
+/// target says so.
+#[test]
+fn wasm_target_files_are_checked() {
+    let check = Command::new(lu()).args(["check", "--wasm", "stage1"]).current_dir(repo()).output().unwrap();
+    assert!(check.status.success(), "lu check --wasm stage1 failed:\n{}", String::from_utf8_lossy(&check.stderr));
+    let dir = scratch("target-files");
+    std::fs::write(dir.join("only_wasm.lu"), "fn main() {}\n").unwrap();
+    let native_only = scratch("target-files-native");
+    std::fs::write(native_only.join("only_native.lu"), "fn main() {}\n").unwrap();
+    let wasm_dir = dir.join("m");
+    std::fs::create_dir_all(&wasm_dir).unwrap();
+    std::fs::rename(dir.join("only_wasm.lu"), wasm_dir.join("main_wasm.lu")).unwrap();
+    let out = Command::new(lu()).arg("check").arg(&wasm_dir).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("has only `*_wasm.lu` files"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(lu()).args(["check", "--wasm"]).arg(&wasm_dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(lu()).args(["check", "--wasm"]).arg(&native_only).output().unwrap();
+    assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("has only `*_native.lu` files"), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(lu()).arg("check").arg(&native_only).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&native_only);
+}
+
+/// The compiler as WebAssembly (M14): `lu build --wasm stage1` makes `lu.wasm`,
+/// and under wasmtime (and under Node's WASI, when both are installed) its
+/// `emit-c stage1` prints the seed byte for byte. That is the fixed point
+/// across targets: a compiler running in another machine model emits the same
+/// C. It skips with a note when the WebAssembly toolchain is missing.
+///
+/// The compiler is not whole in Wasm: `build_wasm.lu` stands in for
+/// `build_native.lu`, so `lu build` and `lu run` say they need a process.
+#[test]
+fn wasm_compiler_reproduces_the_seed() {
+    let runners = common::wasm_runners();
+    if runners.is_empty() {
+        common::wasm_skip("neither wasmtime nor Node is installed", "the lu.wasm test");
+        return;
+    }
+    let dir = scratch("lu-wasm");
+    let wasm = dir.join("lu.wasm");
+    let started = std::time::Instant::now();
+    let built = Command::new(lu()).args(["build", "--wasm", "stage1", "-o"]).arg(&wasm).current_dir(repo()).output().unwrap();
+    let stderr = String::from_utf8_lossy(&built.stderr);
+    if let Some(why) = common::wasm_toolchain_missing(&stderr) {
+        common::wasm_skip(&why, "the lu.wasm test");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert!(built.status.success(), "lu build --wasm stage1 failed:\n{stderr}");
+    let build_time = started.elapsed();
+    let seed = std::fs::read(repo().join("bootstrap").join("lu.c")).unwrap();
+    let mut failures = Vec::new();
+    for runner in runners {
+        let started = std::time::Instant::now();
+        let out = common::wasm_command(runner, &wasm).args(["emit-c", "stage1"]).current_dir(repo()).output().unwrap();
+        eprintln!("wasm_compiler_reproduces_the_seed: lu.wasm built in {build_time:.1?}; `emit-c stage1` under {runner} took {:.1?}", started.elapsed());
+        if !out.status.success() || out.stdout != seed {
+            failures.push(format!("{runner}: exit {:?}; the C differs at {}\n{}", out.status.code(), first_difference(&seed, &out.stdout), String::from_utf8_lossy(&out.stderr)));
+        }
+        // The rest of the compiler works too, and the commands that need a process say so.
+        let check = common::wasm_command(runner, &wasm).args(["check", "stage1"]).current_dir(repo()).output().unwrap();
+        if !check.status.success() {
+            failures.push(format!("{runner}: `check stage1` failed:\n{}", String::from_utf8_lossy(&check.stderr)));
+        }
+        let refused = common::wasm_command(runner, &wasm).args(["build", "stage1"]).current_dir(repo()).output().unwrap();
+        if refused.status.success() || !String::from_utf8_lossy(&refused.stderr).contains("`lu build` is not available in WebAssembly") {
+            failures.push(format!("{runner}: `build` in lu.wasm: {:?}\n{}", refused.status.code(), String::from_utf8_lossy(&refused.stderr)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

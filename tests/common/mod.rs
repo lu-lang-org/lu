@@ -182,3 +182,42 @@ pub fn problems(src: &str, expected: &str, output: &Output) -> Vec<String> {
     }
     problems
 }
+
+/// The program that runs WebAssembly modules here: `wasmtime`, or Node.
+pub fn wasm_runners() -> Vec<&'static str> {
+    ["wasmtime", "node"].into_iter().filter(|p| Command::new(p).arg("--version").output().is_ok()).collect()
+}
+
+/// Why `lu build --wasm` failed when the machine lacks the WebAssembly
+/// toolchain (clang with a wasm32 target, `wasm-ld`, the WASI sysroot), from
+/// the error `lu` printed; `None` for any other failure.
+pub fn wasm_toolchain_missing(stderr: &str) -> Option<String> {
+    let missing = ["no C compiler with a WebAssembly target", "no WASI sysroot", "`LU_WASI_SYSROOT`", "`wasm-ld` not found"];
+    if missing.iter().any(|m| stderr.contains(m)) {
+        return Some(stderr.lines().next().unwrap_or("").trim_start_matches("error: ").to_string());
+    }
+    None
+}
+
+/// The command that runs a `.wasm` made by `lu build --wasm` with `runner`
+/// (one of `wasm_runners`), the same way `lu run --wasm` does: with the
+/// current directory visible, and the 64 MiB stack that deep recursion needs.
+pub fn wasm_command(runner: &str, module: &Path) -> Command {
+    let mut command = Command::new(runner);
+    if runner == "wasmtime" {
+        command.args(["run", "-W", "max-wasm-stack=67108864", "--dir", "."]).arg(module);
+    } else {
+        command.args(["--no-warnings"]).arg(repo().join("runtime").join("lu_wasi.js")).arg(module);
+    }
+    command
+}
+
+/// The WebAssembly tests cannot run without their toolchain. They say so and
+/// skip, unless `LU_REQUIRE_WASM=1` is set (for CI, where a skip would hide
+/// a broken setup), in which case they fail.
+pub fn wasm_skip(why: &str, what: &str) {
+    if std::env::var("LU_REQUIRE_WASM").is_ok_and(|v| !v.is_empty() && v != "0") {
+        panic!("LU_REQUIRE_WASM is set, but {why}; {what} cannot run");
+    }
+    eprintln!("note: {why}; {what} did not run");
+}

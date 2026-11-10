@@ -2,6 +2,8 @@
 // JavaScript), then the system C compiler (or Node), started with `os.run`
 // in a temporary directory. With `--wasm` the C goes to a clang that targets
 // WebAssembly (wasm32-wasip1) and the module runs in wasmtime or Node.
+// Not part of the compiler when it is built as WebAssembly (`lu build --wasm
+// stage1`): it starts processes, so `build_wasm.lu` stands in for it there.
 
 import "std/fs"
 import "std/io"
@@ -32,7 +34,7 @@ fn build_command(args: []str) -> ! {
     }
     let module = args[at]
     if js {
-        let f = front(module)?
+        let f = front(module, false)?
         let checked = compile(f)
         let script = browser_js(checked, RUNTIME_JS)
         let target = out ?? js_name(default_output(module))
@@ -42,7 +44,7 @@ fn build_command(args: []str) -> ! {
         return
     }
     if wasm {
-        let c = compile_to_c(module)?
+        let c = compile_to_c(module, true)?
         let target = out ?? wasm_name(default_output(module))
         if is_dir(target) {
             return error("`{target}` is a directory; choose the output with `-o <file>`")
@@ -58,7 +60,7 @@ fn build_command(args: []str) -> ! {
         }
         return
     }
-    let c = compile_to_c(module)?
+    let c = compile_to_c(module, false)?
     let target = out ?? default_output(module)
     if is_dir(target) {
         return error("`{target}` is a directory; choose the output with `-o <file>`")
@@ -105,7 +107,7 @@ fn run_command(args: []str) -> ! {
         run_wasm(module, program_args)?
         return
     }
-    let c = compile_to_c(module)?
+    let c = compile_to_c(module, false)?
     let work = make_work_dir()?
     let exe = "{work}/program"
     let built = build_binary(c, work, exe) or err {
@@ -125,7 +127,7 @@ fn run_command(args: []str) -> ! {
 }
 
 fn run_js(module: str, program_args: []str) -> ! {
-    let f = front(module)?
+    let f = front(module, false)?
     let checked = compile(f)
     let script_text = browser_js(checked, RUNTIME_JS)
     let work = make_work_dir()?
@@ -151,7 +153,7 @@ fn run_js(module: str, program_args: []str) -> ! {
 /// next to the module). The program may use the files of the current directory,
 /// `/tmp` and `TMPDIR`, and sees the environment.
 fn run_wasm(module: str, program_args: []str) -> ! {
-    let c = compile_to_c(module)?
+    let c = compile_to_c(module, true)?
     let work = make_work_dir()?
     let exe = "{work}/program.wasm"
     let built = build_wasm(c, work, exe) or err {
@@ -198,10 +200,15 @@ fn run_wasm(module: str, program_args: []str) -> ! {
     os.exit(code)
 }
 
-/// Parses, checks and generates C for a module (a file or a directory).
-fn compile_to_c(module: str) -> str! {
-    let f = front(module)?
+/// Parses, checks and generates C for a module (a file or a directory). For
+/// WebAssembly (`wasm`) it is refused when its code reaches what WebAssembly
+/// cannot do, before any C compiler is needed.
+fn compile_to_c(module: str, wasm: bool) -> str! {
+    let f = front(module, wasm)?
     let checked = compile(f)
+    if wasm {
+        wasm_checks(checked)
+    }
     return native_c(checked, RUNTIME_C, RUNTIME_JS)
 }
 

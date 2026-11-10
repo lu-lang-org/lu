@@ -1,0 +1,13 @@
+// error: `http.serve` is not available in WebAssembly
+// at: 12:5
+// A server needs sockets, which are inside `std/http`: the error is at the
+// call into it, not at the socket primitive.
+import "std/http"
+
+fn handle(req: Request) -> Response {
+    return http.text(200, "hi")
+}
+
+fn main() -> ! {
+    http.serve(":8080", handle)?
+}

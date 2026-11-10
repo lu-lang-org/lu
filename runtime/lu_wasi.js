@@ -51,8 +51,42 @@ if (isMainThread) {
   });
   const { parentPort } = require("node:worker_threads");
   let instance;
+  const imports = wasi.getImportObject();
+  // Writes to a pipe that is full fail with EAGAIN in Node's WASI (a program
+  // that prints more than the pipe holds loses its output, silently): standard
+  // output and error are written here, waiting when the pipe is full.
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const wasi_fd_write = imports.wasi_snapshot_preview1.fd_write;
+  imports.wasi_snapshot_preview1.fd_write = (fd, iovs, iovs_len, written) => {
+    if (fd !== 1 && fd !== 2) {
+      return wasi_fd_write(fd, iovs, iovs_len, written);
+    }
+    const view = new DataView(instance.exports.memory.buffer);
+    let total = 0;
+    for (let i = 0; i < iovs_len; i++) {
+      const ptr = view.getUint32(iovs + 8 * i, true);
+      const len = view.getUint32(iovs + 8 * i + 4, true);
+      const chunk = new Uint8Array(instance.exports.memory.buffer, ptr, len);
+      let done = 0;
+      while (done < len) {
+        try {
+          done += fs.writeSync(fd, chunk, done, len - done);
+        } catch (err) {
+          if (err.code === "EAGAIN") {
+            Atomics.wait(pause, 0, 0, 1);
+            continue;
+          }
+          view.setUint32(written, total + done, true);
+          return err.code === "EPIPE" ? 64 : 29;
+        }
+      }
+      total += done;
+    }
+    view.setUint32(written, total, true);
+    return 0;
+  };
   try {
-    instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), wasi.getImportObject());
+    instance = new WebAssembly.Instance(new WebAssembly.Module(bytes), imports);
   } catch (err) {
     process.stderr.write(`error: cannot load ${file}: ${err.message}\n`);
     process.exit(1);

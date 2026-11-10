@@ -1432,7 +1432,7 @@ A single `lu` binary, Go-style:
 | `lu build module [-o out]` | Build a native binary (named after the module by default) |
 | `lu run --js`, `lu build --js` | Compile to JavaScript (the browser part) and run it with Node, or write it |
 | `lu run --wasm`, `lu build --wasm [-o out.wasm]` | Compile to WebAssembly (wasm32-wasip1) and run it with wasmtime (or Node's WASI), or write the `.wasm` |
-| `lu check module` | Check for errors only |
+| `lu check [--wasm] module` | Check for errors only (`--wasm`: as a WebAssembly program, which cannot start processes or use sockets) |
 | `lu caps module` | List what each function with `uses` and each tool may touch |
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu test` | Run `test fn` functions |
@@ -1444,7 +1444,32 @@ Built today: `run`, `build`, `check`, `caps`, `emit-c`, `emit-js`, and `lex` and
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
 
-WebAssembly: `--wasm` takes the same C as the native build and compiles it with a clang that has a `wasm32` target and the WASI sysroot (and `wasm-ld`, from LLVM's `lld`); on macOS, `brew install llvm lld wasi-libc`. `LU_WASM_CC` names the clang (default: Homebrew's LLVM, then `clang` in `PATH`) and `LU_WASI_SYSROOT` the sysroot (default: `/opt/homebrew/share/wasi-sysroot`, then `/usr/local/share` and `/usr/share`); `LU_CFLAGS` is added as for native builds. The module has a 64 MiB stack and memory that grows. `lu run --wasm` passes the arguments and the environment, lets the program use the current directory, `/tmp` and `$TMPDIR`, and exits with the program's code; it runs `wasmtime` when it is installed and Node's WASI otherwise. A WebAssembly program has one thread. `os.run`, HTTP requests, `http.serve` and other sockets build but panic at run time with "... is not available in WebAssembly" (later they become compile-time errors). The rest (strings, collections, closures, JSON, files, destruction) works as natively.
+WebAssembly: `--wasm` takes the same C as the native build and compiles it with a clang that has a `wasm32` target and the WASI sysroot (and `wasm-ld`, from LLVM's `lld`); on macOS, `brew install llvm lld wasi-libc`. `LU_WASM_CC` names the clang (default: Homebrew's LLVM, then `clang` in `PATH`) and `LU_WASI_SYSROOT` the sysroot (default: `/opt/homebrew/share/wasi-sysroot`, then `/usr/local/share` and `/usr/share`); `LU_CFLAGS` is added as for native builds. The module has a 64 MiB stack and memory that grows. `lu run --wasm` passes the arguments and the environment, lets the program use the current directory, `/tmp` and `$TMPDIR`, and exits with the program's code; it runs `wasmtime` when it is installed and Node's WASI otherwise. A WebAssembly program has one thread. WASI preview 1 has no processes and no sockets, so `os.run`, `http.get`, `http.post`, `http.serve`, `http.serve_n`, the WebSocket server and every other use of sockets are not available. The rest (strings, collections, closures, JSON, files, destruction) works as natively.
+
+Those are compile-time errors with `--wasm` (`lu run`, `lu build` and `lu check --wasm`), found before any C compiler is started. They are reported like any other error, at the code that leads there, and only for code that `main` reaches (the same reachability as for the browser, §11): dead code that calls `os.run` is fine.
+
+```
+error: `http.serve` is not available in WebAssembly
+  --> server.lu:12:5
+  = help: WebAssembly (WASI) has no sockets: build this program natively
+```
+
+When the use is inside the standard library, the error is at the user's call into it (`http.serve`, not the socket primitive underneath). What is reached only through an interface value is not followed, as for the browser: a program that calls `ai.model("anthropic/...")` (whose provider is an interface value that makes HTTP requests) builds, and panics with "... is not available in WebAssembly" when the request is made. The panics of the runtime (`lu_unavailable`) stay as that backstop.
+
+A directory can say which files are for which target: `name_wasm.lu` is part of the program only with `--wasm`, and `name_native.lu` only without it (native and JavaScript builds). The other files are always part of it. A single `.lu` file is never filtered, and a file named just `_wasm.lu` or `_native.lu` (an empty stem) counts too. A directory with only files of the other target is reported as such. `lu check --wasm` type-checks the `_wasm` files without any toolchain. With the pair, a program offers the same function two ways, and a code path that the other target cannot run does not exist there, rather than being reached and refused: the check above stays strict for everything else. The compiler uses it for itself (below).
+
+The test suite skips its WebAssembly tests, with a note, when the toolchain (clang with a wasm32 target, `wasm-ld`, the WASI sysroot, wasmtime or Node) is missing. `LU_REQUIRE_WASM=1` makes them fail instead, for CI.
+
+#### The compiler as WebAssembly
+
+`lu` is a Lu program like any other, so `lu build --wasm stage1 -o lu.wasm` builds the compiler as a WebAssembly module (about 17 seconds, 3.9 MB). It is the whole compiler but `build` and `run`, which start the C compiler: `stage1/build_native.lu` has them, and `stage1/build_wasm.lu` stands in for it in the Wasm build with commands that print "`lu build` is not available in WebAssembly". `check`, `caps`, `emit-c`, `emit-js`, `lex` and `parse` work. The module needs the stage1 directory visible:
+
+```
+wasmtime run -W max-wasm-stack=67108864 --dir . lu.wasm emit-c stage1 > lu.c
+node runtime/lu_wasi.js lu.wasm emit-c stage1 > lu.c
+```
+
+Its output is the seed (`bootstrap/lu.c`) byte for byte: the compiler that runs as WebAssembly emits the same C as the native one (the `wasm_compiler_reproduces_the_seed` test). On this repository it takes 0.7 s under wasmtime (1.4 s under Node) and a peak of about 570 MB of memory; a native `lu` takes 0.35 s and 130 MB. The compiler recurses deeply, and the 64 MiB stack of the module is enough: wasmtime runs it even with its own default for the stack of wasm calls, but the flag above is what `lu run --wasm` passes.
 
 Tasks work in WebAssembly, but they are cooperative: `spawn`, channels, `select`, `Mutex`, `scope`, `wait` and `time.sleep` interleave on the one thread, and nothing runs in parallel. A spawned task does not start until the spawner next waits (a channel, a `wait`, a `Mutex` held by someone else, `time.sleep`). A task runs until it waits, so a loop that never waits would starve the others; to keep the usual polling loops working, `Atomic` operations, `Mutex` locks, channel operations, `select` and `time.now_ms()` let the other tasks run once every 256 calls (`-DLU_WASM_POLL=<n>` in `LU_CFLAGS` changes that), and `time.sleep(0)` yields at once. Tasks that wake from `time.sleep` run in the order of their deadlines, and deadlocks are reported as natively. Reading standard input blocks the whole program, every task included, until a line arrives.
 
@@ -1573,10 +1598,10 @@ cd tests && cargo test                                # the test suites
 
 The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` tests another one):
 
-- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`), and the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics).
+- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`) and in WebAssembly (those without `// wasm: no`; skipped when the toolchain is missing), the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics), and the WebAssembly error cases (`tests/wasm_errors`: fine natively, refused by `lu check --wasm` with `// error:` at `// at: <line>:<column>`; no toolchain needed).
 - `pages`: pages and full-stack programs against a small DOM, with Node.
 - `memory`: no leaks, drop order, `LU_POISON`, and `LU_GMALLOC=1` on macOS.
-- `stage1`: valid programs are accepted; snapshots of `lex`, `parse`, `caps` and `emit-js` (`tests/snapshots`, `LU_UPDATE_SNAPSHOTS=1`) and of `moves` (`tests/moves`, `LU_UPDATE_MOVES=1`); the driver; the compiler frees its memory; and the generated files and the seed are current.
+- `stage1`: valid programs are accepted; snapshots of `lex`, `parse`, `caps` and `emit-js` (`tests/snapshots`, `LU_UPDATE_SNAPSHOTS=1`) and of `moves` (`tests/moves`, `LU_UPDATE_MOVES=1`); the driver; the compiler frees its memory; the compiler built as WebAssembly (`lu.wasm`) emits the seed (skipped without the toolchain); and the generated files and the seed are current.
 
 ### The bootstrap seed
 
@@ -1600,4 +1625,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M11 | Self-hosting: stage1, written in Lu0, compiles Lu0 to C and builds itself (§17) | Done |
 | M12 | stage1 compiles the whole language and replaces stage0 (§17) | Done |
 | M13 | Destruction: values are freed at the end of their owner's scope (§6, "Destruction"). A drop function per type (the counterpart of the clone functions) frees heap buffers and runs the type's `drop` method; drops are inserted at every scope exit (end of block, `return`, `break`, `continue`, `?`) for the values the ownership checker has not seen moved, with a drop flag where a value is moved on some paths only. Generated code moves values instead of copying them; strings, handles and closure environments are reference counted. Panics abort without drops. Every program of the test suite, and the compiler on its own source, ends with nothing alive | Done |
-| M14 | Native backend via LLVM IR, and a WebAssembly target, in the self-hosted compiler | Planned |
+| M14 | A WebAssembly target and, optionally, an LLVM backend, in the self-hosted compiler. WebAssembly (§13) goes through the generated C and clang for wasm32-wasip1: `lu build --wasm` and `lu run --wasm`, tasks on a cooperative scheduler (binaryen's Asyncify), compile-time errors for what WASI cannot do (processes, sockets), and the compiler itself as a WebAssembly module that emits the seed byte for byte. The LLVM IR backend is not started | In progress |

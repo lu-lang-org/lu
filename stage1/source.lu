@@ -12,8 +12,22 @@ struct SourceMap {
     files: []SourceFile
 }
 
-/// Loads a `.lu` file, or every `.lu` file in a directory (sorted by name).
-fn load_module(path: str) -> SourceMap! {
+/// Whether a file of a directory is part of the program for a target: a file
+/// named `*_wasm.lu` only when compiling to WebAssembly, and one named
+/// `*_native.lu` in every other build. The others are always part of it.
+fn for_target(name: str, wasm: bool) -> bool {
+    if name.ends_with("_wasm.lu") {
+        return wasm
+    }
+    if name.ends_with("_native.lu") {
+        return !wasm
+    }
+    return true
+}
+
+/// Loads a `.lu` file, or every `.lu` file in a directory (sorted by name)
+/// that belongs to the target (`wasm`: WebAssembly).
+fn load_module(path: str, wasm: bool) -> SourceMap! {
     var paths: []str = []
     // Lu0 cannot ask whether a path is a directory: listing it tells.
     let names = fs.list_dir(path) or err {
@@ -22,14 +36,25 @@ fn load_module(path: str) -> SourceMap! {
         }
         return load_files([path], false)
     }
+    var left_out = 0
     for name in names {
         if name.ends_with(".lu") {
-            let sep = if path.ends_with("/") { "" } else { "/" }
-            paths.push("{path}{sep}{name}")
+            if for_target(name, wasm) {
+                let sep = if path.ends_with("/") { "" } else { "/" }
+                paths.push("{path}{sep}{name}")
+            } else {
+                left_out += 1
+            }
         }
     }
     let map = load_files(paths, true)?
     if map.files.len() == 0 {
+        if left_out > 0 && wasm {
+            return error("`{path}` has only `*_native.lu` files, which are not part of a WebAssembly build")
+        }
+        if left_out > 0 {
+            return error("`{path}` has only `*_wasm.lu` files, which are part of a program only with `--wasm`")
+        }
         return error("`{path}` contains no `.lu` files")
     }
     return map

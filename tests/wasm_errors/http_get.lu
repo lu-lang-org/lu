@@ -1,0 +1,9 @@
+// error: `http.get` is not available in WebAssembly
+// at: 7:16
+// The HTTP client is built in, and uses sockets too.
+import "std/http"
+
+fn main() -> ! {
+    let page = http.get("http://example.org/", [])?
+    print(page)
+}

@@ -15,9 +15,21 @@ struct Parent {
     span: Span
 }
 
+/// A call to a function of a built-in module (`os.run`, `sys.accept`), which
+/// has no body in Lu: what the reached functions do at the bottom.
+struct Native {
+    /// The function that makes the call.
+    owner: str
+    /// `module.name`.
+    what: str
+    span: Span
+}
+
 struct Reach {
     /// Functions, and methods as `Type.method`, in the order they were reached.
     order: []str
+    /// The calls to built-in module functions in the reached functions.
+    natives: []Native
     set: map[str]bool
     /// For each one but the entry: the function that reached it first, and where.
     parent: map[str]Parent
@@ -117,7 +129,7 @@ fn reach(program: Program, info: Info, entry: str, opaque: []str) -> Reach {
             dynamic_only.set(key, true)
         }
     }
-    return Reach{ order: full.order.clone(), set: full.set.clone(), parent: full.parent.clone(), dynamic_only: dynamic_only }
+    return Reach{ order: full.order.clone(), natives: full.natives.clone(), set: full.set.clone(), parent: full.parent.clone(), dynamic_only: dynamic_only }
 }
 
 /// The functions reachable from `entry`, through method tables too when `dynamic`.
@@ -146,6 +158,7 @@ fn reach_walk(program: Program, info: Info, entry: str, opaque: []str, dynamic: 
         }
         if let f = bodies.get(key) {
             w.refs = []
+            w.key = key
             w.block(f.body)
             for ref in w.refs {
                 if bodies.has(ref.key) && !r.set.has(ref.key) {
@@ -156,6 +169,7 @@ fn reach_walk(program: Program, info: Info, entry: str, opaque: []str, dynamic: 
             }
         }
     }
+    r.natives = w.natives.clone()
     return r
 }
 
@@ -164,7 +178,10 @@ struct RefWalker {
     dynamic: bool
     /// Whether the program has any `drop` method.
     any_drop: bool
+    /// The function being walked.
+    key: str
     refs: []Ref
+    natives: []Native
 }
 
 /// The functions and methods one expression refers to (not those inside it).
@@ -190,7 +207,14 @@ fn (w: mut RefWalker) refs_of(e: Expr) {
             }
         }
         MethodCall(receiver, method, method_span, args) => {
-            if let name = w.info.lu_module_calls.get(e.id) {
+            if w.info.module_calls.has(e.id) {
+                match receiver.kind {
+                    Ident(module) => {
+                        w.natives.push(Native{ owner: w.key, what: "{module}.{method}", span: e.span })
+                    }
+                    _ => {}
+                }
+            } else if let name = w.info.lu_module_calls.get(e.id) {
                 w.refs.push(Ref{ key: name, span: e.span })
             } else if let t = type_name(w.info.ty(receiver)) {
                 if w.info.methods.has("{t}.{method}") {
@@ -250,6 +274,46 @@ fn native_problems(program: Program, info: Info) -> []Diagnostic {
         }
     }
     return diags
+}
+
+/// Whether a function of a built-in module has no WebAssembly version: the
+/// runtime panics when it runs (`lu_unavailable`). WASI preview 1 has no
+/// processes and no sockets, and the HTTP client and server use sockets.
+fn wasm_unavailable(what: str) -> bool {
+    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_close"], what)
+}
+
+/// What a program cannot do as WebAssembly: start processes (`os.run`) and
+/// use the network. It is reported at the user's call that reaches it, so the
+/// code that is never reached does not count.
+fn wasm_problems(program: Program, info: Info) -> []Diagnostic {
+    var entry = "main"
+    if info.fns.has("main__guard") {
+        entry = "main__guard"
+    }
+    let r = reach(program, info, entry, [])
+    var seen: map[str]bool = {}
+    var diags: []Diagnostic = []
+    for n in r.natives {
+        // Reached only through interface values: whether it runs depends on
+        // the values, so the runtime panic stays the answer there.
+        if !wasm_unavailable(n.what) || r.dynamic_only.has(n.owner) {
+            continue
+        }
+        let site = r.user_site(n.owner, n.span, n.what, program.std_from)
+        let id = "{site.span.start}:{site.what}"
+        if seen.has(id) {
+            continue
+        }
+        seen.set(id, true)
+        var help = "WebAssembly (WASI) has no sockets: build this program natively"
+        if n.what == "os.run" {
+            help = "WebAssembly (WASI) cannot start processes: build this program natively"
+        }
+        diags.push(Diagnostic{ message: "`{site.what}` is not available in WebAssembly", help: help, start: site.span.start, end: site.span.end })
+    }
+    // In source order: the offsets are global and the files are in order, so by file, line, column.
+    return sort_diags(diags)
 }
 
 fn (w: mut RefWalker) block(b: Block) {

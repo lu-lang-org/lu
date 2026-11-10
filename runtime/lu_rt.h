@@ -1499,7 +1499,7 @@ static int64_t lu_awake_tasks(void) { return lu_awake - 1 + lu_asleep; }
  * rewind. The C shadow stack (`__stack_pointer`) is not saved by Asyncify,
  * so each task has its own region (the main task keeps the original one) and
  * the loop sets the pointer before it starts or resumes a task. `lu_sched_loop`
- * is the only function Asyncify must not instrument: build.lu names it in
+ * is the only function Asyncify must not instrument: build_native.lu names it in
  * `asyncify-removelist`.
  */
 __attribute__((import_module("asyncify"), import_name("start_unwind"))) extern void lu_asyncify_start_unwind(void *);

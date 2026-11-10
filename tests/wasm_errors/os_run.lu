@@ -1,0 +1,9 @@
+// error: `os.run` is not available in WebAssembly
+// at: 7:16
+// WebAssembly (WASI) cannot start a process.
+import "std/os"
+
+fn main() -> ! {
+    let code = os.run("true", [])?
+    print(code)
+}

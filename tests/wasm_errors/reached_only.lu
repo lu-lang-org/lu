@@ -1,0 +1,18 @@
+// error: `os.run` is not available in WebAssembly
+// at: 12:12
+// Only the code that `main` reaches counts: `unused` is not reported, and
+// the use in `build` is, where it is written.
+import "std/os"
+
+fn unused() -> int! {
+    return os.run("false", [])
+}
+
+fn build() -> int! {
+    return os.run("cc", ["-c", "x.c"])
+}
+
+fn main() -> ! {
+    let code = build()?
+    print(code)
+}

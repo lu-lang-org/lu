@@ -1,0 +1,18 @@
+// error: `os.run` is not available in WebAssembly
+// at: 8:12
+// Errors come in source order, not in the order `main` reaches the code:
+// `second` is called first, but `first` is written first.
+import "std/os"
+
+fn first() -> int! {
+    return os.run("true", [])
+}
+
+fn second() -> int! {
+    return os.run("false", [])
+}
+
+fn main() -> ! {
+    print(second()?)
+    print(first()?)
+}

@@ -4,7 +4,7 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu check <module>              check for errors only\n  lu caps <module>               list what each limited function and tool may touch\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none).\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
+const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
 
 /// Prints the usage and exits.
 fn usage() {
@@ -34,9 +34,19 @@ fn main() -> ! {
             print_tokens(lex(src))
         }
         "check" => {
-            let f = front(one_path(args))?
+            let wasm = args.len() == 3 && args[1] == "--wasm"
+            var path = ""
+            if wasm {
+                path = args[2]
+            } else {
+                path = one_path(args)
+            }
+            let f = front(path, wasm)?
             let checked = compile(f)
             check_sides(checked)
+            if wasm && checked.info.fns.has("main") {
+                wasm_checks(checked)
+            }
         }
         "emit-c" => {
             if args.len() < 2 || args.len() > 4 {
@@ -50,7 +60,7 @@ fn main() -> ! {
             if args.len() == 4 {
                 js_runtime = fs.read_file(args[3])?
             }
-            let f = front(args[1])?
+            let f = front(args[1], false)?
             let checked = compile(f)
             io.write(native_c(checked, runtime, js_runtime))
         }
@@ -62,12 +72,12 @@ fn main() -> ! {
             if args.len() == 3 {
                 runtime = fs.read_file(args[2])?
             }
-            let f = front(args[1])?
+            let f = front(args[1], false)?
             let checked = compile(f)
             io.write(browser_js(checked, runtime))
         }
         "caps" => {
-            let f = front(one_path(args))?
+            let f = front(one_path(args), false)?
             for l in f.limited {
                 var shown: []str = []
                 for cap in l.caps {
@@ -80,7 +90,7 @@ fn main() -> ! {
         }
         "moves" => {
             // Hidden: the snapshot tests of the ownership pass over the expanded program.
-            let f = front(one_path(args))?
+            let f = front(one_path(args), false)?
             let checked = compile(f)
             io.write(show_moves(checked))
         }
@@ -173,9 +183,10 @@ struct Front {
 }
 
 /// Loads and parses a module and expands `uses` (and tools). Reports the
-/// errors and exits if there are any.
-fn front(path: str) -> Front! {
-    var map = load_module(path)?
+/// errors and exits if there are any. `wasm`: the module is for WebAssembly,
+/// which decides which files of a directory are part of it.
+fn front(path: str, wasm: bool) -> Front! {
+    var map = load_module(path, wasm)?
     var parsed = parse_module(map)
     if let d = parsed.error {
         report(map, [d.clone()], false)
@@ -299,6 +310,16 @@ fn check_sides(c: Checked) {
 /// What the native side cannot do. Reports the errors and exits if there are any.
 fn native_checks(c: Checked) {
     let problems = native_problems(c.program, c.info.clone())
+    if problems.len() > 0 {
+        report(c.map, problems, true)
+        os.exit(1)
+    }
+}
+
+/// What WebAssembly cannot do: start processes and use sockets. Reports the
+/// errors and exits if there are any.
+fn wasm_checks(c: Checked) {
+    let problems = wasm_problems(c.program, c.info.clone())
     if problems.len() > 0 {
         report(c.map, problems, true)
         os.exit(1)

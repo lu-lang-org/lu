@@ -1,0 +1,21 @@
+// Code that cannot run in WebAssembly (processes, the network) is fine in a
+// program that never reaches it: `lu run --wasm` only refuses what `main`
+// can call, so `unused` and `serve_forever` do not matter here.
+import "std/http"
+import "std/os"
+
+fn unused() -> int! {
+    return os.run("true", [])
+}
+
+fn serve_forever() -> ! {
+    http.serve(":0", handle)?
+}
+
+fn handle(req: Request) -> Response {
+    return http.text(200, "hi")
+}
+
+fn main() {
+    print("only what main reaches counts")
+}

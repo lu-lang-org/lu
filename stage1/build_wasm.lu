@@ -1,0 +1,14 @@
+// `lu build` and `lu run` in the compiler as a WebAssembly program
+// (`lu build --wasm stage1`): they start the C compiler and the program, and a
+// WebAssembly module cannot start a process. The real ones are in
+// `build_native.lu`; of the two files, the build picks the one for its target.
+
+/// `lu build ...`, which needs a process.
+fn build_command(args: []str) -> ! {
+    return error("`lu build` is not available in WebAssembly: it starts the C compiler")
+}
+
+/// `lu run ...`, which needs a process.
+fn run_command(args: []str) -> ! {
+    return error("`lu run` is not available in WebAssembly: it starts the C compiler and the program")
+}

@@ -1,0 +1,24 @@
+// js: no, recurses too deep for the browser
+// A task blocks on a channel while it is 10000 calls deep, and so does a
+// second one next to it: suspending a task saves every frame it has.
+fn down(n: int, c: chan[int]) -> int {
+    if n == 0 {
+        c <- 1
+        return 0
+    }
+    return 1 + down(n - 1, c)
+}
+
+fn main() {
+    let c = chan[int]()
+    let a = spawn {
+        return down(10000, c)
+    }
+    let b = spawn {
+        return down(10000, c)
+    }
+    let x = <-c ?? 0
+    let y = <-c ?? 0
+    print(x + y)
+    print(a.wait() + b.wait())
+}

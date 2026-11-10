@@ -1,0 +1,39 @@
+// js: no, the main task computes while the others sleep
+// Tasks whose sleep is over wake in the order of their deadlines, also when
+// they all expired while another task was computing.
+import "std/time"
+
+fn burn(n: int) -> int {
+    var s = 0
+    for i in 0..n {
+        s += i % 7
+    }
+    return s
+}
+
+fn main() {
+    let c = chan[str](4)
+    spawn {
+        time.sleep(30)
+        c <- "a30"
+    }
+    spawn {
+        time.sleep(10)
+        c <- "b10"
+    }
+    spawn {
+        time.sleep(20)
+        c <- "c20"
+    }
+    time.sleep(1)
+    // Longer than all three sleeps, in every implementation.
+    var total = 0
+    let start = time.now_ms()
+    for time.now_ms() - start < 120 {
+        total += burn(10000)
+    }
+    print(total > 0)
+    print(<-c ?? "")
+    print(<-c ?? "")
+    print(<-c ?? "")
+}

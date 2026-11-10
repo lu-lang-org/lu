@@ -247,15 +247,28 @@ fn build_wasm(c: str, work: str, out: str) -> bool! {
     }
     let cc = wasm_compiler()?
     let sysroot = wasi_sysroot()?
+    // A program that spawns tasks needs binaryen's Asyncify to switch between
+    // them (the runtime, `lu_rt.h`, explains how); the others stay as clang links them.
+    let tasks = c.contains("lu_task_start(lu_run_")
+    var optimizer = ""
+    if tasks {
+        optimizer = wasm_optimizer()?
+    }
     // 64 MiB of stack, like the native programs, and memory that grows as needed.
     var flags: []str = ["--target=wasm32-wasip1", "--sysroot={sysroot}", "-std=gnu11", "-O2", "-w", "-fbracket-depth=4096", "-Wl,-z,stack-size=67108864"]
+    if tasks {
+        // Clang would run wasm-opt itself, which drops the function names that Asyncify needs.
+        flags.push("--no-wasm-opt")
+        flags.push("-DLU_WASM_TASKS")
+    }
     for flag in (os.env("LU_CFLAGS") ?? "").split(" ") {
         if !flag.is_empty() {
             flags.push(flag)
         }
     }
+    let linked = if tasks { "{work}/linked.wasm" } else { out }
     flags.push("-o")
-    flags.push(out)
+    flags.push(linked)
     flags.push(c_path)
     let code = os.run(cc, flags) or err {
         return error("cannot run the C compiler `{cc}`: {err.message()}")
@@ -264,7 +277,36 @@ fn build_wasm(c: str, work: str, out: str) -> bool! {
         io.eprint("error: the C compiler could not build the WebAssembly module (see its messages above; check `wasm-ld`, the WASI sysroot and `LU_CFLAGS`)")
         return false
     }
+    if tasks {
+        // `lu_sched_loop` is the loop that starts and resumes the tasks: it is
+        // the one function that must not be instrumented.
+        let opt_code = os.run(optimizer, [linked, "--asyncify", "--pass-arg=asyncify-removelist@lu_sched_loop", "-O1", "-o", out]) or err {
+            return error(err.message())
+        }
+        if opt_code != 0 {
+            io.eprint("error: `{optimizer}` could not prepare the WebAssembly module for tasks (see its messages above)")
+            return false
+        }
+        // Only the prepared module is kept (the work directory lives while the program runs).
+        let removed = os.run("rm", ["-f", linked]) or err {
+            0
+        }
+    }
     return true
+}
+
+/// binaryen's `wasm-opt`: `LU_WASM_OPT`, or the one in `PATH`, or Homebrew's.
+fn wasm_optimizer() -> str! {
+    if let given = os.env("LU_WASM_OPT") {
+        return given
+    }
+    if has_command("wasm-opt") {
+        return "wasm-opt"
+    }
+    if fs.exists("/opt/homebrew/bin/wasm-opt") {
+        return "/opt/homebrew/bin/wasm-opt"
+    }
+    return error("tasks in WebAssembly need binaryen's `wasm-opt`: install binaryen (`brew install binaryen`) or set `LU_WASM_OPT`")
 }
 
 /// The clang for WebAssembly: `LU_WASM_CC`, or the first of Homebrew's LLVM

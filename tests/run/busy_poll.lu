@@ -1,0 +1,48 @@
+// js: no, busy-polls
+// Loops that poll without ever waiting: another task must still get to run
+// (in WebAssembly tasks take turns, and polling lets the turn pass).
+import "std/time"
+
+fn main() {
+    let flag = Atomic(0)
+    spawn {
+        flag.set(1)
+    }
+    for flag.get() == 0 {
+    }
+    print("flag")
+
+    let m = Mutex(0)
+    spawn {
+        m.with(fn(v: mut int) {
+            v = 5
+        })
+    }
+    var ok = false
+    for !ok {
+        ok = m.with(fn(v: mut int) -> bool {
+            return v == 5
+        })
+    }
+    print("mutex")
+
+    let hits = Atomic(0)
+    spawn {
+        time.sleep(5)
+        hits.set(7)
+    }
+    var spins = 0
+    for hits.get() != 7 {
+        spins += 1
+    }
+    print(spins > 0)
+
+    let start = time.now_ms()
+    let done = Atomic(0)
+    spawn {
+        done.set(1)
+    }
+    for done.get() == 0 && time.now_ms() - start < 5000 {
+    }
+    print(done.get())
+}

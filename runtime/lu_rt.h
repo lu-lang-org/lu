@@ -104,6 +104,75 @@ __attribute__((noreturn)) static void lu_unavailable(const char *what) {
     fprintf(stderr, "panic: %s is not available in WebAssembly\n", what);
     exit(LU_PANIC_EXIT);
 }
+
+/* A panic of the WebAssembly runtime itself, with no source location. */
+__attribute__((noreturn)) static void lu_wpanic(const char *msg) {
+    lu_abnormal_exit = 1;
+    fflush(stdout);
+    fprintf(stderr, "panic: %s\n", msg);
+    exit(LU_PANIC_EXIT);
+}
+
+/*
+ * Stack limits. WebAssembly has no guard page: a C stack that overflows runs
+ * into whatever is next to it (the heap, for a task's stack). The code `lu`
+ * generates therefore starts every function with LU_STACK_CHECK(), which
+ * panics when the stack pointer is within a margin of the end of the running
+ * task's stack. (Natively, the operating system does this and the macro is
+ * empty.) `lu_stack_floor` is that limit; with tasks it changes at each switch.
+ */
+extern unsigned char __stack_low; /* the end of the module's own stack (wasm-ld) */
+#define LU_WASM_STACK_MARGIN ((uintptr_t)16 << 10)
+
+static inline uintptr_t lu_sp_get(void) {
+    uintptr_t v;
+    __asm__ volatile("global.get __stack_pointer\n\tlocal.set %0" : "=r"(v));
+    return v;
+}
+
+static inline void lu_sp_set(uintptr_t v) { __asm__ volatile("local.get %0\n\tglobal.set __stack_pointer" ::"r"(v) : "memory"); }
+
+static uintptr_t lu_stack_floor = 0;
+static int64_t lu_depth = 0; /* the Lu functions running in this task, for sizing the buffer that suspends it */
+static __attribute__((noreturn)) void lu_stack_overflow(void);
+
+static inline int lu_frame_enter(void) {
+#ifdef LU_WASM_TASKS
+    lu_depth++;
+#endif
+    if (__builtin_expect(lu_sp_get() < lu_stack_floor, 0)) lu_stack_overflow();
+    return 0;
+}
+
+static inline void lu_frame_leave(int *unused) {
+    (void)unused;
+#ifdef LU_WASM_TASKS
+    lu_depth--;
+#endif
+}
+
+#define LU_STACK_CHECK() int lu_frame_ __attribute__((cleanup(lu_frame_leave))) = lu_frame_enter()
+
+/* Busy loops: a task that polls an Atomic, a Mutex, a channel or the clock
+ * never waits, so every LU_WASM_POLL such operations it lets the others run. */
+#ifndef LU_WASM_POLL
+#define LU_WASM_POLL 256
+#endif
+#ifdef LU_WASM_TASKS
+static int lu_polls = 0;
+static void lu_poll_yield(void);
+#define LU_POLL() \
+    do { \
+        if (__builtin_expect(++lu_polls >= LU_WASM_POLL, 0)) lu_poll_yield(); \
+    } while (0)
+#else
+#define LU_POLL() ((void)0)
+#endif
+
+__attribute__((constructor)) static void lu_stack_init(void) { lu_stack_floor = (uintptr_t)&__stack_low + LU_WASM_STACK_MARGIN; }
+#else
+#define LU_STACK_CHECK() ((void)0)
+#define LU_POLL() ((void)0)
 #endif
 
 /* ------------------------------------------------- allocation accounting */
@@ -1291,15 +1360,33 @@ static int64_t lu_awake = 1; /* the main thread */
 static int64_t lu_asleep = 0;
 static int64_t lu_epoch = 0;
 
+#ifdef LU_WASM
+/* Tasks switch only inside lu_wait & co., which natively release the lock; so
+ * in WebAssembly there is nothing to lock. */
+static void lu_lock(void) {}
+static void lu_unlock(void) {}
+#else
 static void lu_lock(void) { pthread_mutex_lock(&lu_mu); }
 static void lu_unlock(void) { pthread_mutex_unlock(&lu_mu); }
+#endif
+
+#ifdef LU_WASM_TASKS
+/* WebAssembly: tasks are coroutines on one thread (see "tasks in WebAssembly"
+ * below); the scheduler decides who runs when a task waits. */
+static void lu_sched_wake(void);
+static void lu_sched_wait(int64_t epoch);
+static bool lu_sched_wait_until(int64_t deadline, int64_t epoch);
+static void lu_sched_sleep(int64_t ms);
+#endif
 
 /* With the lock held: something changed, every waiter checks again. */
 static void lu_notify(void) {
     lu_epoch++;
     lu_awake += lu_asleep;
     lu_asleep = 0;
-#ifndef LU_WASM
+#ifdef LU_WASM_TASKS
+    lu_sched_wake();
+#elif !defined(LU_WASM)
     pthread_cond_broadcast(&lu_cv);
 #endif
 }
@@ -1315,7 +1402,9 @@ static void lu_wait(void) {
         fputs("fatal: all tasks are asleep: deadlock\n", stderr);
         exit(LU_PANIC_EXIT);
     }
-#ifdef LU_WASM
+#ifdef LU_WASM_TASKS
+    lu_sched_wait(epoch);
+#elif defined(LU_WASM)
     /* Unreachable: the only thread is the one that waits, so it is a deadlock. */
     abort();
 #else
@@ -1333,7 +1422,9 @@ static int64_t lu_now_ms(void) {
  * the epoch); false on timeout. A thread with a deadline is never asleep. */
 static bool lu_wait_until(int64_t deadline) {
     int64_t epoch = lu_epoch;
-#ifdef LU_WASM
+#ifdef LU_WASM_TASKS
+    return lu_sched_wait_until(deadline, epoch);
+#elif defined(LU_WASM)
     /* One thread: no one can notify, so the deadline is what ends the wait. */
     int64_t left = deadline - lu_now_ms();
     if (left > 0) {
@@ -1357,6 +1448,10 @@ static int64_t lu_deadline(int64_t ms) {
 }
 
 static void lu_sleep_ms(int64_t ms) {
+#ifdef LU_WASM_TASKS
+    lu_sched_sleep(ms); /* other tasks run meanwhile; 0 only lets them run */
+    return;
+#endif
     if (ms <= 0) return;
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000};
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
@@ -1387,8 +1482,373 @@ static void *lu_task_boot_run(void *p) {
  * waiting). Read without the lock: it is only used at exit. */
 static int64_t lu_awake_tasks(void) { return lu_awake - 1 + lu_asleep; }
 
+#ifdef LU_WASM_TASKS
+/* ------------------------------------------------- tasks in WebAssembly */
+/*
+ * WebAssembly has one thread here, so tasks are coroutines: a task runs until
+ * it has to wait (a channel, a Mutex, a join, `time.sleep`, ...), and then
+ * the scheduler picks another. Nothing runs in parallel, and a task that
+ * never waits keeps the others from running.
+ *
+ * Switching uses binaryen's Asyncify, run on the linked module (`lu build
+ * --wasm` does it): a task that waits calls `asyncify.start_unwind`, which
+ * makes every function on its stack save its locals into the task's
+ * Asyncify buffer and return, down to the scheduler loop. To resume, the loop
+ * calls `asyncify.start_rewind` and the task's entry function again; the
+ * functions come back into the saved state, and `lu_park` finishes the
+ * rewind. The C shadow stack (`__stack_pointer`) is not saved by Asyncify,
+ * so each task has its own region (the main task keeps the original one) and
+ * the loop sets the pointer before it starts or resumes a task. `lu_sched_loop`
+ * is the only function Asyncify must not instrument: build.lu names it in
+ * `asyncify-removelist`.
+ */
+__attribute__((import_module("asyncify"), import_name("start_unwind"))) extern void lu_asyncify_start_unwind(void *);
+__attribute__((import_module("asyncify"), import_name("stop_unwind"))) extern void lu_asyncify_stop_unwind(void);
+__attribute__((import_module("asyncify"), import_name("start_rewind"))) extern void lu_asyncify_start_rewind(void *);
+__attribute__((import_module("asyncify"), import_name("stop_rewind"))) extern void lu_asyncify_stop_rewind(void);
+
+/*
+ * Two limits keep a task from corrupting memory, and both end in a panic:
+ *
+ * - The C stack. A task's stack is a block from malloc, with nothing to stop an
+ *   overflow, so LU_STACK_CHECK() compares the stack pointer with the block
+ *   (`lu_stack_floor`, set at each switch). Stacks are not equal: the first
+ *   LU_WASM_BIG_TASKS tasks alive get LU_WASM_BIG_STACK (8 MiB), the next ones
+ *   LU_WASM_MID_STACK (1 MiB) and the rest LU_WASM_SMALL_STACK (256 KiB), so
+ *   a few deep tasks and thousands of small ones fit in 4 GiB of memory.
+ *   `-DLU_WASM_STACK=<bytes>` (in LU_CFLAGS) gives every task that size.
+ * - The Asyncify buffer, which has to hold the locals of every frame of a task
+ *   that waits, is not bounds-checked by binaryen. LU_STACK_CHECK() also counts
+ *   the Lu functions running in the task (`lu_depth`), and the buffer is sized
+ *   when the task parks: LU_WASM_FRAME bytes for each, plus room for the runtime's own
+ *   frames and a guard that the check after the unwind sees an overflow of.
+ *   Above LU_WASM_UNWIND_MAX the task panics instead of parking.
+ *   (`-DLU_WASM_FRAME=<bytes>` raises the allowance per frame.)
+ */
+#ifndef LU_WASM_BIG_TASKS
+#define LU_WASM_BIG_TASKS 32
+#define LU_WASM_MID_TASKS 256
+#define LU_WASM_BIG_STACK ((size_t)8 << 20)
+#define LU_WASM_MID_STACK ((size_t)1 << 20)
+#define LU_WASM_SMALL_STACK ((size_t)256 << 10)
+#endif
+#ifndef LU_WASM_FRAME
+#define LU_WASM_FRAME 256
+#endif
+#define LU_WASM_UNWIND_SLACK ((size_t)8 << 10)
+#define LU_WASM_UNWIND_GUARD ((size_t)8 << 10)
+#ifndef LU_WASM_UNWIND_MAX
+#define LU_WASM_UNWIND_MAX ((size_t)512 << 20)
+#endif
+#define LU_WASM_SCHED_STACK ((size_t)128 << 10)
+
+typedef struct {
+    uint8_t *cur, *end; /* where the next saved frame goes, and the end of the room */
+    uint8_t data[];
+} lu_unwind_buf;
+
+enum { LU_T_READY, LU_T_WAIT, LU_T_TIMED, LU_T_SLEEP };
+
+typedef struct {
+    int64_t id;
+    int state;
+    bool started, parked;
+    int64_t deadline; /* LU_T_TIMED and LU_T_SLEEP: ms since the epoch */
+    int64_t seq;      /* the order in which ready tasks run: the lowest first */
+    uintptr_t sp;     /* the C stack pointer when it was suspended */
+    uintptr_t stack_top, floor;
+    int64_t depth;    /* lu_depth when it was suspended */
+    size_t stack_size;
+    uint8_t *stack; /* malloc'd; NULL for the main task */
+    lu_unwind_buf *buf;
+    size_t buf_room; /* bytes of data in buf, not counting the guard */
+    void *(*run)(void *);
+    void *arg;
+    lu_caps *caps_top, *caps_base; /* these are per thread natively */
+} lu_wtask;
+
+static lu_wtask **lu_wtasks = NULL;
+static size_t lu_wtasks_len = 0, lu_wtasks_cap = 0;
+static lu_wtask *lu_cur = NULL;
+static int64_t lu_wtask_ids = 0, lu_wseq = 0;
+
+static int64_t lu_task_id(void) { return lu_cur ? lu_cur->id : 0; }
+
+static void lu_wfatal(const char *msg) {
+    lu_abnormal_exit = 1;
+    fflush(stdout);
+    fprintf(stderr, "fatal: %s\n", msg);
+    exit(LU_PANIC_EXIT);
+}
+
+static __attribute__((noreturn)) void lu_stack_overflow(void) {
+    if (lu_cur && lu_cur->stack) {
+        char msg[200];
+        snprintf(msg, sizeof msg, "a task's stack overflowed in WebAssembly (it has %zu KiB; raise it with -DLU_WASM_STACK=<bytes> in LU_CFLAGS)", lu_cur->stack_size >> 10);
+        lu_wpanic(msg);
+    }
+    lu_wpanic("stack overflow");
+}
+
+/* The size of the C stack of a task started now. */
+static size_t lu_wtask_stack_size(void) {
+#ifdef LU_WASM_STACK
+    return (size_t)LU_WASM_STACK;
+#else
+    if (lu_wtasks_len < LU_WASM_BIG_TASKS) return LU_WASM_BIG_STACK;
+    if (lu_wtasks_len < LU_WASM_MID_TASKS) return LU_WASM_MID_STACK;
+    return LU_WASM_SMALL_STACK;
+#endif
+}
+
+/* `stack` is 0 for the main task, which keeps the stack the module started with. */
+static lu_wtask *lu_wtask_new(void *(*run)(void *), void *arg, size_t stack) {
+    lu_wtask *t = calloc(1, sizeof *t);
+    uint8_t *mem = stack ? malloc(stack) : NULL;
+    if (!t || (stack && !mem)) lu_wpanic("cannot start a task: out of memory in WebAssembly");
+    t->id = lu_wtask_ids++;
+    t->seq = ++lu_wseq;
+    t->stack = mem;
+    t->stack_size = stack;
+    if (mem) {
+        t->stack_top = ((uintptr_t)(mem + stack)) & ~(uintptr_t)15;
+        t->floor = (uintptr_t)mem + LU_WASM_STACK_MARGIN;
+    } else {
+        t->floor = (uintptr_t)&__stack_low + LU_WASM_STACK_MARGIN;
+    }
+    t->run = run;
+    t->arg = arg;
+    if (lu_wtasks_len == lu_wtasks_cap) {
+        lu_wtasks_cap = lu_wtasks_cap ? lu_wtasks_cap * 2 : 16;
+        lu_wtasks = realloc(lu_wtasks, lu_wtasks_cap * sizeof *lu_wtasks);
+        if (!lu_wtasks) lu_wpanic("cannot start a task: out of memory in WebAssembly");
+    }
+    lu_wtasks[lu_wtasks_len++] = t;
+    return t;
+}
+
+/* Called by the running task to suspend itself; returns when it is resumed. Not
+ * inlined: Asyncify must see the call from the functions that wait. */
+__attribute__((noinline)) static void lu_park(void) {
+    lu_wtask *t = lu_cur;
+    if (t->parked) { /* the rewind has reached the place where the task left */
+        t->parked = false;
+        lu_asyncify_stop_rewind();
+        return;
+    }
+    /* Room for what unwinding will save: nothing is in the buffer now. */
+    size_t need = (size_t)lu_depth * LU_WASM_FRAME + LU_WASM_UNWIND_SLACK;
+    if (need > LU_WASM_UNWIND_MAX) lu_wpanic("a task is too deep to suspend in WebAssembly (raise the limit with -DLU_WASM_FRAME or -DLU_WASM_UNWIND_MAX in LU_CFLAGS)");
+    if (!t->buf || t->buf_room < need) {
+        free(t->buf);
+        t->buf = malloc(sizeof *t->buf + need + LU_WASM_UNWIND_GUARD);
+        if (!t->buf) lu_wpanic("a task is too deep to suspend in WebAssembly: out of memory");
+        t->buf_room = need;
+        t->buf->cur = t->buf->data;
+        t->buf->end = t->buf->data + need;
+    }
+    t->parked = true;
+    t->sp = lu_sp_get();
+    lu_asyncify_start_unwind(t->buf);
+}
+
+static void lu_sched_block(int state, int64_t deadline) {
+    lu_cur->state = state;
+    lu_cur->deadline = deadline;
+    if (state == LU_T_READY) lu_cur->seq = ++lu_wseq; /* a yield: to the back of the queue */
+    lu_park();
+}
+
+/* Every task that waits for a notification checks again. */
+static void lu_sched_wake(void) {
+    for (size_t i = 0; i < lu_wtasks_len; i++) {
+        lu_wtask *t = lu_wtasks[i];
+        if (t->state == LU_T_WAIT || t->state == LU_T_TIMED) {
+            t->state = LU_T_READY;
+            t->seq = ++lu_wseq;
+        }
+    }
+}
+
+static void lu_sched_wait(int64_t epoch) {
+    while (lu_epoch == epoch) lu_sched_block(LU_T_WAIT, 0);
+}
+
+static void lu_poll_yield(void) {
+    lu_polls = 0;
+    if (lu_wtasks_len > 1) lu_sched_block(LU_T_READY, 0);
+}
+
+static bool lu_sched_wait_until(int64_t deadline, int64_t epoch) {
+    LU_POLL(); /* a `select` with no time to wait is a poll */
+    while (lu_epoch == epoch && lu_now_ms() < deadline) lu_sched_block(LU_T_TIMED, deadline);
+    return lu_epoch != epoch;
+}
+
+static void lu_sched_sleep(int64_t ms) {
+    if (ms <= 0) {
+        lu_sched_block(LU_T_READY, 0); /* only lets the others run */
+        return;
+    }
+    int64_t deadline = lu_deadline(ms);
+    while (lu_now_ms() < deadline) lu_sched_block(LU_T_SLEEP, deadline);
+}
+
+/* The sleepers whose time has come become ready in the order of their
+ * deadlines, as they would wake natively; returns the earliest deadline still
+ * to come, or -1. */
+static int64_t lu_sched_expire(int64_t now) {
+    int64_t earliest = -1;
+    lu_wtask *due[8];
+    size_t n = 0;
+    lu_wtask **more = NULL;
+    size_t cap = 8;
+    lu_wtask **list = due;
+    for (size_t i = 0; i < lu_wtasks_len; i++) {
+        lu_wtask *t = lu_wtasks[i];
+        if (t->state != LU_T_TIMED && t->state != LU_T_SLEEP) continue;
+        if (t->deadline > now) {
+            if (earliest < 0 || t->deadline < earliest) earliest = t->deadline;
+            continue;
+        }
+        if (n == cap) {
+            cap *= 2;
+            more = realloc(more, cap * sizeof *more);
+            if (!more) lu_wpanic("out of memory in WebAssembly");
+            if (list == due) memcpy(more, due, sizeof due);
+            list = more;
+        }
+        list[n++] = t;
+    }
+    for (size_t i = 1; i < n; i++) { /* insertion sort by deadline; ties keep the task order */
+        lu_wtask *t = list[i];
+        size_t j = i;
+        while (j > 0 && list[j - 1]->deadline > t->deadline) {
+            list[j] = list[j - 1];
+            j--;
+        }
+        list[j] = t;
+    }
+    for (size_t i = 0; i < n; i++) {
+        list[i]->state = LU_T_READY;
+        list[i]->seq = ++lu_wseq;
+    }
+    free(more);
+    return earliest;
+}
+
+/* The entry of every task, started and resumed alike. Not inlined into the
+ * loop, which Asyncify does not instrument. */
+__attribute__((noinline)) static void lu_wasm_entry(void) {
+    lu_wtask *t = lu_cur;
+    t->run(t->arg);
+}
+
+/* Runs the tasks until the main one (the first) ends. */
+__attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void) {
+    uintptr_t mine = lu_sp_get();
+    lu_wtask *main_task = lu_wtasks[0];
+    for (;;) {
+        int64_t now = lu_now_ms();
+        int64_t earliest = lu_sched_expire(now);
+        lu_wtask *t = NULL; /* the ready task that has waited longest */
+        for (size_t i = 0; i < lu_wtasks_len; i++) {
+            if (lu_wtasks[i]->state == LU_T_READY && (!t || lu_wtasks[i]->seq < t->seq)) t = lu_wtasks[i];
+        }
+        if (!t) {
+            if (earliest < 0) lu_wfatal("all tasks are asleep: deadlock");
+            struct timespec nap = {(time_t)((earliest - now) / 1000), (long)((earliest - now) % 1000) * 1000000};
+            nanosleep(&nap, NULL);
+            continue;
+        }
+        lu_cur = t;
+        lu_caps_top = t->caps_top;
+        lu_caps_base = t->caps_base;
+        lu_depth = t->depth;
+        lu_stack_floor = t->floor;
+        if (t->started) {
+            lu_sp_set(t->sp);
+            lu_asyncify_start_rewind(t->buf);
+        } else {
+            t->started = true;
+            lu_sp_set(t->stack_top);
+        }
+        lu_wasm_entry();
+        lu_sp_set(mine);
+        t->caps_top = lu_caps_top;
+        t->caps_base = lu_caps_base;
+        t->depth = lu_depth;
+        if (t->parked) {
+            lu_asyncify_stop_unwind();
+            /* The buffer is sized to make this impossible; if it happens, the guard
+             * after the buffer took the overflow and nothing else was written. */
+            if (t->buf->cur > t->buf->end) lu_wpanic("a task is too deep to suspend in WebAssembly (raise the limit with -DLU_WASM_FRAME in LU_CFLAGS)");
+            continue; /* its state says what it waits for */
+        }
+        if (t == main_task) return;
+        size_t index = 0; /* the order of the list is the order of creation */
+        while (lu_wtasks[index] != t) index++;
+        memmove(lu_wtasks + index, lu_wtasks + index + 1, (lu_wtasks_len - index - 1) * sizeof *lu_wtasks);
+        lu_wtasks_len--;
+        free(t->stack);
+        free(t->buf);
+        free(t);
+        lu_cur = NULL;
+    }
+}
+
+static int lu_wasm_main(int argc, char **argv);
+static int lu_wasm_argc, lu_wasm_code;
+static char **lu_wasm_argv;
+
+static void *lu_wasm_main_task(void *unused) {
+    (void)unused;
+    lu_wasm_code = lu_wasm_main(lu_wasm_argc, lu_wasm_argv);
+    return NULL;
+}
+
+/* The real `main`; the generated one is renamed `lu_wasm_main` by the macro
+ * below (the generated code comes after this header). The main task keeps the C stack the module started with; the
+ * loop has a stack of its own, so what it calls never lands on a task's frames. */
+int main(int argc, char **argv) {
+    lu_wasm_argc = argc;
+    lu_wasm_argv = argv;
+    uintptr_t original = lu_sp_get();
+    lu_wtask *main_task = lu_wtask_new(lu_wasm_main_task, NULL, 0);
+    main_task->stack_top = original;
+    uint8_t *loop_stack = malloc(LU_WASM_SCHED_STACK);
+    if (!loop_stack) lu_wfatal("out of memory");
+    lu_sp_set(((uintptr_t)(loop_stack + LU_WASM_SCHED_STACK)) & ~(uintptr_t)15);
+    lu_sched_loop();
+    lu_sp_set(original);
+    return lu_wasm_code;
+}
+#define main lu_wasm_main
+
+/* A busy loop on the clock polls too. */
+static int64_t lu_time_now_ms(void) {
+    LU_POLL();
+    return lu_now_ms();
+}
+#elif defined(LU_WASM)
+static int64_t lu_task_id(void) { return 0; } /* one task */
+static __attribute__((noreturn)) void lu_stack_overflow(void) { lu_wpanic("stack overflow"); }
+static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
+#else
+static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
+#endif
+
 static void lu_task_start(void *(*run)(void *), void *arg) {
-#ifdef LU_WASM
+#ifdef LU_WASM_TASKS
+    lu_task_boot *boot = lu_alloc(sizeof *boot);
+    boot->run = run;
+    boot->arg = arg;
+    boot->caps = lu_caps_retain(lu_caps_top);
+    lu_lock();
+    lu_awake++;
+    lu_unlock();
+    lu_wtask_new(lu_task_boot_run, boot, lu_wtask_stack_size());
+#elif defined(LU_WASM)
     (void)run;
     (void)arg;
     lu_unavailable("`spawn` (tasks)");
@@ -1578,6 +2038,7 @@ static void lu_chan_handoff(lu_chan *c) {
 }
 
 static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
+    LU_POLL();
     lu_lock();
     for (;;) {
         if (c->closed) {
@@ -1594,6 +2055,7 @@ static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
 
 /* False once the channel is closed and empty. */
 static bool lu_chan_recv(lu_chan *c, void *out) {
+    LU_POLL();
     lu_lock();
     c->receivers++;
     lu_notify();
@@ -1633,6 +2095,7 @@ typedef struct {
  * this `select` waits again. */
 static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t line) {
     static int64_t rotate = 0;
+    LU_POLL();
     lu_lock();
     int64_t deadline = timeout >= 0 ? lu_deadline(timeout) : 0;
     for (;;) {
@@ -1718,6 +2181,36 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
 
 /* A Mutex waits like a channel (on `lu_cv`), so a deadlock through it is
  * reported too. */
+#ifdef LU_WASM
+/* Tasks switch only where they wait, so a flag is a lock; the owner is the task. */
+typedef struct {
+    int64_t owner;
+    bool held;
+} lu_lock_t;
+
+static void lu_mutex_init(lu_lock_t *l) { l->held = false; }
+
+static void lu_mutex_destroy(lu_lock_t *l) { (void)l; }
+
+static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
+    LU_POLL();
+    while (l->held) {
+        if (l->owner == lu_task_id()) lu_panic("the Mutex is already locked by this task", line);
+        lu_lock();
+        lu_wait();
+        lu_unlock();
+    }
+    l->owner = lu_task_id();
+    l->held = true;
+}
+
+static void lu_mutex_unlock(lu_lock_t *l) {
+    l->held = false;
+    lu_lock();
+    lu_notify();
+    lu_unlock();
+}
+#else
 typedef struct {
     pthread_mutex_t mu;
     pthread_t owner;
@@ -1753,6 +2246,7 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_notify();
     lu_unlock();
 }
+#endif
 
 typedef struct {
     int64_t value;
@@ -1766,7 +2260,19 @@ static lu_atomic *lu_atomic_new(int64_t v) {
     return a;
 }
 
+/* Atomic.get and Atomic.set. */
+static inline int64_t lu_atomic_load(lu_atomic *a) {
+    LU_POLL();
+    return __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
+}
+
+static inline void lu_atomic_store(lu_atomic *a, int64_t v) {
+    LU_POLL();
+    __atomic_store_n(&a->value, v, __ATOMIC_SEQ_CST);
+}
+
 static int64_t lu_atomic_add(lu_atomic *a, int64_t n, int64_t line) {
+    LU_POLL();
     int64_t old = __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
     for (;;) {
         int64_t sum;

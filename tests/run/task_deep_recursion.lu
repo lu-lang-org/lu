@@ -1,0 +1,22 @@
+// js: no, recurses too deep for the browser
+// A task recurses deeper than a small stack would hold, with a string in every
+// frame (a task's stack in WebAssembly is its own block of memory).
+fn rec(n: int, s: str) -> int {
+    if n == 0 {
+        return s.len()
+    }
+    let t = "{n}" + s
+    let r = rec(n - 1, t.slice(0, 1))
+    return r + t.len()
+}
+
+fn main() {
+    let t = spawn {
+        return rec(20000, "x")
+    }
+    print(t.wait())
+    let u = spawn {
+        return rec(5000, "y")
+    }
+    print(u.wait())
+}

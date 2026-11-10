@@ -1455,6 +1455,8 @@ fn (g: mut Gen) function_body(f: FnDecl) {
     }
     g.line("{proto} \{")
     g.indent += 1
+    // Empty natively; in WebAssembly it checks the stack (see `lu_rt.h`).
+    g.line("LU_STACK_CHECK();")
     g.cleanups = []
     g.loops = []
     g.own_params()
@@ -2646,6 +2648,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
     }
     g.line("static {c_type(info.ret)} {fn_name}_body({params.join(", ")}) \{")
     g.indent += 1
+    g.line("LU_STACK_CHECK();")
     if info.captures.len() == 0 {
         g.line("(void)env_;")
     } else {
@@ -2979,10 +2982,10 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
         return g.clone_c(inner, "({r})->value")
     }
     if method == "get" {
-        return "__atomic_load_n(&({r})->value, __ATOMIC_SEQ_CST)"
+        return "lu_atomic_load({r})"
     }
     if method == "set" {
-        return "__atomic_store_n(&({r})->value, {cs[1]}, __ATOMIC_SEQ_CST)"
+        return "lu_atomic_store({r}, {cs[1]})"
     }
     return "lu_atomic_add({r}, {cs[1]}, {line})"
 }
@@ -3533,7 +3536,7 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         return "lu_sleep_ms({cs[0]})"
     }
     if key == "time.now_ms" {
-        return "lu_now_ms()"
+        return "lu_time_now_ms()"
     }
     return "lu_io_eprint({cs[0]})"
 }

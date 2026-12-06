@@ -33,6 +33,7 @@ struct Hints {
 fn coercion_kind(c: Coercion) -> str {
     return match c {
         Some(target) => "Some"
+        Untrusted(target) => "Untrusted"
         Ok(target) => "Ok"
         Err(target) => "Err"
         OkSome(target) => "OkSome"
@@ -45,6 +46,7 @@ fn coercion_kind(c: Coercion) -> str {
 
 fn make_coercion(kind: str, target: Ty) -> Coercion {
     return match kind {
+        "Untrusted" => Coercion.Untrusted(target.clone())
         "Ok" => Coercion.Ok(target.clone())
         "Err" => Coercion.Err(target.clone())
         "OkSome" => Coercion.OkSome(target.clone())
@@ -212,6 +214,7 @@ fn type_size(t: Ty) -> int {
     return 1 + match t {
         List(item) => type_size(item)
         Optional(inner) => type_size(inner)
+        Untrusted(inner) => type_size(inner)
         Handle(kind, inner) => type_size(inner)
         Result(value, err) => type_size(value) + type_size(err)
         Map(key, value) => type_size(key) + type_size(value)
@@ -242,6 +245,7 @@ fn type_depth(t: Ty) -> int {
     return 1 + match t {
         List(item) => type_depth(item)
         Optional(inner) => type_depth(inner)
+        Untrusted(inner) => type_depth(inner)
         Handle(kind, inner) => type_depth(inner)
         Result(value, err) => max_int(type_depth(value), type_depth(err))
         Map(key, value) => max_int(type_depth(key), type_depth(value))
@@ -283,6 +287,7 @@ fn type_code(t: Ty) -> str {
         Json => "j"
         List(item) => "L{type_code(item)}"
         Optional(inner) => "O{type_code(inner)}"
+        Untrusted(inner) => "U{type_code(inner)}"
         Result(value, err) => "R{type_code(value)}{type_code(err)}"
         Handle(kind, inner) => "H{handle_code(kind)}{type_code(inner)}"
         Map(key, value) => "M{type_code(key)}{type_code(value)}"
@@ -472,6 +477,12 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
             }
         }
         App(name, args) => {
+            if name == "Untrusted" {
+                if args.len() == 1 {
+                    return make_untrusted(m.ty_of(args[0], env))
+                }
+                return Ty.Bad
+            }
             var arg_types: []Ty = []
             for a in args {
                 arg_types.push(m.ty_of(a, env))
@@ -528,6 +539,7 @@ fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
         Iface(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         List(item) => TypeKind.List(m.type_expr_of(item, span))
         Optional(inner) => TypeKind.Optional(m.type_expr_of(inner, span))
+        Untrusted(inner) => TypeKind.App("Untrusted", [m.type_expr_of(inner, span)])
         Result(value, err) => {
             let v: ?TypeExpr = if is_unit(value) { none } else { m.type_expr_of(value, span) }
             let e: ?TypeExpr = if is_error_type(err) { none } else { m.type_expr_of(err, span) }

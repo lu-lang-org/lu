@@ -121,10 +121,11 @@ fn fn_borrows(params: []ParamSig) -> []bool {
     return out
 }
 
-/// The expected type with `?` and `!` layers removed.
+/// The expected type with `?`, `Untrusted` and `!` layers removed.
 fn peel(t: Ty) -> Ty {
     return match t {
         Optional(inner) => peel(inner)
+        Untrusted(inner) => peel(inner)
         Result(value, err) => peel(value)
         _ => t.clone()
     }
@@ -613,6 +614,7 @@ fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
         Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
         Bool => bound == "Eq"
         Str => bound == "Eq" || bound == "Hash"
+        Untrusted(inner) => c.satisfies(inner, bound)
         Enum(name, args) => bound == "Eq" && c.info.is_plain(name)
         Param(p) => {
             if bound == "Eq" {
@@ -909,6 +911,7 @@ fn (c: Checker) value_deps(t: Ty) -> []str {
             deps
         }
         Enum(name, args) => [name]
+        Untrusted(inner) => c.value_deps(inner)
         Optional(inner) => c.value_deps(inner)
         Result(value, err) => {
             var deps = c.value_deps(value)
@@ -946,6 +949,7 @@ fn (c: Checker) by_value_params(name: str, visiting: mut map[str]bool) -> []int 
 fn (c: Checker) holds_param(t: Ty, param: str, visiting: mut map[str]bool) -> bool {
     return match t {
         Param(p) => p == param
+        Untrusted(inner) => c.holds_param(inner, param, mut visiting)
         Optional(inner) => c.holds_param(inner, param, mut visiting)
         Result(value, err) => c.holds_param(value, param, mut visiting) || c.holds_param(err, param, mut visiting)
         Struct(name, args) => {
@@ -1119,7 +1123,6 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             } else if is_result(err_ty) {
                 c.error_help("`{show(err_ty)}` cannot be an error type", err_span, "use a struct or an enum for errors")
             } else if same(value_ty, err_ty) && !is_bad(value_ty) && !c.allow_reserved {
-                // `return x` could not tell success from failure.
                 c.error_help("`{show(Ty.Result(value_ty.clone(), err_ty.clone()))}` uses the same type for the value and the error", t.span, "wrap one of them in a struct, or use an enum for the error")
             }
             return Ty.Result(value_ty, err_ty)
@@ -1143,6 +1146,17 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             return Ty.Fn(ps, r)
         }
         App(name, args) => {
+            if name == "Untrusted" {
+                if args.len() != 1 {
+                    c.error("`Untrusted` takes one type argument", t.span)
+                    return Ty.Bad
+                }
+                let inner = c.resolve_type(args[0])
+                if is_bad(inner) {
+                    return Ty.Bad
+                }
+                return make_untrusted(inner)
+            }
             var arg_types: []Ty = []
             for a in args {
                 arg_types.push(c.resolve_type(a))
@@ -1196,6 +1210,10 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             // A task that returns nothing.
             if name == "Task" {
                 return Ty.Handle(HandleKind.Task, Ty.Unit)
+            }
+            if name == "Untrusted" {
+                c.error("`Untrusted` needs a type argument: `Untrusted[T]`", t.span)
+                return Ty.Bad
             }
             if name == "Mutex" || name == "Shared" || name == "Atomic" || name == "chan" {
                 c.error("`{name}` needs a type argument: `{name}[T]`", t.span)
@@ -1263,6 +1281,12 @@ fn (c: Checker) peek_type(t: TypeExpr) -> Ty {
             Ty.Fn(ps, r)
         }
         App(name, args) => {
+            if name == "Untrusted" {
+                if args.len() == 1 {
+                    return make_untrusted(c.peek_type(args[0]))
+                }
+                return Ty.Bad
+            }
             var arg_types: []Ty = []
             for a in args {
                 arg_types.push(c.peek_type(a))
@@ -1318,6 +1342,7 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
         Bad => true
         List(item) => true
         Optional(inner) => true
+        Untrusted(inner) => c.has_zero(inner, mut visiting)
         Map(key, value) => true
         Struct(name, args) => {
             var result = true
@@ -1900,6 +1925,7 @@ fn (c: Checker) resolve_vars(t: Ty) -> Ty {
         }
         List(item) => Ty.List(c.resolve_vars(item))
         Optional(inner) => Ty.Optional(c.resolve_vars(inner))
+        Untrusted(inner) => make_untrusted(c.resolve_vars(inner))
         Result(value, err) => Ty.Result(c.resolve_vars(value), c.resolve_vars(err))
         Map(key, value) => Ty.Map(c.resolve_vars(key), c.resolve_vars(value))
         Handle(kind, inner) => Ty.Handle(kind, c.resolve_vars(inner))
@@ -2107,6 +2133,14 @@ fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
                 _ => {}
             }
         }
+        Untrusted(p) => {
+            match y {
+                Untrusted(q) => {
+                    return c.unify_types(p, q)
+                }
+                _ => {}
+            }
+        }
         Result(p, e1) => {
             match y {
                 Result(q, e2) => {
@@ -2177,15 +2211,19 @@ fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
 }
 
 /// Unifies the type a value is used as with the value's type, allowing the
-/// same conversions as `check_value`: a `T` used as a `?X` or an `X!`.
+/// same conversions as `check_value`: a `T` used as a `?X`, an `X!` or an
+/// `Untrusted[X]`.
 fn (c: mut Checker) unify_value(wanted: Ty, actual: Ty) -> bool {
     if c.unify_types(wanted, actual) {
         return true
     }
-    let plain = !is_optional(actual) && !is_result(actual) && !is_never(actual) && !is_unit(actual)
+    let plain = !is_optional(actual) && !is_untrusted(actual) && !is_result(actual) && !is_never(actual) && !is_unit(actual)
     if plain {
         match c.resolve_vars(wanted) {
             Optional(inner) => {
+                return c.unify_types(inner, actual)
+            }
+            Untrusted(inner) => {
                 return c.unify_types(inner, actual)
             }
             Result(inner, err) => {
@@ -2271,7 +2309,11 @@ fn (c: Checker) is_variant_ref(base: Expr) -> bool {
 
 fn (c: mut Checker) expect_type(actual: Ty, expected: Ty, span: Span) {
     if !fits(actual, expected) {
-        c.error("expected `{show(expected)}`, found `{show(actual)}`", span)
+        if is_untrusted(actual) && !is_untrusted(expected) && !is_bad(actual) && !is_bad(expected) {
+            c.error_help("expected `{show(expected)}`, found `{show(actual)}`", span, "untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust(\"why\")`")
+        } else {
+            c.error("expected `{show(expected)}`, found `{show(actual)}`", span)
+        }
     }
 }
 
@@ -2372,6 +2414,15 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
             Optional(inner) => {
                 if fits(ty, inner) {
                     c.info.coercions.set(e.id, Coercion.Some(target.clone()))
+                    return target.clone()
+                }
+            }
+            Untrusted(inner) => {
+                if !is_untrusted(ty) && fits(ty, inner) {
+                    c.info.coercions.set(e.id, Coercion.Untrusted(target.clone()))
+                    return target.clone()
+                }
+                if is_untrusted(ty) && fits(untrusted_inner(ty), inner) {
                     return target.clone()
                 }
             }
@@ -2587,7 +2638,9 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
 
 fn (c: mut Checker) check_none(span: Span, expected: ?Ty) -> Ty {
     if let t = expected {
-        match t {
+        // `none` where an `Untrusted[?T]` is expected: the optional itself.
+        let u = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
+        match u {
             Optional(inner) => {
                 return t.clone()
             }
@@ -2607,7 +2660,9 @@ fn (c: mut Checker) check_none(span: Span, expected: ?Ty) -> Ty {
 fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
     var item_ty: ?Ty = none
     if let t = expected {
-        match t {
+        // An `Untrusted[[]T]` (or `Untrusted[?[]T]`) list is inferred from its inner type.
+        let u = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
+        match u {
             List(item) => {
                 item_ty = item.clone()
             }
@@ -2655,7 +2710,8 @@ fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
 
 fn (c: mut Checker) check_map(entries: []MapEntry, expected: ?Ty, span: Span) -> Ty {
     if let t = expected {
-        match t {
+        let u = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
+        match u {
             Map(key, value) => {
                 for entry in entries {
                     c.check_against(entry.key, key)
@@ -3880,6 +3936,51 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         }
         return Ty.Bad
     }
+    if method == "trust" {
+        let resolved = c.resolve_vars(recv_ty)
+        match resolved {
+            Untrusted(inner) => {
+                c.info.arg_modes.set(receiver.id, Mode.Read)
+                if args.len() != 1 {
+                    let s = if args.len() == 1 { "" } else { "s" }
+                    c.error("`.trust` takes 1 argument, but {args.len()} were given", span)
+                    for a in args {
+                        c.check_value(a.e, none)
+                    }
+                    return inner.clone()
+                }
+                if args[0].mut_mark {
+                    c.error("`.trust` does not take `mut` arguments", args[0].e.span)
+                }
+                var reason = ""
+                var is_literal = false
+                match args[0].e.kind {
+                    Str(segments) => {
+                        if segments.len() == 1 {
+                            match segments[0] {
+                                Text(text) => {
+                                    reason = text.clone()
+                                    is_literal = true
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !is_literal || reason == "" {
+                    c.error_help("`.trust` needs its reason as a string literal", args[0].e.span, "say why the value is safe to act on: `.trust(\"it is one of our own ids\")`")
+                    c.info.arg_modes.set(args[0].e.id, Mode.Read)
+                    return inner.clone()
+                }
+                c.check_against(args[0].e, Ty.Str)
+                let operands = [Operand{ is_mut: false, e: receiver.clone() }, Operand{ is_mut: false, e: args[0].e.clone() }]
+                c.check_exclusivity(operands, false)
+                return inner.clone()
+            }
+            _ => {}
+        }
+    }
     // `xs.map(f)`: the result type comes from `f`.
     var mapped = false
     var found: ?MethodSig = none
@@ -4131,7 +4232,8 @@ fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
     }
     if callee == "print" {
         let t = c.check_value(args[0].e, none)
-        if !is_int(t) && !is_bool(t) && !is_str(t) && !is_bad(t) {
+        let printable = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
+        if !is_int(printable) && !is_bool(printable) && !is_str(printable) && !is_bad(printable) {
             c.error_help("cannot print a value of type `{show(t)}`", args[0].e.span, "print its parts, e.g. `print(\"\{p.x\}\")`")
         }
     } else if callee == "panic" || callee == "error" {

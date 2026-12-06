@@ -505,6 +505,9 @@ fn (g: JsGen) resolve(t: TypeExpr) -> Ty {
             Ty.Fn(ps, r)
         }
         App(name, args) => {
+            if name == "Untrusted" && args.len() == 1 {
+                return make_untrusted(g.resolve(args[0]))
+            }
             let kind = handle_from_name(name) ?? HandleKind.Chan
             Ty.Handle(kind, g.resolve(args[0]))
         }
@@ -608,6 +611,9 @@ fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
         Optional(inner) => {
             m = g.mutable_in(inner, mut visiting)
         }
+        Untrusted(inner) => {
+            m = g.mutable_in(inner, mut visiting)
+        }
         Result(value, err) => {
             m = g.mutable_in(value, mut visiting) || g.mutable_in(err, mut visiting)
         }
@@ -636,6 +642,7 @@ fn (g: JsGen) zero(t: Ty) -> str {
         List(item) => "[]"
         Map(key, value) => "new Map()"
         Optional(inner) => "null"
+        Untrusted(inner) => g.zero(inner)
         ErrorT => "$error(\"\")"
         Struct(name, args) => {
             var fields: []str = []
@@ -1150,6 +1157,9 @@ fn (g: mut JsGen) expr(e: Expr) -> str {
     let js = g.raw_expr(e)
     if let coercion = g.info.coercions.get(e.id) {
         match coercion {
+            Untrusted(target) => {
+                return js
+            }
             Some(opt) => {
                 match opt {
                     Optional(inner) => {
@@ -1500,7 +1510,7 @@ fn (g: mut JsGen) call(e: Expr, callee: str, args: []Arg, site: str) -> str {
 }
 
 fn (g: JsGen) as_str(e: Expr, js: str) -> str {
-    let t = g.info.ty(e)
+    let t = untrusted_inner(g.info.final_ty(e))
     if is_int(t) || is_bool(t) {
         return "String({js})"
     }
@@ -1862,6 +1872,10 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
 
 fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) -> str {
     let r = v[0]
+    // `.trust("why")`: the same value, owned by the caller.
+    if method == "trust" && is_untrusted(recv_ty) {
+        return g.clone_of(untrusted_inner(recv_ty), r)
+    }
     if method != "clone" {
         match recv_ty {
             Handle(kind, inner) => {

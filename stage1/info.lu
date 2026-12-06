@@ -147,6 +147,8 @@ fn show_sig(name: str, m: MethodSig) -> str {
 enum Coercion {
     /// A `T` used as a `?T`.
     Some(target: Ty)
+    /// A `T` used as an `Untrusted[T]`: no code, the same value.
+    Untrusted(target: Ty)
     /// A `T` used as a `T!`: success.
     Ok(target: Ty)
     /// An `Error` used as a `T!`: failure.
@@ -332,6 +334,7 @@ fn (i: Info) final_ty(e: Expr) -> Ty {
 fn coercion_target(c: Coercion) -> Ty {
     return match c {
         Some(target) => target.clone()
+        Untrusted(target) => target.clone()
         Ok(target) => target.clone()
         Err(target) => target.clone()
         OkSome(target) => target.clone()
@@ -405,6 +408,7 @@ fn (i: Info) is_copy(t: Ty) -> bool {
         }
         Enum(name, args) => i.enums.has(name) && i.is_plain(name)
         Optional(inner) => i.is_copy(inner)
+        Untrusted(inner) => i.is_copy(inner)
         Result(value, err) => i.is_copy(value) && i.is_copy(err)
         _ => false
     }

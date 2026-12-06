@@ -1,0 +1,43 @@
+struct Wrap {
+    label: str
+    data: Untrusted[str]
+}
+
+struct Defaults {
+    count: Untrusted[int]
+}
+
+fn ident[T](x: own T) -> T {
+    return x
+}
+
+fn main() {
+    let s: Untrusted[str] = "hello"
+    print(s)
+    let n: Untrusted[int] = 42
+    print(n)
+    let b: Untrusted[bool] = true
+    print(b)
+    // `Untrusted[Untrusted[T]]` is `Untrusted[T]`.
+    let nested: Untrusted[Untrusted[str]] = "flat"
+    print(nested)
+    // Trusted data is accepted where untrusted data is expected.
+    let w = Wrap{ label: "a", data: "b" }
+    print(w.label)
+    print(w.data)
+    print(w.data.trust("a fixture label"))
+    // Generics carry the label opaquely.
+    print(ident(s))
+    // Vouching keeps both the value and its source usable.
+    let y = s.trust("shown above")
+    print(y)
+    print(s)
+    // `none` and `[]` are inferred through the label.
+    let o: Untrusted[?int] = none
+    print(o.trust("absent").is_none())
+    let xs: Untrusted[[]int] = []
+    print(xs.trust("empty").len())
+    // An untrusted field of a type with a zero value may be left out.
+    let d = Defaults{}
+    print(d.count)
+}

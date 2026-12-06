@@ -152,6 +152,7 @@ fn c_type(t: Ty) -> str {
         Iface(name, args) => "Lu_{name}"
         List(item) => "lu_{type_key(t)}"
         Optional(inner) => "lu_{type_key(t)}"
+        Untrusted(inner) => c_type(inner)
         Map(key, value) => "lu_{type_key(t)}"
         Result(value, err) => "lu_{type_key(t)}"
         Fn(params, ret) => "lu_{type_key(t)}"
@@ -176,6 +177,7 @@ fn needs_clone_fn(t: Ty) -> bool {
         Optional(inner) => true
         Map(key, value) => true
         Result(value, err) => true
+        Untrusted(inner) => false
         _ => false
     }
 }
@@ -365,6 +367,9 @@ fn add_composite(t: Ty, set: mut map[str]Ty) {
                 add_composite(inner, mut set)
             }
         }
+        Untrusted(inner) => {
+            add_composite(inner, mut set)
+        }
         Result(value, err) => {
             if !set.has(type_key(t)) {
                 set.set(type_key(t), t.clone())
@@ -490,6 +495,7 @@ fn value_nodes(t: Ty) -> []VNode {
         Enum(name, args) => [VNode{ user: true, name: name }]
         Optional(inner) => [VNode{ wrapper: t.clone() }]
         Result(value, err) => [VNode{ wrapper: t.clone() }]
+        Untrusted(inner) => []
         // Lists and maps are defined first and hold only pointers.
         _ => []
     }
@@ -584,6 +590,9 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
             Ty.Fn(ps, r)
         }
         App(name, args) => {
+            if name == "Untrusted" && args.len() == 1 {
+                return make_untrusted(g.resolve(args[0]))
+            }
             let kind = handle_from_name(name) ?? HandleKind.Chan
             Ty.Handle(kind, g.resolve(args[0]))
         }
@@ -2054,6 +2063,7 @@ fn (g: mut Gen) expr(e: Expr) -> str {
     c = g.owned_use(e, c)
     if let coercion = g.info.coercions.get(e.id) {
         return match coercion {
+            Untrusted(target) => c
             Some(opt) => "(({c_type(opt)})\{true, {c}\})"
             Ok(result) => "(({c_type(result)})\{.ok = true, .value = {c}\})"
             Err(result) => "(({c_type(result)})\{.ok = false, .err = {c}\})"
@@ -2429,6 +2439,10 @@ fn (g: mut Gen) dynamic_call(iface: str, receiver: Expr, method: str, args: []Ar
 /// `cs[0]` is the receiver (an address for `mut` methods), then the arguments.
 fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: int) -> str {
     let r = cs[0]
+    // `.trust("why")`: the same value, owned by the caller.
+    if method == "trust" && is_untrusted(recv_ty) {
+        return g.clone_c(untrusted_inner(recv_ty), r)
+    }
     let opt_int = c_type(Ty.Optional(Ty.Int))
     if method == "clone" {
         return g.clone_c(recv_ty, r)
@@ -3072,7 +3086,7 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
 }
 
 fn (g: Gen) as_str(e: Expr, c: str) -> str {
-    let t = g.info.ty(e)
+    let t = untrusted_inner(g.info.final_ty(e))
     if is_int(t) {
         return "lu_int_to_str({c})"
     }

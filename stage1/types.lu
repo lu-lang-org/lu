@@ -24,6 +24,8 @@ enum Ty {
     Param(name: str)
     List(item: Ty)
     Optional(inner: Ty)
+    /// `Untrusted[T]`: data from an untrusted source. Same value as `T`.
+    Untrusted(inner: Ty)
     Map(key: Ty, value: Ty)
     /// `T!E`: a `T`, or an error `E` (`T!` when `E` is `Error`).
     Result(value: Ty, err: Ty)
@@ -121,6 +123,10 @@ fn same(a: Ty, b: Ty) -> bool {
         }
         Optional(inner) => match b {
             Optional(other) => same(inner, other)
+            _ => false
+        }
+        Untrusted(inner) => match b {
+            Untrusted(other) => same(inner, other)
             _ => false
         }
         Map(key, value) => match b {
@@ -225,6 +231,29 @@ fn is_optional(t: Ty) -> bool {
     }
 }
 
+fn is_untrusted(t: Ty) -> bool {
+    return match t {
+        Untrusted(inner) => true
+        _ => false
+    }
+}
+
+/// The `T` of an `Untrusted[T]` (the type itself otherwise).
+fn untrusted_inner(t: Ty) -> Ty {
+    return match t {
+        Untrusted(inner) => inner.clone()
+        _ => t.clone()
+    }
+}
+
+/// `Untrusted[T]`, collapsing `Untrusted[Untrusted[T]]` into `Untrusted[T]`.
+fn make_untrusted(inner: own Ty) -> Ty {
+    return match inner {
+        Untrusted(deep) => Ty.Untrusted(deep.clone())
+        _ => Ty.Untrusted(inner)
+    }
+}
+
 fn is_list(t: Ty) -> bool {
     return match t {
         List(item) => true
@@ -260,6 +289,7 @@ fn has_vars(t: Ty) -> bool {
         Var(id) => true
         List(item) => has_vars(item)
         Optional(inner) => has_vars(inner)
+        Untrusted(inner) => has_vars(inner)
         Map(key, value) => has_vars(key) || has_vars(value)
         Result(value, err) => has_vars(value) || has_vars(err)
         Struct(name, args) => any_ty(args, has_vars)
@@ -283,6 +313,7 @@ fn has_bad(t: Ty) -> bool {
         Bad => true
         List(item) => has_bad(item)
         Optional(inner) => has_bad(inner)
+        Untrusted(inner) => has_bad(inner)
         Map(key, value) => has_bad(key) || has_bad(value)
         Result(value, err) => has_bad(value) || has_bad(err)
         Struct(name, args) => any_ty(args, has_bad)
@@ -318,6 +349,7 @@ fn subst(t: Ty, env: map[str]Ty) -> Ty {
         Iface(name, args) => Ty.Iface(name, subst_list(args, env))
         List(item) => Ty.List(subst(item, env))
         Optional(inner) => Ty.Optional(subst(inner, env))
+        Untrusted(inner) => make_untrusted(subst(inner, env))
         Result(value, err) => Ty.Result(subst(value, env), subst(err, env))
         Map(key, value) => Ty.Map(subst(key, env), subst(value, env))
         Handle(kind, inner) => Ty.Handle(kind, subst(inner, env))
@@ -470,6 +502,7 @@ fn show(t: Ty) -> str {
         Param(name) => name
         List(item) => "[]{show(item)}"
         Optional(inner) => "?{show(inner)}"
+        Untrusted(inner) => "Untrusted[{show(inner)}]"
         Map(key, value) => "map[{show(key)}]{show(value)}"
         Result(value, err) => {
             let v = if is_unit(value) { "" } else { show(value) }
@@ -508,6 +541,10 @@ fn fits(actual: Ty, expected: Ty) -> bool {
         }
         Optional(a) => match expected {
             Optional(b) => fits(a, b)
+            _ => false
+        }
+        Untrusted(a) => match expected {
+            Untrusted(b) => fits(a, b)
             _ => false
         }
         Result(a, e1) => match expected {
@@ -577,6 +614,7 @@ fn type_key(t: Ty) -> str {
         Iface(name, args) => "T{name.len()}{name}"
         List(item) => "L{type_key(item)}"
         Optional(inner) => "O{type_key(inner)}"
+        Untrusted(inner) => "U{type_key(inner)}"
         Map(key, value) => "M{type_key(key)}{type_key(value)}"
         Result(value, err) => "R{type_key(value)}{type_key(err)}"
         // `F`, the parameter count, a mode letter and key per parameter, the result.

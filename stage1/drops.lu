@@ -54,6 +54,9 @@ fn collect_drops(info: Info, t: Ty, seen: mut map[str]bool, out: mut []str) {
             collect_drops(info, key, mut seen, mut out)
             collect_drops(info, value, mut seen, mut out)
         }
+        Untrusted(inner) => {
+            collect_drops(info, inner, mut seen, mut out)
+        }
         Optional(inner) => {
             collect_drops(info, inner, mut seen, mut out)
         }
@@ -101,6 +104,7 @@ fn needs_drop(info: Info, t: Ty) -> bool {
         Fn(params, ret) => true
         Iface(name, args) => true
         Handle(kind, inner) => true
+        Untrusted(inner) => needs_drop(info, inner)
         Optional(inner) => needs_drop(info, inner)
         Result(value, err) => needs_drop(info, value) || needs_drop(info, err)
         Struct(name, args) => struct_needs_drop(info, name)
@@ -155,12 +159,21 @@ fn needs_dup(info: Info, t: Ty) -> bool {
 
 /// `str`, `Json` and `Error` are the copy types whose data is a counted string.
 fn is_counted(t: Ty) -> bool {
-    return is_str(t) || is_json(t) || is_error_type(t)
+    if is_str(t) || is_json(t) || is_error_type(t) {
+        return true
+    }
+    return match t {
+        Untrusted(inner) => is_counted(inner)
+        _ => false
+    }
 }
 
 /// The C expression of another owned copy of `c`, a value of the copy type
 /// `t`; `c` itself when the type has no heap data.
 fn dup_expr(info: Info, t: Ty, c: str) -> str {
+    if is_untrusted(t) {
+        return dup_expr(info, untrusted_inner(t), c)
+    }
     if is_str(t) || is_json(t) {
         return "lu_str_retain({c})"
     }
@@ -176,6 +189,9 @@ fn dup_expr(info: Info, t: Ty, c: str) -> str {
 /// The C statement that destroys what the place `place` (an lvalue) owns; ""
 /// for a type that owns nothing.
 fn drop_stmt(info: Info, t: Ty, place: str) -> str {
+    if is_untrusted(t) {
+        return drop_stmt(info, untrusted_inner(t), place)
+    }
     if is_str(t) || is_json(t) {
         return "lu_str_release({place});"
     }
@@ -201,6 +217,9 @@ fn has_dup_fn(info: Info, t: Ty) -> bool {
 /// A deep copy of `c`. The strings it holds are counted
 /// once more, since the copy owns them.
 fn (g: Gen) clone_c(t: Ty, c: str) -> str {
+    if is_untrusted(t) {
+        return g.clone_c(untrusted_inner(t), c)
+    }
     if needs_clone_fn(t) {
         return "lu_clone_{type_key(t)}({c})"
     }
@@ -1229,7 +1248,7 @@ fn (g: Gen) arg_held(e: Expr) -> bool {
 
 /// The text of an integer or boolean in a string: the integer's text is new.
 fn (g: mut Gen) as_str_held(e: Expr, c: str) -> str {
-    let t = g.info.ty(e)
+    let t = untrusted_inner(g.info.final_ty(e))
     if is_int(t) {
         return g.hold("lu_int_to_str({c})", Ty.Str)
     }

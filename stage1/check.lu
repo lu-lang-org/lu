@@ -3584,6 +3584,16 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             c.error("`{callee}` does not take `mut` arguments", a.e.span)
         }
     }
+    if op == JsonOp.IsUntrusted {
+        // The type as written, with its `Untrusted` (the other built-ins erase it).
+        if type_args.len() != 1 {
+            c.error("write the type: `{callee}[T]()`", span)
+            return Ty.Bool
+        }
+        let asked = c.resolve_type(type_args[0])
+        c.info.json_calls.set(e.id, JsonCall{ op: op, ty: asked })
+        return Ty.Bool
+    }
     var ty = Ty.Bad
     // JSON of untrusted data, and of untrusted text, is untrusted.
     var tainted = false
@@ -3651,6 +3661,7 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
         Parse => fallible(shown)
         OutputSchema => Ty.Optional(Ty.Json)
         CheckSchema => Ty.Unit
+        IsUntrusted => Ty.Bool
     }
 }
 
@@ -4184,8 +4195,9 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
             if type_args.len() > 0 {
                 c.error_help("`{callee}` is not generic", callee_span, "call it as `{callee}(...)`")
             }
-            // A pure function takes untrusted arguments: its result is untrusted.
-            c.lift_args = true
+            // A pure function takes untrusted arguments: its result is untrusted
+            // (except `http.html`: text it takes is run as a page).
+            c.lift_args = callee != "http__html"
             c.check_args(what, callee_span, sig.params, fn_borrows(sig.params), args)
             let lifted = c.args_tainted
             c.check_exclusivity(operands, false)
@@ -4383,6 +4395,36 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             }
         }
     }
+    if found.is_some() && method == "ask_about" {
+        // The agent has read untrusted data from the start (`Agent.ask_about` in std/ai).
+        match recv_ty {
+            Struct(name, targs) => {
+                if name == "Agent" && targs.len() == 1 {
+                    let answer = c.resolve_vars(targs[0])
+                    var concrete = true
+                    match answer {
+                        Param(p) => {
+                            concrete = false
+                        }
+                        Var(v) => {
+                            concrete = false
+                        }
+                        _ => {}
+                    }
+                    if concrete && !is_untrusted(answer) && !is_bad(answer) {
+                        c.error_help("`ask_about` gives the agent untrusted data, so its type must be `Agent[Untrusted[{show(answer)}]]`", span, "an untrusted answer can still be shown; check what you act on with `.one_of`, `.validate` or `.trust`")
+                    }
+                }
+                // The expansion of generics (`lu` checks it again): an instance of `Agent`
+                // is named `Agent__<code of T>`, and the code of `Untrusted[...]` starts with `U`.
+                // An instantiation of a generic body that calls `ask_about` is reported there.
+                if name.starts_with("Agent__") && targs.len() == 0 && !name.starts_with("Agent__U") {
+                    c.error_help("`ask_about` gives the agent untrusted data, so its answer type must be `Untrusted[...]`", span, "an untrusted answer can still be shown; check what you act on with `.one_of`, `.validate` or `.trust`")
+                }
+            }
+            _ => {}
+        }
+    }
     if let m = found {
         if method == "drop" && !mapped {
             if let tn = type_name(recv_ty) {
@@ -4456,7 +4498,9 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             _ => {}
         }
         let user_method = user_key != "" || user_named
-        c.lift_args = (builtin_recv && !mapped && m.recv_mode != Mode.Mut && !lifted_higher) || (user_method && !lifted_higher)
+        // `View.attr` is where text becomes an address (`src`, `href`): it never takes untrusted text.
+        let sink = user_key == "View.attr"
+        c.lift_args = ((builtin_recv && !mapped && m.recv_mode != Mode.Mut && !lifted_higher) || (user_method && !lifted_higher)) && !sink
         c.check_args("`{show(recv_ty)}.{method}`", span, m.params, borrows, args)
         let args_untrusted = c.args_tainted
         var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
@@ -4551,6 +4595,9 @@ fn (c: mut Checker) check_untrusted_method(e: Expr, receiver: Expr, recv_ty: Ty,
                 found = builtin_method(recv_ty, method)
             }
             Optional(inner) => {
+                found = builtin_method(recv_ty, method)
+            }
+            Json => {
                 found = builtin_method(recv_ty, method)
             }
             _ => {}

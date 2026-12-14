@@ -115,6 +115,12 @@ pub fn programs(js: bool) -> Vec<Program> {
         .into_iter()
         .map(|p| Program { id: format!("run/{}", name(&p)), header_file: p.clone(), out_file: p.with_extension("out"), path: p })
         .collect();
+    // Examples that run on their own: the expected output is in `tests/examples`.
+    for example in ["email_assistant"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("examples").join(format!("{example}.lu"));
+        let out_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(format!("{example}.out"));
+        runs.push(Program { id: format!("examples/{example}.lu"), header_file: path.clone(), out_file, path });
+    }
     if js {
         runs.extend(cases("js").into_iter().map(|p| Program {
             id: format!("js/{}", name(&p)),

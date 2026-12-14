@@ -1,4 +1,5 @@
-// Approvals: calls with the same id wait under ids of their own, and a
+// Approvals: calls with the same id (the loop numbers the calls of each run, so
+// two agents sharing `Approvals` both have a `call-1`) wait under ids of their own, and a
 // decision made as soon as the approval event arrives is not lost.
 import "std/ai"
 
@@ -36,9 +37,10 @@ fn main() -> ! {
     <-approvals.requests
     <-approvals.requests
     print("waiting: {approvals.pending().len()}")
-    print("decide same: {approvals.decide("same", true)}")
-    print("decide same-1: {approvals.decide("same-1", false)}")
-    print("decide same again: {approvals.decide("same", true)}")
+    // Both agents name their first call `call-1`: the second waits as `call-1-1`.
+    print("decide call-1: {approvals.decide("call-1", true)}")
+    print("decide call-1-1: {approvals.decide("call-1-1", false)}")
+    print("decide call-1 again: {approvals.decide("call-1", true)}")
     let a = r1.wait()
     let b = r2.wait()
     // One call was approved and the other denied, in either order.

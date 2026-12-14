@@ -1,0 +1,12 @@
+// error: expected `str`, found `Untrusted[str]`
+import "std/ai"
+import "std/http"
+
+// `http.text` shows text, and `http.html` would run it as a page.
+fn page(event: Event) -> Response {
+    return http.html(event.text)
+}
+
+fn main() {
+    print("x")
+}

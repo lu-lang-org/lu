@@ -57,7 +57,14 @@ fn vouched() -> Tool {
     var t = Tool{ spec: spec, run: run_it }
     t.trusted = true
     t.contained = true
+    t.bounded = true
     return t
+}
+
+// A literal that says it only reads vouches for itself too.
+fn reading() -> Tool {
+    let spec = ToolSpec{ name: "reading", description: "Reads something.", schema: json_schema[str]() }
+    return Tool{ spec: spec, run: run_it, bounded: true }
 }
 
 fn main() -> ! {

@@ -16,8 +16,14 @@ import "std/http"
 struct ToolCall {
     id: str
     name: str
-    /// The arguments: a JSON object.
-    input: Json
+    /// The arguments: a JSON object. They are what the model wrote, so they are
+    /// untrusted: a person's UI can show them (`Approvals.requests`, `pending`),
+    /// and code that acts on them has to vouch for them.
+    input: Untrusted[Json]
+    /// For a call that waits for a person (`Approvals.requests`, `pending`):
+    /// the source calls the agent had read data from when it decided on the
+    /// call, such as `["read_inbox (call_1)"]`. Empty when it had read none.
+    untrusted_from: []str
 }
 
 /// A message of the conversation an agent sends to its model.
@@ -75,6 +81,11 @@ struct Tool {
     /// It cannot send data out: its `uses` clause has no `net`, `fs.write` or
     /// `process`. The zero value says it can.
     contained: bool
+    /// It is a source that only reads: its `uses` clause names the hosts it
+    /// asks, and no parameter can carry text the model chose. It is not a way
+    /// out although it is not `contained`. `ai.tool` sets it; the zero value,
+    /// for a tool built by hand, says the tool is a way out.
+    bounded: bool
     /// It reads private data: its `uses` clause has `fs.read`, `fs.write` or `env`.
     private: bool
 }
@@ -101,18 +112,24 @@ struct Agent[T] {
 
 /// What happens while an agent works, as `stream` reports it.
 struct Event {
-    /// "text", "tool_call", "approval", "tool_result", "answer", "error" or "done".
+    /// "text", "tool_call", "approval", "blocked", "tool_result", "answer",
+    /// "error" or "done".
     kind: str
-    /// The model's text, a tool's input or output, the answer (as JSON) or the error.
-    text: str
-    /// The tool, for tool and approval events.
+    /// The model's text, a tool's input or output, the answer (as JSON), the
+    /// error, or why a call was blocked. It may come from outside: a page shows
+    /// it with `ui.text`, but cannot put it in an attribute or a URL.
+    text: Untrusted[str]
+    /// The tool, for tool, approval and blocked events.
     name: str
-    /// The call, for tool and approval events.
+    /// The call, for tool, approval and blocked events.
     id: str
+    /// The source calls the agent had read data from when the event happened,
+    /// such as `["read_inbox (call_1)"]`: a UI shows it next to an approval.
+    untrusted_from: []str
 }
 
-fn Ai__event(kind: str, text: str, name: str, id: str) -> Event {
-    return Event{ kind: kind, text: text, name: name, id: id }
+fn Ai__event(kind: str, text: Untrusted[str], name: str, id: str, from: []str) -> Event {
+    return Event{ kind: kind, text: text, name: name, id: id, untrusted_from: from.clone() }
 }
 
 fn Ai__emit(events: ?chan[Event], event: own Event) {
@@ -130,30 +147,81 @@ fn Ai__message(role: str, content: str) -> Message {
 /// Runs the agent: calls the model, runs the tools it asks for (in
 /// parallel), and repeats until it answers with a `T`.
 fn (a: Agent[T]) ask(prompt: str) -> T! {
-    return Ai__run(a, prompt, none)
+    return Ai__run(a, prompt, none, [])
+}
+
+/// Like `ask`, with untrusted data for the agent to work on (`data` follows the
+/// prompt). The agent has read untrusted data from the start: every way out
+/// waits for a person, and its answer type must be `Untrusted[...]` (the
+/// compiler checks it).
+fn (a: Agent[T]) ask_about(prompt: str, data: Untrusted[str]) -> T! {
+    // The model's context is not an effect: the loop labels what the model has read.
+    let text = data.trust("the data goes to the model, and the agent loop labels what the model has read")
+    return Ai__run(a, "{prompt}\n\n{text}", none, ["ask_about"])
 }
 
 /// Runs the agent in a task, and reports what happens: its text, the tools
-/// it calls, the approvals it waits for, and its answer (or error), then
-/// `done`. The channel closes at the end.
+/// it calls, the approvals it waits for, the calls that were blocked, and its
+/// answer (or error), then `done`. The channel closes at the end.
 fn (a: Agent[T]) stream(prompt: str) -> chan[Event] {
     let events = chan[Event](64)
     let agent = a.clone()
     spawn {
-        let answer = Ai__run(agent, prompt, events) or err {
-            events <- Ai__event("error", err.message(), "", "")
-            events <- Ai__event("done", "", "", "")
+        let answer = Ai__run(agent, prompt, events, []) or err {
+            events <- Ai__event("error", err.message(), "", "", [])
+            events <- Ai__event("done", "", "", "", [])
             events.close()
             return
         }
-        events <- Ai__event("answer", ai__to_json(answer), "", "")
-        events <- Ai__event("done", "", "", "")
+        events <- Ai__event("answer", ai__to_json(answer), "", "", [])
+        events <- Ai__event("done", "", "", "", [])
         events.close()
     }
     return events
 }
 
-fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event]) -> T! {
+/// The events of an agent's `stream`, as the body of a response of server-sent
+/// events: one JSON `Event` per message, for `from_json[Event]` in a page. The
+/// text of an event stays untrusted there.
+fn ai__sse(events: own chan[Event]) -> Response {
+    let out = chan[str](64)
+    spawn {
+        for e in events {
+            // The page decodes the JSON as an `Event`, whose text is still untrusted.
+            out <- ai__to_json(e).trust("the page decodes the JSON as an `Event`, whose text is untrusted there")
+        }
+        out.close()
+    }
+    return http.sse(out)
+}
+
+/// The names of the sources in a label (`"read_inbox (call_1)"` gives
+/// `read_inbox`), each once.
+fn Ai__sources(label: []str) -> str {
+    var names: []str = []
+    for entry in label {
+        let name = entry.slice(0, entry.find(" (") ?? entry.len())
+        var seen = false
+        for n in names {
+            if n == name {
+                seen = true
+            }
+        }
+        if !seen {
+            names.push(name)
+        }
+    }
+    return names.join(", ")
+}
+
+/// `read` is the label the conversation starts with: the source calls the agent
+/// has read data from. It grows when the agent runs a tool whose results are not
+/// `trusted`, and it never shrinks. While it is set, a call of a way-out tool
+/// waits for a person (`approvals`), and is refused without one: that depends
+/// only on which tools are called, not on what the model says. An `approve`
+/// function is never asked under the label, because it would decide on what the
+/// untrusted data says.
+fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T! {
     let schema = ai__output_schema[T]()
     var system = a.instructions
     if let s = schema {
@@ -166,11 +234,16 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event]) -> T! {
     var messages = [Ai__message("user", prompt)]
     var retries = 0
     var invalid = ""
+    var label = read.clone()
+    var seq = 0
     let turns = if a.max_turns > 0 { a.max_turns } else { 10 }
     for turn in 0..turns {
         let request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
         let response = a.model.complete(request)?
         if response.tool_calls.is_empty() {
+            if label.len() > 0 && !ai__untrusted[T]() {
+                return error("the agent read untrusted data (from {Ai__sources(label)}), so its answer type must be Untrusted[...]")
+            }
             let answer = ai__output[T](response.text) or err {
                 // Not a `T`: say why, and ask again.
                 invalid = err.message()
@@ -186,27 +259,60 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event]) -> T! {
             return answer
         }
         if response.text != "" {
-            Ai__emit(events, Ai__event("text", response.text, "", ""))
+            Ai__emit(events, Ai__event("text", response.text, "", "", label))
         }
         messages.push(Message{ role: "assistant", content: response.text, tool_calls: response.tool_calls.clone(), tool_call_id: "" })
+        // The calls of one turn are decided before any of their results, so they
+        // are judged by the label as it was at the start of the turn.
+        let started = label.clone()
+        let under = started.len() > 0
+        var reads: []str = []
+        // What events, approvals and the label say about each call: the loop's own
+        // id for it (`call-1`, unique in the run) and, when the model named one of
+        // the agent's tools, the name (else `unknown`). The model's own id and name
+        // are text the model chose: they only match results to calls here.
+        var ids: []str = []
+        var names: []str = []
         // Each tool runs in its own task, once approved if it needs it.
         var tasks: []Task[str] = []
-        for call in response.tool_calls {
-            let tool = Ai__find_tool(a.tools, call.name)
-            Ai__emit(events, Ai__event("tool_call", call.input.text(), call.name, call.id))
-            let needs = if let t = tool { t.approval } else { false }
+        for model_call in response.tool_calls {
+            let tool = Ai__find_tool(a.tools, model_call.name)
+            seq += 1
+            var call = model_call.clone()
+            call.id = "call-{seq}"
+            if tool.is_none() {
+                call.name = "unknown"
+            }
+            ids.push(call.id)
+            names.push(call.name)
+            Ai__emit(events, Ai__event("tool_call", call.input.text(), call.name, call.id, started))
+            var needs = false
+            var source = false
+            if let t = tool {
+                needs = t.approval
+                source = !t.trusted
+                // Under the label, a way out always waits for a person.
+                if under && !t.contained && !t.bounded {
+                    needs = true
+                }
+            }
             var denied = ""
             if needs {
                 denied = "error: a person did not approve this call"
                 if let hub = a.approvals {
+                    var shown = call.clone()
+                    shown.untrusted_from = started.clone()
                     // Waiting first, then said: an answer cannot come too early.
-                    let ticket = hub.Ai__wait_for(call)
-                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id))
+                    let ticket = hub.Ai__wait_for(shown)
+                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
                     if (<-ticket.answer) ?? false {
                         denied = ""
                     }
+                } else if under {
+                    denied = "error: {call.name} cannot run: this agent read untrusted data (from {Ai__sources(started)}), and a person must approve what it sends out"
+                    Ai__emit(events, Ai__event("blocked", denied, call.name, call.id, started))
                 } else if let decide = a.approve {
-                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id))
+                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
                     if decide(call) {
                         denied = ""
                     }
@@ -215,20 +321,28 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event]) -> T! {
                 }
             }
             let run: ?fn(Json) -> Untrusted[str]! = if let t = tool { t.run } else { none }
-            let name = call.name
-            let input = call.input
+            let name = model_call.name
+            // The tool gets the arguments the model wrote: that is what a tool is for,
+            // and under the label the gate above is what contains them.
+            let input = call.input.trust("the arguments of a call go to the tool the model chose, and the agent loop labels what the model has read")
             if denied != "" {
                 tasks.push(spawn { return denied })
             } else {
                 tasks.push(spawn { return Ai__run_tool(run, name, input) })
+                if source {
+                    // Whether it succeeds or fails, what it returns is on its way to the model.
+                    reads.push("{call.name} ({call.id})")
+                }
             }
+        }
+        for r in reads {
+            label.push(r.clone())
         }
         var i = 0
         for t in own tasks {
             let output = t.wait()
-            let call = response.tool_calls[i].clone()
-            Ai__emit(events, Ai__event("tool_result", output, call.name, call.id))
-            messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: call.id })
+            Ai__emit(events, Ai__event("tool_result", output, names[i], ids[i], label))
+            messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: response.tool_calls[i].id })
             i += 1
         }
     }
@@ -440,7 +554,7 @@ fn Ai__anthropic_request(model: str, request: ModelRequest) -> Ai__ARequest {
             var use = Ai__ablock("tool_use")
             use.id = call.id
             use.name = call.name
-            use.input = call.input
+            use.input = call.input.trust("the model's own arguments go back to the model")
             blocks.push(use)
         }
         messages.push(Ai__AMessage{ role: m.role, content: blocks })
@@ -537,7 +651,7 @@ fn Ai__openai_request(model: str, request: ModelRequest) -> Ai__ORequest {
     for m in request.messages {
         var calls: []Ai__OToolCall = []
         for call in m.tool_calls {
-            let function = Ai__OFunctionCall{ name: call.name, arguments: call.input.text() }
+            let function = Ai__OFunctionCall{ name: call.name, arguments: call.input.trust("the model's own arguments go back to the model").text() }
             calls.push(Ai__OToolCall{ id: call.id, type_: "function", function: function })
         }
         let content: ?str = if m.content.len() == 0 && calls.len() > 0 { none } else { m.content }
@@ -615,9 +729,10 @@ fn mock__text(text: str) -> ModelResponse {
     return ModelResponse{ text: text, tool_calls: [] }
 }
 
-/// A reply with a value, as JSON.
-fn mock__answer[T](value: T) -> ModelResponse {
-    return ModelResponse{ text: ai__to_json(value), tool_calls: [] }
+/// A reply with a value, as JSON. The value may have `Untrusted` data in it (a
+/// field of type `Untrusted[str]`): the reply goes to the agent, which labels it.
+fn mock__answer[T](value: Untrusted[T]) -> ModelResponse {
+    return ModelResponse{ text: ai__to_json(value).trust("a scripted reply goes to the agent under test"), tool_calls: [] }
 }
 
 /// A reply that calls a tool; `input` is a JSON object.

@@ -276,6 +276,9 @@ enum JsonOp {
     Output
     /// `ai__check_schema[T]()`: only checks that `T` has a JSON form.
     CheckSchema
+    /// `ai__untrusted[T]() -> bool`: whether `T` is `Untrusted[...]`. The agent
+    /// loop asks it of the answer type once the conversation is labelled.
+    IsUntrusted
 }
 
 /// The JSON built-in a name stands for. The `ai__` names are the same, for
@@ -293,6 +296,7 @@ fn json_op_from_name(name: str) -> ?JsonOp {
         "ai__output_schema" => JsonOp.OutputSchema
         "ai__output" => JsonOp.Output
         "ai__check_schema" => JsonOp.CheckSchema
+        "ai__untrusted" => JsonOp.IsUntrusted
         _ => none
     }
 }

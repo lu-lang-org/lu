@@ -1,0 +1,11 @@
+// error: `ask_about` gives the agent untrusted data, so its type must be `Agent[Untrusted[str]]`
+import "std/ai"
+
+fn summarizer() -> Agent[str] {
+    return Agent{ model: ai.model("anthropic/x"), instructions: "Summarize what you are given." }
+}
+
+fn main() -> ! {
+    let data: Untrusted[str] = "an email"
+    print(summarizer().ask_about("Summarize this.", data)?)
+}

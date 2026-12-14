@@ -1,6 +1,7 @@
 === tests/js/browser_entry.lu (exit 0)
 === tests/js/int_range.lu (exit 0)
 === tests/js/native_const.lu (exit 0)
+=== tests/js/untrusted_event.lu (exit 0)
 === tests/run/agent_server.lu (exit 0)
 tool delete_file: nothing (pure)
 === tests/run/agents.lu (exit 0)
@@ -9,7 +10,7 @@ tool search_web: nothing (pure)
 tool double: nothing (pure)
 tool broken: nothing (pure)
 === tests/run/agents_names.lu (exit 0)
-agent at tests/run/agents_names.lu:28:27: tools not known at compile time; checked when it runs
+agent at tests/run/agents_names.lu:29:38: tools not known at compile time; checked when it runs
 === tests/run/approvals.lu (exit 0)
 tool danger: nothing (pure)
 === tests/run/arithmetic.lu (exit 0)
@@ -111,6 +112,13 @@ agent at tests/run/untrusted_agents.lu:41:12: untrusted input (read_inbox), priv
 agent at tests/run/untrusted_agents.lu:66:12: untrusted input (read_inbox)
 agent at tests/run/untrusted_agents.lu:72:12: private data (find_contact), a way out (send_email)
 === tests/run/untrusted_bound.lu (exit 0)
+=== tests/run/untrusted_bounded.lu (exit 0)
+tool by_number: net("h.example.org"); returns untrusted data
+tool by_plain: net("h.example.org"); returns untrusted data
+tool by_list: net("h.example.org"); returns untrusted data, a way out (sends model-chosen text to h.example.org)
+tool by_wrap: net("h.example.org"); returns untrusted data, a way out (sends model-chosen text to h.example.org)
+tool by_map: net("h.example.org"); returns untrusted data, a way out (sends model-chosen text to h.example.org)
+tool by_maybe: net("h.example.org"); returns untrusted data, a way out (sends model-chosen text to h.example.org)
 === tests/run/untrusted_check.lu (exit 0)
 one_of at tests/run/untrusted_check.lu:41:12 in known
 one_of at tests/run/untrusted_check.lu:49:17 in main
@@ -133,8 +141,20 @@ tool by_path: net("docs.example.org"); returns untrusted data, a way out (sends 
 tool by_query: net("docs.example.org"), net("wiki.example.org"); returns untrusted data, a way out (sends model-chosen text to docs.example.org, wiki.example.org)
 agent at tests/run/untrusted_hosts.lu:63:12: untrusted input (read_inbox; by_kind), private data (find_contact)
 agent at tests/run/untrusted_hosts.lu:69:12: untrusted input (by_path; by_query), private data (find_contact), a way out (by_path, needs approval; by_query, needs approval)
+=== tests/run/untrusted_ids.lu (exit 0)
+tool read_page: net("pages.example.org"); returns untrusted data
+tool send_email: net("smtp.example.org"); a way out
+agent at tests/run/untrusted_ids.lu:48:42: tools not known at compile time; checked when it runs
 === tests/run/untrusted_join.lu (exit 0)
 === tests/run/untrusted_json.lu (exit 0)
+=== tests/run/untrusted_label.lu (exit 0)
+tool read_page: net("pages.example.org"); returns untrusted data
+tool fetch: net("docs.example.org"); returns untrusted data, a way out (sends model-chosen text to docs.example.org)
+tool send_email: net("smtp.example.org"); a way out
+tool note: nothing (pure)
+agent at tests/run/untrusted_label.lu:65:12: tools not known at compile time; checked when it runs
+agent at tests/run/untrusted_label.lu:116:12: tools not known at compile time; checked when it runs
+agent at tests/run/untrusted_label.lu:200:40: tools not known at compile time; checked when it runs
 === tests/run/untrusted_late_tools.lu (exit 0)
 tool read_inbox: net("mail.example.org"); returns untrusted data
 agent at tests/run/untrusted_late_tools.lu:27:37: tools not known at compile time; checked when it runs
@@ -145,6 +165,8 @@ agent at tests/run/untrusted_late_tools.lu:41:5: tools not known at compile time
 agent at tests/run/untrusted_late_tools.lu:45:37: tools not known at compile time; checked when it runs
 vouch at tests/run/untrusted_late_tools.lu:58:5 in vouched: Tool sets trusted
 vouch at tests/run/untrusted_late_tools.lu:59:5 in vouched: Tool sets contained
+vouch at tests/run/untrusted_late_tools.lu:60:5 in vouched: Tool sets bounded
+vouch at tests/run/untrusted_late_tools.lu:67:12 in reading: Tool sets bounded
 === tests/run/untrusted_lift.lu (exit 0)
 trust at tests/run/untrusted_lift.lu:57:11 in main: "shown only"
 trust at tests/run/untrusted_lift.lu:70:11 in main: "shown only"

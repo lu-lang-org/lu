@@ -197,6 +197,31 @@ fn caps_audit_is_left_out_when_there_are_errors() {
     }
 }
 
+/// The version of the email assistant that does not compile gives the errors
+/// SPEC §10 shows ("Example: the email assistant"), word for word (the places,
+/// which the spec only illustrates, apart).
+#[test]
+fn email_assistant_draft_errors() {
+    let program = tests().join("errors").join("email_assistant_unsafe.lu");
+    let out = Command::new(lu()).arg("check").arg(&program).output().unwrap();
+    assert!(!out.status.success(), "the unsafe assistant compiled");
+    let shown: Vec<String> = String::from_utf8_lossy(&out.stderr)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("-->"))
+        .map(str::to_string)
+        .collect();
+    let expected = "\
+error: this agent has the lethal trifecta: untrusted input from `read_inbox`, private data from `find_contact`, and a way out through `send_email`
+  = help: require a person with `ai.tool(send_email).needs_approval()`, or split the agent so that the one that reads has no way out
+note: `send_email` can send data out: `uses net(\"smtp.example.org\")`
+
+error: the answers of this agent depend on untrusted data from `read_inbox`, so its type must be `Agent[Untrusted[str]]`
+  = help: an untrusted answer can still be shown; check what you act on with `.one_of`, `.validate` or `.trust`
+
+2 errors found";
+    assert_eq!(shown.join("\n"), expected);
+}
+
 /// The JavaScript of the programs that have a browser part or run in
 /// JavaScript, the modules, and the diagnostics `emit-js` gives for the error
 /// cases (the ones about the browser among them).

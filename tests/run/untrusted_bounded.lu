@@ -1,0 +1,75 @@
+// A source that names its hosts is not a way out only when nothing the model
+// writes can travel in its parameters. A list or a map can, whatever its items
+// (`[]int` spells out text), and so can a struct or an enum that holds one.
+import "std/ai"
+
+struct Wrap {
+    data: []int
+}
+
+struct Plain {
+    count: int
+    wide: bool
+}
+
+enum Mode {
+    Fast
+    Slow
+}
+
+/// Takes a number.
+fn by_number(
+    /// A number.
+    n: int,
+) -> Untrusted[str]! uses net("h.example.org") {
+    return "x"
+}
+
+/// Takes plain data.
+fn by_plain(
+    /// Numbers and flags.
+    p: Plain,
+    /// A mode.
+    mode: Mode,
+) -> Untrusted[str]! uses net("h.example.org") {
+    return "x"
+}
+
+/// Takes a list of numbers.
+fn by_list(
+    /// Numbers.
+    n: []int,
+) -> Untrusted[str]! uses net("h.example.org") {
+    return "x"
+}
+
+/// Takes a struct that holds a list.
+fn by_wrap(
+    /// The wrapped list.
+    w: Wrap,
+) -> Untrusted[str]! uses net("h.example.org") {
+    return "x"
+}
+
+/// Takes a map.
+fn by_map(
+    /// Flags by number.
+    m: map[str]int,
+) -> Untrusted[str]! uses net("h.example.org") {
+    return "x"
+}
+
+/// Takes an optional list.
+fn by_maybe(
+    /// Numbers, maybe.
+    n: ?[]int,
+) -> Untrusted[str]! uses net("h.example.org") {
+    return "x"
+}
+
+fn main() {
+    let tools = [ai.tool(by_number), ai.tool(by_plain), ai.tool(by_list), ai.tool(by_wrap), ai.tool(by_map), ai.tool(by_maybe)]
+    for t in tools {
+        print("{t.spec.name}: bounded={t.bounded}")
+    }
+}

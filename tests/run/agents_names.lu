@@ -24,7 +24,8 @@ fn main() -> ! {
     print(answer(model, t)?)
 }
 
-fn answer(model: own Model, t: own Tool) -> str! {
-    let bot: Agent[str] = Agent{ model: model, instructions: "x", tools: [t] }
+// A tool built by hand is a source of untrusted data: the answer is untrusted too.
+fn answer(model: own Model, t: own Tool) -> Untrusted[str]! {
+    let bot: Agent[Untrusted[str]] = Agent{ model: model, instructions: "x", tools: [t] }
     return bot.ask("hi")
 }

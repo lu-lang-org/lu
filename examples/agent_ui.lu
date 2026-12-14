@@ -43,15 +43,8 @@ fn route(req: Request, approvals: Approvals) -> Response {
         return http.script()
     }
     if req.path == "/ask" {
-        let events = agent(approvals).stream(req.query.get("q") ?? "")
-        let out = chan[str](64)
-        spawn {
-            for e in events {
-                out <- to_json(e)
-            }
-            out.close()
-        }
-        return http.sse(out)
+        // The events go to the page as they are: their text stays untrusted there.
+        return ai.sse(agent(approvals).stream(req.query.get("q") ?? ""))
     }
     if req.path == "/decide" {
         let yes = (req.query.get("yes") ?? "") == "true"
@@ -66,7 +59,9 @@ fn route(req: Request, approvals: Approvals) -> Response {
 // -------------------------------------------------------------------- page
 
 struct Page {
-    lines: []str
+    /// What the agent did. It comes from outside (the text of a tool's result can
+    /// say anything), so it is shown with `ui.text`, never put in an attribute.
+    lines: []Untrusted[str]
     /// The tool call waiting for the person's answer.
     waiting: ?Event
 }
@@ -86,11 +81,14 @@ fn view(page: Page, msgs: chan[Msg]) -> View {
         ui.el("ul", lines).attr("id", "events"),
     ]
     if let call = page.waiting {
-        parts.push(ui.el("div", [
-            ui.text("The agent wants to run {call.name} with {call.text}. "),
-            ui.el("button", [ui.text("Approve")]).attr("id", "approve").on("click", fn(v: str) { msgs <- Msg.Decide(true) }),
-            ui.el("button", [ui.text("Deny")]).attr("id", "deny").on("click", fn(v: str) { msgs <- Msg.Decide(false) }),
-        ]).attr("id", "approval"))
+        var asked = [ui.text("The agent wants to run {call.name} with {call.text}. ")]
+        // An agent that has read untrusted data asks for every way out: say where from.
+        if call.untrusted_from.len() > 0 {
+            asked.push(ui.text("It decided after reading untrusted data from: {call.untrusted_from.join(", ")}. "))
+        }
+        asked.push(ui.el("button", [ui.text("Approve")]).attr("id", "approve").on("click", fn(v: str) { msgs <- Msg.Decide(true) }))
+        asked.push(ui.el("button", [ui.text("Deny")]).attr("id", "deny").on("click", fn(v: str) { msgs <- Msg.Decide(false) }))
+        parts.push(ui.el("div", asked).attr("id", "approval"))
     }
     return ui.el("main", parts)
 }

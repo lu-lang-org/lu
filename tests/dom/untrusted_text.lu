@@ -1,0 +1,26 @@
+// Untrusted text in a page: `ui.text` takes it and shows it as text, escaped,
+// so markup in it never becomes elements. It comes from the wire with its label
+// (a struct with an `Untrusted` field decodes the same way), and it cannot be
+// put in an attribute: that is a compile error (tests/errors/untrusted_event_attr.lu).
+import "std/ui"
+
+struct Note {
+    from: str
+    /// Written by whoever sent the note.
+    text: Untrusted[str]
+}
+
+fn view(notes: []Note) -> View {
+    var items: []View = []
+    for note in notes {
+        // `"{note.from}: {note.text}"` is untrusted text too.
+        items.push(ui.el("li", [ui.text("{note.from}: {note.text}")]))
+    }
+    return ui.el("ul", items).attr("id", "notes")
+}
+
+fn browser() -> ! {
+    let wire = "[\{\"from\": \"ana\", \"text\": \"hello\"\}, \{\"from\": \"eve\", \"text\": \"<img src=x onerror=alert(1)> & <b>bold</b>\"\}]"
+    let notes = from_json[[]Note](wire)?
+    ui.render("#app", view(notes))
+}

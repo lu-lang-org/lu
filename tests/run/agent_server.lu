@@ -27,15 +27,7 @@ fn agent(approvals: Approvals) -> Agent[str] {
 
 fn route(req: Request, approvals: Approvals) -> Response {
     if req.path == "/chat" {
-        let events = agent(approvals).stream(req.query.get("prompt") ?? "")
-        let out = chan[str](64)
-        spawn {
-            for e in events {
-                out <- http.event(e.kind, to_json(e))
-            }
-            out.close()
-        }
-        return http.sse(out)
+        return ai.sse(agent(approvals).stream(req.query.get("prompt") ?? ""))
     }
     if req.path == "/approve" {
         let id = req.query.get("id") ?? ""

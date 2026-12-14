@@ -1,0 +1,13 @@
+// error: expected `str`, found `Untrusted[str]`
+import "std/ai"
+import "std/ui"
+
+// The text of an event comes from outside: it can be shown, but an attribute
+// (an `src` or `href` fetches a URL) is not a place for it.
+fn view(event: Event) -> View {
+    return ui.el("a", [ui.text(event.text)]).attr("href", event.text)
+}
+
+fn main() {
+    print(ui.html(ui.text("x")))
+}

@@ -813,8 +813,8 @@ fn (g: mut ToolGen) result_text(value: own Expr, span: Span) -> Expr {
 /// `ai.tool(f)`, for `f(a: A, b: B) -> R`: `f__args { a: A, b: B }`,
 /// `f__run(input: Json) -> str!` and `f__tool() -> Tool`. The tool is labelled
 /// from the signature and the `uses` clause of `f`: `trusted` when its result has
-/// no `Untrusted` in it, `contained` when it cannot send data out, `private`
-/// when it reads private data.
+/// no `Untrusted` in it, `contained` when it cannot send data out, `bounded` for
+/// a source that only reads (see below), `private` when it reads private data.
 fn (g: mut ToolGen) tool(f: FnDecl, program: Program, items: mut []Item) {
     let span = f.name_span
     let name = f.name
@@ -897,23 +897,41 @@ fn (g: mut ToolGen) tool(f: FnDecl, program: Program, items: mut []Item) {
     // What the tool is for the agent that has it: a source of untrusted data, a
     // way out, a reader of private data (see `taint.lu`).
     var contained = true
+    var anywhere = false
     var private = false
     for c in f.caps.clone() ?? [] {
         if is_way_out_cap(c) {
             contained = false
+            // `net("host")` reaches a host the program names; the rest reach anywhere.
+            if c.kind != "net" || (c.arg ?? "") == "*" {
+                anywhere = true
+            }
         }
         if is_private_cap(c) {
             private = true
         }
     }
+    // A source that reaches only the hosts the program names, and takes nothing
+    // the model could write text in, is how the agent reads, not a way out (the
+    // same rule as `tool_facts` in `taint.lu`, for the agent loop to follow).
+    var text_param = false
+    for p in f.params {
+        var seen_text: []str = []
+        if type_carries_text(program, p.ty, mut seen_text) {
+            text_param = true
+        }
+    }
+    let bounded = untrusted_result && !contained && !anywhere && !text_param
     let trusted_flag = g.expr(ExprKind.Bool(!untrusted_result), span)
     let contained_flag = g.expr(ExprKind.Bool(contained), span)
+    let bounded_flag = g.expr(ExprKind.Bool(bounded), span)
     let private_flag = g.expr(ExprKind.Bool(private), span)
     let tool_fields = [
         field_init("spec", spec, span),
         field_init("run", run, span),
         field_init("trusted", trusted_flag, span),
         field_init("contained", contained_flag, span),
+        field_init("bounded", bounded_flag, span),
         field_init("private", private_flag, span),
     ]
     let tool = g.struct_lit("Tool", tool_fields, span)

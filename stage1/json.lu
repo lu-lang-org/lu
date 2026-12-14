@@ -178,6 +178,9 @@ fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
     let call = g.info.json_calls.get(e.id) ?? JsonCall{ op: JsonOp.Encode, ty: Ty.Bad }
     let op = call.op
     let ty = call.ty.clone()
+    if op == JsonOp.IsUntrusted {
+        return if is_untrusted(ty) { "true" } else { "false" }
+    }
     var arg = ""
     if args.len() > 0 {
         // The built-ins only read their argument: a temporary dies with the statement.

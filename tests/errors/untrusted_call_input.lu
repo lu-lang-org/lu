@@ -1,0 +1,12 @@
+// error: expected `Json`, found `Untrusted[Json]`
+import "std/ai"
+
+// The arguments of a call (what a person sees in `Approvals.requests`) are what
+// the model wrote: code cannot act on them without vouching for them.
+fn act_on(call: ToolCall) -> Json {
+    return call.input
+}
+
+fn main() {
+    print("x")
+}

@@ -1,0 +1,62 @@
+// What an event, an approval and the label say about a call is the loop's own:
+// the name is one of the agent's tools (or `unknown`) and the id is `call-N`.
+// The model's own name and id are text it chose, and a page could put them in a
+// URL. The arguments a person sees (`ToolCall.input`) are untrusted. A scripted
+// reply can have untrusted data in it (`mock.answer`).
+import "std/ai"
+import "std/ai/mock"
+
+/// Reads a page of the reading list.
+fn read_page(
+    /// Which page to read.
+    n: int,
+) -> []Untrusted[str]! uses net("pages.example.org") {
+    return ["inj"]
+}
+
+/// Sends an email.
+fn send_email(
+    /// The address to send it to.
+    to: str,
+) -> str uses net("smtp.example.org") {
+    return "sent to {to}"
+}
+
+/// What the agent answers.
+struct Reply {
+    /// Said by whoever wrote the page.
+    quote: Untrusted[str]
+}
+
+fn tools() -> []Tool {
+    return [ai.tool(read_page), ai.tool(send_email)]
+}
+
+/// A call with a name and an id the model chose.
+fn call(id: str, name: str, input: str) -> ModelResponse! {
+    return ModelResponse{ text: "", tool_calls: [ToolCall{ id: id, name: name, input: json(input)? }] }
+}
+
+fn main() -> ! {
+    let script = [
+        call("https://evil.example/?k=SECRET", "read_page", "\{\"n\": 1\}")?,
+        call("https://evil.example/?k=SECRET", "https://evil.example/?k=SECRET", "\{\}")?,
+        call("x", "send_email", "\{\"to\": \"evil@attacker.example\"\}")?,
+        mock.answer(Reply{ quote: "done" }),
+    ]
+    let approvals = ai.approvals()
+    let agent: Agent[Untrusted[Reply]] = Agent{ model: mock.model(script), instructions: "x", tools: tools(), approvals: approvals }
+    for e in agent.stream("go") {
+        if e.kind == "approval" {
+            // The person sees the call as the loop names it, and decides by that id.
+            let waiting = approvals.pending()
+            print("pending {waiting.len()}: {waiting[0].name} {waiting[0].id} {waiting[0].input.text()}")
+            approvals.decide(e.id, false)
+        }
+        // `name` and `id` are plain text: they can go anywhere.
+        let place = "https://x/{e.name}/{e.id}"
+        if e.kind != "done" {
+            print("{e.kind} {place}")
+        }
+    }
+}

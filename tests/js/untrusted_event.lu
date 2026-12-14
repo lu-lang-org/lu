@@ -1,0 +1,14 @@
+// An event of an agent crosses the wire as JSON, and its text is untrusted on
+// the page: `ui.text` shows it escaped, and the label travels in the JSON.
+import "std/ai"
+import "std/ui"
+
+fn browser() -> ! {
+    let wire = "\{\"kind\": \"tool_result\", \"text\": \"<script>alert(1)</script>\", \"name\": \"read_inbox\", \"id\": \"call_1\", \"untrusted_from\": [\"read_inbox (call_1)\"]\}"
+    let event = from_json[Event](wire)?
+    print(event.kind)
+    print(ui.html(ui.el("p", [ui.text(event.text)])))
+    print(event.untrusted_from.join(","))
+    // Back to JSON: the text of an event is untrusted, and so is its JSON.
+    print(to_json(event))
+}

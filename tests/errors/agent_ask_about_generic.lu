@@ -1,0 +1,13 @@
+// error: `ask_about` gives the agent untrusted data, so its answer type must be `Untrusted[...]`
+import "std/ai"
+import "std/ai/mock"
+
+// Fine with `T` abstract; the instantiation with `str` is not.
+fn about[T](a: Agent[T]) -> T! {
+    return a.ask_about("Summarize this.", "an email")
+}
+
+fn main() -> ! {
+    let a: Agent[str] = Agent{ model: mock.model([mock.text("x")]), instructions: "x" }
+    print(about(a)?)
+}

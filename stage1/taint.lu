@@ -115,9 +115,9 @@ fn decl_has_untrusted(program: Program, name: str, seen: mut []str) -> bool {
 }
 
 /// Whether a parameter of this type can carry text the model chose: `str`,
-/// `Json`, a list, map, optional or `Untrusted` of one, or a struct or enum that
-/// has one in a field, at any depth. `int`, `bool`, `float` and enums without
-/// payloads cannot.
+/// `Json`, any list or map (whatever its items: a `[]int` can encode text), an
+/// optional or `Untrusted` of one of these, or a struct or enum that has one in a
+/// field, at any depth. `int`, `bool`, `float` and enums without payloads cannot.
 fn type_carries_text(program: Program, t: TypeExpr, seen: mut []str) -> bool {
     var found = false
     match t.kind {
@@ -139,18 +139,14 @@ fn type_carries_text(program: Program, t: TypeExpr, seen: mut []str) -> bool {
             }
         }
         List(inner) => {
-            found = type_carries_text(program, inner, mut seen)
+            // A list can say whatever it likes with its items and its length (`[]int` encodes text).
+            found = true
         }
         Optional(inner) => {
             found = type_carries_text(program, inner, mut seen)
         }
         Map(key, value) => {
-            if type_carries_text(program, key, mut seen) {
-                found = true
-            }
-            if type_carries_text(program, value, mut seen) {
-                found = true
-            }
+            found = true
         }
         Result(value, err) => {
             if let v = value {
@@ -356,7 +352,7 @@ fn hand_built_tool(e: Expr, fields: []FieldInit) -> ToolFacts {
         if f.name == "trusted" && is_true(f.value) {
             t.source = false
         }
-        if f.name == "contained" && is_true(f.value) {
+        if (f.name == "contained" || f.name == "bounded") && is_true(f.value) {
             t.way_out = false
         }
         if f.name == "private" && is_true(f.value) {
@@ -740,27 +736,25 @@ fn (w: mut TaintWalker) agent(e: Expr, fields: []FieldInit) {
     }
 }
 
-/// A `Tool` literal: one that says it is `trusted` or `contained` vouches for
-/// itself, and `lu caps` lists it.
+/// A `Tool` literal: one that says it is `trusted`, `contained` or `bounded`
+/// vouches for itself, and `lu caps` lists it.
 fn (w: mut TaintWalker) tool_literal(e: Expr, fields: []FieldInit) {
-    var trusted = false
-    var contained = false
-    for f in fields {
-        if f.name == "trusted" && !is_false(f.value) {
-            trusted = true
-        }
-        if f.name == "contained" && !is_false(f.value) {
-            contained = true
+    var set: []str = []
+    for name in ["trusted", "contained", "bounded"] {
+        for f in fields {
+            if f.name == name && !is_false(f.value) {
+                set.push(name)
+            }
         }
     }
-    if !trusted && !contained {
+    if set.len() == 0 {
         return
     }
-    var detail = "Tool sets trusted"
-    if contained && !trusted {
-        detail = "Tool sets contained"
-    } else if contained {
-        detail = "Tool sets trusted and contained"
+    var detail = "Tool sets {set[0]}"
+    if set.len() == 2 {
+        detail = "Tool sets {set[0]} and {set[1]}"
+    } else if set.len() == 3 {
+        detail = "Tool sets {set[0]}, {set[1]} and {set[2]}"
     }
     w.vouches.push(VouchSite{ kind: "vouch", at: e.span.start, owner: w.owner, detail: detail })
 }
@@ -843,7 +837,7 @@ fn (w: mut TaintWalker) assigned(target: Expr, value: Expr) {
     w.unknown(ident_of(target))
     match target.kind {
         Field(x, field, span) => {
-            if (field == "trusted" || field == "contained") && is_named_struct(w.info.ty(x), "Tool") && !is_false(value) {
+            if (field == "trusted" || field == "contained" || field == "bounded") && is_named_struct(w.info.ty(x), "Tool") && !is_false(value) {
                 w.vouches.push(VouchSite{ kind: "vouch", at: target.span.start, owner: w.owner, detail: "Tool sets {field}" })
             }
         }

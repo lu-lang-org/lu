@@ -1,0 +1,12 @@
+// error: expected `str`, found `Untrusted[str]`
+import "std/ai"
+import "std/http"
+
+// The URL of a request can carry data out.
+fn follow(event: Event) -> ! {
+    http.get("https://example.org/?q={event.text}", [])?
+}
+
+fn main() {
+    print("x")
+}

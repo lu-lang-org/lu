@@ -1,0 +1,49 @@
+// error: this agent has the lethal trifecta: untrusted input from `read_inbox`, private data from `find_contact`, and a way out through `send_email`
+// The version of examples/email_assistant.lu that does not compile (SPEC §10, "Example: the
+// email assistant"); `email_assistant_draft_errors` in tests/stage1.rs checks the whole output.
+import "std/ai"
+
+/// An email in the inbox.
+struct Email {
+    /// Who sent it.
+    from: str
+    subject: str
+    body: str
+}
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read (1-20).
+    limit: int,
+) -> []Untrusted[Email]! uses net("mail.example.org") {
+    return []
+}
+
+/// Finds a contact's email address in the address book.
+fn find_contact(
+    /// The contact's name.
+    name: str,
+) -> ?str uses fs.read("./contacts") {
+    return none
+}
+
+/// Sends an email.
+fn send_email(
+    /// The address to send it to.
+    to: str,
+    subject: str,
+    body: str,
+) -> ! uses net("smtp.example.org") {
+}
+
+fn assistant() -> Agent[str] {
+    return Agent{
+        model: ai.model("anthropic/claude-opus-5-5"),
+        instructions: "You read and answer the user's email.",
+        tools: [ai.tool(read_inbox), ai.tool(find_contact), ai.tool(send_email)],
+    }
+}
+
+fn main() -> ! {
+    print(assistant().ask("Summarize my inbox and tell Ana I'll be late")?)
+}

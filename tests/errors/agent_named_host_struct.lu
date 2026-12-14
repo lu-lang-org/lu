@@ -1,0 +1,25 @@
+// error: `search` sends what the model writes in `filter` to docs.example.org
+import "std/ai"
+
+struct Filter {
+    /// Words to look for.
+    words: []str
+    limit: int
+}
+
+/// Searches the documentation.
+fn search(
+    /// What to look for.
+    filter: Filter,
+) -> Untrusted[str]! uses net("docs.example.org") {
+    return "result"
+}
+
+// A struct that holds text at any depth can carry it.
+fn assistant() -> Agent[Untrusted[str]] {
+    return Agent{ model: ai.model("anthropic/x"), instructions: "x", tools: [ai.tool(search)] }
+}
+
+fn main() {
+    let a = assistant()
+}

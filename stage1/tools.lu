@@ -124,7 +124,7 @@ fn expand_tools(program: Program, generated: int) -> Expansion {
     let tool_names = gen.tools.clone()
     for name in tool_names {
         if let f = functions.get(name) {
-            gen.tool(f, mut items)
+            gen.tool(f, program, mut items)
             limited.push(Limited{ name: name, span: f.name_span, caps: f.caps ?? [], is_tool: true })
         }
     }
@@ -802,9 +802,20 @@ fn field_init(name: str, value: own Expr, span: Span) -> FieldInit {
     return FieldInit{ name: name, value: value, span: span }
 }
 
+/// The text a tool gives the model is its result as JSON. `Tool.run` returns
+/// `Untrusted[str]!` for every tool: when the result has untrusted data in it, so
+/// does the text, and the agent loop (`Ai__run_tool`) is the one place that
+/// vouches for it, where it hands the text to the model.
+fn (g: mut ToolGen) result_text(value: own Expr, span: Span) -> Expr {
+    return g.call("ai__to_json", [value], span)
+}
+
 /// `ai.tool(f)`, for `f(a: A, b: B) -> R`: `f__args { a: A, b: B }`,
-/// `f__run(input: Json) -> str!` and `f__tool() -> Tool`.
-fn (g: mut ToolGen) tool(f: FnDecl, items: mut []Item) {
+/// `f__run(input: Json) -> str!` and `f__tool() -> Tool`. The tool is labelled
+/// from the signature and the `uses` clause of `f`: `trusted` when its result has
+/// no `Untrusted` in it, `contained` when it cannot send data out, `private`
+/// when it reads private data.
+fn (g: mut ToolGen) tool(f: FnDecl, program: Program, items: mut []Item) {
     let span = f.name_span
     let name = f.name
     let doc = f.doc ?? ""
@@ -845,8 +856,12 @@ fn (g: mut ToolGen) tool(f: FnDecl, items: mut []Item) {
     g.limited_call(f, call_args, span, mut stmts)
     var ret_span = span
     var shape = 3
+    // Whether the result has untrusted data in it.
+    var untrusted_result = false
     if let r = f.ret {
         ret_span = r.span
+        var seen: []str = []
+        untrusted_result = type_has_untrusted(program, r, mut seen)
         match r.kind {
             Result(value, err) => {
                 shape = if value.is_some() { 2 } else { 1 }
@@ -865,12 +880,13 @@ fn (g: mut ToolGen) tool(f: FnDecl, items: mut []Item) {
     } else if shape == 2 {
         let r = g.ident("r", ret_span)
         let checked = g.expr(ExprKind.Propagate(r), ret_span)
-        stmts.push(Stmt.Return(g.call("ai__to_json", [checked], ret_span), span))
+        stmts.push(Stmt.Return(g.result_text(checked, ret_span), span))
     } else {
         let r = g.ident("r", ret_span)
-        stmts.push(Stmt.Return(g.call("ai__to_json", [r], ret_span), span))
+        stmts.push(Stmt.Return(g.result_text(r, ret_span), span))
     }
-    let fallible_str = TypeExpr{ kind: TypeKind.Result(named_type("str", span), none), span: span }
+    let untrusted_text = TypeExpr{ kind: TypeKind.App("Untrusted", [named_type("str", span)]), span: span }
+    let fallible_str = TypeExpr{ kind: TypeKind.Result(untrusted_text, none), span: span }
     items.push(g.function("{name}__run", [input], fallible_str, stmts, f.body.span))
 
     // f__tool() -> Tool
@@ -878,6 +894,28 @@ fn (g: mut ToolGen) tool(f: FnDecl, items: mut []Item) {
     let spec_fields = [field_init("name", g.string(name, span), span), field_init("description", g.string(doc, span), span), field_init("schema", schema, span)]
     let spec = g.struct_lit("ToolSpec", spec_fields, span)
     let run = g.ident("{name}__run", span)
-    let tool = g.struct_lit("Tool", [field_init("spec", spec, span), field_init("run", run, span)], span)
+    // What the tool is for the agent that has it: a source of untrusted data, a
+    // way out, a reader of private data (see `taint.lu`).
+    var contained = true
+    var private = false
+    for c in f.caps.clone() ?? [] {
+        if is_way_out_cap(c) {
+            contained = false
+        }
+        if is_private_cap(c) {
+            private = true
+        }
+    }
+    let trusted_flag = g.expr(ExprKind.Bool(!untrusted_result), span)
+    let contained_flag = g.expr(ExprKind.Bool(contained), span)
+    let private_flag = g.expr(ExprKind.Bool(private), span)
+    let tool_fields = [
+        field_init("spec", spec, span),
+        field_init("run", run, span),
+        field_init("trusted", trusted_flag, span),
+        field_init("contained", contained_flag, span),
+        field_init("private", private_flag, span),
+    ]
+    let tool = g.struct_lit("Tool", tool_fields, span)
     items.push(g.function("{name}__tool", [], named_type("Tool", span), [Stmt.Return(tool, span)], span))
 }

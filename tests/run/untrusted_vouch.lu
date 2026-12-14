@@ -1,0 +1,59 @@
+// A `Tool` written by hand is untrusted and a way out unless it says it is
+// `trusted` and `contained`, and then its author answers for it (`lu caps` lists
+// it). The compiler checks the agents whose tools it can see: a list of
+// `ai.tool(f)` calls and `Tool` literals, written in the `Agent` literal or in a
+// `let` of the same function. Tools built at run time are left to the agent loop.
+import "std/ai"
+import "std/ai/mock"
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return ["hello"]
+}
+
+fn run_remote(input: Json) -> Untrusted[str]! {
+    return "remote says hi"
+}
+
+fn remote_spec() -> ToolSpec {
+    return ToolSpec{ name: "remote", description: "Asks the remote tool server.", schema: json_schema[str]() }
+}
+
+// A tool from a library, vouched for by whoever wrote this: its results are
+// trusted.
+fn remote_tool() -> Tool {
+    return Tool{ spec: remote_spec(), run: run_remote, trusted: true }
+}
+
+// The tools are in a `let`: seen. The remote tool is trusted and contained.
+fn seen() -> Agent[Untrusted[str]] {
+    let remote = Tool{ spec: remote_spec(), run: run_remote, trusted: true, contained: true }
+    let tools = [remote, ai.tool(read_inbox)]
+    let model = mock.model([mock.tool_call("remote", "\{\}"), mock.text("seen")])
+    return Agent{ model: model, instructions: "x", tools: tools }
+}
+
+// The tools come from a function: not seen, so the agent loop covers it.
+fn built() -> []Tool {
+    return [remote_tool(), ai.tool(read_inbox)]
+}
+
+fn unseen() -> Agent[Untrusted[str]] {
+    let model = mock.model([mock.tool_call("remote", "\{\}"), mock.text("unseen")])
+    return Agent{ model: model, instructions: "x", tools: built() }
+}
+
+// Some of the tools are seen: the compiler checks those.
+fn partly() -> Agent[Untrusted[str]] {
+    let model = mock.model([mock.text("partly")])
+    return Agent{ model: model, instructions: "x", tools: [ai.tool(read_inbox), remote_tool()] }
+}
+
+fn main() -> ! {
+    print(seen().ask("go")?)
+    print(unseen().ask("go")?)
+    print(partly().ask("go")?)
+}

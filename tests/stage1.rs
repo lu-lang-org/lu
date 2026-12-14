@@ -183,6 +183,20 @@ fn caps_snapshot() {
     snapshot("caps", "caps", programs);
 }
 
+/// A program with errors gets only the tool lines from `lu caps`: no agent
+/// lines, also when the errors are about its agents.
+#[test]
+fn caps_audit_is_left_out_when_there_are_errors() {
+    for name in ["agent_trifecta", "agent_named_host_text", "agent_approve_function"] {
+        let program = tests().join("errors").join(format!("{name}.lu"));
+        let out = Command::new(lu()).arg("caps").arg(&program).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name}: lu caps failed");
+        assert!(stdout.contains("tool "), "{name}: no tool lines:\n{stdout}");
+        assert!(!stdout.contains("agent at"), "{name}: agent lines in a program with errors:\n{stdout}");
+    }
+}
+
 /// The JavaScript of the programs that have a browser part or run in
 /// JavaScript, the modules, and the diagnostics `emit-js` gives for the error
 /// cases (the ones about the browser among them).

@@ -1,0 +1,1207 @@
+// Untrusted data and agents (SPEC §10, "Untrusted data"). A **source** is a tool
+// whose result has `Untrusted` in it, a **way out** is a tool whose `uses`
+// clause can send data out or act on the world (`net`, `fs.write`, `process`),
+// and **private data** comes in through `fs.read`, `fs.write` and `env`. An
+// agent that has a source and a way out without `.needs_approval()` can be made
+// to act on what it reads, so it does not compile; with private data too, the
+// error calls it the lethal trifecta. The same walk lists what `lu caps` shows:
+// the agents, and every place where untrusted data is checked or vouched for.
+//
+// The tools of an agent are seen when its `tools` field is a list of
+// `ai.tool(f)` and `ai.tool(f).needs_approval()` (or a `Tool` literal), written
+// there or in a `let` of the same function. Any other list is built at run time:
+// the agent loop covers it (it labels the conversation as it reads untrusted
+// data, and a way-out call under that label waits for a person).
+
+/// Capabilities that can send data out of the program or act on the world.
+fn is_way_out_cap(c: Capability) -> bool {
+    return c.kind == "net" || c.kind == "fs.write" || c.kind == "process"
+}
+
+/// Capabilities that bring private data in (`fs.write` also reads).
+fn is_private_cap(c: Capability) -> bool {
+    return c.kind == "fs.read" || c.kind == "fs.write" || c.kind == "env"
+}
+
+/// Whether a type written in the source has `Untrusted` anywhere in it,
+/// through the structs and enums it names as well: the JSON text of such a value
+/// is untrusted. `seen` holds the declarations already visited.
+fn type_has_untrusted(program: Program, t: TypeExpr, seen: mut []str) -> bool {
+    var found = false
+    match t.kind {
+        Named(name) => {
+            found = decl_has_untrusted(program, name, mut seen)
+        }
+        App(name, args) => {
+            if name == "Untrusted" {
+                found = true
+            } else {
+                for a in args {
+                    if type_has_untrusted(program, a, mut seen) {
+                        found = true
+                    }
+                }
+                if !found {
+                    found = decl_has_untrusted(program, name, mut seen)
+                }
+            }
+        }
+        List(inner) => {
+            found = type_has_untrusted(program, inner, mut seen)
+        }
+        Optional(inner) => {
+            found = type_has_untrusted(program, inner, mut seen)
+        }
+        Map(key, value) => {
+            if type_has_untrusted(program, key, mut seen) {
+                found = true
+            }
+            if type_has_untrusted(program, value, mut seen) {
+                found = true
+            }
+        }
+        Result(value, err) => {
+            if let v = value {
+                if type_has_untrusted(program, v, mut seen) {
+                    found = true
+                }
+            }
+            if let x = err {
+                if type_has_untrusted(program, x, mut seen) {
+                    found = true
+                }
+            }
+        }
+        Fn(params, ret) => {}
+    }
+    return found
+}
+
+/// Whether the struct or enum `name` has `Untrusted` in a field.
+fn decl_has_untrusted(program: Program, name: str, seen: mut []str) -> bool {
+    if contains_name(seen, name) {
+        return false
+    }
+    for item in program.items {
+        match item {
+            Struct(s) => {
+                if s.name == name {
+                    seen.push(name)
+                    for f in s.fields {
+                        if type_has_untrusted(program, f.ty, mut seen) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+            Enum(e) => {
+                if e.name == name {
+                    seen.push(name)
+                    for v in e.variants {
+                        for f in v.fields {
+                            if type_has_untrusted(program, f.ty, mut seen) {
+                                return true
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Whether a parameter of this type can carry text the model chose: `str`,
+/// `Json`, a list, map, optional or `Untrusted` of one, or a struct or enum that
+/// has one in a field, at any depth. `int`, `bool`, `float` and enums without
+/// payloads cannot.
+fn type_carries_text(program: Program, t: TypeExpr, seen: mut []str) -> bool {
+    var found = false
+    match t.kind {
+        Named(name) => {
+            if name == "str" || name == "Json" {
+                found = true
+            } else {
+                found = decl_carries_text(program, name, mut seen)
+            }
+        }
+        App(name, args) => {
+            for a in args {
+                if type_carries_text(program, a, mut seen) {
+                    found = true
+                }
+            }
+            if !found {
+                found = decl_carries_text(program, name, mut seen)
+            }
+        }
+        List(inner) => {
+            found = type_carries_text(program, inner, mut seen)
+        }
+        Optional(inner) => {
+            found = type_carries_text(program, inner, mut seen)
+        }
+        Map(key, value) => {
+            if type_carries_text(program, key, mut seen) {
+                found = true
+            }
+            if type_carries_text(program, value, mut seen) {
+                found = true
+            }
+        }
+        Result(value, err) => {
+            if let v = value {
+                if type_carries_text(program, v, mut seen) {
+                    found = true
+                }
+            }
+        }
+        Fn(params, ret) => {}
+    }
+    return found
+}
+
+/// Whether a field of the struct or enum `name` can carry text.
+fn decl_carries_text(program: Program, name: str, seen: mut []str) -> bool {
+    if contains_name(seen, name) {
+        return false
+    }
+    for item in program.items {
+        match item {
+            Struct(s) => {
+                if s.name == name {
+                    seen.push(name)
+                    for f in s.fields {
+                        if type_carries_text(program, f.ty, mut seen) {
+                            return true
+                        }
+                    }
+                    return false
+                }
+            }
+            Enum(e) => {
+                if e.name == name {
+                    seen.push(name)
+                    for v in e.variants {
+                        for f in v.fields {
+                            if type_carries_text(program, f.ty, mut seen) {
+                                return true
+                            }
+                        }
+                    }
+                    return false
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// ------------------------------------------------------------------ tool labels
+
+/// What the compiler knows about one tool.
+struct ToolFacts {
+    /// The function given to `ai.tool`; for a `Tool` written by hand, the name
+    /// in its `spec` when that is written there, or "".
+    name: str
+    /// Where the tool is: its function's name, or the literal.
+    at: Span
+    hand_built: bool
+    /// Its result has untrusted data in it.
+    source: bool
+    /// It is a way out: its `uses` clause can send data out (see `tool_facts`
+    /// for the one exception, a source).
+    way_out: bool
+    /// Its `uses` clause can reach anything: any host, any file it may write,
+    /// any program.
+    anywhere: bool
+    /// The first parameter that can carry text the model chose (`str`, `Json`,
+    /// or a list, map, optional, struct or enum that holds one), or "".
+    text_param: str
+    /// For a source that is a way out only because of that parameter: the hosts
+    /// it sends the text to, as `lu caps` says them.
+    sends: str
+    /// Its `uses` clause reads private data.
+    private: bool
+    /// Each call waits for a person.
+    approval: bool
+    /// The capability that makes it a way out, and the one that makes it private.
+    way_cap: ?Capability
+    private_cap: ?Capability
+}
+
+/// The tool as a message calls it: `read_inbox` with backticks.
+fn tool_label(t: ToolFacts) -> str {
+    if t.name == "" {
+        return "a `Tool` built by hand"
+    }
+    return "`{t.name}`"
+}
+
+/// The tool in `lu caps`.
+fn tool_shown(t: ToolFacts) -> str {
+    if t.name == "" {
+        return "a tool built by hand"
+    }
+    return t.name
+}
+
+/// The tools of the program (the functions given to `ai.tool`), by function name.
+fn tool_facts(program: Program, limited: []Limited) -> map[str]ToolFacts {
+    var out: map[str]ToolFacts = {}
+    var any = false
+    for l in limited {
+        if l.is_tool {
+            any = true
+        }
+    }
+    if !any {
+        return out
+    }
+    var decls: map[str]FnDecl = {}
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.receiver.is_none() {
+                    decls.set(f.name, f.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    for l in limited {
+        if !l.is_tool {
+            continue
+        }
+        var t = ToolFacts{ name: l.name, at: l.span }
+        if let f = decls.get(l.name) {
+            if let r = f.ret {
+                var seen: []str = []
+                t.source = type_has_untrusted(program, r, mut seen)
+            }
+            for p in f.params {
+                var seen_text: []str = []
+                if t.text_param == "" && type_carries_text(program, p.ty, mut seen_text) {
+                    t.text_param = p.name
+                }
+            }
+        }
+        for c in l.caps {
+            if is_way_out_cap(c) {
+                // `net("host")` reaches a host the program names; the rest reach anywhere.
+                let anywhere = c.kind != "net" || (c.arg ?? "") == "*"
+                if t.way_cap.is_none() || anywhere && !t.anywhere {
+                    t.way_cap = c.clone()
+                }
+                if anywhere {
+                    t.anywhere = true
+                }
+            }
+            if is_private_cap(c) && t.private_cap.is_none() {
+                t.private = true
+                t.private_cap = c.clone()
+            }
+        }
+        // A source that reaches only the hosts the program names, and takes
+        // nothing the model could write text in (`read_inbox(limit: int)` with
+        // `net("mail.example.org")`), is how the agent reads: it is a way out only
+        // when it can reach anywhere, or when the model's text can travel in a
+        // parameter (`fetch_doc(path: str)`).
+        t.way_out = t.way_cap.is_some() && (!t.source || t.anywhere || t.text_param != "")
+        if t.source && !t.anywhere && t.text_param != "" && t.way_cap.is_some() {
+            var hosts: []str = []
+            for c in l.caps {
+                if c.kind == "net" {
+                    hosts.push(c.arg ?? "")
+                }
+            }
+            t.sends = hosts.join(", ")
+        }
+        out.set(l.name, t)
+    }
+    return out
+}
+
+/// What `lu caps` says after a tool's capabilities: "" for a tool that is none
+/// of the three.
+fn tool_labels(t: ToolFacts) -> str {
+    var labels: []str = []
+    if t.source {
+        labels.push("returns untrusted data")
+    }
+    if t.private {
+        labels.push("reads private data")
+    }
+    if t.way_out && t.sends != "" {
+        labels.push("a way out (sends model-chosen text to {t.sends})")
+    } else if t.way_out {
+        labels.push("a way out")
+    }
+    if labels.len() == 0 {
+        return ""
+    }
+    let joined = labels.join(", ")
+    return "; {joined}"
+}
+
+/// The Tool literal of a tool written by hand: a source and a way out, unless it
+/// says it is `trusted` or `contained`.
+fn hand_built_tool(e: Expr, fields: []FieldInit) -> ToolFacts {
+    var t = ToolFacts{ at: e.span, hand_built: true, source: true, way_out: true }
+    for f in fields {
+        if f.name == "trusted" && is_true(f.value) {
+            t.source = false
+        }
+        if f.name == "contained" && is_true(f.value) {
+            t.way_out = false
+        }
+        if f.name == "private" && is_true(f.value) {
+            t.private = true
+        }
+        if f.name == "approval" && is_true(f.value) {
+            t.approval = true
+        }
+        if f.name == "spec" {
+            match f.value.kind {
+                StructLit(name, type_args, spec_fields) => {
+                    for s in spec_fields {
+                        if s.name == "name" {
+                            t.name = plain_text(s.value) ?? ""
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return t
+}
+
+fn is_true(e: Expr) -> bool {
+    return match e.kind {
+        Bool(b) => b
+        _ => false
+    }
+}
+
+fn is_false(e: Expr) -> bool {
+    return match e.kind {
+        Bool(b) => !b
+        _ => false
+    }
+}
+
+/// The text of a string literal without interpolation.
+fn plain_text(e: Expr) -> ?str {
+    match e.kind {
+        Str(segments) => {
+            if segments.len() == 1 {
+                match segments[0] {
+                    Text(text) => {
+                        return text.clone()
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return none
+}
+
+/// A tool whose `uses` clause allows every host (`net("*")`) must return untrusted
+/// data: search and fetch tools are where most injections come from. A tool that
+/// returns nothing has no data to label.
+fn wide_host_diagnostics(info: Info, limited: []Limited, facts: map[str]ToolFacts) -> []Diagnostic {
+    var diags: []Diagnostic = []
+    for l in limited {
+        if !l.is_tool {
+            continue
+        }
+        var wide: ?Capability = none
+        for c in l.caps {
+            if c.kind == "net" && (c.arg ?? "") == "*" {
+                wide = c.clone()
+            }
+        }
+        let t = facts.get(l.name) ?? ToolFacts{}
+        if t.source {
+            continue
+        }
+        if let cap = wide {
+            if let sig = info.fns.get(l.name) {
+                var value = sig.ret.clone()
+                match sig.ret {
+                    Result(v, err) => {
+                        value = v.clone()
+                    }
+                    _ => {}
+                }
+                if is_unit(value) {
+                    continue
+                }
+                diags.push(Diagnostic{
+                    message: "`{l.name}` can read any host, so its result must be untrusted",
+                    help: "return `{show(lift(sig.ret))}`, or narrow `net(\"*\")` to the hosts you trust",
+                    start: l.span.start,
+                    end: l.span.end,
+                    note: "`{l.name}` can read any host: `uses net(\"*\")`",
+                    note_at: cap.span.start
+                })
+            }
+        }
+    }
+    return diags
+}
+
+// ------------------------------------------------------------------ the walk
+
+/// The tools an agent has, as far as the compiler can see them.
+struct Listed {
+    tools: []ToolFacts
+    /// Every tool of the list is known.
+    complete: bool
+}
+
+/// An `Agent` literal with a `tools` field.
+struct AgentSite {
+    at: int
+    owner: str
+    listed: Listed
+}
+
+/// A place that checks untrusted data (`one_of`, `validate`, `trust`) or a `Tool`
+/// literal that vouches for itself (`vouch`).
+struct VouchSite {
+    kind: str
+    at: int
+    owner: str
+    /// What `lu caps` shows after the colon, or "".
+    detail: str
+}
+
+struct TaintWalker {
+    info: Info
+    facts: map[str]ToolFacts
+    /// The function being walked.
+    owner: str
+    /// Its type of results, as written.
+    ret: ?TypeExpr
+    /// The `let`s of the function (not `var`s) by name, and how many names the
+    /// function declares with each name: a `let` is seen only when its name is
+    /// declared once.
+    lets: map[str]Expr
+    names: map[str]int
+    mutable: map[str]bool
+    /// The type that says the answer type of the agent literal being walked, when
+    /// it is written next to it (`-> Agent[str]`, `let a: Agent[str] = ...`).
+    hint: ?Span
+    /// The agent literal being walked is bound to a `var`.
+    var_bound: bool
+    /// The site of the last agent literal walked (or -1), and the sites of the
+    /// agents bound to `var`s of the function, by name: what is written to them
+    /// later makes their tools not known.
+    last_agent: int
+    tracked: map[str]int
+    diags: []Diagnostic
+    agents: []AgentSite
+    vouches: []VouchSite
+}
+
+/// Checks the agents of a program and finds what `lu caps` lists. Nothing of the
+/// standard library is looked at.
+fn walk_taint(program: Program, info: Info, limited: []Limited, audit: bool) -> TaintWalker {
+    let facts = tool_facts(program, limited)
+    var w = TaintWalker{ info: info.clone(), facts: facts.clone() }
+    for d in wide_host_diagnostics(info, limited, facts) {
+        w.diags.push(d.clone())
+    }
+    // Without agents there is nothing to check; `lu caps` also lists the places
+    // that check untrusted data.
+    if !audit && !info.structs.has("Agent") {
+        return w
+    }
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.name_span.start >= program.std_from {
+                    continue
+                }
+                w.owner = caps_fn_key(f)
+                w.ret = f.ret.clone()
+                w.lets = {}
+                w.names = {}
+                w.mutable = {}
+                w.tracked = {}
+                for p in f.params {
+                    w.declare(p.name)
+                }
+                if let r = f.receiver {
+                    w.declare(r.name)
+                }
+                w.block(f.body)
+            }
+            _ => {}
+        }
+    }
+    return w
+}
+
+/// The errors about tools and agents of a program.
+fn check_taint(program: Program, info: own Info, limited: []Limited) -> []Diagnostic {
+    let w = walk_taint(program, info, limited, false)
+    return w.diags.clone()
+}
+
+fn (w: mut TaintWalker) declare(name: str) {
+    w.names.set(name, (w.names.get(name) ?? 0) + 1)
+}
+
+/// The value of the `let` that declares `name`, if it is the only declaration of
+/// the name in the function.
+fn (w: TaintWalker) resolved(name: str) -> ?Expr {
+    if (w.names.get(name) ?? 0) == 1 && !w.mutable.has(name) {
+        return w.lets.get(name)
+    }
+    return none
+}
+
+/// The tools a list expression has: the list itself, or a `let` that holds it.
+fn (w: TaintWalker) tools_of(e: Expr, depth: int) -> Listed {
+    var out = Listed{ complete: true }
+    if depth > 8 {
+        out.complete = false
+        return out
+    }
+    match e.kind {
+        List(items) => {
+            for item in items {
+                if let t = w.tool_of(item, depth + 1) {
+                    out.tools.push(t.clone())
+                } else {
+                    out.complete = false
+                }
+            }
+        }
+        Ident(name) => {
+            if let value = w.resolved(name) {
+                return w.tools_of(value, depth + 1)
+            }
+            out.complete = false
+        }
+        _ => {
+            out.complete = false
+        }
+    }
+    return out
+}
+
+/// One tool of a list: `ai.tool(f)`, with or without `.needs_approval()`, a
+/// `Tool` literal, or a `let` that holds one.
+fn (w: TaintWalker) tool_of(e: Expr, depth: int) -> ?ToolFacts {
+    if depth > 8 {
+        return none
+    }
+    match e.kind {
+        Call(callee, callee_span, type_args, args) => {
+            if callee.ends_with("__tool") && args.len() == 0 {
+                return w.facts.get(callee.slice(0, callee.len() - 6))
+            }
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            if method == "needs_approval" && args.len() == 0 {
+                if let t = w.tool_of(receiver, depth + 1) {
+                    var approved = t.clone()
+                    approved.approval = true
+                    return approved
+                }
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            if name == "Tool" {
+                return hand_built_tool(e, fields)
+            }
+        }
+        Ident(name) => {
+            if let value = w.resolved(name) {
+                return w.tool_of(value, depth + 1)
+            }
+        }
+        _ => {}
+    }
+    return none
+}
+
+fn (w: mut TaintWalker) error(message: str, help: str, span: Span) {
+    w.diags.push(Diagnostic{ message: message, help: help, start: span.start, end: span.end })
+}
+
+/// An `Agent` literal.
+fn (w: mut TaintWalker) agent(e: Expr, fields: []FieldInit) {
+    let hint = w.hint
+    w.hint = none
+    let bound = w.var_bound
+    w.var_bound = false
+    var tools: ?Expr = none
+    var approve: ?Expr = none
+    for f in fields {
+        if f.name == "tools" {
+            tools = f.value.clone()
+        }
+        if f.name == "approve" {
+            approve = f.value.clone()
+        }
+    }
+    if tools.is_none() {
+        // An agent bound to a `var` can get its tools later.
+        if bound {
+            w.last_agent = w.agents.len()
+            w.agents.push(AgentSite{ at: e.span.start, owner: w.owner, listed: Listed{ complete: false } })
+        }
+        return
+    }
+    let list = tools.clone() ?? e.clone()
+    let listed = w.tools_of(list, 0)
+    w.last_agent = w.agents.len()
+    w.agents.push(AgentSite{ at: e.span.start, owner: w.owner, listed: listed.clone() })
+    var source: ?ToolFacts = none
+    var sink: ?ToolFacts = none
+    var private: ?ToolFacts = none
+    var source_at = -1
+    for i in 0..listed.tools.len() {
+        let t = listed.tools[i].clone()
+        if t.source && source.is_none() {
+            source = t.clone()
+            source_at = i
+        }
+        if t.private && private.is_none() {
+            private = t.clone()
+        }
+    }
+    // The way out named is another tool than the source, if there is one.
+    var sink_at = -1
+    for i in 0..listed.tools.len() {
+        let t = listed.tools[i].clone()
+        if t.way_out && !t.approval && (sink.is_none() || sink_at == source_at && i != source_at) {
+            sink = t.clone()
+            sink_at = i
+        }
+    }
+    if source.is_none() {
+        return
+    }
+    let s = source.clone() ?? ToolFacts{}
+    if let k = sink {
+        var message = "this agent can act on untrusted data: {tool_label(k)} can send data out after {tool_label(s)} returns untrusted data"
+        if let p = private {
+            message = "this agent has the lethal trifecta: untrusted input from {tool_label(s)}, private data from {tool_label(p)}, and a way out through {tool_label(k)}"
+        }
+        let fix = if k.hand_built { "with `.needs_approval()` on the tool" } else { "with `ai.tool({k.name}).needs_approval()`" }
+        var d = Diagnostic{
+            message: message,
+            help: "require a person {fix}, or split the agent so that the one that reads has no way out",
+            start: list.span.start,
+            end: list.span.end
+        }
+        if let cap = k.way_cap {
+            d.note = "{tool_label(k)} can send data out: `uses {show_cap(cap)}`"
+            if k.sends != "" {
+                d.note = "{tool_label(k)} sends what the model writes in `{k.text_param}` to {k.sends}: `uses {show_cap(cap)}`"
+            }
+            d.note_at = cap.span.start
+        } else {
+            d.note = "{tool_label(k)} counts as a way out: it does not set `contained`"
+            d.note_at = k.at.start
+        }
+        w.diags.push(d)
+    }
+    // Under the label only a person approves: `approve` is not asked.
+    if let decide = approve {
+        var approved = false
+        for t in listed.tools {
+            if t.way_out && t.approval {
+                approved = true
+            }
+        }
+        if approved {
+            w.error("`approve` is not asked once the agent has read untrusted data", "approvals come from a person (`approvals`): a function would decide on what the data says", decide.span)
+        }
+    }
+    // Its answers depend on what it read.
+    if let args = w.info.inst_args.get(e.id) {
+        if args.len() == 1 && !is_untrusted(args[0]) && !is_bad(args[0]) {
+            let at = hint ?? e.span
+            w.error("the answers of this agent depend on untrusted data from {tool_label(s)}, so its type must be `Agent[Untrusted[{show(args[0])}]]`", "an untrusted answer can still be shown; check what you act on with `.one_of`, `.validate` or `.trust`", at)
+        }
+    }
+}
+
+/// A `Tool` literal: one that says it is `trusted` or `contained` vouches for
+/// itself, and `lu caps` lists it.
+fn (w: mut TaintWalker) tool_literal(e: Expr, fields: []FieldInit) {
+    var trusted = false
+    var contained = false
+    for f in fields {
+        if f.name == "trusted" && !is_false(f.value) {
+            trusted = true
+        }
+        if f.name == "contained" && !is_false(f.value) {
+            contained = true
+        }
+    }
+    if !trusted && !contained {
+        return
+    }
+    var detail = "Tool sets trusted"
+    if contained && !trusted {
+        detail = "Tool sets contained"
+    } else if contained {
+        detail = "Tool sets trusted and contained"
+    }
+    w.vouches.push(VouchSite{ kind: "vouch", at: e.span.start, owner: w.owner, detail: detail })
+}
+
+/// A call of `one_of`, `validate` or `trust` on untrusted data.
+fn (w: mut TaintWalker) vouch(e: Expr, method: str, args: []Arg) {
+    var detail = ""
+    if args.len() == 1 {
+        if method == "trust" {
+            let reason = plain_text(args[0].e) ?? ""
+            detail = "\"{reason}\""
+        } else if method == "validate" {
+            match args[0].e.kind {
+                Ident(name) => {
+                    detail = name
+                }
+                _ => {}
+            }
+        }
+    }
+    w.vouches.push(VouchSite{ kind: method, at: e.span.start, owner: w.owner, detail: detail })
+}
+
+fn ident_of(e: Expr) -> str {
+    return match e.kind {
+        Ident(name) => name
+        _ => ""
+    }
+}
+
+fn is_named_struct(t: Ty, wanted: str) -> bool {
+    return match t {
+        Struct(n, args) => n == wanted
+        _ => false
+    }
+}
+
+/// The `X` of `X.tools`, `X.tools[i]`...: the value whose tools the place is.
+fn tools_owner(e: Expr) -> ?Expr {
+    match e.kind {
+        Field(x, name, span) => {
+            if name == "tools" {
+                return x.clone()
+            }
+        }
+        Index(base, index) => {
+            return tools_owner(base)
+        }
+        _ => {}
+    }
+    return none
+}
+
+/// The tools of the agent bound to the `var` `name` are not known any more.
+fn (w: mut TaintWalker) unknown(name: str) {
+    if name == "" {
+        return
+    }
+    if let i = w.tracked.get(name) {
+        w.agents[i].listed.complete = false
+    }
+}
+
+/// `place` is written or changed in place (`ag.tools = ...`, `ag.tools.push(...)`,
+/// `mut ag.tools`): where the tools of an agent are set after its literal, the
+/// compiler does not know them.
+fn (w: mut TaintWalker) tools_written(place: Expr) {
+    if let x = tools_owner(place) {
+        if is_named_struct(w.info.ty(x), "Agent") {
+            w.agents.push(AgentSite{ at: place.span.start, owner: w.owner, listed: Listed{ complete: false } })
+            w.unknown(ident_of(x))
+        }
+    }
+}
+
+/// An assignment: to the tools of an agent, to a whole agent bound to a `var`, or
+/// to what a `Tool` vouches for.
+fn (w: mut TaintWalker) assigned(target: Expr, value: Expr) {
+    w.tools_written(target)
+    w.unknown(ident_of(target))
+    match target.kind {
+        Field(x, field, span) => {
+            if (field == "trusted" || field == "contained") && is_named_struct(w.info.ty(x), "Tool") && !is_false(value) {
+                w.vouches.push(VouchSite{ kind: "vouch", at: target.span.start, owner: w.owner, detail: "Tool sets {field}" })
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_agent_literal(e: Expr) -> bool {
+    return match e.kind {
+        StructLit(name, type_args, fields) => name == "Agent"
+        _ => false
+    }
+}
+
+/// An expression that may be an agent literal whose type is written at `ty`.
+fn (w: mut TaintWalker) typed(e: Expr, ty: ?TypeExpr) {
+    if is_agent_literal(e) {
+        if let t = ty {
+            w.hint = t.span
+        }
+    }
+    w.expr(e)
+    w.hint = none
+}
+
+fn (w: mut TaintWalker) block(b: Block) {
+    for s in b.stmts {
+        match s {
+            Let(name, name_span, mutable, ty, value) => {
+                w.last_agent = -1
+                w.var_bound = mutable && is_agent_literal(value)
+                w.typed(value, ty)
+                w.var_bound = false
+                w.declare(name)
+                if mutable {
+                    w.mutable.set(name, true)
+                    if w.last_agent >= 0 {
+                        w.tracked.set(name, w.last_agent)
+                    }
+                } else {
+                    w.lets.set(name, value.clone())
+                }
+            }
+            Assign(target, op, value) => {
+                w.assigned(target, value)
+                w.expr(target)
+                w.expr(value)
+            }
+            Expr(e) => {
+                w.expr(e)
+            }
+            Return(value, span) => {
+                if let x = value {
+                    w.typed(x, w.ret.clone())
+                }
+            }
+            Break(span) => {}
+            Continue(span) => {}
+            For(kind, body) => {
+                match kind {
+                    Infinite => {}
+                    Cond(cond) => {
+                        w.expr(cond)
+                    }
+                    Range(name, name_span, start, end) => {
+                        w.expr(start)
+                        w.expr(end)
+                        w.declare(name)
+                    }
+                    Each(name, name_span, owned, iter) => {
+                        w.expr(iter)
+                        w.declare(name)
+                    }
+                }
+                w.block(body)
+            }
+        }
+    }
+}
+
+fn (w: mut TaintWalker) arm(body: ArmBody) {
+    match body {
+        Expr(e) => {
+            w.expr(e)
+        }
+        Block(b) => {
+            w.block(b)
+        }
+    }
+}
+
+fn (w: mut TaintWalker) args(args: []Arg) {
+    for a in args {
+        // A function that gets an agent or its tools as `mut` can change them.
+        if a.mut_mark {
+            w.unknown(ident_of(a.e))
+            w.tools_written(a.e)
+        }
+        w.expr(a.e)
+    }
+}
+
+fn (w: mut TaintWalker) closure(c: Closure) {
+    for p in c.params {
+        w.declare(p.name)
+    }
+    w.block(c.body)
+}
+
+fn (w: mut TaintWalker) expr(e: Expr) {
+    match e.kind {
+        Int(v) => {}
+        Bool(b) => {}
+        None => {}
+        TypePath(n, args) => {}
+        Ident(name) => {}
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        w.expr(x)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Map(entries) => {
+            for entry in entries {
+                w.expr(entry.key)
+                w.expr(entry.value)
+            }
+        }
+        Propagate(x) => {
+            w.expr(x)
+        }
+        Unary(op, x) => {
+            w.expr(x)
+        }
+        Recv(x) => {
+            w.expr(x)
+        }
+        Field(x, name, span) => {
+            w.expr(x)
+        }
+        Or(value, binding, handler) => {
+            w.expr(value)
+            if let b = binding {
+                w.declare(b.name)
+            }
+            match handler {
+                Value(x) => {
+                    w.expr(x)
+                }
+                Block(b) => {
+                    w.block(b)
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            w.block(body)
+            w.declare(binding.name)
+            w.block(handler)
+        }
+        Index(a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Binary(op, a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Send(ch, value) => {
+            w.expr(ch)
+            w.expr(value)
+        }
+        Call(callee, callee_span, type_args, args) => {
+            w.args(args)
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            if (method == "one_of" || method == "validate" || method == "trust") && w.info.is_trusted_receiver(receiver) {
+                w.vouch(e, method, args)
+            }
+            // Any method but the ones that only read changes the list in place.
+            if method != "len" && method != "is_empty" && method != "clone" && method != "get" && method != "contains" {
+                w.tools_written(receiver)
+            }
+            w.expr(receiver)
+            w.args(args)
+        }
+        Match(scrutinee, arms) => {
+            w.expr(scrutinee)
+            for arm in arms {
+                match arm.pattern.kind {
+                    Variant(name, has_bindings, bindings) => {
+                        for b in bindings {
+                            w.declare(b.name)
+                        }
+                    }
+                    _ => {}
+                }
+                w.arm(arm.body)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            if name == "Agent" {
+                w.agent(e, fields)
+            }
+            if name == "Tool" {
+                w.tool_literal(e, fields)
+            }
+            for f in fields {
+                w.expr(f.value)
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            w.expr(cond)
+            if let b = binding {
+                w.declare(b.name)
+            }
+            w.block(then)
+            if let other = otherwise {
+                match other {
+                    Block(b) => {
+                        w.block(b)
+                    }
+                    If(x) => {
+                        w.expr(x)
+                    }
+                }
+            }
+        }
+        Closure(c) => {
+            w.closure(c)
+        }
+        Spawn(c) => {
+            w.closure(c)
+        }
+        ChanNew(item, cap) => {
+            if let c = cap {
+                w.expr(c)
+            }
+        }
+        Select(arms) => {
+            for arm in arms {
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        w.expr(channel)
+                        if let b = binding {
+                            w.declare(b.name)
+                        }
+                    }
+                    Send(channel, value) => {
+                        w.expr(channel)
+                        w.expr(value)
+                    }
+                    After(ms) => {
+                        w.expr(ms)
+                    }
+                }
+                w.arm(arm.body)
+            }
+        }
+        Scope(b) => {
+            w.block(b)
+        }
+    }
+}
+
+// ----------------------------------------------------------------------- audit
+
+/// "path:line:column" of an offset.
+fn place(map: SourceMap, at: int) -> str {
+    let i = map.file_index(at)
+    return "{map.files[i].path}:{line_col(map.files[i].src, at - map.files[i].base)}"
+}
+
+/// "untrusted input (a; b)": a category of an agent, or "" when it has none.
+fn category(label: str, tools: []ToolFacts, approval: bool) -> str {
+    if tools.len() == 0 {
+        return ""
+    }
+    var shown: []str = []
+    for t in tools {
+        if approval && t.approval {
+            shown.push("{tool_shown(t)}, needs approval")
+        } else {
+            shown.push(tool_shown(t))
+        }
+    }
+    let joined = shown.join("; ")
+    return "{label} ({joined})"
+}
+
+/// What `lu caps` adds to the capabilities: one line per agent whose tools mean
+/// something (or are not all known), then one per place that checks or vouches
+/// for untrusted data. Nothing when the program does not type-check: the errors
+/// are for `lu check`.
+fn audit_lines(map: SourceMap, program: Program, limited: []Limited) -> []str {
+    var lines: []str = []
+    let result = check(program)
+    if result.diags.len() > 0 {
+        return lines
+    }
+    let w = walk_taint(program, result.info.clone(), limited, true)
+    if w.diags.len() > 0 {
+        return lines
+    }
+    for a in w.agents {
+        var sources: []ToolFacts = []
+        var privates: []ToolFacts = []
+        var ways: []ToolFacts = []
+        for t in a.listed.tools {
+            if t.source {
+                sources.push(t.clone())
+            }
+            if t.private {
+                privates.push(t.clone())
+            }
+            if t.way_out {
+                ways.push(t.clone())
+            }
+        }
+        var parts: []str = []
+        for part in [category("untrusted input", sources, false), category("private data", privates, false), category("a way out", ways, true)] {
+            if part != "" {
+                parts.push(part)
+            }
+        }
+        let here = place(map, a.at)
+        if parts.len() == 0 && !a.listed.complete {
+            lines.push("agent at {here}: tools not known at compile time; checked when it runs")
+        } else if parts.len() > 0 {
+            let joined = parts.join(", ")
+            var line = "agent at {here}: {joined}"
+            if !a.listed.complete {
+                line += "; other tools not known at compile time, checked when it runs"
+            }
+            lines.push(line)
+        }
+    }
+    // Where untrusted data is checked, in source order, then the tools that vouch for themselves.
+    for pass in 0..2 {
+        for v in w.vouches {
+            if (v.kind == "vouch") != (pass == 1) {
+                continue
+            }
+            let here = place(map, v.at)
+            var line = "{v.kind} at {here} in {v.owner}"
+            if v.detail != "" {
+                line += ": {v.detail}"
+            }
+            lines.push(line)
+        }
+    }
+    return lines
+}

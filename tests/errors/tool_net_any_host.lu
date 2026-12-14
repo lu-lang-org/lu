@@ -1,0 +1,14 @@
+// error: `fetch` can read any host, so its result must be untrusted
+import "std/ai"
+
+/// Fetches a page.
+fn fetch(
+    /// The address of the page.
+    url: str,
+) -> str! uses net("*") {
+    return "page at {url}"
+}
+
+fn main() {
+    let t = ai.tool(fetch)
+}

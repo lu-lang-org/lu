@@ -1,0 +1,26 @@
+// error: this agent can act on untrusted data: `send_email` can send data out after `read_inbox` returns untrusted data
+import "std/ai"
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return []
+}
+
+/// Sends an email.
+fn send_email(
+    /// The address to send it to.
+    to: str,
+    body: str,
+) -> ! uses net("smtp.example.org") {
+}
+
+fn assistant() -> Agent[Untrusted[str]] {
+    return Agent{ model: ai.model("anthropic/x"), instructions: "x", tools: [ai.tool(read_inbox), ai.tool(send_email)] }
+}
+
+fn main() {
+    let a = assistant()
+}

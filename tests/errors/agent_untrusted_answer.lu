@@ -1,0 +1,19 @@
+// error: the answers of this agent depend on untrusted data from `read_inbox`, so its type must be `Agent[Untrusted[str]]`
+import "std/ai"
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return []
+}
+
+// The agent can only read, so the only error is its answer type.
+fn reader() -> Agent[str] {
+    return Agent{ model: ai.model("anthropic/x"), instructions: "x", tools: [ai.tool(read_inbox)] }
+}
+
+fn main() {
+    let a = reader()
+}

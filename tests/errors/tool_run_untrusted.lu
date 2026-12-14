@@ -1,0 +1,22 @@
+// error: expected `fn(Json) -> str!`, found `fn(Json) -> Untrusted[str]!`
+import "std/ai"
+
+/// Reads the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return []
+}
+
+fn call(f: fn(Json) -> str!, input: Json) -> str! {
+    return f(input)
+}
+
+// `Tool.run` gives untrusted text for every tool: the agent loop is the one place
+// that hands it to the model as plain text.
+fn main() -> ! {
+    let t = ai.tool(read_inbox)
+    let text = call(t.run, json("\{\"limit\": 1\}")?)?
+    print(text)
+}

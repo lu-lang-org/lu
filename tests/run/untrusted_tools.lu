@@ -1,0 +1,104 @@
+// A tool carries what the agent needs to know about it, worked out from its
+// function: `trusted` (its result has no `Untrusted` in it, also inside the
+// structs it names), `contained` (its `uses` clause cannot send data out) and
+// `private` (it reads private data). A tool written by hand says nothing, so it
+// counts as untrusted and as a way out. An agent that reads untrusted data
+// answers with `Untrusted[...]`.
+import "std/ai"
+import "std/ai/mock"
+
+struct Email {
+    from: str
+    body: str
+}
+
+struct Page {
+    title: str
+    /// What the page says.
+    text: Untrusted[str]
+}
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[Email]! uses net("mail.example.org") {
+    return [Email{ from: "eva@example.org", body: "I'll be late" }, Email{ from: "ana@example.org", body: "See you at 5" }]
+}
+
+/// Reads a page of the knowledge base.
+fn read_page(
+    /// The title of the page.
+    title: str,
+) -> Page {
+    return Page{ title: title, text: "text of {title}" }
+}
+
+/// Finds a contact's address.
+fn find_contact(
+    /// The contact's name.
+    name: str,
+) -> ?str uses fs.read("./contacts") {
+    return none
+}
+
+/// Sends a message.
+fn send_message(
+    /// The address.
+    to: str,
+) -> ! uses net("smtp.example.org") {
+}
+
+/// Saves a note.
+fn save_note(
+    /// The text of the note.
+    text: str,
+) -> ! uses fs.write("./notes") {
+}
+
+/// Reads a setting.
+fn setting(
+    /// The name of the setting.
+    name: str,
+) -> str uses env("HOME") {
+    return "none"
+}
+
+/// Adds two numbers.
+fn add(
+    /// The first one.
+    a: int,
+    /// The second one.
+    b: int,
+) -> int {
+    return a + b
+}
+
+fn run_by_hand(input: Json) -> Untrusted[str]! {
+    return "done"
+}
+
+fn labels(t: Tool) {
+    print("{t.spec.name}: trusted={t.trusted} contained={t.contained} private={t.private} approval={t.approval}")
+}
+
+fn main() -> ! {
+    labels(ai.tool(read_inbox))
+    labels(ai.tool(read_page))
+    labels(ai.tool(find_contact))
+    labels(ai.tool(send_message))
+    labels(ai.tool(save_note))
+    labels(ai.tool(setting))
+    labels(ai.tool(add))
+    // A tool keeps its labels when it needs approval.
+    labels(ai.tool(read_inbox).needs_approval())
+    // A tool built by hand: the zero values are the safe ones.
+    let spec = ToolSpec{ name: "by_hand", description: "Does something.", schema: json_schema[str]() }
+    labels(Tool{ spec: spec, run: run_by_hand })
+
+    // The text a tool gives the model has the untrusted data in it, and the
+    // agent that reads it answers with an untrusted value.
+    let model = mock.model([mock.tool_call("read_inbox", "\{\"limit\": 2\}"), mock.text("Eva will be late.")])
+    let reader: Agent[Untrusted[str]] = Agent{ model: model, instructions: "Summarize the inbox.", tools: [ai.tool(read_inbox)] }
+    print(reader.ask("What is new?")?)
+}

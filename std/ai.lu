@@ -62,9 +62,21 @@ interface Model {
 /// A tool an agent can call: what the model sees, and how to run it.
 struct Tool {
     spec: ToolSpec
-    run: fn(Json) -> str!
+    /// Runs the tool. What it returns is untrusted, whatever the tool is: it is
+    /// the agent loop that hands the text to the model, and it vouches for it
+    /// there (`Ai__run_tool`), once.
+    run: fn(Json) -> Untrusted[str]!
     /// A person must approve each call (see `Agent.approve`).
     approval: bool
+    /// Its results are trusted data: its function's result has no `Untrusted`.
+    /// `ai.tool` sets it; the zero value, for a tool built by hand, says the
+    /// results are untrusted.
+    trusted: bool
+    /// It cannot send data out: its `uses` clause has no `net`, `fs.write` or
+    /// `process`. The zero value says it can.
+    contained: bool
+    /// It reads private data: its `uses` clause has `fs.read`, `fs.write` or `env`.
+    private: bool
 }
 
 /// The same tool, but each call waits for a person's approval.
@@ -202,7 +214,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event]) -> T! {
                     denied = "error: this tool needs a person's approval, and the agent has no `approvals`"
                 }
             }
-            let run: ?fn(Json) -> str! = if let t = tool { t.run } else { none }
+            let run: ?fn(Json) -> Untrusted[str]! = if let t = tool { t.run } else { none }
             let name = call.name
             let input = call.input
             if denied != "" {
@@ -310,9 +322,14 @@ fn (h: Approvals) pending() -> []ToolCall {
 }
 
 /// A failing tool tells the model why, so the agent can go on.
-fn Ai__run_tool(run: ?fn(Json) -> str!, name: str, input: Json) -> str {
+///
+/// The one place where a tool's text becomes the model's context: the text may
+/// have untrusted data in it, and the context is not an effect (the agent loop
+/// labels what the model has read), so it is vouched for here.
+fn Ai__run_tool(run: ?fn(Json) -> Untrusted[str]!, name: str, input: Json) -> str {
     if let f = run {
-        return f(input) or err { "error: {err.message()}" }
+        let output = f(input) or err { "error: {err.message()}" }
+        return output.trust("the text of a tool's result goes to the model, which the agent loop labels")
     }
     return "error: there is no tool `{name}`"
 }

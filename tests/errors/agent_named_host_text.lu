@@ -1,0 +1,28 @@
+// error: this agent has the lethal trifecta: untrusted input from `fetch_doc`, private data from `find_contact`, and a way out through `fetch_doc`
+import "std/ai"
+
+/// Fetches a document from the documentation server.
+fn fetch_doc(
+    /// The path of the document: the model writes it.
+    path: str,
+) -> Untrusted[str]! uses net("docs.example.org") {
+    return "document at {path}"
+}
+
+/// Finds a contact's address in the address book.
+fn find_contact(
+    /// The contact's name.
+    name: str,
+) -> ?str uses fs.read("./contacts") {
+    return none
+}
+
+// The host is named, but the model chooses the path: an injection can put
+// private data in the request.
+fn assistant() -> Agent[Untrusted[str]] {
+    return Agent{ model: ai.model("anthropic/x"), instructions: "x", tools: [ai.tool(fetch_doc), ai.tool(find_contact)] }
+}
+
+fn main() {
+    let a = assistant()
+}

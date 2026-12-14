@@ -1,0 +1,80 @@
+// A source that asks only the hosts it names is how an agent reads, unless the
+// model can write text in one of its parameters: then an injection can put
+// private data in the request, and the source is a way out too. `int`, `bool` and
+// enums without payloads cannot carry text; `str`, `Json`, and lists, maps,
+// structs and enums that hold one can.
+import "std/ai"
+import "std/ai/mock"
+
+enum Kind {
+    Guide
+    Reference
+}
+
+struct Query {
+    words: []str
+}
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return ["hello"]
+}
+
+/// Reads a kind of document.
+fn by_kind(
+    /// Which kind.
+    kind: Kind,
+    /// Only the new ones.
+    fresh: bool,
+) -> Untrusted[str]! uses net("docs.example.org") {
+    return "a document"
+}
+
+/// Fetches a document by its path.
+fn by_path(
+    /// The path: text the model writes.
+    path: str,
+) -> Untrusted[str]! uses net("docs.example.org") {
+    return "document at {path}"
+}
+
+/// Searches the documents.
+fn by_query(
+    /// What to look for.
+    query: Query,
+) -> Untrusted[str]! uses net("docs.example.org"), net("wiki.example.org") {
+    return "found"
+}
+
+/// Finds a contact's address in the address book.
+fn find_contact(
+    /// The contact's name.
+    name: str,
+) -> ?str uses fs.read("./contacts") {
+    return none
+}
+
+// Reads with private data at hand, and can send nothing out.
+fn reader() -> Agent[Untrusted[str]] {
+    let model = mock.model([mock.tool_call("by_kind", "\{\"kind\": \"Guide\", \"fresh\": true\}"), mock.text("read")])
+    return Agent{ model: model, instructions: "x", tools: [ai.tool(read_inbox), ai.tool(by_kind), ai.tool(find_contact)] }
+}
+
+// The two that carry text wait for a person.
+fn careful(approvals: Approvals) -> Agent[Untrusted[str]] {
+    let model = mock.model([mock.text("careful")])
+    return Agent{
+        model: model,
+        instructions: "x",
+        tools: [ai.tool(by_path).needs_approval(), ai.tool(by_query).needs_approval(), ai.tool(find_contact)],
+        approvals: approvals,
+    }
+}
+
+fn main() -> ! {
+    print(reader().ask("go")?)
+    print(careful(ai.approvals()).ask("go")?)
+}

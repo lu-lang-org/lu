@@ -1,0 +1,69 @@
+// Tools set after the `Agent` literal are not known to the compiler: an
+// assignment to `ag.tools`, a call that changes the list in place, or an agent
+// passed `mut` to a function. `lu caps` says so where it happens, and says the
+// agent of the literal is incomplete when it is bound to a `var`. An assignment
+// to `Tool.trusted` or `Tool.contained` vouches for a tool like the literal does.
+import "std/ai"
+import "std/ai/mock"
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return ["hello"]
+}
+
+fn run_it(input: Json) -> Untrusted[str]! {
+    return "ran"
+}
+
+fn model() -> Model {
+    return mock.model([mock.text("ok")])
+}
+
+// No `tools` field, bound to a `var`: they may come later.
+fn assigned() -> Agent[Untrusted[str]] {
+    var ag: Agent[Untrusted[str]] = Agent{ model: model(), instructions: "x" }
+    ag.tools = [ai.tool(read_inbox)]
+    return ag
+}
+
+// The literal has tools, and one more is pushed.
+fn pushed() -> Agent[Untrusted[str]] {
+    var ag: Agent[Untrusted[str]] = Agent{ model: model(), instructions: "x", tools: [ai.tool(read_inbox)] }
+    ag.tools.push(ai.tool(read_inbox))
+    return ag
+}
+
+// Through a `mut` parameter.
+fn extend(ag: mut Agent[Untrusted[str]]) {
+    ag.tools.push(ai.tool(read_inbox))
+}
+
+fn passed() -> Agent[Untrusted[str]] {
+    var ag: Agent[Untrusted[str]] = Agent{ model: model(), instructions: "x" }
+    extend(mut ag)
+    return ag
+}
+
+// A literal that is only read has its tools complete.
+fn plain() -> Agent[str] {
+    return Agent{ model: model(), instructions: "x" }
+}
+
+fn vouched() -> Tool {
+    let spec = ToolSpec{ name: "late", description: "Does something.", schema: json_schema[str]() }
+    var t = Tool{ spec: spec, run: run_it }
+    t.trusted = true
+    t.contained = true
+    return t
+}
+
+fn main() -> ! {
+    print(assigned().ask("go")?)
+    print(pushed().ask("go")?)
+    print(passed().ask("go")?)
+    print(plain().ask("go")?)
+    print(vouched().spec.name)
+}

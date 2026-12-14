@@ -1,0 +1,32 @@
+// error: `approve` is not asked once the agent has read untrusted data
+import "std/ai"
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return []
+}
+
+/// Sends an email.
+fn send_email(
+    /// The address to send it to.
+    to: str,
+) -> ! uses net("smtp.example.org") {
+}
+
+// A function that says yes would decide on what the data says: only a person
+// (`approvals`) can approve.
+fn assistant() -> Agent[Untrusted[str]] {
+    return Agent{
+        model: ai.model("anthropic/x"),
+        instructions: "x",
+        tools: [ai.tool(read_inbox), ai.tool(send_email).needs_approval()],
+        approve: fn(call: ToolCall) -> bool { return true },
+    }
+}
+
+fn main() {
+    let a = assistant()
+}

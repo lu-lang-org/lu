@@ -78,6 +78,7 @@ fn main() -> ! {
         }
         "caps" => {
             let f = front(one_path(args), false)?
+            let facts = tool_facts(f.program, f.limited)
             for l in f.limited {
                 var shown: []str = []
                 for cap in l.caps {
@@ -85,7 +86,15 @@ fn main() -> ! {
                 }
                 let what = if l.is_tool { "tool" } else { "fn" }
                 let caps = if shown.len() == 0 { "nothing (pure)" } else { shown.join(", ") }
-                print("{what} {l.name}: {caps}")
+                // What a tool is for an agent: a source, a reader of private data, a way out.
+                var labels = ""
+                if let t = facts.get(l.name) {
+                    labels = tool_labels(t)
+                }
+                print("{what} {l.name}: {caps}{labels}")
+            }
+            for line in audit_lines(f.map, f.program, f.limited) {
+                print(line)
             }
         }
         "moves" => {
@@ -267,6 +276,12 @@ fn compile(f: own Front) -> Checked {
     let capped = check_caps(program, result.info.clone(), f.limited)
     if capped.len() > 0 {
         report(map, capped, true)
+        os.exit(1)
+    }
+    // The tools and the agents: where untrusted data could make an agent act.
+    let tainted = check_taint(program, result.info.clone(), f.limited)
+    if tainted.len() > 0 {
+        report(map, tainted, true)
         os.exit(1)
     }
     let expanded = expand(program, result.info, map.next_base())

@@ -1,0 +1,14 @@
+// error: return `Untrusted[[]str]!`, or narrow `net("*")` to the hosts you trust
+import "std/ai"
+
+/// Searches the web.
+fn search(
+    /// What to look for.
+    query: str,
+) -> []str! uses net("*") {
+    return ["result for {query}"]
+}
+
+fn main() {
+    let t = ai.tool(search)
+}

@@ -1,0 +1,20 @@
+// error: this agent can act on untrusted data: `fetch` can send data out after `fetch` returns untrusted data
+import "std/ai"
+
+/// Fetches a page.
+fn fetch(
+    /// The address of the page.
+    url: str,
+) -> Untrusted[str]! uses net("*") {
+    return "page at {url}"
+}
+
+// A tool that reads any host is its own way out: the page can say which
+// address to fetch next.
+fn surfer() -> Agent[Untrusted[str]] {
+    return Agent{ model: ai.model("anthropic/x"), instructions: "x", tools: [ai.tool(fetch)] }
+}
+
+fn main() {
+    let a = surfer()
+}

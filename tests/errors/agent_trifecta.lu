@@ -1,0 +1,36 @@
+// error: this agent has the lethal trifecta: untrusted input from `read_inbox`, private data from `find_contact`, and a way out through `send_email`
+import "std/ai"
+
+/// Reads the latest emails in the inbox.
+fn read_inbox(
+    /// How many emails to read.
+    limit: int,
+) -> []Untrusted[str]! uses net("mail.example.org") {
+    return []
+}
+
+/// Finds a contact's address in the address book.
+fn find_contact(
+    /// The contact's name.
+    name: str,
+) -> ?str uses fs.read("./contacts") {
+    return none
+}
+
+/// Sends an email.
+fn send_email(
+    /// The address to send it to.
+    to: str,
+    body: str,
+) -> ! uses net("smtp.example.org") {
+}
+
+fn assistant() -> Agent[Untrusted[str]] {
+    // The tools are in a `let`, and the person approves the one that reads private data only.
+    let tools = [ai.tool(read_inbox), ai.tool(find_contact).needs_approval(), ai.tool(send_email)]
+    return Agent{ model: ai.model("anthropic/x"), instructions: "x", tools: tools }
+}
+
+fn main() {
+    let a = assistant()
+}

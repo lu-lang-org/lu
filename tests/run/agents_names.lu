@@ -13,7 +13,7 @@ fn hello_tool() -> Tool {
     return Tool{ spec: spec, run: run_hello }
 }
 
-fn run_hello(input: Json) -> str! {
+fn run_hello(input: Json) -> Untrusted[str]! {
     let g = from_json[Greeting](input.text())?
     return "hello {g.name}"
 }

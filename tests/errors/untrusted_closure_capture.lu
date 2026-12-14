@@ -1,0 +1,10 @@
+// error: the function given to `map` is called with untrusted data, so it must be pure, but it changes `seen`, which is outside it
+fn main() {
+    let words: Untrusted[[]str] = ["a"]
+    var seen: []str = []
+    let sizes = words.map(fn(w: str) -> int {
+        seen.push(w)
+        return 1
+    })
+    print(sizes.len())
+}

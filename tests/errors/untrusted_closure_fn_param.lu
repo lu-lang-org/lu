@@ -1,0 +1,20 @@
+// error: the function given to `map` is called with untrusted data, so it must be pure, but it takes a function value (`f`)
+import "std/fs"
+
+fn save(t: str) {
+    fs.write_file("/tmp/lu_untrusted_closure", t) or err {}
+}
+
+fn run(f: fn(str), s: str) {
+    f(s)
+}
+
+fn main() {
+    let g = save
+    let xs: Untrusted[[]str] = ["data"]
+    let ys = xs.map(fn(s: str) -> str {
+        run(g, s)
+        return s
+    })
+    print(ys.len())
+}

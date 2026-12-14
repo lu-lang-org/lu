@@ -1,0 +1,9 @@
+// error: `.one_of` compares with `==`, which `P` does not support
+struct P {
+    n: int
+}
+
+fn main() {
+    let p: Untrusted[P] = P{ n: 1 }
+    print(p.one_of([P{ n: 1 }]).is_some())
+}

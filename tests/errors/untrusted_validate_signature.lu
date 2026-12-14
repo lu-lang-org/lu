@@ -1,0 +1,9 @@
+// error: `wrong` cannot check a `str`
+fn wrong(n: int) -> ?int {
+    return n
+}
+
+fn main() {
+    let name: Untrusted[str] = "a"
+    print(name.validate(wrong).is_some())
+}

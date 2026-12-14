@@ -1,0 +1,23 @@
+// error: `Person.name` is called with untrusted data, so it must be pure, but it may read files
+import "std/fs"
+
+struct Person {
+    label: str
+}
+
+fn (p: Person) name() -> str {
+    return fs.read_file(p.label) or err { "" }
+}
+
+interface Namer {
+    fn name() -> str
+}
+
+fn call_it[T: Namer](x: T) -> Untrusted[str] {
+    return x.name()
+}
+
+fn main() {
+    let p: Untrusted[Person] = Person{ label: "ann" }
+    print(call_it(p))
+}

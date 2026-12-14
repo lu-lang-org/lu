@@ -1,0 +1,18 @@
+// error: `ping` is called with untrusted data, so it must be pure, but it may read the environment
+import "std/os"
+
+fn ping(n: int) -> int {
+    if n <= 0 {
+        return (os.env("HOME") ?? "").len()
+    }
+    return pong(n - 1)
+}
+
+fn pong(n: int) -> int {
+    return ping(n - 1)
+}
+
+fn main() {
+    let n: Untrusted[int] = 3
+    print(ping(n))
+}

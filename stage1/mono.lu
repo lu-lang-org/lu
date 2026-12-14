@@ -104,10 +104,15 @@ struct Mono {
     runaway: str
     hints: Hints
     origins: map[str]Origin
+    /// The next offset for the declarations the expansion writes (after every
+    /// file of the program, so no other declaration has it).
+    next_offset: int
 }
 
-fn expand(program: Program, info: own Info) -> Expanded {
-    var m = Mono{ info: info }
+/// `offset_base` is where the offsets of the declarations the expansion writes
+/// start: past every file of the program.
+fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
+    var m = Mono{ info: info, next_offset: offset_base }
     for item in program.items {
         match item {
             Fn(f) => {
@@ -426,7 +431,7 @@ fn (m: mut Mono) request_drop(name: str, args: []Ty) {
 
 /// Requests the method of a generic type that a call on `receiver` uses.
 fn (m: mut Mono) request_method(receiver: Expr, method: str, env: map[str]Ty, at: Span) {
-    let t = subst(m.info.ty(receiver), env)
+    let t = untrusted_inner(subst(m.info.ty(receiver), env))
     m.request_method_of(t, method)
     if let name = type_name(t) {
         let args = type_args(t)
@@ -463,7 +468,9 @@ fn (m: mut Mono) too_large(name: str, args: []Ty) -> bool {
     return too_deep || too_big
 }
 
-fn (m: mut Mono) request_method_of(t: Ty, method: str) {
+fn (m: mut Mono) request_method_of(given: Ty, method: str) {
+    // A method called on untrusted data is the method of the data's type.
+    let t = untrusted_inner(given)
     let name = type_name(t) ?? ""
     if name == "" {
         return
@@ -722,6 +729,130 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
 
 // ------------------------------------------------------------- expressions
 
+// ------------------------------------------------- checking untrusted data
+
+/// A span of its own, for a declaration the expansion writes.
+fn (m: mut Mono) fresh_span() -> Span {
+    m.next_offset += 1
+    return Span{ start: m.next_offset - 1, end: m.next_offset - 1 }
+}
+
+fn (m: mut Mono) make(kind: own ExprKind, span: Span) -> Expr {
+    return Expr{ id: m.fresh_id(), kind: kind, span: span }
+}
+
+fn (m: mut Mono) ident(name: str, span: Span) -> Expr {
+    return m.make(ExprKind.Ident(name), span)
+}
+
+fn (m: mut Mono) read_param(name: str, ty: own TypeExpr) -> Param {
+    return Param{ name: name, mode: Mode.Read, ty: ty, span: m.fresh_span() }
+}
+
+/// `u.one_of(options)` and `u.validate(f)` (see `check_vouch` in `check.lu`)
+/// become calls of a function the expansion writes, with the data vouched for:
+/// `untrusted__one_of__s(u.trust("one_of"), options)`.
+fn (m: mut Mono) vouch_call(e: Expr, receiver: Expr, method: str, arg: Expr, env: map[str]Ty) -> ExprKind {
+    let span = e.span
+    let held = subst(m.info.ty(receiver), env)
+    let data = m.expr(receiver, env)
+    let reason = m.make(ExprKind.Str([StrSegment.Text(method)]), span)
+    let vouched = m.make(ExprKind.MethodCall(data, "trust", span, [Arg{ mut_mark: false, e: reason }]), span)
+    var name = ""
+    if method == "one_of" {
+        name = m.one_of_fn(held, span)
+    } else {
+        name = m.validate_fn(subst(m.info.ty(arg), env), span)
+    }
+    return ExprKind.Call(name, span, [], [Arg{ mut_mark: false, e: vouched }, Arg{ mut_mark: false, e: m.expr(arg, env) }])
+}
+
+/// `fn untrusted__one_of__T(value: T, options: []T) -> ?T`: the item of
+/// `options` that equals `value`.
+fn (m: mut Mono) one_of_fn(t: Ty, span: Span) -> str {
+    let name = "untrusted__one_of__{type_code(t)}"
+    if m.requested.has(name) {
+        return name
+    }
+    m.requested.set(name, true)
+    let option = m.ident("option", span)
+    let value = m.ident("value", span)
+    let same_item = m.make(ExprKind.Binary("==", option, value), span)
+    let option_again = m.ident("option", span)
+    let found = m.make(ExprKind.MethodCall(option_again, "clone", span, []), span)
+    let hit = Block{ stmts: [Stmt.Return(found, span)], span: span }
+    let check = m.make(ExprKind.If(none, same_item, hit, none), span)
+    let options = m.ident("options", span)
+    let option_span = m.fresh_span()
+    let each = Stmt.For(ForKind.Each("option", option_span, false, options), Block{ stmts: [Stmt.Expr(check)], span: span })
+    let none_value = m.make(ExprKind.None, span)
+    let nothing = Stmt.Return(none_value, span)
+    let item = m.type_expr_of(t, span)
+    let value_param = m.read_param("value", item.clone())
+    let options_param = m.read_param("options", TypeExpr{ kind: TypeKind.List(item.clone()), span: span })
+    let ret = TypeExpr{ kind: TypeKind.Optional(item), span: span }
+    let name_span = m.fresh_span()
+    let decl = FnDecl{ name: name, name_span: name_span, params: [value_param, options_param], ret: ret, body: Block{ stmts: [each, nothing], span: span } }
+    m.items.push(Item.Fn(decl))
+    return name
+}
+
+/// `fn untrusted__validate__F(value: T, check: F) -> ?U`, for the type `F`
+/// of a function `fn(T) -> ?U` or `fn(T) -> U!`: what `check` makes of `value`.
+fn (m: mut Mono) validate_fn(f: Ty, span: Span) -> str {
+    let name = "untrusted__validate__{type_code(f)}"
+    if m.requested.has(name) {
+        return name
+    }
+    m.requested.set(name, true)
+    var held = Ty.Bad
+    var result = Ty.Bad
+    var fallible_check = false
+    match f {
+        Fn(params, ret) => {
+            if params.len() > 0 {
+                held = params[0].ty.clone()
+            }
+            match ret {
+                Optional(inner) => {
+                    result = inner.clone()
+                }
+                Result(value, err) => {
+                    result = value.clone()
+                    fallible_check = true
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let value = m.ident("value", span)
+    let ask = m.make(ExprKind.Call("check", span, [], [Arg{ mut_mark: false, e: value }]), span)
+    var body: []Stmt = []
+    if fallible_check {
+        // A failure is `none`.
+        let none_value = m.make(ExprKind.None, span)
+        let leave = Block{ stmts: [Stmt.Return(none_value, span)], span: span }
+        let outcome = m.make(ExprKind.Or(ask, Binding{ name: "_", span: span }, OrHandler.Block(leave)), span)
+        let r_span = m.fresh_span()
+        body.push(Stmt.Let("r", r_span, false, none, outcome))
+        let r = m.ident("r", span)
+        body.push(Stmt.Return(r, span))
+    } else {
+        body.push(Stmt.Return(ask, span))
+    }
+    let value_type = m.type_expr_of(held, span)
+    let value_param = m.read_param("value", value_type)
+    let check_type = m.type_expr_of(f, span)
+    let check_param = m.read_param("check", check_type)
+    let result_type = m.type_expr_of(result, span)
+    let ret = TypeExpr{ kind: TypeKind.Optional(result_type), span: span }
+    let name_span = m.fresh_span()
+    let decl = FnDecl{ name: name, name_span: name_span, params: [value_param, check_param], ret: ret, body: Block{ stmts: body, span: span } }
+    m.items.push(Item.Fn(decl))
+    return name
+}
+
 fn (m: mut Mono) args(args: []Arg, env: map[str]Ty) -> []Arg {
     var out: []Arg = []
     for a in args {
@@ -842,6 +973,8 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
                     m.note_origin(callee_name, instance_label(lu_name, targs), e.span)
                 }
                 ExprKind.Call(callee_name, e.span, [], m.args(args, env))
+            } else if (method == "one_of" || method == "validate") && m.info.is_trusted_receiver(receiver) && args.len() == 1 {
+                m.vouch_call(e, receiver, method, args[0].e, env)
             } else {
                 if !is_variant && !m.info.module_calls.has(e.id) {
                     m.request_method(receiver, method, env, method_span)

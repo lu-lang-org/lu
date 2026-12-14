@@ -1,0 +1,11 @@
+// error: `remember` is called with untrusted data, so it must be pure, but it takes the `mut` parameter `seen`
+fn remember(seen: mut []str, text: str) {
+    seen.push(text)
+}
+
+fn main() {
+    let text: Untrusted[str] = "from outside"
+    var seen: []str = []
+    remember(mut seen, text)
+    print(seen.len())
+}

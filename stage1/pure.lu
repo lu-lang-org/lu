@@ -1,0 +1,789 @@
+// Purity (SPEC §10, "Computing on untrusted data"): a call of a pure function
+// can take untrusted arguments, because nothing it does can leave it except its
+// result, which is then untrusted. A function is pure when it
+//
+// - has no `uses` clause and reaches no capability (the analysis of `caps.lu`,
+//   at any depth, but before the program is checked, from the syntax tree and
+//   the signatures: a method called on a value of unknown type counts as every
+//   method with that name), and
+// - takes no `mut` parameter and nothing that holds a handle, a function
+//   value or an interface value.
+//
+// The same walk tells whether an expression (the right side of `&&`, `||` and
+// `??`) or a closure (the function of `xs.map(f)` on untrusted data) does
+// nothing but compute a value: it changes nothing it did not create.
+
+/// Why something is not pure.
+struct Impurity {
+    /// What follows "but it": `may use the network`, `takes a `mut` parameter`...
+    tail: str
+    /// What the note says (where it happens), or "".
+    note: str
+    at: int
+}
+
+/// A call (or a use as a value) that leads to another function.
+struct Dep {
+    key: str
+    shown: str
+    at: int
+    /// The call passes something from outside the unit (a variable of the code
+    /// around a closure): the callee must not even use its parameters badly.
+    strict: bool
+}
+
+/// The result: why each function that is not pure is not, and why each function
+/// that reaches something it should not (`bad`, which is what callers depend
+/// on) does.
+struct Purity {
+    /// Functions with a `uses` clause, an effect or a call that leads to one.
+    bad: map[str]Impurity
+    /// `bad`, and the functions with a parameter they cannot have.
+    impure: map[str]Impurity
+    /// Methods whose only problem is a `mut` receiver.
+    recv_only: map[str]bool
+    walker: PureWalker
+}
+
+/// Walks the syntax tree of one function, closure or expression.
+struct PureWalker {
+    imports: map[str]bool
+    /// The plain functions, by name.
+    fns: map[str]bool
+    /// The methods, as `Type.method`, by method name.
+    methods: map[str][]str
+    /// The names of methods with a `mut` receiver.
+    mut_methods: map[str]bool
+    scopes: []map[str]bool
+    /// Names declared outside what is being walked (what a closure captures).
+    outer: map[str]bool
+    /// Jumping out (`return`, `break`) is not allowed (an expression).
+    no_jumps: bool
+    loops: int
+    effect: ?Impurity
+    deps: []Dep
+    /// How many times a name from outside the unit was read so far.
+    outer_reads: int
+    /// The declared type of some variables (see `type_head`). A name that is
+    /// declared again loses it.
+    heads: map[str]str
+}
+
+/// What a declared type says about the methods its values can have: `#builtin`
+/// for `int`, `str`, `bool`, lists, maps and optionals (no method of the
+/// program), the name of the type for one of the program's types, and "" when
+/// anything may run (a type parameter, an interface...).
+fn type_head(t: TypeExpr) -> str {
+    return match t.kind {
+        Named(name) => if name == "int" || name == "bool" || name == "str" { "#builtin" } else { name }
+        App(name, args) => name
+        List(inner) => "#builtin"
+        Optional(inner) => "#builtin"
+        Map(key, value) => "#builtin"
+        _ => ""
+    }
+}
+
+/// The names of the methods that change a handle, a list or a map in place.
+fn changes_receiver(method: str) -> bool {
+    return method == "push" || method == "pop" || method == "set" || method == "remove" || method == "add" || method == "with" || method == "wait" || method == "close"
+}
+
+fn new_walker(imports: map[str]bool, info: Info) -> PureWalker {
+    var w = PureWalker{ imports: imports.clone() }
+    for name in info.fns.keys() {
+        w.fns.set(name, true)
+    }
+    for key in info.methods.keys() {
+        let dot = key.find(".") ?? -1
+        if dot < 0 {
+            continue
+        }
+        let name = key.slice(dot + 1, key.len())
+        var keys = w.methods.get(name) ?? []
+        keys.push(key)
+        w.methods.set(name, keys)
+        if let sig = info.methods.get(key) {
+            if sig.recv_mode == Mode.Mut {
+                w.mut_methods.set(name, true)
+            }
+        }
+    }
+    return w
+}
+
+/// A walker for a unit inside a function, with the names it can see.
+fn (w: PureWalker) unit(visible: []str, no_jumps: bool) -> PureWalker {
+    var out = PureWalker{ imports: w.imports.clone(), fns: w.fns.clone(), methods: w.methods.clone(), mut_methods: w.mut_methods.clone(), no_jumps: no_jumps }
+    for name in visible {
+        out.outer.set(name, true)
+    }
+    out.scopes = [{}]
+    return out
+}
+
+fn (w: mut PureWalker) fail(tail: str, note: str, at: int) {
+    if w.effect.is_none() {
+        w.effect = Impurity{ tail: tail, note: note, at: at }
+    }
+}
+
+fn (w: mut PureWalker) dep(key: str, shown: str, at: int, strict: bool) {
+    w.deps.push(Dep{ key: key, shown: shown, at: at, strict: strict })
+}
+
+fn (w: PureWalker) local(name: str) -> bool {
+    for s in w.scopes {
+        if s.has(name) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `name` is something the unit does not own: a variable of the code
+/// around it.
+fn (w: PureWalker) outside(name: str) -> bool {
+    return !w.local(name) && w.outer.has(name)
+}
+
+fn (w: mut PureWalker) declare(name: str) {
+    w.scopes[w.scopes.len() - 1].set(name, true)
+    w.heads.remove(name)
+}
+
+fn (w: mut PureWalker) enter(names: []str) {
+    var frame: map[str]bool = {}
+    for n in names {
+        frame.set(n, true)
+        w.heads.remove(n)
+    }
+    w.scopes.push(frame)
+}
+
+fn (w: mut PureWalker) leave() {
+    w.scopes.pop()
+}
+
+/// The variable a place starts at: `xs` for `xs[i].name`.
+fn root_of(e: Expr) -> str {
+    return match e.kind {
+        Ident(name) => name
+        Field(base, name, span) => root_of(base)
+        Index(base, index) => root_of(base)
+        _ => ""
+    }
+}
+
+/// `target` is changed, or used to change something: not allowed when it
+/// belongs to the code around the unit.
+fn (w: mut PureWalker) touches(target: Expr) {
+    let root = root_of(target)
+    if root != "" && w.outside(root) {
+        w.fail("changes `{root}`, which is outside it", "`{root}` is changed here", target.span.start)
+    }
+}
+
+fn (w: mut PureWalker) block(b: Block) {
+    w.enter([])
+    for s in b.stmts {
+        w.stmt(s)
+    }
+    w.leave()
+}
+
+fn (w: mut PureWalker) stmt(s: Stmt) {
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            w.expr(value)
+            w.declare(name)
+            if let t = ty {
+                w.heads.set(name, type_head(t))
+            }
+        }
+        Assign(target, op, value) => {
+            w.expr(target)
+            w.expr(value)
+            w.touches(target)
+        }
+        Expr(e) => {
+            w.expr(e)
+        }
+        Return(value, span) => {
+            if let x = value {
+                w.expr(x)
+            }
+            if w.no_jumps {
+                w.fail("may return from the code around it", "it returns here", span.start)
+            }
+        }
+        Break(span) => {
+            if w.no_jumps && w.loops == 0 {
+                w.fail("may leave the loop around it", "it leaves here", span.start)
+            }
+        }
+        Continue(span) => {
+            if w.no_jumps && w.loops == 0 {
+                w.fail("may leave the loop around it", "it leaves here", span.start)
+            }
+        }
+        For(kind, body) => {
+            w.enter([])
+            match kind {
+                Infinite => {}
+                Cond(cond) => {
+                    w.expr(cond)
+                }
+                Range(name, name_span, start, end) => {
+                    w.expr(start)
+                    w.expr(end)
+                    w.declare(name)
+                }
+                Each(name, name_span, owned, iter) => {
+                    w.expr(iter)
+                    w.declare(name)
+                }
+            }
+            w.loops += 1
+            w.block(body)
+            w.loops -= 1
+            w.leave()
+        }
+    }
+}
+
+fn (w: mut PureWalker) arm(body: ArmBody) {
+    match body {
+        Expr(e) => {
+            w.expr(e)
+        }
+        Block(b) => {
+            w.block(b)
+        }
+    }
+}
+
+fn (w: mut PureWalker) args(args: []Arg) {
+    for a in args {
+        w.expr(a.e)
+        if a.mut_mark {
+            w.touches(a.e)
+        }
+    }
+}
+
+fn (w: mut PureWalker) closure(c: Closure) {
+    var names: []str = []
+    for p in c.params {
+        names.push(p.name)
+    }
+    w.enter(names)
+    let loops = w.loops
+    let no_jumps = w.no_jumps
+    // A closure can return, and leave its own loops.
+    w.loops = 0
+    w.no_jumps = false
+    w.block(c.body)
+    w.loops = loops
+    w.no_jumps = no_jumps
+    w.leave()
+}
+
+fn (w: mut PureWalker) expr(e: Expr) {
+    match e.kind {
+        Int(v) => {}
+        Bool(b) => {}
+        None => {}
+        TypePath(n, args) => {}
+        // A function used as a value may be called: it counts.
+        Ident(name) => {
+            if !w.local(name) && w.fns.has(name) {
+                w.dep(name, shown_guard(name), e.span.start, false)
+            }
+            if w.outside(name) {
+                w.outer_reads += 1
+            }
+        }
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        w.expr(x)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Map(entries) => {
+            for entry in entries {
+                w.expr(entry.key)
+                w.expr(entry.value)
+            }
+        }
+        Propagate(x) => {
+            w.expr(x)
+        }
+        Unary(op, x) => {
+            w.expr(x)
+        }
+        Field(x, name, span) => {
+            w.expr(x)
+        }
+        Index(a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Binary(op, a, b) => {
+            w.expr(a)
+            w.expr(b)
+        }
+        Or(value, binding, handler) => {
+            w.expr(value)
+            w.enter([])
+            if let b = binding {
+                w.declare(b.name)
+            }
+            match handler {
+                Value(x) => {
+                    w.expr(x)
+                }
+                Block(b) => {
+                    w.block(b)
+                }
+            }
+            w.leave()
+        }
+        TryCatch(body, binding, handler) => {
+            w.block(body)
+            w.enter([binding.name])
+            w.block(handler)
+            w.leave()
+        }
+        Call(callee, callee_span, type_args, args) => {
+            if w.local(callee) {
+                // A function value made in the unit: its closure is walked where it is written.
+            } else if w.outer.has(callee) {
+                w.fail("calls `{callee}`, a function value it was given", "`{callee}` is called here", callee_span.start)
+            } else if w.fns.has(callee) {
+                let before = w.outer_reads
+                w.args(args)
+                w.dep(callee, shown_guard(callee), callee_span.start, w.outer_reads > before)
+                return
+            }
+            w.args(args)
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            var module = ""
+            match receiver.kind {
+                Ident(m) => {
+                    if !w.local(m) && !w.outer.has(m) && w.imports.has(m) {
+                        module = m
+                    }
+                }
+                _ => {}
+            }
+            if module != "" {
+                let effect = effect_of(module, method)
+                if effect >= 0 {
+                    w.fail("may {effect_doing(effect)}", "`{module}.{method}` is called here", e.span.start)
+                }
+                let lu_name = "{module}__{method}"
+                if module_fn(module, method).is_none() && w.fns.has(lu_name) {
+                    let before = w.outer_reads
+                    w.args(args)
+                    w.dep(lu_name, "{module}.{method}", e.span.start, w.outer_reads > before)
+                    return
+                }
+            } else {
+                // The type of the receiver is not known here: any method with
+                // this name may run.
+                let before = w.outer_reads
+                w.expr(receiver)
+                if changes_receiver(method) || w.mut_methods.has(method) {
+                    w.touches(receiver)
+                }
+                w.args(args)
+                let strict = w.outer_reads > before
+                var head = ""
+                match receiver.kind {
+                    Ident(r) => {
+                        if w.local(r) {
+                            head = w.heads.get(r) ?? ""
+                        }
+                    }
+                    _ => {}
+                }
+                let keys = w.methods.get(method) ?? []
+                if head == "#builtin" {
+                    // The methods of `str`, lists and maps are not the program's.
+                    return
+                }
+                let narrow = "{head}.{method}"
+                var known = false
+                for key in keys {
+                    if head != "" && key == narrow {
+                        known = true
+                    }
+                }
+                if known {
+                    w.dep(narrow, narrow, method_span.start, strict)
+                    return
+                }
+                for key in keys {
+                    w.dep(key, key, method_span.start, strict)
+                }
+                return
+            }
+            w.args(args)
+        }
+        Match(scrutinee, arms) => {
+            w.expr(scrutinee)
+            for arm in arms {
+                var names: []str = []
+                match arm.pattern.kind {
+                    Variant(name, has_bindings, bindings) => {
+                        for b in bindings {
+                            names.push(b.name)
+                        }
+                    }
+                    _ => {}
+                }
+                w.enter(names)
+                w.arm(arm.body)
+                w.leave()
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            for f in fields {
+                w.expr(f.value)
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            w.expr(cond)
+            w.enter([])
+            if let b = binding {
+                w.declare(b.name)
+            }
+            w.block(then)
+            w.leave()
+            if let other = otherwise {
+                match other {
+                    Block(b) => {
+                        w.block(b)
+                    }
+                    If(x) => {
+                        w.expr(x)
+                    }
+                }
+            }
+        }
+        Closure(c) => {
+            w.closure(c)
+        }
+        Spawn(c) => {
+            w.closure(c)
+        }
+        ChanNew(item, cap) => {
+            if let c = cap {
+                w.expr(c)
+            }
+        }
+        Send(ch, value) => {
+            w.expr(ch)
+            w.expr(value)
+            w.touches(ch)
+        }
+        Recv(ch) => {
+            w.expr(ch)
+            w.touches(ch)
+        }
+        Select(arms) => {
+            for arm in arms {
+                var names: []str = []
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        w.expr(channel)
+                        w.touches(channel)
+                        if let b = binding {
+                            names.push(b.name)
+                        }
+                    }
+                    Send(channel, value) => {
+                        w.expr(channel)
+                        w.expr(value)
+                        w.touches(channel)
+                    }
+                    After(ms) => {
+                        w.expr(ms)
+                    }
+                }
+                w.enter(names)
+                w.arm(arm.body)
+                w.leave()
+            }
+        }
+        Scope(b) => {
+            w.block(b)
+        }
+    }
+}
+
+// ----------------------------------------------------------- the whole program
+
+/// The first thing in a type that a pure function cannot take: "a handle", "a
+/// function value" or "an interface value", or "".
+fn unsafe_part(info: Info, t: Ty, seen: mut map[str]bool) -> str {
+    return match t {
+        Fn(params, ret) => "a function value"
+        Handle(kind, inner) => "a handle"
+        Iface(name, args) => if is_builtin_bound(name) { "" } else { "an interface value" }
+        List(item) => unsafe_part(info, item, mut seen)
+        Optional(inner) => unsafe_part(info, inner, mut seen)
+        Untrusted(inner) => unsafe_part(info, inner, mut seen)
+        Map(key, value) => {
+            var found = unsafe_part(info, key, mut seen)
+            if found == "" {
+                found = unsafe_part(info, value, mut seen)
+            }
+            found
+        }
+        Result(value, err) => {
+            var found = unsafe_part(info, value, mut seen)
+            if found == "" {
+                found = unsafe_part(info, err, mut seen)
+            }
+            found
+        }
+        Struct(name, args) => {
+            var found = ""
+            for a in args {
+                if found == "" {
+                    found = unsafe_part(info, a, mut seen)
+                }
+            }
+            if found == "" && !seen.has(name) {
+                seen.set(name, true)
+                if let s = info.structs.get(name) {
+                    for f in s.fields {
+                        if found == "" {
+                            found = unsafe_part(info, f.ty, mut seen)
+                        }
+                    }
+                }
+            }
+            found
+        }
+        Enum(name, args) => {
+            var found = ""
+            for a in args {
+                if found == "" {
+                    found = unsafe_part(info, a, mut seen)
+                }
+            }
+            if found == "" && !seen.has(name) {
+                seen.set(name, true)
+                if let en = info.enums.get(name) {
+                    for v in en.variants {
+                        for f in v.fields {
+                            if found == "" {
+                                found = unsafe_part(info, f.ty, mut seen)
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => ""
+    }
+}
+
+/// What makes the parameters of a function (or method) unfit for a pure one:
+/// the problem, or none. `recv_only` is set when the problem is a `mut` receiver.
+fn param_problem(info: Info, f: FnDecl, params: []ParamSig, recv_mode: Mode, recv_only: mut bool) -> ?Impurity {
+    recv_only = false
+    var problem: ?Impurity = none
+    for i in 0..params.len() {
+        let name = params[i].name
+        let at = if i < f.params.len() { f.params[i].span.start } else { f.name_span.start }
+        if params[i].mode == Mode.Mut && problem.is_none() {
+            problem = Impurity{ tail: "takes the `mut` parameter `{name}`", note: "`{name}` is declared `mut` here", at: at }
+        }
+        var seen: map[str]bool = {}
+        let held = unsafe_part(info, params[i].ty, mut seen)
+        if held != "" && problem.is_none() {
+            problem = Impurity{ tail: "takes {held} (`{name}`)", note: "`{name}` is declared here", at: at }
+        }
+    }
+    if let r = f.receiver {
+        let tn = type_name_of_receiver(r)
+        var seen: map[str]bool = {}
+        var held = ""
+        if info.structs.has(tn) {
+            held = unsafe_part(info, Ty.Struct(tn, []), mut seen)
+        } else if info.enums.has(tn) {
+            held = unsafe_part(info, Ty.Enum(tn, []), mut seen)
+        }
+        if held != "" && problem.is_none() {
+            problem = Impurity{ tail: "takes {held} (`{r.name}`)", note: "`{r.name}` is declared here", at: r.span.start }
+        }
+        if recv_mode == Mode.Mut && problem.is_none() {
+            problem = Impurity{ tail: "changes its receiver `{r.name}` (`mut`)", note: "`{r.name}` is declared `mut` here", at: r.span.start }
+            recv_only = true
+        }
+    }
+    return problem
+}
+
+fn type_name_of_receiver(r: Param) -> str {
+    return match r.ty.kind {
+        Named(n) => n
+        App(n, args) => n
+        _ => ""
+    }
+}
+
+/// The capability a `uses` clause names first, as the effect it allows.
+fn effect_of_capability(kind: str) -> int {
+    return match kind {
+        "net" => NET
+        "fs.read" => FS_READ
+        "fs.write" => FS_WRITE
+        "env" => ENV
+        "process" => PROCESS
+        _ => EXIT
+    }
+}
+
+struct FnWalk {
+    key: str
+    effect: ?Impurity
+    deps: []Dep
+    problem: ?Impurity
+    recv_only: bool
+}
+
+/// What is pure in the program: see the top of this file.
+fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity {
+    let base = new_walker(imports, info)
+    var walks: []FnWalk = []
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                let key = caps_fn_key(f)
+                var w = base.unit([], false)
+                // A guard (see `tools.lu`) is as pure as the function it guards.
+                if key.ends_with("__guard") && f.receiver.is_none() {
+                    walks.push(FnWalk{ key: key })
+                    continue
+                }
+                var names: []str = []
+                for p in f.params {
+                    names.push(p.name)
+                }
+                if let r = f.receiver {
+                    names.push(r.name)
+                }
+                w.enter(names)
+                for p in f.params {
+                    w.heads.set(p.name, type_head(p.ty))
+                }
+                if let r = f.receiver {
+                    w.heads.set(r.name, type_head(r.ty))
+                }
+                if let caps = f.caps {
+                    var effect = EXIT
+                    var at = f.name_span.start
+                    var note = "its `uses` clause is declared here"
+                    if caps.len() > 0 {
+                        effect = effect_of_capability(caps[0].kind)
+                        at = caps[0].span.start
+                        note = "`uses {caps[0].kind}` is declared here"
+                    }
+                    w.fail("may {effect_doing(effect)}", note, at)
+                }
+                w.block(f.body)
+                var params: []ParamSig = []
+                var recv_mode = Mode.Read
+                if f.receiver.is_some() {
+                    if let m = info.methods.get(key) {
+                        params = m.params.clone()
+                        recv_mode = m.recv_mode
+                    }
+                } else if let s = info.fns.get(key) {
+                    params = s.params.clone()
+                }
+                var recv_only = false
+                let problem = param_problem(info, f, params, recv_mode, mut recv_only)
+                walks.push(FnWalk{ key: key, effect: w.effect.clone(), deps: w.deps.clone(), problem: problem, recv_only: recv_only })
+            }
+            _ => {}
+        }
+    }
+    var bad: map[str]Impurity = {}
+    for wk in walks {
+        if let why = wk.effect {
+            bad.set(wk.key, why.clone())
+        }
+    }
+    // What a function reaches, to a fixed point (a function is pure until a
+    // function it calls is not).
+    var changed = true
+    for changed {
+        changed = false
+        for wk in walks {
+            if bad.has(wk.key) {
+                continue
+            }
+            if wk.key.ends_with("__guard") && wk.deps.len() == 0 && wk.effect.is_none() && info.fns.has(wk.key) {
+                let base_key = wk.key.slice(0, wk.key.len() - 7)
+                if let why = bad.get(base_key) {
+                    bad.set(wk.key, why)
+                    changed = true
+                }
+                continue
+            }
+            for d in wk.deps {
+                if let why = bad.get(d.key) {
+                    bad.set(wk.key, Impurity{ tail: why.tail, note: "`{d.shown}` is called here", at: d.at })
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    // A `drop` method that reaches something may run anywhere a value dies.
+    var dropper: ?Impurity = none
+    for wk in walks {
+        if wk.key.ends_with(".drop") && dropper.is_none() {
+            if let why = bad.get(wk.key) {
+                dropper = Impurity{ tail: why.tail, note: "`{wk.key}` runs when a value dies", at: why.at }
+            }
+        }
+    }
+    if let why = dropper {
+        for wk in walks {
+            if !bad.has(wk.key) {
+                bad.set(wk.key, why.clone())
+            }
+        }
+    }
+    var impure: map[str]Impurity = bad.clone()
+    var recv_only: map[str]bool = {}
+    for wk in walks {
+        if !impure.has(wk.key) {
+            if let why = wk.problem {
+                impure.set(wk.key, why.clone())
+                if wk.recv_only {
+                    recv_only.set(wk.key, true)
+                }
+            }
+        }
+    }
+    return Purity{ bad: bad, impure: impure, recv_only: recv_only, walker: base.clone() }
+}

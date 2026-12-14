@@ -1262,7 +1262,13 @@ Computation that has no effects is **lifted**: applied to untrusted values, it g
 | JSON | `to_json(u)`, `from_json[Digest](s)` | `Untrusted[str]`, `Untrusted[Digest]!` |
 | A call of a **pure** function or method | `preview(u)` for `fn preview(e: Email) -> str` | `Untrusted[str]` |
 
-A function is **pure** when it has no `uses` clause, reaches no capability (the same analysis as `uses`, at any depth), and takes no `mut` parameters and nothing that holds a handle, a function value or an interface value. A lifted call also runs with no capabilities, so calls the compiler cannot follow are covered at run time, like a tool. Inside a pure function the parameter is a plain `Email`: the function can branch and loop on it freely, because nothing it does can leave it except its result, which is untrusted.
+A function is **pure** when it has no `uses` clause, reaches no capability (the same analysis as `uses`, at any depth), and takes no `mut` parameters and nothing that holds a handle, a function value or an interface value. A lifted call is meant to also run with no capabilities, so calls the compiler cannot follow are covered at run time, like a tool (not yet implemented: today the guarantee is the static analysis alone, which follows every call the program can make). Inside a pure function the parameter is a plain `Email`: the function can branch and loop on it freely, because nothing it does can leave it except its result, which is untrusted.
+
+The compiler works out purity once per program, before it checks any call: every function starts as pure, and the ones that fail the test are removed until nothing changes, so recursion and mutual recursion work. A function that calls an impure one is impure. Methods are followed by name, so a method called on a value whose type is not known yet counts as every method with that name. A method with a `mut` receiver is impure, except on an untrusted receiver: that is the one place where the receiver may change (it already holds untrusted data). Showing (`print`, `io.write`) is not an effect, so a pure function may print. A `drop` method that is not pure makes every function impure, because any function can run it.
+
+- **Calls.** A call of a pure function or method with an untrusted argument, or on an untrusted receiver, gives `Untrusted[R]` (`Untrusted[R]!` when `R` is `T!`, and so on). Calling an impure function with an untrusted argument is an error whenever the parameter is a plain `T`. A parameter of type `Untrusted[T]` always takes it. As a bound, an interface accepts `Untrusted[X]` when `X` meets it, and the methods called through the bound are lifted when they are pure.
+- **Higher-order methods.** `map`, `filter`, `find`, `any` and `all` on an `Untrusted[[]T]` take a pure function (a closure, or the name of a pure function) that works on plain items. The function must not change anything outside it. The result is untrusted. `join` works on `[]Untrusted[str]` and gives an `Untrusted[str]`.
+- **Branching inside.** A pure function may branch on its parameters, and the right side of `&&`, `||` and `??` may be any expression that reaches no capability and changes nothing outside itself.
 
 Some uses are **errors**:
 
@@ -1501,8 +1507,12 @@ error: expected `str`, found `Untrusted[str]`
 | An untrusted value in a generic body, through an instantiation (note: the instantiation) | the error in the body, as above, with `` note: in `<f>[<args>]`, instantiated here `` |
 | A write at an untrusted position (`xs[i] = v`, `xs[i].f = v`, `xs[i] += 1`) | `` cannot write at an untrusted position `` / `` whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust("why")` `` |
 | `Untrusted` as a map key type | `` a map cannot have untrusted keys: `map[Untrusted[str]]int` `` / `` its lookups would give plain answers about untrusted data; key the map by trusted data, or vouch for the key with `.trust("why")` `` |
-| A built-in method with a function argument, on untrusted data | `` `<method>` takes a function, so it cannot be called on `Untrusted[<T>]` `` / `` call it on trusted data, or vouch for the data first with `.trust("why")` `` |
-| A method of the program's own types, on untrusted data (until pure methods are lifted) | `` type `Untrusted[<T>]` has no method `<m>` `` / `` only the built-in methods of `str`, lists and maps work on untrusted data; vouch for the value with `.trust("why")` first `` |
+| A function argument of `map`, `filter`, `find`, `any` or `all` on untrusted data that is impure (note: the effect) | `` the function given to `<method>` is called with untrusted data, so it must be pure, but it <effect> `` / `` move the effect out of the function given to `<method>`, or check the data before the call `` |
+| The same, with a function that is not a closure or a name | `` `<method>` is called on `Untrusted[<T>]`, so its function must be a closure or the name of a pure function `` / `` write the function where it is called: `<method>(fn(x: T) -> U { ... })` `` |
+| A method of the program's own types, called with untrusted data, that is impure (note: the effect) | `` `<Type>.<m>` is called with untrusted data, so it must be pure, but it <effect> `` / as for functions |
+| `.one_of` on a type without `==` | `` `.one_of` compares with `==`, which `<T>` does not support `` / `` an allowlist needs `int`, `bool`, `str` or an enum without fields; for other data, parse it with `.validate(f)` `` |
+| `.one_of` with an untrusted list | the usual mismatch: `` expected `[]T`, found `Untrusted[[]T]` `` |
+| `.validate` with a function of the wrong type | `` `<f>` cannot check a `<T>` `` / `` `.validate` takes a function with one parameter of type `<T>`: `fn <f>(x: <T>) -> ?U` `` |
 | `u.trust` without a call | `` `.trust` must be called with a reason `` / `` say why the value is safe to act on: `.trust("it is one of our own ids")` `` |
 
 #### Auditing

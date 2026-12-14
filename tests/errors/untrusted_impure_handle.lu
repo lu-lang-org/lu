@@ -1,0 +1,11 @@
+// error: `post` is called with untrusted data, so it must be pure, but it takes a handle (`out`)
+fn post(out: chan[str], text: str) {
+    out <- text
+}
+
+fn main() {
+    let out = chan[str](1)
+    let text: Untrusted[str] = "from outside"
+    post(out, text)
+    print(out.close())
+}

@@ -1,7 +1,8 @@
 // error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+import "std/fs"
+
 fn effect(n: int) -> bool {
-    print("effect")
-    return true
+    return fs.exists("./flag")
 }
 
 fn main() {

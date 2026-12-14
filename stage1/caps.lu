@@ -12,6 +12,10 @@ const EXIT = 4
 const PROCESS = 5
 
 /// The effect of a standard library function, or -1.
+fn is_socket_native(name: str) -> bool {
+    return name == "listen" || name == "connect" || name == "accept" || name == "close" || name == "shutdown" || name == "timeout" || name == "read_until" || name == "read_n" || name == "write" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
+}
+
 fn effect_of(module: str, name: str) -> int {
     if module == "fs" {
         if name == "read_file" || name == "exists" || name == "list_dir" {
@@ -24,7 +28,8 @@ fn effect_of(module: str, name: str) -> int {
     if module == "http" {
         return NET
     }
-    if module == "sys" && (name == "listen" || name == "connect") {
+    // Every socket primitive: with a socket in hand, data can leave.
+    if module == "sys" && is_socket_native(name) {
         return NET
     }
     if module == "os" && name == "env" {

@@ -1,0 +1,56 @@
+// `map`, `filter`, `find`, `any` and `all` on untrusted data take a pure
+// function (a closure or the name of one) that works on plain items. The
+// result is untrusted. `join` works on a list of untrusted text.
+struct Mail {
+    from: str
+    size: int
+}
+
+fn long_enough(text: str) -> bool {
+    return text.len() > 2
+}
+
+fn shout(text: str) -> str {
+    return text + "!"
+}
+
+fn main() {
+    let words: Untrusted[[]str] = ["a", "bb", "ccc", "dddd"]
+
+    // A closure, and the name of a pure function.
+    let lengths = words.map(fn(w: str) -> int { return w.len() })
+    print(lengths.len())
+    print(lengths[3])
+    print(words.filter(long_enough).len())
+    print(words.map(shout).join(","))
+    print(words.any(fn(w: str) -> bool { return w == "bb" }))
+    print(words.all(long_enough))
+    print(words.find(fn(w: str) -> bool { return w.len() == 3 }).trust("shown only") ?? "none")
+
+    // A closure may read what is around it, and may branch and loop on its item.
+    let min = 2
+    let kept = words.filter(fn(w: str) -> bool {
+        var count = 0
+        for i in 0..w.len() {
+            count += 1
+        }
+        if count > min {
+            return true
+        }
+        return false
+    })
+    print(kept.join("+"))
+
+    // Items that are structs.
+    let mails: Untrusted[[]Mail] = [Mail{ from: "ann", size: 3 }, Mail{ from: "bob", size: 9 }]
+    let senders = mails.filter(fn(m: Mail) -> bool { return m.size > 5 }).map(fn(m: Mail) -> str { return m.from })
+    print(senders.join(","))
+
+    // `join` on a list whose items are untrusted: the text is untrusted.
+    let items: []Untrusted[str] = ["x", "y", "z"]
+    print(items.join("-"))
+    let nested: Untrusted[[]Untrusted[str]] = ["p", "q"]
+    print(nested.join(""))
+    let sep: Untrusted[str] = "/"
+    print(["a", "b"].join(sep))
+}

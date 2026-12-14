@@ -1,0 +1,12 @@
+// error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+fn notify(ch: chan[int]) -> bool {
+    ch <- 1
+    return true
+}
+
+fn main() {
+    let ch = chan[int](1)
+    let u: Untrusted[bool] = true
+    let r = u && notify(ch)
+    print(r)
+}

@@ -1,0 +1,11 @@
+// error: `save` is called with untrusted data, so it must be pure, but it may write files
+import "std/fs"
+
+fn save(path: str, text: str) {
+    fs.write_file(path, text) or err {}
+}
+
+fn main() {
+    let name: Untrusted[str] = "../../etc/passwd"
+    save(name, "owned")
+}

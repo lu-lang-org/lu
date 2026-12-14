@@ -1,0 +1,6 @@
+// error: `any` is called on `Untrusted[[]str]`, so its function must be a closure or the name of a pure function
+fn main() {
+    let words: Untrusted[[]str] = ["a"]
+    let same = fn(w: str) -> bool { return w == "a" }
+    print(words.any(same))
+}

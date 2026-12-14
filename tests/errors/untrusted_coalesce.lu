@@ -1,6 +1,10 @@
 // error: `??` skips its right side depending on an untrusted value, so the right side must be pure
+import "std/fs"
+
 fn fallback() -> int {
-    print("fallback")
+    if fs.exists("./fallback") {
+        return 1
+    }
     return 0
 }
 

@@ -1,0 +1,55 @@
+// An interface bound accepts untrusted data when its type meets the interface:
+// the methods called through the bound are lifted when they are pure.
+interface Shape {
+    fn area() -> int
+    fn label() -> str
+}
+
+struct Square {
+    side: int
+}
+
+fn (s: Square) area() -> int {
+    return s.side * s.side
+}
+
+fn (s: Square) label() -> str {
+    return "square {s.side}"
+}
+
+struct Rect {
+    w: int
+    h: int
+}
+
+fn (r: Rect) area() -> int {
+    if r.w < 0 || r.h < 0 {
+        return 0
+    }
+    return r.w * r.h
+}
+
+fn (r: Rect) label() -> str {
+    return "rect {r.w}x{r.h}"
+}
+
+/// Untrusted data in, untrusted data out.
+fn describe[T: Shape](x: T) -> Untrusted[str] {
+    return x.label()
+}
+
+fn twice_area[T: Shape](x: T) -> Untrusted[int] {
+    return x.area() * 2
+}
+
+fn main() {
+    let s = Square{ side: 3 }
+    let u: Untrusted[Square] = Square{ side: 4 }
+    let r: Untrusted[Rect] = Rect{ w: 2, h: 5 }
+    print(describe(s))
+    print(describe(u))
+    print(describe(r))
+    print(twice_area(s))
+    print(twice_area(u))
+    print(twice_area(r))
+}

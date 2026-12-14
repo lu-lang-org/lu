@@ -1,0 +1,11 @@
+// error: `store` is called with untrusted data, so it must be pure, but it may write files
+import "std/fs"
+
+fn store(text: str) -> ! uses fs.write("./out") {
+    fs.write_file("./out/note.txt", text)?
+}
+
+fn main() -> ! {
+    let note: Untrusted[str] = "from outside"
+    store(note)?
+}

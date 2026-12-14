@@ -1,0 +1,20 @@
+// panic: no such level
+// Failure is not tracked: a pure function can fail on what it is given (a bad
+// index, a division by zero, a `panic`), and so can the code around it, as
+// whoever wrote the data can always make an operation on it fail.
+fn level_name(n: int) -> str {
+    if n == 1 {
+        return "low"
+    }
+    if n == 2 {
+        return "high"
+    }
+    panic("no such level")
+}
+
+fn main() {
+    let good: Untrusted[int] = 2
+    print(level_name(good))
+    let bad: Untrusted[int] = 9
+    print(level_name(bad))
+}

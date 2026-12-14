@@ -517,7 +517,14 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
                 "is_empty" => read_method([], Ty.Bool)
                 "push" => MethodSig{ recv_mode: Mode.Mut, params: [ParamSig{ name: "item", mode: Mode.Own, ty: item.clone() }], ret: Ty.Unit }
                 "pop" => MethodSig{ recv_mode: Mode.Mut, params: [], ret: Ty.Optional(item.clone()) }
-                "join" => if is_str(item) { read_method([param("separator", Ty.Str)], Ty.Str) } else { none }
+                "join" => if is_str(item) {
+                    read_method([param("separator", Ty.Str)], Ty.Str)
+                } else if is_untrusted(item) && is_str(untrusted_inner(item)) {
+                    // The items came from outside: so does the text.
+                    read_method([param("separator", Ty.Str)], make_untrusted(Ty.Str))
+                } else {
+                    none
+                }
                 "filter" => read_method([param("f", pred(item))], recv.clone())
                 "find" => read_method([param("f", pred(item))], Ty.Optional(item.clone()))
                 "any" => read_method([param("f", pred(item))], Ty.Bool)

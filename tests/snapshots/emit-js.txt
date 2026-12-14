@@ -1896,6 +1896,24 @@ error: this arm is unreachable
 error: unterminated string literal
   --> tests/errors/unterminated_string.lu:3:11
 
+=== tests/errors/untrusted_bound_impure.lu (exit 1)
+--- stderr
+error: `Person.name` is called with untrusted data, so it must be pure, but it may read files
+  --> tests/errors/untrusted_bound_impure.lu:17:14
+  = help: move the effect out of `Person.name`, or check the data before the call
+note: in `call_it[Untrusted[Person]]`, instantiated here
+  --> tests/errors/untrusted_bound_impure.lu:22:11
+
+1 error found
+=== tests/errors/untrusted_bound_leak.lu (exit 1)
+--- stderr
+error: expected `str`, found `Untrusted[str]`
+  --> tests/errors/untrusted_bound_leak.lu:16:12
+  = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+note: in `call_it[Untrusted[Person]]`, instantiated here
+  --> tests/errors/untrusted_bound_leak.lu:21:11
+
+1 error found
 === tests/errors/untrusted_branch_for_cond.lu (exit 1)
 --- stderr
 error: cannot branch on an untrusted value
@@ -1938,11 +1956,45 @@ error: cannot branch on an untrusted value
   = help: what `count` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
 
 1 error found
+=== tests/errors/untrusted_closure_capture.lu (exit 1)
+--- stderr
+error: the function given to `map` is called with untrusted data, so it must be pure, but it changes `seen`, which is outside it
+  --> tests/errors/untrusted_closure_capture.lu:5:27
+  = help: move the effect out of the function given to `map`, or check the data before the call
+note: `seen` is changed here
+  --> tests/errors/untrusted_closure_capture.lu:6:9
+
+1 error found
+=== tests/errors/untrusted_closure_fn_param.lu (exit 1)
+--- stderr
+error: the function given to `map` is called with untrusted data, so it must be pure, but it takes a function value (`f`)
+  --> tests/errors/untrusted_closure_fn_param.lu:15:21
+  = help: move the effect out of the function given to `map`, or check the data before the call
+note: `run` is called here with something from outside
+  --> tests/errors/untrusted_closure_fn_param.lu:16:9
+
+1 error found
+=== tests/errors/untrusted_closure_handle_method.lu (exit 1)
+--- stderr
+error: the function given to `map` is called with untrusted data, so it must be pure, but it takes a handle (`l`)
+  --> tests/errors/untrusted_closure_handle_method.lu:13:21
+  = help: move the effect out of the function given to `map`, or check the data before the call
+note: `Logger.log` is called here with something from outside
+  --> tests/errors/untrusted_closure_handle_method.lu:14:12
+
+1 error found
 === tests/errors/untrusted_coalesce.lu (exit 1)
 --- stderr
 error: `??` skips its right side depending on an untrusted value, so the right side must be pure
-  --> tests/errors/untrusted_coalesce.lu:9:13
+  --> tests/errors/untrusted_coalesce.lu:13:13
   = help: compute both sides first, or check the value first
+
+1 error found
+=== tests/errors/untrusted_function_value.lu (exit 1)
+--- stderr
+error: `any` is called on `Untrusted[[]str]`, so its function must be a closure or the name of a pure function
+  --> tests/errors/untrusted_function_value.lu:5:21
+  = help: write the function where it is called: `any(fn(x: T) -> U { ... })`
 
 1 error found
 === tests/errors/untrusted_generic_branch.lu (exit 1)
@@ -1961,6 +2013,91 @@ error: cannot branch on an untrusted value
   = help: what `a == b` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
 note: in `pick[Untrusted[str]]`, instantiated here
   --> tests/errors/untrusted_generic_second.lu:12:11
+
+1 error found
+=== tests/errors/untrusted_impure_call.lu (exit 1)
+--- stderr
+error: `save` is called with untrusted data, so it must be pure, but it may write files
+  --> tests/errors/untrusted_impure_call.lu:10:5
+  = help: move the effect out of `save`, or check the data before the call
+note: `fs.write_file` is called here
+  --> tests/errors/untrusted_impure_call.lu:5:5
+
+1 error found
+=== tests/errors/untrusted_impure_fn_param.lu (exit 1)
+--- stderr
+error: `apply` is called with untrusted data, so it must be pure, but it takes a function value (`f`)
+  --> tests/errors/untrusted_impure_fn_param.lu:8:11
+  = help: move the effect out of `apply`, or check the data before the call
+note: `f` is declared here
+  --> tests/errors/untrusted_impure_fn_param.lu:2:10
+
+1 error found
+=== tests/errors/untrusted_impure_handle.lu (exit 1)
+--- stderr
+error: `post` is called with untrusted data, so it must be pure, but it takes a handle (`out`)
+  --> tests/errors/untrusted_impure_handle.lu:9:5
+  = help: move the effect out of `post`, or check the data before the call
+note: `out` is declared here
+  --> tests/errors/untrusted_impure_handle.lu:2:9
+
+error: cannot print a value of type `no value`
+  --> tests/errors/untrusted_impure_handle.lu:10:11
+  = help: print its parts, e.g. `print("{p.x}")`
+
+2 errors found
+=== tests/errors/untrusted_impure_mut_param.lu (exit 1)
+--- stderr
+error: `remember` is called with untrusted data, so it must be pure, but it takes the `mut` parameter `seen`
+  --> tests/errors/untrusted_impure_mut_param.lu:9:5
+  = help: move the effect out of `remember`, or check the data before the call
+note: `seen` is declared `mut` here
+  --> tests/errors/untrusted_impure_mut_param.lu:2:13
+
+1 error found
+=== tests/errors/untrusted_impure_nested.lu (exit 1)
+--- stderr
+error: `wrapper` is called with untrusted data, so it must be pure, but it may use the network
+  --> tests/errors/untrusted_impure_nested.lu:14:11
+  = help: move the effect out of `wrapper`, or check the data before the call
+note: `fetch` is called here
+  --> tests/errors/untrusted_impure_nested.lu:9:12
+
+1 error found
+=== tests/errors/untrusted_impure_receiver.lu (exit 1)
+--- stderr
+error: `Log.add` is called with untrusted data, so it must be pure, but it changes its receiver `log` (`mut`)
+  --> tests/errors/untrusted_impure_receiver.lu:13:9
+  = help: move the effect out of `Log.add`, or check the data before the call
+note: `log` is declared `mut` here
+  --> tests/errors/untrusted_impure_receiver.lu:6:5
+
+1 error found
+=== tests/errors/untrusted_impure_recursion.lu (exit 1)
+--- stderr
+error: `ping` is called with untrusted data, so it must be pure, but it may read the environment
+  --> tests/errors/untrusted_impure_recursion.lu:17:11
+  = help: move the effect out of `ping`, or check the data before the call
+note: `os.env` is called here
+  --> tests/errors/untrusted_impure_recursion.lu:6:17
+
+1 error found
+=== tests/errors/untrusted_impure_socket.lu (exit 1)
+--- stderr
+error: `spray` is called with untrusted data, so it must be pure, but it may use the network
+  --> tests/errors/untrusted_impure_socket.lu:11:5
+  = help: move the effect out of `spray`, or check the data before the call
+note: `WebSocket.send` is called here
+  --> tests/errors/untrusted_impure_socket.lu:6:8
+
+1 error found
+=== tests/errors/untrusted_impure_uses.lu (exit 1)
+--- stderr
+error: `store` is called with untrusted data, so it must be pure, but it may write files
+  --> tests/errors/untrusted_impure_uses.lu:10:5
+  = help: move the effect out of `store`, or check the data before the call
+note: `uses fs.write` is declared here
+  --> tests/errors/untrusted_impure_uses.lu:4:31
 
 1 error found
 === tests/errors/untrusted_interface.lu (exit 1)
@@ -2000,15 +2137,17 @@ error: a map cannot have untrusted keys: `Untrusted[str]`
 1 error found
 === tests/errors/untrusted_method_fn.lu (exit 1)
 --- stderr
-error: `any` takes a function, so it cannot be called on `Untrusted[[]int]`
-  --> tests/errors/untrusted_method_fn.lu:4:14
-  = help: call it on trusted data, or vouch for the data first with `.trust("why")`
+error: the function given to `any` is called with untrusted data, so it must be pure, but it may read files
+  --> tests/errors/untrusted_method_fn.lu:6:21
+  = help: move the effect out of the function given to `any`, or check the data before the call
+note: `fs.exists` is called here
+  --> tests/errors/untrusted_method_fn.lu:6:49
 
 1 error found
 === tests/errors/untrusted_mismatch.lu (exit 1)
 --- stderr
 error: expected `str`, found `Untrusted[str]`
-  --> tests/errors/untrusted_mismatch.lu:8:10
+  --> tests/errors/untrusted_mismatch.lu:4:18
   = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
 
 1 error found
@@ -2019,10 +2158,24 @@ error: expected `[]str`, found `[]Untrusted[str]`
   = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
 
 1 error found
+=== tests/errors/untrusted_one_of_eq.lu (exit 1)
+--- stderr
+error: `.one_of` compares with `==`, which `P` does not support
+  --> tests/errors/untrusted_one_of_eq.lu:8:13
+  = help: an allowlist needs `int`, `bool`, `str` or an enum without fields; for other data, parse it with `.validate(f)`
+
+1 error found
+=== tests/errors/untrusted_one_of_untrusted_list.lu (exit 1)
+--- stderr
+error: expected `[]str`, found `Untrusted[[]str]`
+  --> tests/errors/untrusted_one_of_untrusted_list.lu:5:23
+  = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+
+1 error found
 === tests/errors/untrusted_pure_function_arg.lu (exit 1)
 --- stderr
 error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
-  --> tests/errors/untrusted_pure_function_arg.lu:10:16
+  --> tests/errors/untrusted_pure_function_arg.lu:11:16
   = help: compute both sides first, or check the value first
 
 1 error found
@@ -2032,10 +2185,24 @@ error: `Untrusted` is a built-in type and cannot be redefined
   --> tests/errors/untrusted_reserved.lu:2:8
 
 1 error found
+=== tests/errors/untrusted_rhs_handle.lu (exit 1)
+--- stderr
+error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+  --> tests/errors/untrusted_rhs_handle.lu:10:13
+  = help: compute both sides first, or check the value first
+
+1 error found
+=== tests/errors/untrusted_rhs_shared.lu (exit 1)
+--- stderr
+error: `||` skips its right side depending on an untrusted value, so the right side must be pure
+  --> tests/errors/untrusted_rhs_shared.lu:10:13
+  = help: compute both sides first, or check the value first
+
+1 error found
 === tests/errors/untrusted_short_circuit.lu (exit 1)
 --- stderr
 error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
-  --> tests/errors/untrusted_short_circuit.lu:9:16
+  --> tests/errors/untrusted_short_circuit.lu:10:16
   = help: compute both sides first, or check the value first
 
 1 error found
@@ -2069,9 +2236,34 @@ error: `.trust` needs its reason as a string literal
 1 error found
 === tests/errors/untrusted_user_method.lu (exit 1)
 --- stderr
-error: type `Untrusted[Person]` has no method `name`
-  --> tests/errors/untrusted_user_method.lu:12:13
-  = help: only the built-in methods of `str`, lists and maps work on untrusted data; vouch for the value with `.trust("why")` first
+error: `Person.name` is called with untrusted data, so it must be pure, but it may read files
+  --> tests/errors/untrusted_user_method.lu:14:13
+  = help: move the effect out of `Person.name`, or check the data before the call
+note: `fs.read_file` is called here
+  --> tests/errors/untrusted_user_method.lu:9:12
+
+1 error found
+=== tests/errors/untrusted_validate_closure.lu (exit 1)
+--- stderr
+error: `.validate` takes the name of a pure function
+  --> tests/errors/untrusted_validate_closure.lu:4:25
+  = help: write `.validate(parse_priority)`
+
+1 error found
+=== tests/errors/untrusted_validate_impure.lu (exit 1)
+--- stderr
+error: `.validate` takes the name of a pure function
+  --> tests/errors/untrusted_validate_impure.lu:13:25
+  = help: write `.validate(parse_priority)`
+note: `known` is not pure: `fs.exists` is called here
+  --> tests/errors/untrusted_validate_impure.lu:5:8
+
+1 error found
+=== tests/errors/untrusted_validate_signature.lu (exit 1)
+--- stderr
+error: `wrong` cannot check a `str`
+  --> tests/errors/untrusted_validate_signature.lu:8:25
+  = help: `.validate` takes a function with one parameter of type `str`: `fn wrong(x: str) -> ?U`
 
 1 error found
 === tests/errors/untrusted_write_index.lu (exit 1)
@@ -10280,6 +10472,307 @@ function c_Li(v) { return v.slice(); }
 
 $main(function* () { return f_main(); }, false);
 })();
+=== tests/run/untrusted_bound.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_s_1 = ({ side: 3 });
+    const l_u_2 = ({ side: 4 });
+    const l_r_3 = ({ w: 2, h: 5 });
+    $print(f_describe__T6Square(l_s_1));
+    $print(f_describe__UT6Square(l_u_2));
+    $print(f_describe__UT4Rect(l_r_3));
+    $print(String(f_twice_area__T6Square(l_s_1)));
+    $print(String(f_twice_area__UT6Square(l_u_2)));
+    $print(String(f_twice_area__UT4Rect(l_r_3)));
+}
+
+function f_describe__T6Square(l_x_4) {
+    return m_6Square_label(l_x_4);
+}
+
+function f_describe__UT6Square(l_x_5) {
+    return m_6Square_label(l_x_5);
+}
+
+function f_describe__UT4Rect(l_x_6) {
+    return m_4Rect_label(l_x_6);
+}
+
+function f_twice_area__T6Square(l_x_7) {
+    return $mul(m_6Square_area(l_x_7), 2, "tests/run/untrusted_bound.lu:42");
+}
+
+function f_twice_area__UT6Square(l_x_8) {
+    return $mul(m_6Square_area(l_x_8), 2, "tests/run/untrusted_bound.lu:42");
+}
+
+function f_twice_area__UT4Rect(l_x_9) {
+    return $mul(m_4Rect_area(l_x_9), 2, "tests/run/untrusted_bound.lu:42");
+}
+
+function m_6Square_label(l_s_10) {
+    return ("square " + String(l_s_10.side));
+}
+
+function m_4Rect_label(l_r_11) {
+    return ("rect " + String(l_r_11.w) + "x" + String(l_r_11.h));
+}
+
+function m_6Square_area(l_s_12) {
+    return $mul(l_s_12.side, l_s_12.side, "tests/run/untrusted_bound.lu:13");
+}
+
+function m_4Rect_area(l_r_13) {
+    if (((l_r_13.w < 0) || (l_r_13.h < 0))) {
+        return 0;
+    }
+    return $mul(l_r_13.w, l_r_13.h, "tests/run/untrusted_bound.lu:29");
+}
+
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_check.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function* f_main() {
+    const l_book_1 = ["ann@example.org", "bob@example.org"];
+    const l_from_2 = "bob@example.org";
+    const t3 = f_untrusted__one_of__s(l_from_2, l_book_1);
+    if (t3 !== null) {
+        const l_to_4 = t3;
+        $print(("reply to " + l_to_4));
+    }
+    const l_stranger_5 = "evil@attacker.example";
+    const t6 = f_untrusted__one_of__s(l_stranger_5, l_book_1);
+    if (t6 !== null) {
+        const l_to_7 = t6;
+        $print(("never " + l_to_7));
+    } else {
+        $print("not in the address book");
+    }
+    const l_mail_8 = ({ name: "Ann", address: "ann@example.org" });
+    const t9 = f_untrusted__one_of__s(l_mail_8.address, l_book_1);
+    $print((t9 !== null ? t9 : "unknown"));
+    const l_code_10 = 3;
+    const t11 = f_untrusted__one_of__i(l_code_10, [1, 2, 3]);
+    $print(String((t11 !== null ? t11 : 0)));
+    const l_flag_12 = false;
+    $print(String((f_untrusted__one_of__b(l_flag_12, [false]) !== null)));
+    const l_level_13 = 1;
+    const t14 = f_untrusted__one_of__T8Priority(l_level_13, [0, 1]);
+    $print(f_show((t14 !== null ? t14 : 0)));
+    const t15 = ["low", "high", "urgent"];
+    for (let t16 = 0; t16 < t15.length; t16++) {
+        const l_text_17 = t15[t16];
+        const l_said_18 = l_text_17;
+        const t19 = (yield* f_untrusted__validate__F1rsOT8Priority(l_said_18, g_parse_priority));
+        if (t19 !== null) {
+            const l_p_20 = t19;
+            $print(("priority " + f_show(l_p_20)));
+        } else {
+            $print(("not a priority: " + l_text_17));
+        }
+    }
+    const l_n_21 = "7";
+    const t22 = (yield* f_untrusted__validate__F1rsRie(l_n_21, g_parse_level));
+    $print(String((t22 !== null ? t22 : -1)));
+    const l_big_23 = "70";
+    const t24 = (yield* f_untrusted__validate__F1rsRie(l_big_23, g_parse_level));
+    $print(String((t24 !== null ? t24 : -1)));
+    const l_junk_25 = "x";
+    const t26 = (yield* f_untrusted__validate__F1rsRie(l_junk_25, g_parse_level));
+    $print(String((t26 !== null ? t26 : -1)));
+    $print(String(f_known__s(l_from_2, l_book_1)));
+    $print(String(f_known__s(l_stranger_5, l_book_1)));
+    const l_numbers_27 = 5;
+    $print(String(f_known__i(l_numbers_27, [4, 5])));
+}
+
+function f_untrusted__one_of__s(l_value_28, l_options_29) {
+    const t30 = l_options_29;
+    for (let t31 = 0; t31 < t30.length; t31++) {
+        const l_option_32 = t30[t31];
+        if ((l_option_32 === l_value_28)) {
+            return l_option_32;
+        }
+    }
+    return null;
+}
+
+function f_untrusted__one_of__i(l_value_33, l_options_34) {
+    const t35 = l_options_34;
+    for (let t36 = 0; t36 < t35.length; t36++) {
+        const l_option_37 = t35[t36];
+        if ((l_option_37 === l_value_33)) {
+            return l_option_37;
+        }
+    }
+    return null;
+}
+
+function f_untrusted__one_of__b(l_value_38, l_options_39) {
+    const t40 = l_options_39;
+    for (let t41 = 0; t41 < t40.length; t41++) {
+        const l_option_42 = t40[t41];
+        if ((l_option_42 === l_value_38)) {
+            return l_option_42;
+        }
+    }
+    return null;
+}
+
+function f_show(l_p_43) {
+    let t44;
+    const t45 = l_p_43;
+    if (t45 === 0) {
+        t44 = "low";
+    } else if (t45 === 1) {
+        t44 = "high";
+    } else {
+        $panic("unreachable match", "tests/run/untrusted_check.lu:33");
+    }
+    return t44;
+}
+
+function f_untrusted__one_of__T8Priority(l_value_46, l_options_47) {
+    const t48 = l_options_47;
+    for (let t49 = 0; t49 < t48.length; t49++) {
+        const l_option_50 = t48[t49];
+        if ((l_option_50 === l_value_46)) {
+            return l_option_50;
+        }
+    }
+    return null;
+}
+
+function* f_untrusted__validate__F1rsOT8Priority(l_value_51, l_check_52) {
+    const t53 = l_check_52;
+    return (yield* t53(l_value_51));
+}
+
+function f_parse_priority(l_text_54) {
+    if ((l_text_54 === "low")) {
+        return 0;
+    }
+    if ((l_text_54 === "high")) {
+        return 1;
+    }
+    return null;
+}
+
+function* f_untrusted__validate__F1rsRie(l_value_55, l_check_56) {
+    let t57;
+    const t58 = l_check_56;
+    const t59 = (yield* t58(l_value_55));
+    if (t59.ok) {
+        t57 = t59.v;
+    } else {
+        return null;
+    }
+    const l_r_60 = t57;
+    return l_r_60;
+}
+
+function f_parse_level(l_text_61) {
+    const t62 = $parse_int(l_text_61);
+    const l_n_63 = (t62 !== null ? t62 : -1);
+    if (((l_n_63 < 0) || (l_n_63 > 10))) {
+        return $fail($error("out of range"));
+    }
+    return $ok(l_n_63);
+}
+
+function f_known__s(l_x_64, l_allowed_65) {
+    return (f_untrusted__one_of__s(l_x_64, l_allowed_65) !== null);
+}
+
+function f_known__i(l_x_66, l_allowed_67) {
+    return (f_untrusted__one_of__i(l_x_66, l_allowed_67) !== null);
+}
+
+function* g_parse_level(...a) { return f_parse_level(...a); }
+function* g_parse_priority(...a) { return f_parse_priority(...a); }
+
+$main(function* () { return (yield* f_main()); }, false);
+})();
+=== tests/run/untrusted_higher_order.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function* f_main() {
+    const l_words_1 = ["a", "bb", "ccc", "dddd"];
+    const l_lengths_3 = (yield* $lmap(l_words_1, $closure(function* (l_w_2) {
+        return $len(l_w_2);
+    })));
+    $print(String(l_lengths_3.length));
+    $print(String($at(l_lengths_3, 3, "tests/run/untrusted_higher_order.lu:23")));
+    $print(String((yield* $lfilter(l_words_1, g_long_enough, (x) => x)).length));
+    $print((yield* $lmap(l_words_1, g_shout)).join(","));
+    $print(String((yield* $lany(l_words_1, $closure(function* (l_w_4) {
+        return (l_w_4 === "bb");
+    })))));
+    $print(String((yield* $lall(l_words_1, g_long_enough))));
+    const t6 = l_words_1;
+    const t7 = (yield* $lfind(t6, $closure(function* (l_w_5) {
+        return ($len(l_w_5) === 3);
+    })));
+    const t8 = (t7 < 0 ? null : t6[t7]);
+    $print((t8 !== null ? t8 : "none"));
+    const l_min_9 = 2;
+    const l_kept_14 = (yield* $lfilter(l_words_1, $closure(function* (l_w_10) {
+        let l_count_11 = 0;
+        const t12 = $len(l_w_10);
+        for (let l_i_13 = 0; l_i_13 < t12; l_i_13++) {
+            l_count_11 = $add(l_count_11, 1, "tests/run/untrusted_higher_order.lu:35");
+        }
+        if ((l_count_11 > l_min_9)) {
+            return true;
+        }
+        return false;
+    }), (x) => x));
+    $print(l_kept_14.join("+"));
+    const l_mails_15 = [({ from: "ann", size: 3 }), ({ from: "bob", size: 9 })];
+    const l_senders_18 = (yield* $lmap((yield* $lfilter(l_mails_15, $closure(function* (l_m_16) {
+        return (l_m_16.size > 5);
+    }), c_T4Mail)), $closure(function* (l_m_17) {
+        return l_m_17.from;
+    })));
+    $print(l_senders_18.join(","));
+    const l_items_19 = ["x", "y", "z"];
+    $print(l_items_19.join("-"));
+    const l_nested_20 = ["p", "q"];
+    $print(l_nested_20.join(""));
+    const l_sep_21 = "/";
+    $print(["a", "b"].join(l_sep_21));
+}
+
+function f_long_enough(l_text_22) {
+    return ($len(l_text_22) > 2);
+}
+
+function f_shout(l_text_23) {
+    return (l_text_23 + "!");
+}
+
+function c_T4Mail(v) { return { from: v.from, size: v.size }; }
+function* g_long_enough(...a) { return f_long_enough(...a); }
+function* g_shout(...a) { return f_shout(...a); }
+
+$main(function* () { return (yield* f_main()); }, false);
+})();
 === tests/run/untrusted_join.lu (exit 0)
 // Generated by lu, the Lu compiler. Do not edit.
 (function () {
@@ -10536,6 +11029,213 @@ function jd_T6Digest(p) { const r = { summary: "", note: "" }; const seen = [fal
 function c_Ls(v) { return v.slice(); }
 function je_Ls(v) { return "[" + v.map((x) => $jenc_s(x)).join(",") + "]"; }
 function jd_Ls(p) { if (!p.expect("[", "expected a list")) return undefined; const r = []; if (!p.eat("]")) for (;;) { const x = p.str(); if (x === undefined) { p.wrap("a list item", ""); return undefined; } r.push(x); if (p.eat("]")) break; if (!p.expect(",", "expected `,` or `]`")) return undefined; } return r; }
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_method_names.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_key_1 = "a";
+    $print(String(f_lookup(new Map([["a", 1]]), l_key_1)));
+    const l_missing_2 = "b";
+    $print(String(f_lookup(new Map([["a", 1]]), l_missing_2)));
+}
+
+function f_lookup(l_table_3, l_key_4) {
+    const t5 = l_table_3;
+    const t6 = t5.get(l_key_4);
+    const t7 = (t6 === undefined ? null : t6);
+    return (t7 !== null ? t7 : 0);
+}
+
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_panic.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_good_1 = 2;
+    $print(f_level_name(l_good_1));
+    const l_bad_2 = 9;
+    $print(f_level_name(l_bad_2));
+}
+
+function f_level_name(l_n_3) {
+    if ((l_n_3 === 1)) {
+        return "low";
+    }
+    if ((l_n_3 === 2)) {
+        return "high";
+    }
+    $panic("no such level", "tests/run/untrusted_panic.lu:12");
+}
+
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_pure.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_u_1 = ({ from: "ann@example.org", subject: "Hello", score: 7 });
+    $print(f_preview(l_u_1));
+    const l_calm_2 = ({ from: "bob@example.org", subject: "Hi", score: 1 });
+    $print(f_preview(l_calm_2));
+    const l_n_3 = 4;
+    $print(String(f_sum_to(l_n_3)));
+    $print(String(f_even(l_n_3)));
+    $print(String(f_odd(l_n_3)));
+    const l_word_4 = "education";
+    $print(String(f_count_vowels(l_word_4)));
+    let t5;
+    const t6 = f_half(l_n_3);
+    if (t6.ok) {
+        t5 = t6.v;
+    } else {
+        const l_err_7 = t6.e;
+        t5 = 0;
+    }
+    const l_ok_8 = t5;
+    $print(String(l_ok_8));
+    const l_odd_one_9 = 7;
+    let t10;
+    const t11 = f_half(l_odd_one_9);
+    if (t11.ok) {
+        t10 = t11.v;
+    } else {
+        const l_err_12 = t11.e;
+        t10 = 0;
+    }
+    const l_bad_13 = t10;
+    $print(String(l_bad_13));
+    $print(f_describe("n", l_n_3));
+    $print(f_describe(l_word_4, 1));
+    f_announce(l_word_4);
+    const l_xs_14 = [1, 2, 3];
+    $print(String(f_total(c_Li(l_xs_14))));
+    $print(m_5Email_shout(l_u_1));
+    $print(String(m_5Email_is_hot(l_u_1, 5)));
+    const l_limit_15 = 9;
+    const l_trusted_16 = ({ from: "cy@example.org", subject: "Yo", score: 8 });
+    $print(String(m_5Email_is_hot(l_trusted_16, l_limit_15)));
+    const l_stack_17 = ({ items: [1, 2, 3] });
+    $print(String(m_8Stack__i_size(l_stack_17)));
+    const t18 = m_8Stack__i_peek(l_stack_17);
+    $print(String((t18 !== null ? t18 : 0)));
+    const l_flag_19 = true;
+    $print(String((l_flag_19 && f_even(2))));
+    const l_maybe_20 = null;
+    const t21 = l_maybe_20;
+    $print(String((t21 !== null ? t21 : f_sum_to(3))));
+    $print(f_size_name(f_sum_to(l_n_3)));
+}
+
+function f_preview(l_e_22) {
+    if ((l_e_22.score > 5)) {
+        return ("hot: " + l_e_22.subject);
+    }
+    return ("cold: " + l_e_22.subject);
+}
+
+function f_sum_to(l_n_23) {
+    if ((l_n_23 <= 0)) {
+        return 0;
+    }
+    return $add(l_n_23, f_sum_to($sub(l_n_23, 1, "tests/run/untrusted_pure.lu:26")), "tests/run/untrusted_pure.lu:26");
+}
+
+function f_even(l_n_24) {
+    if ((l_n_24 === 0)) {
+        return true;
+    }
+    return f_odd($sub(l_n_24, 1, "tests/run/untrusted_pure.lu:33"));
+}
+
+function f_odd(l_n_25) {
+    if ((l_n_25 === 0)) {
+        return false;
+    }
+    return f_even($sub(l_n_25, 1, "tests/run/untrusted_pure.lu:40"));
+}
+
+function f_count_vowels(l_text_26) {
+    let l_total_27 = 0;
+    const t28 = $len(l_text_26);
+    for (let l_i_29 = 0; l_i_29 < t28; l_i_29++) {
+        const l_c_30 = $slice(l_text_26, l_i_29, $add(l_i_29, 1, "tests/run/untrusted_pure.lu:53"), "tests/run/untrusted_pure.lu:53");
+        if ((((((l_c_30 === "a") || (l_c_30 === "e")) || (l_c_30 === "i")) || (l_c_30 === "o")) || (l_c_30 === "u"))) {
+            l_total_27 = $add(l_total_27, 1, "tests/run/untrusted_pure.lu:55");
+        }
+    }
+    return l_total_27;
+}
+
+function f_half(l_n_31) {
+    if (($rem(l_n_31, 2, "tests/run/untrusted_pure.lu:63") !== 0)) {
+        return $fail($error("odd number"));
+    }
+    return $ok($div(l_n_31, 2, "tests/run/untrusted_pure.lu:66"));
+}
+
+function f_describe(l_name_32, l_n_33) {
+    return (l_name_32 + "=" + String(l_n_33));
+}
+
+function f_announce(l_text_34) {
+    $print(("announce: " + l_text_34));
+}
+
+function f_total(l_xs_35) {
+    let l_sum_36 = 0;
+    const t37 = l_xs_35;
+    for (let t38 = 0; t38 < t37.length; t38++) {
+        const l_x_39 = t37[t38];
+        l_sum_36 = $add(l_sum_36, l_x_39, "tests/run/untrusted_pure.lu:83");
+    }
+    return l_sum_36;
+}
+
+function m_5Email_shout(l_e_40) {
+    return (l_e_40.subject + "!");
+}
+
+function m_5Email_is_hot(l_e_41, l_limit_42) {
+    return (l_e_41.score > l_limit_42);
+}
+
+function m_8Stack__i_size(l_s_43) {
+    return l_s_43.items.length;
+}
+
+function m_8Stack__i_peek(l_s_44) {
+    if ((l_s_44.items.length === 0)) {
+        return null;
+    }
+    return $at(l_s_44.items, $sub(l_s_44.items.length, 1, "tests/run/untrusted_pure.lu:104"), "tests/run/untrusted_pure.lu:104");
+}
+
+function f_size_name(l_n_45) {
+    if ((l_n_45 > 5)) {
+        return "big";
+    }
+    return "small";
+}
+
+function c_Li(v) { return v.slice(); }
 
 $main(function* () { return f_main(); }, false);
 })();

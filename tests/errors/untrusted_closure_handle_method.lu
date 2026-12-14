@@ -1,0 +1,18 @@
+// error: the function given to `map` is called with untrusted data, so it must be pure, but it takes a handle (`l`)
+struct Logger {
+    ch: chan[str]
+}
+
+fn (l: Logger) log(s: str) {
+    l.ch <- s
+}
+
+fn main() {
+    let lg = Logger{ ch: chan[str](8) }
+    let xs: Untrusted[[]str] = ["data"]
+    let ys = xs.map(fn(s: str) -> str {
+        lg.log(s)
+        return s
+    })
+    print(ys.len())
+}

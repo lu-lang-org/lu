@@ -1,0 +1,15 @@
+// error: `Log.add` is called with untrusted data, so it must be pure, but it changes its receiver `log` (`mut`)
+struct Log {
+    lines: []str
+}
+
+fn (log: mut Log) add(line: str) {
+    log.lines.push(line)
+}
+
+fn main() {
+    var log = Log{ lines: [] }
+    let line: Untrusted[str] = "from outside"
+    log.add(line)
+    print(log.lines.len())
+}

@@ -1,0 +1,22 @@
+// error: expected `str`, found `Untrusted[str]`
+interface Namer {
+    fn name() -> str
+}
+
+struct Person {
+    label: str
+}
+
+fn (p: Person) name() -> str {
+    return p.label
+}
+
+/// Fine for a trusted `T`, but not when `T` is `Untrusted[Person]`.
+fn call_it[T: Namer](x: T) -> str {
+    return x.name()
+}
+
+fn main() {
+    let p: Untrusted[Person] = Person{ label: "ann" }
+    print(call_it(p))
+}

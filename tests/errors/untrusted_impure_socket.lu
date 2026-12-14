@@ -1,0 +1,12 @@
+// error: `spray` is called with untrusted data, so it must be pure, but it may use the network
+import "std/http"
+
+fn spray(fd: int, text: str) {
+    let ws = WebSocket{ socket: fd, client: true, open: Mutex(true) }
+    ws.send(text) or err {}
+}
+
+fn main() {
+    let u: Untrusted[str] = "data"
+    spray(2, u)
+}

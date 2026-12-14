@@ -1,0 +1,14 @@
+// error: `.validate` takes the name of a pure function
+import "std/fs"
+
+fn known(name: str) -> ?str {
+    if fs.exists(name) {
+        return name
+    }
+    return none
+}
+
+fn main() {
+    let name: Untrusted[str] = "a"
+    print(name.validate(known).is_some())
+}

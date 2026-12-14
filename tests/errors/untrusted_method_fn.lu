@@ -1,5 +1,7 @@
-// error: `any` takes a function, so it cannot be called on `Untrusted[[]int]`
+// error: the function given to `any` is called with untrusted data, so it must be pure, but it may read files
+import "std/fs"
+
 fn main() {
-    let xs: Untrusted[[]int] = [1, 2]
-    print(xs.any(fn(x: int) -> bool { return x > 1 }))
+    let names: Untrusted[[]str] = ["a", "b"]
+    print(names.any(fn(n: str) -> bool { return fs.exists(n) }))
 }

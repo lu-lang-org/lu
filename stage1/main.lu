@@ -269,7 +269,7 @@ fn compile(f: own Front) -> Checked {
         report(map, capped, true)
         os.exit(1)
     }
-    let expanded = expand(program, result.info)
+    let expanded = expand(program, result.info, map.next_base())
     if expanded.error != "" {
         io.eprint(expanded.error)
         os.exit(1)

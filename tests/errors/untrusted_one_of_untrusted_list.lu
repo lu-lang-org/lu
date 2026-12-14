@@ -1,0 +1,6 @@
+// error: expected `[]str`, found `Untrusted[[]str]`
+fn main() {
+    let name: Untrusted[str] = "a"
+    let allowed: Untrusted[[]str] = ["a"]
+    print(name.one_of(allowed).is_some())
+}

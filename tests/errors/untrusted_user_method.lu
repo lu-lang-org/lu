@@ -1,10 +1,12 @@
-// error: type `Untrusted[Person]` has no method `name`
+// error: `Person.name` is called with untrusted data, so it must be pure, but it may read files
+import "std/fs"
+
 struct Person {
     label: str
 }
 
 fn (p: Person) name() -> str {
-    return p.label
+    return fs.read_file(p.label) or err { "" }
 }
 
 fn main() {

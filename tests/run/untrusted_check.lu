@@ -1,0 +1,90 @@
+// `.one_of` and `.validate` take a value out of `Untrusted`: the first checks it
+// against the program's own list, the second with a pure named function. The
+// result is trusted, so it can decide an effect (here, `if let`).
+enum Priority {
+    Low
+    High
+}
+
+struct Contact {
+    name: str
+    address: str
+}
+
+fn parse_priority(text: str) -> ?Priority {
+    if text == "low" {
+        return Priority.Low
+    }
+    if text == "high" {
+        return Priority.High
+    }
+    return none
+}
+
+fn parse_level(text: str) -> int! {
+    let n = text.parse_int() ?? -1
+    if n < 0 || n > 10 {
+        return error("out of range")
+    }
+    return n
+}
+
+fn show(p: Priority) -> str {
+    return match p {
+        Low => "low"
+        High => "high"
+    }
+}
+
+/// A generic function that checks what it is given.
+fn known[T: Eq](x: Untrusted[T], allowed: []T) -> bool {
+    return x.one_of(allowed).is_some()
+}
+
+fn main() {
+    let book = ["ann@example.org", "bob@example.org"]
+
+    // `one_of`: the item of the list that equals the data.
+    let from: Untrusted[str] = "bob@example.org"
+    if let to = from.one_of(book) {
+        print("reply to {to}")
+    }
+    let stranger: Untrusted[str] = "evil@attacker.example"
+    if let to = stranger.one_of(book) {
+        print("never {to}")
+    } else {
+        print("not in the address book")
+    }
+
+    // A field of untrusted data, and other types.
+    let mail: Untrusted[Contact] = Contact{ name: "Ann", address: "ann@example.org" }
+    print(mail.address.one_of(book) ?? "unknown")
+    let code: Untrusted[int] = 3
+    print(code.one_of([1, 2, 3]) ?? 0)
+    let flag: Untrusted[bool] = false
+    print(flag.one_of([false]).is_some())
+    let level: Untrusted[Priority] = Priority.High
+    print(show(level.one_of([Priority.Low, Priority.High]) ?? Priority.Low))
+
+    // `validate`: a pure function that returns `?U`, or one that returns `U!`.
+    for text in ["low", "high", "urgent"] {
+        let said: Untrusted[str] = text
+        if let p = said.validate(parse_priority) {
+            print("priority {show(p)}")
+        } else {
+            print("not a priority: {text}")
+        }
+    }
+    let n: Untrusted[str] = "7"
+    print(n.validate(parse_level) ?? -1)
+    let big: Untrusted[str] = "70"
+    print(big.validate(parse_level) ?? -1)
+    let junk: Untrusted[str] = "x"
+    print(junk.validate(parse_level) ?? -1)
+
+    // In a generic function.
+    print(known(from, book))
+    print(known(stranger, book))
+    let numbers: Untrusted[int] = 5
+    print(known(numbers, [4, 5]))
+}

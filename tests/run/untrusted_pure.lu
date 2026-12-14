@@ -1,0 +1,162 @@
+// A call of a pure function takes untrusted arguments and gives an untrusted
+// result: the function can branch and loop on its (plain) parameters, because
+// nothing leaves it but the result. Recursion, methods, `!` results and
+// generic types work, and the result is shown but never decides an effect.
+struct Email {
+    from: str
+    subject: str
+    score: int
+}
+
+struct Stack[T] {
+    items: []T
+}
+
+fn preview(e: Email) -> str {
+    if e.score > 5 {
+        return "hot: {e.subject}"
+    }
+    return "cold: {e.subject}"
+}
+
+fn sum_to(n: int) -> int {
+    if n <= 0 {
+        return 0
+    }
+    return n + sum_to(n - 1)
+}
+
+fn even(n: int) -> bool {
+    if n == 0 {
+        return true
+    }
+    return odd(n - 1)
+}
+
+fn odd(n: int) -> bool {
+    if n == 0 {
+        return false
+    }
+    return even(n - 1)
+}
+
+fn size_name(n: int) -> str {
+    if n > 5 {
+        return "big"
+    }
+    return "small"
+}
+
+fn count_vowels(text: str) -> int {
+    var total = 0
+    for i in 0..text.len() {
+        let c = text.slice(i, i + 1)
+        if c == "a" || c == "e" || c == "i" || c == "o" || c == "u" {
+            total += 1
+        }
+    }
+    return total
+}
+
+/// A pure function that fails: the result is `Untrusted[int]!`.
+fn half(n: int) -> int! {
+    if n % 2 != 0 {
+        return error("odd number")
+    }
+    return n / 2
+}
+
+/// Several parameters: one untrusted argument makes the result untrusted.
+fn describe(name: str, n: int) -> str {
+    return "{name}={n}"
+}
+
+/// A pure function may print: showing is not an effect.
+fn announce(text: str) {
+    print("announce: {text}")
+}
+
+/// It may take an `own` parameter and a type of the program.
+fn total(xs: own []int) -> int {
+    var sum = 0
+    for x in xs {
+        sum += x
+    }
+    return sum
+}
+
+fn (e: Email) shout() -> str {
+    return e.subject + "!"
+}
+
+fn (e: Email) is_hot(limit: int) -> bool {
+    return e.score > limit
+}
+
+fn (s: Stack[T]) size() -> int {
+    return s.items.len()
+}
+
+fn (s: Stack[T]) peek() -> ?T {
+    if s.items.len() == 0 {
+        return none
+    }
+    return s.items[s.items.len() - 1].clone()
+}
+
+fn main() {
+    let u: Untrusted[Email] = Email{ from: "ann@example.org", subject: "Hello", score: 7 }
+    // A function that branches on its parameter.
+    print(preview(u))
+    let calm: Untrusted[Email] = Email{ from: "bob@example.org", subject: "Hi", score: 1 }
+    print(preview(calm))
+
+    // Recursion and mutual recursion.
+    let n: Untrusted[int] = 4
+    print(sum_to(n))
+    print(even(n))
+    print(odd(n))
+
+    // A loop on the parameter.
+    let word: Untrusted[str] = "education"
+    print(count_vowels(word))
+
+    // `!` results: `or` and `?` work as usual.
+    let ok = half(n) or err { 0 }
+    print(ok)
+    let odd_one: Untrusted[int] = 7
+    let bad = half(odd_one) or err { 0 }
+    print(bad)
+
+    // Several parameters, with a trusted and an untrusted one.
+    print(describe("n", n))
+    print(describe(word, 1))
+
+    // A pure function that shows its argument.
+    announce(word)
+
+    // An owned argument.
+    let xs: Untrusted[[]int] = [1, 2, 3]
+    print(total(xs.clone()))
+
+    // Methods, on an untrusted receiver and with untrusted arguments.
+    print(u.shout())
+    print(u.is_hot(5))
+    let limit: Untrusted[int] = 9
+    let trusted = Email{ from: "cy@example.org", subject: "Yo", score: 8 }
+    print(trusted.is_hot(limit))
+
+    // Methods of a generic type.
+    let stack: Untrusted[Stack[int]] = Stack[int]{ items: [1, 2, 3] }
+    print(stack.size())
+    print(stack.peek().trust("shown only") ?? 0)
+
+    // The result of a lifted call can be the right side of `&&`, `||` and `??`.
+    let flag: Untrusted[bool] = true
+    print(flag && even(2))
+    let maybe: Untrusted[?int] = none
+    print(maybe ?? sum_to(3))
+
+    // Deciding is the job of a pure function: its answer stays untrusted.
+    print(size_name(sum_to(n)))
+}

@@ -74,6 +74,8 @@ struct Checker {
     untrusted_index: bool
     /// The function being checked (`Type.method` for a method).
     owner: str
+    /// What is not pure in the program (see `pure.lu`).
+    purity: Purity
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -169,6 +171,7 @@ fn check_expanded(program: Program, hints: own Hints) -> CheckResult {
 fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> CheckResult {
     var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone() }
     c.collect(program)
+    c.purity = compute_purity(program, c.info, c.imports)
     // Constants first, so functions can use constants declared after them.
     for item in program.items {
         match item {
@@ -670,6 +673,11 @@ fn (c: Checker) meets(t: Ty, bound: Ty) -> ?str {
                 return none
             }
             match t {
+                // Untrusted data meets what its type meets: the methods of the
+                // bound are lifted (see `check_untrusted_method`).
+                Untrusted(inner) => {
+                    return c.meets(inner, bound)
+                }
                 Param(p) => {
                     for b in c.param_bounds(p) {
                         if same(b, bound) {
@@ -2385,59 +2393,117 @@ fn (c: mut Checker) check_deciding(e: Expr, want: Ty) {
     c.expect_type(t, want, e.span)
 }
 
-/// Whether evaluating `e` does nothing but compute a value: literals, names,
-/// fields, indexing, operators and the built-in methods that only read.
-/// Calls of functions are not, as they are not followed here.
-fn pure_expr(info: Info, e: Expr) -> bool {
-    return match e.kind {
-        Int(value) => true
-        Bool(value) => true
-        None => true
-        Ident(name) => true
-        Str(segments) => {
-            var pure = true
-            for s in segments {
-                match s {
-                    Code(x) => {
-                        pure = pure && pure_expr(info, x)
-                    }
-                    Text(text) => {}
-                }
-            }
-            pure
+/// The variables in scope.
+fn (c: Checker) visible_names() -> []str {
+    var names: []str = []
+    for s in c.scopes {
+        for k in s.keys() {
+            names.push(k)
         }
-        List(items) => {
-            var pure = true
-            for item in items {
-                pure = pure && pure_expr(info, item)
-            }
-            pure
-        }
-        Unary(op, operand) => pure_expr(info, operand)
-        Binary(op, left, right) => pure_expr(info, left) && pure_expr(info, right)
-        Field(base, name, name_span) => pure_expr(info, base)
-        Index(base, index) => pure_expr(info, base) && pure_expr(info, index)
-        MethodCall(receiver, method, method_span, args) => {
-            var pure = pure_expr(info, receiver)
-            for a in args {
-                pure = pure && pure_expr(info, a.e)
-            }
-            if pure && method != "trust" {
-                // Only a built-in method that does not modify its receiver.
-                var reads = false
-                if let m = builtin_method(info.ty(receiver), method) {
-                    reads = m.recv_mode == Mode.Read
-                    // A function argument may do anything (until pure functions are followed).
-                    for p in m.params {
-                        reads = reads && !is_fn(p.ty)
-                    }
-                }
-                pure = pure && reads
-            }
-            pure
-        }
-        _ => false
     }
+    return names
+}
+
+/// Why a walk (see `pure.lu`) found something that is not pure: an effect, or
+/// a call that leads to one.
+fn (c: Checker) walked_impurity(w: PureWalker) -> ?Impurity {
+    if let why = w.effect {
+        return why.clone()
+    }
+    for d in w.deps {
+        if let why = c.purity.bad.get(d.key) {
+            return Impurity{ tail: why.tail, note: "`{d.shown}` is called here", at: d.at }
+        }
+        // A call that passes something of the code around: the callee must not
+        // even misuse its parameters (a handle, a function value...).
+        if d.strict {
+            if let why = c.purity.impure.get(d.key) {
+                return Impurity{ tail: why.tail, note: "`{d.shown}` is called here with something from outside", at: d.at }
+            }
+        }
+    }
+    return none
+}
+
+/// Why evaluating `e` does more than compute a value: it reaches a capability,
+/// changes what it did not create or leaves the code around it. None for the
+/// right side of `&&`, `||` and `??` that can be skipped.
+fn (c: Checker) expr_impurity(e: Expr) -> ?Impurity {
+    var w = c.purity.walker.unit(c.visible_names(), true)
+    w.expr(e)
+    return c.walked_impurity(w)
+}
+
+/// Why a closure is not pure, if it is not (see `pure.lu`).
+fn (c: Checker) closure_impurity(closure: Closure) -> ?Impurity {
+    var w = c.purity.walker.unit(c.visible_names(), false)
+    w.closure(closure)
+    return c.walked_impurity(w)
+}
+
+/// Reports a call of `what` (a function as it is shown, in backticks) with
+/// untrusted data that is not pure.
+fn (c: mut Checker) impure_call_error(what: str, span: Span, why: Impurity) {
+    var d = Diagnostic{
+        message: "{what} is called with untrusted data, so it must be pure, but it {why.tail}",
+        help: "move the effect out of {what}, or check the data before the call",
+        start: span.start,
+        end: span.end,
+        owner: c.owner
+    }
+    if why.note != "" {
+        d.note = why.note
+        d.note_at = why.at
+    }
+    c.diags.push(d)
+}
+
+/// Checks that `key` (a function, or `Type.method`) can be called with
+/// untrusted data: it is pure.
+fn (c: mut Checker) check_pure_callee(key: str, shown: str, span: Span) {
+    if let why = c.purity.impure.get(key) {
+        c.impure_call_error("`{shown}`", span, why)
+    }
+}
+
+/// The function given to `map`, `filter`, `find`, `any` or `all` on untrusted
+/// data runs on its items, so it must be a closure or the name of a function,
+/// and pure (`shown` is the untrusted type).
+fn (c: mut Checker) check_pure_function_arg(method: str, shown: str, args: []Arg) {
+    if args.len() != 1 {
+        return
+    }
+    let arg = args[0].e.clone()
+    var named = false
+    match arg.kind {
+        Closure(closure) => {
+            named = true
+            if let why = c.closure_impurity(closure) {
+                c.impure_call_error("the function given to `{method}`", arg.span, why)
+            }
+        }
+        Ident(name) => {
+            if c.lookup(name).is_none() && c.info.fns.has(name) {
+                named = true
+                c.check_pure_callee(name, shown_fn(name), arg.span)
+            }
+        }
+        _ => {}
+    }
+    if !named {
+        c.error_help("`{method}` is called on `{shown}`, so its function must be a closure or the name of a pure function", arg.span, "write the function where it is called: `{method}(fn(x: T) -> U \{ ... \})`")
+    }
+}
+
+/// The first reason a method of this name, on a value of an interface or a
+/// bound, is not pure: any method with that name may run.
+fn (c: Checker) named_method_impurity(method: str) -> ?Impurity {
+    for key in c.purity.walker.methods.get(method) ?? [] {
+        if let why = c.purity.impure.get(key) {
+            return why
+        }
+    }
+    return none
 }
 
 fn (c: mut Checker) record(e: Expr, ty: own Ty) -> Ty {
@@ -3909,7 +3975,7 @@ fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
     let span = join(left.span, right.span)
     // Operators are lifted: an untrusted operand makes the result untrusted.
     let tainted = is_untrusted(l) || is_untrusted(r)
-    if (op == "&&" || op == "||") && is_untrusted(l) && !pure_expr(c.info, right) {
+    if (op == "&&" || op == "||") && is_untrusted(l) && c.expr_impurity(right).is_some() {
         c.error_help("`{op}` skips its right side depending on an untrusted value, so the right side must be pure", span, "compute both sides first, or check the value first")
     }
     let result = c.binary_type(op, untrusted_inner(l), untrusted_inner(r), span)
@@ -4006,7 +4072,7 @@ fn (c: mut Checker) check_coalesce(left: Expr, right: Expr) -> Ty {
     match l {
         Optional(inner) => {
             let given_r = c.check_value(right, inner.clone())
-            if is_untrusted(given) && !pure_expr(c.info, right) {
+            if is_untrusted(given) && c.expr_impurity(right).is_some() {
                 c.error_help("`??` skips its right side depending on an untrusted value, so the right side must be pure", join(left.span, right.span), "compute both sides first, or check the value first")
             }
             let r = untrusted_inner(given_r)
@@ -4118,8 +4184,15 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
             if type_args.len() > 0 {
                 c.error_help("`{callee}` is not generic", callee_span, "call it as `{callee}(...)`")
             }
+            // A pure function takes untrusted arguments: its result is untrusted.
+            c.lift_args = true
             c.check_args(what, callee_span, sig.params, fn_borrows(sig.params), args)
+            let lifted = c.args_tainted
             c.check_exclusivity(operands, false)
+            if lifted {
+                c.check_pure_callee(callee, shown_fn(callee), callee_span)
+                return lift(sig.ret)
+            }
             return sig.ret
         }
         // A generic function: solve its type arguments from the arguments,
@@ -4149,7 +4222,9 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
         let before = c.diags.len()
         // Whether a parameter borrows a function depends on its declared type.
+        c.lift_args = true
         c.check_args(what, callee_span, params, fn_borrows(sig.params), args)
+        let lifted = c.args_tainted
         c.unify_expected(ret, expected)
         var expected_bad = false
         if let x = expected {
@@ -4158,7 +4233,12 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         let quiet = expected_bad || c.diags.len() > before
         let inst = c.finish_inst(e.id, what, sig.type_params, env, callee_span, quiet)
         c.check_exclusivity(operands, false)
-        return subst(sig.ret, param_map(names, inst))
+        let result = subst(sig.ret, param_map(names, inst))
+        if lifted {
+            c.check_pure_callee(callee, shown_fn(callee), callee_span)
+            return lift(result)
+        }
+        return result
     }
     for a in args {
         c.check_value(a.e, none)
@@ -4239,8 +4319,22 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     let resolved_ty = c.resolve_vars(given_ty)
     let untrusted_recv = is_untrusted(resolved_ty)
     let recv_ty = if untrusted_recv { untrusted_inner(resolved_ty) } else { given_ty.clone() }
+    if untrusted_recv && (method == "one_of" || method == "validate") {
+        return c.check_vouch(receiver, recv_ty, method, span, args)
+    }
+    // The methods of a list that take a function, on untrusted data, go on
+    // below as on a list; the function must be pure and the result is untrusted.
+    var lifted_higher = false
     if untrusted_recv {
-        return c.check_untrusted_method(e, receiver, recv_ty, method, span, args)
+        match recv_ty {
+            List(item) => {
+                lifted_higher = method == "map" || method == "filter" || method == "find" || method == "any" || method == "all"
+            }
+            _ => {}
+        }
+        if !lifted_higher {
+            return c.check_untrusted_method(e, receiver, recv_ty, method, span, args)
+        }
     }
     // `xs.map(f)`: the result type comes from `f`.
     var mapped = false
@@ -4304,9 +4398,15 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         // Which parameters borrow a function comes from the method as declared,
         // before the receiver's type arguments are substituted.
         var declared = m.params.clone()
+        // The method of a type of the program, or one an interface declares:
+        // lifted when it is pure (see `pure.lu`). A method called through an
+        // interface or a bound may be any method with that name.
+        var user_key = ""
+        var user_named = false
         if let tn = type_name(recv_ty) {
             if let d = c.info.method(tn, method) {
                 declared = d.params
+                user_key = "{tn}.{method}"
             }
         }
         match recv_ty {
@@ -4314,6 +4414,7 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
                 if let iface = c.info.interfaces.get(name) {
                     if let d = iface.method(method) {
                         declared = d.params
+                        user_named = true
                     }
                 }
             }
@@ -4327,6 +4428,7 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
                                     if let d = iface.method(method) {
                                         declared = d.params
                                         found_bound = true
+                                        user_named = true
                                     }
                                 }
                             }
@@ -4353,7 +4455,8 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             }
             _ => {}
         }
-        c.lift_args = builtin_recv && !mapped && m.recv_mode != Mode.Mut
+        let user_method = user_key != "" || user_named
+        c.lift_args = (builtin_recv && !mapped && m.recv_mode != Mode.Mut && !lifted_higher) || (user_method && !lifted_higher)
         c.check_args("`{show(recv_ty)}.{method}`", span, m.params, borrows, args)
         let args_untrusted = c.args_tainted
         var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
@@ -4363,6 +4466,20 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         // Two-phase borrow: the arguments are evaluated before the method
         // takes its receiver mutably, so they may read it.
         c.check_exclusivity(operands, true)
+        if lifted_higher {
+            c.check_pure_function_arg(method, show(Ty.Untrusted(recv_ty.clone())), args)
+        }
+        if args_untrusted && user_method {
+            var why: ?Impurity = none
+            if user_key != "" {
+                why = c.purity.impure.get(user_key)
+            } else {
+                why = c.named_method_impurity(method)
+            }
+            if let w = why {
+                c.impure_call_error("`{show(recv_ty)}.{method}`", span, w)
+            }
+        }
         if mapped && method == "with" {
             let ret = c.resolve_vars(m.ret)
             if has_vars(ret) {
@@ -4381,9 +4498,9 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
                 c.error_help("cannot infer what the function passed to `map` returns", span, "write its result type: `fn(x) -> int \{ ... \}`")
                 return Ty.Bad
             }
-            return ret
+            return if lifted_higher { lift(ret) } else { ret }
         }
-        if args_untrusted {
+        if args_untrusted || lifted_higher {
             return lift(m.ret)
         }
         return m.ret
@@ -4439,15 +4556,68 @@ fn (c: mut Checker) check_untrusted_method(e: Expr, receiver: Expr, recv_ty: Ty,
             _ => {}
         }
     }
+    if found.is_none() && method != "clone" {
+        // A method of a type of the program, or one an interface or a bound
+        // declares: lifted when it is pure.
+        var user_key = ""
+        var named = false
+        var user: ?MethodSig = none
+        if let tn = type_name(recv_ty) {
+            if c.info.method(tn, method).is_some() {
+                user_key = "{tn}.{method}"
+                user = c.method_sig(recv_ty, method)
+            }
+        }
+        match recv_ty {
+            Iface(name, targs) => {
+                user = c.iface_method(name, targs, method)
+                named = user.is_some()
+            }
+            Param(p) => {
+                for b in c.param_bounds(p) {
+                    match b {
+                        Iface(name, targs) => {
+                            if user.is_none() {
+                                user = c.iface_method(name, targs, method)
+                                named = user.is_some()
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let m = user {
+            c.info.arg_modes.set(receiver.id, m.recv_mode)
+            if m.recv_mode == Mode.Mut {
+                c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")
+            }
+            c.lift_args = true
+            c.check_args("`{shown}.{method}`", span, m.params, [], args)
+            var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
+            for a in args {
+                operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+            }
+            c.check_exclusivity(operands, true)
+            // Changing the untrusted receiver itself is fine: what it takes in
+            // stays untrusted. Anything else must be pure.
+            var why: ?Impurity = none
+            if user_key != "" {
+                why = c.purity.impure.get(user_key)
+                if why.is_some() && c.purity.recv_only.has(user_key) {
+                    why = none
+                }
+            } else {
+                why = c.named_method_impurity(method)
+            }
+            if let w = why {
+                c.impure_call_error("`{show(recv_ty)}.{method}`", span, w)
+            }
+            return lift(m.ret)
+        }
+    }
     if let m = found {
-        var takes_fn = false
-        for p in m.params {
-            takes_fn = takes_fn || is_fn(p.ty)
-        }
-        if takes_fn {
-            c.error_help("`{method}` takes a function, so it cannot be called on `{shown}`", span, "call it on trusted data, or vouch for the data first with `.trust(\"why\")`")
-            return Ty.Bad
-        }
         c.info.arg_modes.set(receiver.id, m.recv_mode)
         if m.recv_mode == Mode.Mut {
             c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")
@@ -4464,8 +4634,97 @@ fn (c: mut Checker) check_untrusted_method(e: Expr, receiver: Expr, recv_ty: Ty,
     for a in args {
         c.check_value(a.e, none)
     }
-    c.error_help("type `{shown}` has no method `{method}`", span, "only the built-in methods of `str`, lists and maps work on untrusted data; vouch for the value with `.trust(\"why\")` first")
+    c.error_help("type `{shown}` has no method `{method}`", span, "the methods of `{show(recv_ty)}` and the built-in ones of `str`, lists and maps work on untrusted data; to use another, vouch for the value with `.trust(\"why\")` first")
     return Ty.Bad
+}
+
+/// `u.one_of(options)` and `u.validate(f)` on an `Untrusted[T]` (`recv_ty` is
+/// the `T`): two ways to check untrusted data. The result is trusted. The
+/// receiver is marked as untrusted data being checked, like the one of
+/// `.trust`; the expansion of generics (`mono.lu`) turns each call into a
+/// call of a function it writes.
+fn (c: mut Checker) check_vouch(receiver: Expr, recv_ty: Ty, method: str, span: Span, args: []Arg) -> Ty {
+    c.info.arg_modes.set(receiver.id, Mode.Read)
+    c.set_coercion(receiver.id, Coercion.Untrusted(recv_ty.clone()))
+    if args.len() != 1 {
+        let s = if args.len() == 1 { "" } else { "s" }
+        c.error("`.{method}` takes 1 argument, but {args.len()} were given", span)
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
+    let arg = args[0].e.clone()
+    if args[0].mut_mark {
+        c.error("`.{method}` does not take `mut` arguments", arg.span)
+    }
+    c.info.arg_modes.set(arg.id, Mode.Read)
+    let operands = [Operand{ is_mut: false, e: receiver.clone() }, Operand{ is_mut: false, e: arg.clone() }]
+    if method == "one_of" {
+        if !c.satisfies(recv_ty, "Eq") && !is_bad(recv_ty) {
+            c.error_help("`.one_of` compares with `==`, which `{show(recv_ty)}` does not support", span, "an allowlist needs `int`, `bool`, `str` or an enum without fields; for other data, parse it with `.validate(f)`")
+            c.check_value(arg, none)
+            return Ty.Bad
+        }
+        c.check_against(arg, Ty.List(recv_ty.clone()))
+        c.check_exclusivity(operands, false)
+        return Ty.Optional(recv_ty.clone())
+    }
+    // `.validate(f)`: `f` is the name of a pure function.
+    var name = ""
+    match arg.kind {
+        Ident(n) => {
+            name = n
+        }
+        _ => {}
+    }
+    var found: ?FnSig = none
+    if name != "" && c.lookup(name).is_none() {
+        found = c.info.fns.get(name)
+    }
+    if found.is_none() {
+        c.error_help("`.validate` takes the name of a pure function", arg.span, "write `.validate(parse_priority)`")
+        return Ty.Bad
+    }
+    let sig = found ?? FnSig{ ret: Ty.Unit }
+    if sig.type_params.len() > 0 {
+        c.check_value(arg, none)
+        return Ty.Bad
+    }
+    if let why = c.purity.impure.get(name) {
+        var d = Diagnostic{ message: "`.validate` takes the name of a pure function", help: "write `.validate(parse_priority)`", start: arg.span.start, end: arg.span.end, owner: c.owner }
+        var reason = "it {why.tail}"
+        var at = arg.span.start
+        if why.note != "" {
+            reason = why.note
+            at = why.at
+        }
+        d.note = "`{shown_fn(name)}` is not pure: {reason}"
+        d.note_at = at
+        c.diags.push(d)
+        return Ty.Bad
+    }
+    if sig.params.len() != 1 || sig.params[0].mode != Mode.Read || !same(sig.params[0].ty, recv_ty) {
+        c.error_help("`{shown_fn(name)}` cannot check a `{show(recv_ty)}`", arg.span, "`.validate` takes a function with one parameter of type `{show(recv_ty)}`: `fn {shown_fn(name)}(x: {show(recv_ty)}) -> ?U`")
+        return Ty.Bad
+    }
+    var checked = Ty.Bad
+    match sig.ret {
+        Optional(inner) => {
+            checked = inner.clone()
+        }
+        Result(value, err) => {
+            checked = value.clone()
+        }
+        _ => {}
+    }
+    if is_bad(checked) || !has_value(checked) {
+        c.error_help("`.validate` takes a function that returns `?U` or `U!`, but `{shown_fn(name)}` returns `{show(sig.ret)}`", arg.span, "`.validate` gives `?U`: the checked value, or `none` when `{shown_fn(name)}` finds none or fails")
+        return Ty.Bad
+    }
+    c.check_value(arg, none)
+    c.check_exclusivity(operands, false)
+    return Ty.Optional(checked)
 }
 
 /// The name of parameter `name` in messages.

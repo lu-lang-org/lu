@@ -1,0 +1,23 @@
+// Methods are followed by name when the type of the receiver is unknown, but a
+// declared type narrows them: a `get` of the program's own type that reads
+// files does not make `get` on a map impure.
+import "std/fs"
+
+struct Store {
+    dir: str
+}
+
+fn (s: Store) get(key: str) -> str {
+    return fs.read_file("{s.dir}/{key}") or err { "" }
+}
+
+fn lookup(table: map[str]int, key: str) -> int {
+    return table.get(key) ?? 0
+}
+
+fn main() {
+    let key: Untrusted[str] = "a"
+    print(lookup({"a": 1}, key))
+    let missing: Untrusted[str] = "b"
+    print(lookup({"a": 1}, missing))
+}

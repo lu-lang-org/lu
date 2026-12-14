@@ -65,6 +65,15 @@ struct Checker {
     /// it, and code the compiler generates, may use `__` in names.
     std_from: int
     std_files: []StdFile
+    /// Set just before `check_args`: the call is a lifted computation (a
+    /// built-in method), so untrusted arguments make its result untrusted.
+    lift_args: bool
+    /// Set by `check_args`: an untrusted argument was lifted.
+    args_tainted: bool
+    /// Set when an index that is untrusted was checked (see `check_assign`).
+    untrusted_index: bool
+    /// The function being checked (`Type.method` for a method).
+    owner: str
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -215,11 +224,11 @@ fn insert_diag(list: own []Diagnostic, at: int, d: own Diagnostic) -> []Diagnost
 // ------------------------------------------------------------- reporting
 
 fn (c: mut Checker) error(message: str, span: Span) {
-    c.diags.push(Diagnostic{ message: message, start: span.start, end: span.end })
+    c.diags.push(Diagnostic{ message: message, start: span.start, end: span.end, owner: c.owner })
 }
 
 fn (c: mut Checker) error_help(message: str, span: Span, help: str) {
-    c.diags.push(Diagnostic{ message: message, help: help, start: span.start, end: span.end })
+    c.diags.push(Diagnostic{ message: message, help: help, start: span.start, end: span.end, owner: c.owner })
 }
 
 // ---------------------------------------------------------- declarations
@@ -229,7 +238,7 @@ fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
         c.error("`{name}` is a built-in function and cannot be redefined", span)
     } else if !c.allow_reserved && name.contains("__") && span.start < c.std_from {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
-    } else if name == "Error" || name == "Json" || name == "Task" || name == "Mutex" || name == "Shared" || name == "Atomic" {
+    } else if name == "Error" || name == "Json" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
     } else if name == "Eq" || name == "Ordered" || name == "Hash" || name == "Clone" {
         c.error("`{name}` is a built-in bound and cannot be redefined", span)
@@ -1129,7 +1138,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
         }
         Map(key, value) => {
             let key_ty = c.resolve_type(key)
-            if !c.satisfies(key_ty, "Hash") {
+            if is_untrusted(key_ty) {
+                c.error_help("a map cannot have untrusted keys: `{show(key_ty)}`", key.span, "its lookups would give plain answers about untrusted data; key the map by trusted data, or vouch for the key with `.trust(\"why\")`")
+            } else if !c.satisfies(key_ty, "Hash") {
                 c.error("map keys must be `int` or `str`, found `{show(key_ty)}`", key.span)
             }
             return Ty.Map(key_ty, c.resolve_type(value))
@@ -1407,6 +1418,7 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
     var params: []ParamSig = []
     var ret = Ty.Unit
     var what = "function"
+    c.owner = f.name
     if let receiver = f.receiver {
         what = "method"
         c.type_params = []
@@ -1415,6 +1427,7 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
         }
         let recv_ty = c.peek_type(receiver.ty)
         let tn = type_name(recv_ty) ?? ""
+        c.owner = "{tn}.{f.name}"
         if let m = c.info.method(tn, f.name) {
             params = m.params
             ret = m.ret
@@ -1472,7 +1485,7 @@ fn (c: Checker) lookup(name: str) -> ?Local {
 }
 
 fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
-    c.info.local_types.set(span.start, local.ty.clone())
+    c.info.local_types.set(span.start, erase_untrusted(local.ty))
     c.reserved(name, span)
     let last = c.scopes.len() - 1
     if c.scopes[last].has(name) {
@@ -1689,17 +1702,22 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
     match kind {
         Infinite => {}
         Cond(cond) => {
-            c.check_against(cond, Ty.Bool)
+            c.check_deciding(cond, Ty.Bool)
         }
         Range(name, name_span, start, end) => {
-            c.check_against(start, Ty.Int)
-            c.check_against(end, Ty.Int)
+            c.check_deciding(start, Ty.Int)
+            c.check_deciding(end, Ty.Int)
             if name != "_" {
                 c.declare_local(name, name_span, Local{ ty: Ty.Int, kind: LocalKind.LoopVar, mode: Mode.Read })
             }
         }
         Each(name, name_span, owned, iter) => {
-            let iter_ty = c.check_value(iter, none)
+            var iter_ty = c.check_value(iter, none)
+            // The length of an untrusted list says how often the body runs.
+            if is_untrusted(iter_ty) && is_list(untrusted_inner(iter_ty)) {
+                c.branch_error(iter)
+                iter_ty = untrusted_inner(iter_ty)
+            }
             var item_ty = Ty.Bad
             match iter_ty {
                 List(item) => {
@@ -1754,15 +1772,31 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
 }
 
 fn (c: mut Checker) check_assign(target: Expr, op: str, value: Expr) {
+    c.untrusted_index = false
     let target_ty = c.check_value(target, none)
+    // The position says which item changes: writing at one that is untrusted
+    // would put trusted data in a place the data chose, and lift the target.
+    if c.untrusted_index {
+        c.untrusted_index = false
+        c.error_help("cannot write at an untrusted position", target.span, "whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust(\"why\")`")
+    }
     c.check_place(target)
     if op == "=" {
         c.check_against(value, target_ty)
-    } else if op == "+=" && is_str(target_ty) {
-        c.check_against(value, Ty.Str)
+    } else if op == "+=" && is_str(untrusted_inner(target_ty)) {
+        // Untrusted data may be changed by trusted or untrusted data.
+        if is_untrusted(target_ty) {
+            c.check_lifted(value, Ty.Str)
+        } else {
+            c.check_against(value, Ty.Str)
+        }
     } else {
-        c.expect_type(target_ty, Ty.Int, target.span)
-        c.check_against(value, Ty.Int)
+        c.expect_type(untrusted_inner(target_ty), Ty.Int, target.span)
+        if is_untrusted(target_ty) {
+            c.check_lifted(value, Ty.Int)
+        } else {
+            c.check_against(value, Ty.Int)
+        }
     }
 }
 
@@ -2309,7 +2343,7 @@ fn (c: Checker) is_variant_ref(base: Expr) -> bool {
 
 fn (c: mut Checker) expect_type(actual: Ty, expected: Ty, span: Span) {
     if !fits(actual, expected) {
-        if is_untrusted(actual) && !is_untrusted(expected) && !is_bad(actual) && !is_bad(expected) {
+        if (is_untrusted(actual) && !is_untrusted(expected) || has_untrusted(actual) && !has_untrusted(expected)) && !is_bad(actual) && !is_bad(expected) {
             c.error_help("expected `{show(expected)}`, found `{show(actual)}`", span, "untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust(\"why\")`")
         } else {
             c.error("expected `{show(expected)}`, found `{show(actual)}`", span)
@@ -2317,8 +2351,97 @@ fn (c: mut Checker) expect_type(actual: Ty, expected: Ty, span: Span) {
     }
 }
 
+/// Records the conversion of `e`, with its target type without `Untrusted`
+/// like every other type the backends read (so they need not erase it).
+fn (c: mut Checker) set_coercion(id: int, co: Coercion) {
+    c.info.coercions.set(id, make_coercion(coercion_kind(co), erase_untrusted(coercion_target(co))))
+}
+
+/// Checks `e` where a `want` is required, also taking an untrusted one (the
+/// computation is lifted). Returns whether it was untrusted.
+fn (c: mut Checker) check_lifted(e: Expr, want: Ty) -> bool {
+    let t = c.check_value(e, want.clone())
+    if is_untrusted(t) && fits(untrusted_inner(t), want) {
+        return true
+    }
+    c.expect_type(t, want, e.span)
+    return false
+}
+
+/// An untrusted value that would decide which code runs. `@@expr@@` is
+/// replaced by the source of the expression when the error is shown.
+fn (c: mut Checker) branch_error(e: Expr) {
+    c.error_help("cannot branch on an untrusted value", e.span, "what `@@expr@@` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first")
+}
+
+/// Checks `e` where it decides which code runs (a condition, a bound of a
+/// range): it cannot be untrusted.
+fn (c: mut Checker) check_deciding(e: Expr, want: Ty) {
+    let t = c.check_value(e, want.clone())
+    if is_untrusted(t) && fits(untrusted_inner(t), want) {
+        c.branch_error(e)
+        return
+    }
+    c.expect_type(t, want, e.span)
+}
+
+/// Whether evaluating `e` does nothing but compute a value: literals, names,
+/// fields, indexing, operators and the built-in methods that only read.
+/// Calls of functions are not, as they are not followed here.
+fn pure_expr(info: Info, e: Expr) -> bool {
+    return match e.kind {
+        Int(value) => true
+        Bool(value) => true
+        None => true
+        Ident(name) => true
+        Str(segments) => {
+            var pure = true
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        pure = pure && pure_expr(info, x)
+                    }
+                    Text(text) => {}
+                }
+            }
+            pure
+        }
+        List(items) => {
+            var pure = true
+            for item in items {
+                pure = pure && pure_expr(info, item)
+            }
+            pure
+        }
+        Unary(op, operand) => pure_expr(info, operand)
+        Binary(op, left, right) => pure_expr(info, left) && pure_expr(info, right)
+        Field(base, name, name_span) => pure_expr(info, base)
+        Index(base, index) => pure_expr(info, base) && pure_expr(info, index)
+        MethodCall(receiver, method, method_span, args) => {
+            var pure = pure_expr(info, receiver)
+            for a in args {
+                pure = pure && pure_expr(info, a.e)
+            }
+            if pure && method != "trust" {
+                // Only a built-in method that does not modify its receiver.
+                var reads = false
+                if let m = builtin_method(info.ty(receiver), method) {
+                    reads = m.recv_mode == Mode.Read
+                    // A function argument may do anything (until pure functions are followed).
+                    for p in m.params {
+                        reads = reads && !is_fn(p.ty)
+                    }
+                }
+                pure = pure && reads
+            }
+            pure
+        }
+        _ => false
+    }
+}
+
 fn (c: mut Checker) record(e: Expr, ty: own Ty) -> Ty {
-    c.info.expr_types.set(e.id, ty.clone())
+    c.info.expr_types.set(e.id, erase_untrusted(ty))
     return ty
 }
 
@@ -2359,18 +2482,27 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
             // interface itself: that value is already boxed, so the ordinary
             // rules below decide.
             if !is_bad(ty) && !already_boxed(kind, target, ty) {
-                c.info.coercions.set(e.id, make_coercion(kind, target))
+                c.set_coercion(e.id, make_coercion(kind, target))
                 return target.clone()
             }
         }
         if is_bad(ty) || is_never(ty) || is_unit(ty) || fits(ty, target) {
             return ty
         }
+        let wrapped = peel_wrapper(target)
+        // An untrusted value cannot become an interface value: the methods
+        // of the interface would give plain results.
+        if is_untrusted(ty) && !is_untrusted(target) && is_user_iface(wrapped) {
+            let held = untrusted_inner(ty)
+            if is_struct(held) || is_enum_ty(held) || is_param(held) {
+                c.error_help("an untrusted value cannot be used as the interface `{show(wrapped)}`", e.span, "its methods would give plain results; pass the value itself, or check it first")
+                return target.clone()
+            }
+        }
         // A struct or enum (or a type parameter bounded by it) used as an
         // interface value, possibly inside `?I` or `I!`; or as the interface
         // error of a `T!I`.
         let boxable = is_struct(ty) || is_enum_ty(ty) || is_param(ty)
-        let wrapped = peel_wrapper(target)
         if boxable && (is_iface(target) || is_optional(target) || is_result(target)) && is_user_iface(wrapped) {
             if let reason = c.meets(ty, wrapped) {
                 // Not a success in `I!E`, but maybe the failure.
@@ -2382,13 +2514,13 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     _ => {}
                 }
                 if failure {
-                    c.info.coercions.set(e.id, Coercion.Err(target.clone()))
+                    c.set_coercion(e.id, Coercion.Err(target.clone()))
                 } else {
                     c.error("`{show(ty)}` cannot be used as `{show(wrapped)}`: {reason}", e.span)
                 }
                 return target.clone()
             }
-            c.info.coercions.set(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
+            c.set_coercion(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
             return target.clone()
         }
         match target {
@@ -2397,7 +2529,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     if let reason = c.meets(ty, err) {
                         c.error("`{show(ty)}` cannot be used as `{show(err)}`: {reason}", e.span)
                     } else {
-                        c.info.coercions.set(e.id, Coercion.DynErr(target.clone()))
+                        c.set_coercion(e.id, Coercion.DynErr(target.clone()))
                     }
                     return target.clone()
                 }
@@ -2412,38 +2544,54 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
         }
         match target {
             Optional(inner) => {
-                if fits(ty, inner) {
-                    c.info.coercions.set(e.id, Coercion.Some(target.clone()))
+                // A `T` is also a `?Untrusted[T]` (the label costs nothing).
+                if fits(ty, inner) || fits(ty, untrusted_inner(inner)) {
+                    c.set_coercion(e.id, Coercion.Some(target.clone()))
                     return target.clone()
                 }
             }
             Untrusted(inner) => {
                 if !is_untrusted(ty) && fits(ty, inner) {
-                    c.info.coercions.set(e.id, Coercion.Untrusted(target.clone()))
+                    c.set_coercion(e.id, Coercion.Untrusted(target.clone()))
                     return target.clone()
                 }
-                if is_untrusted(ty) && fits(untrusted_inner(ty), inner) {
-                    return target.clone()
+                // A `T` or an `Untrusted[T]` used as an `Untrusted[?T]` or an
+                // `Untrusted[T!E]`: the conversion, then the label.
+                let held = untrusted_inner(ty)
+                match inner {
+                    Optional(x) => {
+                        if fits(held, x) {
+                            c.set_coercion(e.id, Coercion.Some(inner.clone()))
+                            return target.clone()
+                        }
+                    }
+                    Result(x, err) => {
+                        if fits(held, x) {
+                            c.set_coercion(e.id, Coercion.Ok(inner.clone()))
+                            return target.clone()
+                        }
+                    }
+                    _ => {}
                 }
             }
             Result(inner, err) => {
                 // In a `T!E` context, a `T` is the success and an `E` the
                 // failure; success comes first.
-                if fits(ty, inner) {
-                    c.info.coercions.set(e.id, Coercion.Ok(target.clone()))
+                if fits(ty, inner) || fits(ty, untrusted_inner(inner)) {
+                    c.set_coercion(e.id, Coercion.Ok(target.clone()))
                     return target.clone()
                 }
                 match inner {
                     Optional(o) => {
                         if fits(ty, o) {
-                            c.info.coercions.set(e.id, Coercion.OkSome(target.clone()))
+                            c.set_coercion(e.id, Coercion.OkSome(target.clone()))
                             return target.clone()
                         }
                     }
                     _ => {}
                 }
                 if fits(ty, err) {
-                    c.info.coercions.set(e.id, Coercion.Err(target.clone()))
+                    c.set_coercion(e.id, Coercion.Err(target.clone()))
                     return target.clone()
                 }
             }
@@ -2503,18 +2651,22 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             ty = Ty.Bool
         }
         Str(segments) => {
+            var tainted = false
             for s in segments {
                 match s {
                     Code(x) => {
                         let t = c.check_value(x, none)
-                        if !is_int(t) && !is_bool(t) && !is_str(t) && !is_bad(t) {
+                        // Interpolating untrusted data gives untrusted text.
+                        let held = untrusted_inner(t)
+                        tainted = tainted || is_untrusted(t)
+                        if !is_int(held) && !is_bool(held) && !is_str(held) && !is_bad(held) {
                             c.error("cannot interpolate a value of type `{show(t)}`", x.span)
                         }
                     }
                     Text(text) => {}
                 }
             }
-            ty = Ty.Str
+            ty = if tainted { make_untrusted(Ty.Str) } else { Ty.Str }
         }
         None => {
             ty = c.check_none(e.span, lit_expected)
@@ -2538,8 +2690,9 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             ty = c.check_ident(e, name)
         }
         Unary(op, operand) => {
-            ty = if op == "-" { Ty.Int } else { Ty.Bool }
-            c.check_against(operand, ty.clone())
+            let wanted = if op == "-" { Ty.Int } else { Ty.Bool }
+            let tainted = c.check_lifted(operand, wanted.clone())
+            ty = if tainted { make_untrusted(wanted) } else { wanted }
         }
         Binary(op, left, right) => {
             ty = c.check_binary(op, left, right)
@@ -2558,11 +2711,19 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             }
         }
         Index(base, index) => {
-            let base_ty = c.check_value(base, none)
-            c.check_against(index, Ty.Int)
+            let given_ty = c.check_value(base, none)
+            // An item of untrusted data, or at an untrusted position, is untrusted.
+            let base_ty = untrusted_inner(given_ty)
+            let by_untrusted = c.check_lifted(index, Ty.Int)
+            if by_untrusted {
+                c.untrusted_index = true
+            }
             match base_ty {
                 List(item) => {
                     ty = item.clone()
+                    if is_untrusted(given_ty) || by_untrusted {
+                        ty = make_untrusted(item.clone())
+                    }
                 }
                 Bad => {}
                 Str => {
@@ -2923,6 +3084,13 @@ fn unify(a: Ty, b: Ty) -> ?Ty {
     }
     if same(a, b) {
         return a.clone()
+    }
+    // Branches of an `Untrusted[T]` and a `T` give an `Untrusted[T]`: the
+    // value of the branch depends on the data.
+    if is_untrusted(a) || is_untrusted(b) {
+        if same(untrusted_inner(a), untrusted_inner(b)) {
+            return make_untrusted(untrusted_inner(a))
+        }
     }
     return none
 }
@@ -3351,10 +3519,15 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
         }
     }
     var ty = Ty.Bad
+    // JSON of untrusted data, and of untrusted text, is untrusted.
+    var tainted = false
     if op == JsonOp.Encode {
-        ty = c.check_value(args[0].e, none)
+        let given = c.check_value(args[0].e, none)
+        ty = untrusted_inner(given)
+        var seen: []str = []
+        tainted = is_untrusted(given) || c.deep_untrusted(ty, mut seen)
     } else if op == JsonOp.Parse {
-        c.check_against(args[0].e, Ty.Str)
+        tainted = c.check_lifted(args[0].e, Ty.Str)
         ty = Ty.Json
     } else {
         var found = false
@@ -3377,7 +3550,7 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             ty = Ty.Bad
         }
         if args.len() > 0 {
-            c.check_against(args[0].e, Ty.Str)
+            tainted = c.check_lifted(args[0].e, Ty.Str)
         }
     }
     var visiting: []Ty = []
@@ -3402,15 +3575,59 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             c.error_help(message, span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
         }
     }
-    c.info.json_calls.set(e.id, JsonCall{ op: op, ty: ty.clone() })
+    c.info.json_calls.set(e.id, JsonCall{ op: op, ty: erase_untrusted(ty) })
+    let shown = if tainted && !is_bad(ty) { make_untrusted(ty.clone()) } else { ty.clone() }
     return match op {
-        Encode => Ty.Str
-        Decode => fallible(ty.clone())
-        Output => fallible(ty.clone())
+        Encode => if tainted { make_untrusted(Ty.Str) } else { Ty.Str }
+        Decode => fallible(shown)
+        Output => fallible(shown)
         Schema => Ty.Json
-        Parse => fallible(Ty.Json)
+        Parse => fallible(shown)
         OutputSchema => Ty.Optional(Ty.Json)
         CheckSchema => Ty.Unit
+    }
+}
+
+/// Whether an `Untrusted` is anywhere in the type: also in the fields of
+/// structs and the payloads of enums, whose JSON form holds that data.
+fn (c: Checker) deep_untrusted(t: Ty, visiting: mut []str) -> bool {
+    return match t {
+        Untrusted(inner) => true
+        List(item) => c.deep_untrusted(item, mut visiting)
+        Optional(inner) => c.deep_untrusted(inner, mut visiting)
+        Map(key, value) => c.deep_untrusted(key, mut visiting) || c.deep_untrusted(value, mut visiting)
+        Result(value, err) => c.deep_untrusted(value, mut visiting) || c.deep_untrusted(err, mut visiting)
+        Struct(name, args) => {
+            let key = show(t)
+            var found = false
+            if !contains(visiting, key) {
+                visiting.push(key)
+                if let info = c.info.structs.get(name) {
+                    let env = param_map(info.params, args)
+                    for f in info.fields {
+                        found = found || c.deep_untrusted(subst(f.ty, env), mut visiting)
+                    }
+                }
+            }
+            found
+        }
+        Enum(name, args) => {
+            let key = show(t)
+            var found = false
+            if !contains(visiting, key) {
+                visiting.push(key)
+                if let info = c.info.enums.get(name) {
+                    let env = param_map(info.params, args)
+                    for v in info.variants {
+                        for f in v.fields {
+                            found = found || c.deep_untrusted(subst(f.ty, env), mut visiting)
+                        }
+                    }
+                }
+            }
+            found
+        }
+        _ => false
     }
 }
 
@@ -3427,6 +3644,8 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
         Var(id) => none
         List(item) => c.schema_problem(item, mut visiting)
         Optional(inner) => c.schema_problem(inner, mut visiting)
+        // The JSON form of an `Untrusted[T]` is the one of `T`.
+        Untrusted(inner) => c.schema_problem(inner, mut visiting)
         Map(key, value) => {
             if is_str(key) {
                 c.schema_problem(value, mut visiting)
@@ -3520,11 +3739,17 @@ fn (c: mut Checker) check_handle_new(kind: HandleKind, span: Span, type_args: []
 }
 
 fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty {
-    let base_ty = c.check_value(base, none)
+    let given_ty = c.check_value(base, none)
+    // A field of untrusted data is untrusted.
+    let base_ty = untrusted_inner(given_ty)
+    if field == "trust" && is_untrusted(given_ty) && c.info.field_of(base_ty, field).is_none() {
+        c.error_help("`.trust` must be called with a reason", field_span, "say why the value is safe to act on: `.trust(\"it is one of our own ids\")`")
+        return Ty.Bad
+    }
     match base_ty {
         Struct(name, args) => {
             if let t = c.info.field_of(base_ty, field) {
-                return t
+                return if is_untrusted(given_ty) { make_untrusted(t.clone()) } else { t }
             }
             if c.info.methods.has("{name}.{field}") {
                 c.error_help("struct `{name}` has no field `{field}`", field_span, "`{field}` is a method; call it with `.{field}()`")
@@ -3682,6 +3907,17 @@ fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
         r = c.check_value(right, typed_by(l))
     }
     let span = join(left.span, right.span)
+    // Operators are lifted: an untrusted operand makes the result untrusted.
+    let tainted = is_untrusted(l) || is_untrusted(r)
+    if (op == "&&" || op == "||") && is_untrusted(l) && !pure_expr(c.info, right) {
+        c.error_help("`{op}` skips its right side depending on an untrusted value, so the right side must be pure", span, "compute both sides first, or check the value first")
+    }
+    let result = c.binary_type(op, untrusted_inner(l), untrusted_inner(r), span)
+    return if tainted { lift(result) } else { result }
+}
+
+/// The type of `l op r`, with their (trusted) types.
+fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
     let arithmetic = op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
     if is_bad(l) || is_bad(r) {
         if arithmetic {
@@ -3762,17 +3998,28 @@ fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
 
 /// `a ?? b`: `a` is a `?T`; `b` is a `T` (result `T`) or a `?T` (result `?T`).
 fn (c: mut Checker) check_coalesce(left: Expr, right: Expr) -> Ty {
-    let l = c.check_value(left, none)
+    let given = c.check_value(left, none)
+    // Lifted: an untrusted side makes the result untrusted. With an untrusted
+    // left side, the right side is skipped depending on it, so it must be pure.
+    var tainted = is_untrusted(given)
+    let l = untrusted_inner(given)
     match l {
         Optional(inner) => {
-            let r = c.check_value(right, inner.clone())
-            if fits(r, inner) || is_never(r) {
-                return inner.clone()
+            let given_r = c.check_value(right, inner.clone())
+            if is_untrusted(given) && !pure_expr(c.info, right) {
+                c.error_help("`??` skips its right side depending on an untrusted value, so the right side must be pure", join(left.span, right.span), "compute both sides first, or check the value first")
+            }
+            let r = untrusted_inner(given_r)
+            tainted = tainted || (is_untrusted(given_r) && !is_untrusted(inner))
+            let plain = untrusted_inner(inner)
+            if fits(r, plain) || is_never(r) {
+                return if tainted { lift(inner.clone()) } else { inner.clone() }
             }
             match r {
                 Optional(r_inner) => {
-                    if fits(r_inner, inner) {
-                        return Ty.Optional(inner.clone())
+                    if fits(untrusted_inner(r_inner), plain) {
+                        let result = Ty.Optional(inner.clone())
+                        return if tainted { lift(result) } else { result }
                     }
                 }
                 _ => {}
@@ -3929,18 +4176,24 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
 }
 
 fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
-    let recv_ty = c.check_value(receiver, none)
-    if is_bad(recv_ty) {
+    let given_ty = c.check_value(receiver, none)
+    if is_bad(given_ty) {
         for a in args {
             c.check_value(a.e, none)
         }
         return Ty.Bad
     }
     if method == "trust" {
-        let resolved = c.resolve_vars(recv_ty)
+        let resolved = c.resolve_vars(given_ty)
         match resolved {
             Untrusted(inner) => {
-                c.info.arg_modes.set(receiver.id, Mode.Read)
+                // A copy type is handed on as it is (a duplicate if the place is used
+                // again); anything else is cloned, so the untrusted original stays usable.
+                let handed_on = if c.info.is_copy(inner) { Mode.Own } else { Mode.Read }
+                c.info.arg_modes.set(receiver.id, handed_on)
+                // The receiver is marked as untrusted data being vouched for (an
+                // `Untrusted` conversion nothing else puts on a receiver).
+                c.set_coercion(receiver.id, Coercion.Untrusted(inner.clone()))
                 if args.len() != 1 {
                     let s = if args.len() == 1 { "" } else { "s" }
                     c.error("`.trust` takes 1 argument, but {args.len()} were given", span)
@@ -3980,6 +4233,14 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             }
             _ => {}
         }
+    }
+    // A method called on untrusted data is lifted: only the built-in ones of
+    // `str`, lists and maps are (see `lift`), and the result is untrusted.
+    let resolved_ty = c.resolve_vars(given_ty)
+    let untrusted_recv = is_untrusted(resolved_ty)
+    let recv_ty = if untrusted_recv { untrusted_inner(resolved_ty) } else { given_ty.clone() }
+    if untrusted_recv {
+        return c.check_untrusted_method(e, receiver, recv_ty, method, span, args)
     }
     // `xs.map(f)`: the result type comes from `f`.
     var mapped = false
@@ -4077,7 +4338,24 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             _ => {}
         }
         let borrows = if mapped { [true] } else { fn_borrows(declared) }
+        // A built-in method that only reads is lifted: an untrusted argument
+        // makes its result untrusted.
+        var builtin_recv = false
+        match recv_ty {
+            List(item) => {
+                builtin_recv = true
+            }
+            Str => {
+                builtin_recv = true
+            }
+            Map(key, value) => {
+                builtin_recv = true
+            }
+            _ => {}
+        }
+        c.lift_args = builtin_recv && !mapped && m.recv_mode != Mode.Mut
         c.check_args("`{show(recv_ty)}.{method}`", span, m.params, borrows, args)
+        let args_untrusted = c.args_tainted
         var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
         for a in args {
             operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
@@ -4105,6 +4383,9 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             }
             return ret
         }
+        if args_untrusted {
+            return lift(m.ret)
+        }
         return m.ret
     }
     for a in args {
@@ -4131,6 +4412,62 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     return Ty.Bad
 }
 
+/// A method called on untrusted data (`recv_ty` is the `T` of the
+/// `Untrusted[T]`). The built-in methods of `str`, lists, maps and optionals
+/// are lifted: they compute on the data, so their result is untrusted.
+/// Methods of the program's own types are not lifted (the way out is to vouch
+/// for the data with `.trust`).
+fn (c: mut Checker) check_untrusted_method(e: Expr, receiver: Expr, recv_ty: Ty, method: str, span: Span, args: []Arg) -> Ty {
+    let shown = show(Ty.Untrusted(recv_ty.clone()))
+    var found: ?MethodSig = none
+    if method == "clone" {
+        found = builtin_method(recv_ty, method)
+    } else {
+        match recv_ty {
+            List(item) => {
+                found = builtin_method(recv_ty, method)
+            }
+            Str => {
+                found = builtin_method(recv_ty, method)
+            }
+            Map(key, value) => {
+                found = builtin_method(recv_ty, method)
+            }
+            Optional(inner) => {
+                found = builtin_method(recv_ty, method)
+            }
+            _ => {}
+        }
+    }
+    if let m = found {
+        var takes_fn = false
+        for p in m.params {
+            takes_fn = takes_fn || is_fn(p.ty)
+        }
+        if takes_fn {
+            c.error_help("`{method}` takes a function, so it cannot be called on `{shown}`", span, "call it on trusted data, or vouch for the data first with `.trust(\"why\")`")
+            return Ty.Bad
+        }
+        c.info.arg_modes.set(receiver.id, m.recv_mode)
+        if m.recv_mode == Mode.Mut {
+            c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")
+        }
+        c.lift_args = true
+        c.check_args("`{shown}.{method}`", span, m.params, [], args)
+        var operands: []Operand = [Operand{ is_mut: m.recv_mode == Mode.Mut, e: receiver.clone() }]
+        for a in args {
+            operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+        }
+        c.check_exclusivity(operands, true)
+        return lift(m.ret)
+    }
+    for a in args {
+        c.check_value(a.e, none)
+    }
+    c.error_help("type `{shown}` has no method `{method}`", span, "only the built-in methods of `str`, lists and maps work on untrusted data; vouch for the value with `.trust(\"why\")` first")
+    return Ty.Bad
+}
+
 /// The name of parameter `name` in messages.
 fn show_param(name: str) -> str {
     if name != "" && name.byte(0) >= 48 && name.byte(0) <= 57 {
@@ -4142,6 +4479,10 @@ fn show_param(name: str) -> str {
 /// Checks argument count, types and `mut` markers against `params`.
 /// `borrows[i]` says whether parameter `i` borrows a function (see `fn_borrows`).
 fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borrows: []bool, args: []Arg) {
+    // A lifted computation takes untrusted arguments (its result is untrusted).
+    let lift = c.lift_args
+    c.lift_args = false
+    var tainted = false
     if args.len() != params.len() {
         let s = if params.len() == 1 { "" } else { "s" }
         let verb = if args.len() == 1 { "was" } else { "were" }
@@ -4198,6 +4539,13 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
             // No conversion: a `mut` argument must already have the parameter's exact type.
             let t = c.check_value(args[i].e, none)
             c.expect_type(t, pty, args[i].e.span)
+        } else if lift {
+            let t = c.check_value(args[i].e, pty.clone())
+            if is_untrusted(t) && !is_untrusted(pty) && same(untrusted_inner(t), pty) {
+                tainted = true
+            } else {
+                c.expect_type(t, pty, args[i].e.span)
+            }
         } else {
             c.check_against(args[i].e, pty)
         }
@@ -4209,6 +4557,7 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
             c.error_help("parameter {show_param(params[i].name)} of {callee} is not `mut`", args[i].e.span, "remove `mut` from the argument")
         }
     }
+    c.args_tainted = tainted
 }
 
 fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
@@ -4372,10 +4721,15 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
 /// Checks the condition of an `if`; returns the type bound by `if let`.
 fn (c: mut Checker) check_condition(binding: ?Binding, cond: Expr) -> Ty {
     if binding.is_none() {
-        c.check_against(cond, Ty.Bool)
+        c.check_deciding(cond, Ty.Bool)
         return Ty.Bad
     }
-    let t = c.check_value(cond, none)
+    var t = c.check_value(cond, none)
+    // `if let` on untrusted data would choose the code by what it holds.
+    if is_untrusted(t) && is_optional(untrusted_inner(t)) {
+        c.branch_error(cond)
+        t = untrusted_inner(t)
+    }
     match t {
         Optional(inner) => {
             return inner.clone()
@@ -4465,7 +4819,12 @@ fn (c: mut Checker) check_match(e: Expr, want_value: bool, expected: ?Ty) -> Ty 
     var final_ty = Ty.Unit
     match e.kind {
         Match(scrutinee, arms) => {
-            let scrut_ty = c.check_value(scrutinee, none)
+            var scrut_ty = c.check_value(scrutinee, none)
+            // `match` on untrusted data would choose the code by what it holds.
+            if is_untrusted(scrut_ty) {
+                c.branch_error(scrutinee)
+                scrut_ty = untrusted_inner(scrut_ty)
+            }
             var enum_name = ""
             var variants: []VariantInfo = []
             var is_enum = false

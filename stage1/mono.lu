@@ -73,6 +73,17 @@ struct Expanded {
     hints: Hints
     /// The message when the expansion runs away, else "".
     error: str
+    /// Where each instantiated function or method was first asked for, by
+    /// its name in `program` (methods: `Type.method`).
+    origins: map[str]Origin
+}
+
+/// Where a generic function was first instantiated.
+struct Origin {
+    /// `f[int]`.
+    label: str
+    /// The offset of the call.
+    at: int
 }
 
 struct Mono {
@@ -92,6 +103,7 @@ struct Mono {
     /// Set when the expansion runs away; reported at the end.
     runaway: str
     hints: Hints
+    origins: map[str]Origin
 }
 
 fn expand(program: Program, info: own Info) -> Expanded {
@@ -206,7 +218,7 @@ fn expand(program: Program, info: own Info) -> Expanded {
     if m.runaway != "" {
         return Expanded{ program: Program{}, error: m.runaway }
     }
-    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone() }, hints: m.hints }
+    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone() }, hints: m.hints, origins: m.origins.clone() }
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
@@ -413,9 +425,32 @@ fn (m: mut Mono) request_drop(name: str, args: []Ty) {
 }
 
 /// Requests the method of a generic type that a call on `receiver` uses.
-fn (m: mut Mono) request_method(receiver: Expr, method: str, env: map[str]Ty) {
+fn (m: mut Mono) request_method(receiver: Expr, method: str, env: map[str]Ty, at: Span) {
     let t = subst(m.info.ty(receiver), env)
     m.request_method_of(t, method)
+    if let name = type_name(t) {
+        let args = type_args(t)
+        if args.len() > 0 {
+            m.note_origin("{mangle_name(name, args)}.{method}", "{show(t)}.{method}", at)
+        }
+    }
+}
+
+/// Remembers where an instantiation was first asked for, to say so when its
+/// code has an error that only this instantiation has.
+fn (m: mut Mono) note_origin(key: str, label: str, at: Span) {
+    if !m.origins.has(key) {
+        m.origins.set(key, Origin{ label: label, at: at.start })
+    }
+}
+
+/// `f[int, str]`.
+fn instance_label(name: str, args: []Ty) -> str {
+    var shown: []str = []
+    for a in args {
+        shown.push(show(a))
+    }
+    return "{name}[{shown.join(", ")}]"
 }
 
 /// Whether type arguments grew past the limits; if so, records the error.
@@ -779,7 +814,9 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             let generic = m.generic_fns.has(callee) && !m.info.fn_calls.has(e.id)
             var callee_name = callee
             if generic {
-                callee_name = m.request(callee, m.args_of(e.id, env), true)
+                let targs = m.args_of(e.id, env)
+                callee_name = m.request(callee, targs, true)
+                m.note_origin(callee_name, instance_label(callee, targs), callee_span)
             }
             var targs: []TypeExpr = []
             if !generic {
@@ -800,12 +837,14 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             if let lu_name = m.info.lu_module_calls.get(e.id) {
                 var callee_name = lu_name
                 if m.generic_fns.has(lu_name) {
-                    callee_name = m.request(lu_name, m.args_of(e.id, env), true)
+                    let targs = m.args_of(e.id, env)
+                    callee_name = m.request(lu_name, targs, true)
+                    m.note_origin(callee_name, instance_label(lu_name, targs), e.span)
                 }
                 ExprKind.Call(callee_name, e.span, [], m.args(args, env))
             } else {
                 if !is_variant && !m.info.module_calls.has(e.id) {
-                    m.request_method(receiver, method, env)
+                    m.request_method(receiver, method, env, method_span)
                 }
                 let r = if is_variant { m.variant_base(e, receiver, env) } else { m.expr(receiver, env) }
                 ExprKind.MethodCall(r, method, method_span, m.args(args, env))

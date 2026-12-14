@@ -30,9 +30,9 @@ fn ui__el(tag: str, children: own []View) -> View {
     return View{ tag: tag, text: "", attrs: {}, children: children, handlers: [] }
 }
 
-/// Text.
-fn ui__text(text: str) -> View {
-    return View{ tag: "", text: text, attrs: {}, children: [], handlers: [] }
+/// Text. Untrusted text is fine: it is shown, and escaped when rendered.
+fn ui__text(text: Untrusted[str]) -> View {
+    return View{ tag: "", text: text.trust("text is shown, never run"), attrs: {}, children: [], handlers: [] }
 }
 
 /// The view with an attribute: `.attr("class", "primary")`. A boolean

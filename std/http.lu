@@ -94,9 +94,9 @@ fn Http__response(status: int, content_type: str, body: str) -> Response {
     return Response{ status: status, headers: {"content-type": content_type}, body: body, events: none, websocket: none }
 }
 
-/// A plain text response.
-fn http__text(status: int, body: str) -> Response {
-    return Http__response(status, "text/plain; charset=utf-8", body)
+/// A plain text response. Untrusted text is fine: a browser shows it, and does not run it.
+fn http__text(status: int, body: Untrusted[str]) -> Response {
+    return Http__response(status, "text/plain; charset=utf-8", body.trust("text/plain is shown, never run"))
 }
 
 /// An HTML page.

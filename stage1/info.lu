@@ -318,12 +318,24 @@ struct ClosureInfo {
     task: bool
 }
 
-/// The type of an expression before any conversion.
+/// The type of an expression before any conversion. The checker records it
+/// without `Untrusted` (see `erase_untrusted`).
 fn (i: Info) ty(e: Expr) -> Ty {
     return i.expr_types.get(e.id) ?? Ty.Bad
 }
 
-/// The type of an expression after its conversion, if any.
+/// Whether `e` is the receiver of a `.trust("why")` call (see `check_method_call`).
+fn (i: Info) is_trusted_receiver(e: Expr) -> bool {
+    if let c = i.coercions.get(e.id) {
+        return match c {
+            Untrusted(target) => true
+            _ => false
+        }
+    }
+    return false
+}
+
+/// The type of an expression after its conversion, if any (also without `Untrusted`).
 fn (i: Info) final_ty(e: Expr) -> Ty {
     if let c = i.coercions.get(e.id) {
         return coercion_target(c)
@@ -458,7 +470,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "os.exit" => FnSig{ params: [param("code", Ty.Int)], ret: Ty.Never }
         "os.run" => FnSig{ params: [param("program", Ty.Str), param("args", Ty.List(Ty.Str))], ret: fallible(Ty.Int) }
         "io.read_line" => FnSig{ params: [], ret: Ty.Optional(Ty.Str) }
-        "io.write" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        // Showing is not an effect: untrusted text can be written.
+        "io.write" => FnSig{ params: [param("text", make_untrusted(Ty.Str))], ret: Ty.Unit }
         "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
         "time.sleep" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
         "time.now_ms" => FnSig{ params: [], ret: Ty.Int }

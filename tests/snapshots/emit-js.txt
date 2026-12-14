@@ -1896,11 +1896,154 @@ error: this arm is unreachable
 error: unterminated string literal
   --> tests/errors/unterminated_string.lu:3:11
 
+=== tests/errors/untrusted_branch_for_cond.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_branch_for_cond.lu:4:9
+  = help: what `n > 0` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+
+1 error found
+=== tests/errors/untrusted_branch_for_each.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_branch_for_each.lu:4:17
+  = help: what `items` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+
+1 error found
+=== tests/errors/untrusted_branch_if.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_branch_if.lu:4:8
+  = help: what `name == "admin"` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+
+1 error found
+=== tests/errors/untrusted_branch_if_let.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_branch_if_let.lu:4:16
+  = help: what `found` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+
+1 error found
+=== tests/errors/untrusted_branch_match.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_branch_match.lu:4:11
+  = help: what `code` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+
+1 error found
+=== tests/errors/untrusted_branch_range.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_branch_range.lu:4:17
+  = help: what `count` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+
+1 error found
+=== tests/errors/untrusted_coalesce.lu (exit 1)
+--- stderr
+error: `??` skips its right side depending on an untrusted value, so the right side must be pure
+  --> tests/errors/untrusted_coalesce.lu:9:13
+  = help: compute both sides first, or check the value first
+
+1 error found
+=== tests/errors/untrusted_generic_branch.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_generic_branch.lu:3:8
+  = help: what `a == b` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+note: in `pick[Untrusted[str]]`, instantiated here
+  --> tests/errors/untrusted_generic_branch.lu:11:11
+
+1 error found
+=== tests/errors/untrusted_generic_second.lu (exit 1)
+--- stderr
+error: cannot branch on an untrusted value
+  --> tests/errors/untrusted_generic_second.lu:3:8
+  = help: what `a == b` says is up to whoever wrote the data: decide in a pure function (its result stays untrusted), or check the value first
+note: in `pick[Untrusted[str]]`, instantiated here
+  --> tests/errors/untrusted_generic_second.lu:12:11
+
+1 error found
+=== tests/errors/untrusted_interface.lu (exit 1)
+--- stderr
+error: an untrusted value cannot be used as the interface `Named`
+  --> tests/errors/untrusted_interface.lu:20:11
+  = help: its methods would give plain results; pass the value itself, or check it first
+
+1 error found
+=== tests/errors/untrusted_json_field.lu (exit 1)
+--- stderr
+error: expected `str`, found `Untrusted[str]`
+  --> tests/errors/untrusted_json_field.lu:8:18
+  = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_json_list.lu (exit 1)
+--- stderr
+error: expected `str`, found `Untrusted[str]`
+  --> tests/errors/untrusted_json_list.lu:4:18
+  = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_lifted_mismatch.lu (exit 1)
+--- stderr
+error: expected `int`, found `Untrusted[int]`
+  --> tests/errors/untrusted_lifted_mismatch.lu:8:18
+  = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_map_key.lu (exit 1)
+--- stderr
+error: a map cannot have untrusted keys: `Untrusted[str]`
+  --> tests/errors/untrusted_map_key.lu:3:16
+  = help: its lookups would give plain answers about untrusted data; key the map by trusted data, or vouch for the key with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_method_fn.lu (exit 1)
+--- stderr
+error: `any` takes a function, so it cannot be called on `Untrusted[[]int]`
+  --> tests/errors/untrusted_method_fn.lu:4:14
+  = help: call it on trusted data, or vouch for the data first with `.trust("why")`
+
+1 error found
 === tests/errors/untrusted_mismatch.lu (exit 1)
 --- stderr
 error: expected `str`, found `Untrusted[str]`
   --> tests/errors/untrusted_mismatch.lu:8:10
   = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_nested_mismatch.lu (exit 1)
+--- stderr
+error: expected `[]str`, found `[]Untrusted[str]`
+  --> tests/errors/untrusted_nested_mismatch.lu:8:10
+  = help: untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_pure_function_arg.lu (exit 1)
+--- stderr
+error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+  --> tests/errors/untrusted_pure_function_arg.lu:10:16
+  = help: compute both sides first, or check the value first
+
+1 error found
+=== tests/errors/untrusted_reserved.lu (exit 1)
+--- stderr
+error: `Untrusted` is a built-in type and cannot be redefined
+  --> tests/errors/untrusted_reserved.lu:2:8
+
+1 error found
+=== tests/errors/untrusted_short_circuit.lu (exit 1)
+--- stderr
+error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+  --> tests/errors/untrusted_short_circuit.lu:9:16
+  = help: compute both sides first, or check the value first
+
+1 error found
+=== tests/errors/untrusted_trust_bad_arg.lu (exit 1)
+--- stderr
+error: `.trust` needs its reason as a string literal
+  --> tests/errors/untrusted_trust_bad_arg.lu:4:19
+  = help: say why the value is safe to act on: `.trust("it is one of our own ids")`
 
 1 error found
 === tests/errors/untrusted_trust_empty.lu (exit 1)
@@ -1910,11 +2053,53 @@ error: `.trust` needs its reason as a string literal
   = help: say why the value is safe to act on: `.trust("it is one of our own ids")`
 
 1 error found
+=== tests/errors/untrusted_trust_uncalled.lu (exit 1)
+--- stderr
+error: `.trust` must be called with a reason
+  --> tests/errors/untrusted_trust_uncalled.lu:4:15
+  = help: say why the value is safe to act on: `.trust("it is one of our own ids")`
+
+1 error found
 === tests/errors/untrusted_trust_var.lu (exit 1)
 --- stderr
 error: `.trust` needs its reason as a string literal
   --> tests/errors/untrusted_trust_var.lu:5:19
   = help: say why the value is safe to act on: `.trust("it is one of our own ids")`
+
+1 error found
+=== tests/errors/untrusted_user_method.lu (exit 1)
+--- stderr
+error: type `Untrusted[Person]` has no method `name`
+  --> tests/errors/untrusted_user_method.lu:12:13
+  = help: only the built-in methods of `str`, lists and maps work on untrusted data; vouch for the value with `.trust("why")` first
+
+1 error found
+=== tests/errors/untrusted_write_index.lu (exit 1)
+--- stderr
+error: cannot write at an untrusted position
+  --> tests/errors/untrusted_write_index.lu:6:5
+  = help: whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_write_index_compound.lu (exit 1)
+--- stderr
+error: cannot write at an untrusted position
+  --> tests/errors/untrusted_write_index_compound.lu:5:5
+  = help: whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_write_index_field.lu (exit 1)
+--- stderr
+error: cannot write at an untrusted position
+  --> tests/errors/untrusted_write_index_field.lu:9:5
+  = help: whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust("why")`
+
+1 error found
+=== tests/errors/untrusted_write_index_plain.lu (exit 1)
+--- stderr
+error: cannot write at an untrusted position
+  --> tests/errors/untrusted_write_index_plain.lu:5:5
+  = help: whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust("why")`
 
 1 error found
 === tests/errors/unused_expr.lu (exit 1)
@@ -10092,6 +10277,265 @@ function f_ident__Us(l_x_10) {
 }
 
 function c_Li(v) { return v.slice(); }
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_join.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_u_1 = "from outside";
+    const l_flag_2 = 3;
+    let t3;
+    if ((l_flag_2 > 2)) {
+        t3 = l_u_1;
+    } else {
+        t3 = "ours";
+    }
+    const l_a_4 = t3;
+    $print(l_a_4);
+    let t5;
+    if ((l_flag_2 > 5)) {
+        t5 = "ours";
+    } else {
+        t5 = l_u_1;
+    }
+    const l_b_6 = t5;
+    $print(l_b_6);
+    let t7;
+    const t8 = l_flag_2;
+    if (t8 === 3) {
+        t7 = l_u_1;
+    } else {
+        t7 = "ours";
+    }
+    const l_c_9 = t7;
+    $print(l_c_9);
+    const l_maybe_10 = null;
+    const t11 = l_maybe_10;
+    $print((t11 !== null ? t11 : "fallback"));
+    const l_present_12 = "set";
+    const t13 = l_present_12;
+    $print((t13 !== null ? t13 : "fallback"));
+    const l_name_14 = null;
+    const t15 = l_name_14;
+    $print((t15 !== null ? t15 : "anon"));
+    $print(String($len(l_a_4)));
+}
+
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_json.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_t_1 = "{\"n\": 3, \"xs\": [\"a\"]}";
+    let t2;
+    const t3 = $jdecode(l_t_1, jd_T1D);
+    if (t3.ok) {
+        t2 = t3.v;
+    } else {
+        const l_err_4 = t3.e;
+        t2 = ({ n: 0, xs: [], o: null });
+    }
+    const l_d_5 = t2;
+    $print(String(l_d_5.n));
+    $print($at(l_d_5.xs, 0, "tests/run/untrusted_json.lu:11"));
+    $print(je_T1D(l_d_5));
+    let t6;
+    const t7 = $jdecode("[1,2]", jd_Li);
+    if (t7.ok) {
+        t6 = t7.v;
+    } else {
+        const l_err_8 = t7.e;
+        t6 = [];
+    }
+    const l_e_9 = t6;
+    $print(String(l_e_9.length));
+    $print("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"},\"xs\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"o\":{\"type\":\"string\"}},\"required\":[\"n\",\"xs\"],\"additionalProperties\":false}");
+}
+
+function je_Li(v) { return "[" + v.map((x) => String(x)).join(",") + "]"; }
+function jd_Li(p) { if (!p.expect("[", "expected a list")) return undefined; const r = []; if (!p.eat("]")) for (;;) { const x = p.int(); if (x === undefined) { p.wrap("a list item", ""); return undefined; } r.push(x); if (p.eat("]")) break; if (!p.expect(",", "expected `,` or `]`")) return undefined; } return r; }
+function je_T1D(v) { const parts = []; parts.push("\"n\":" + String(v.n)); parts.push("\"xs\":" + je_Ls(v.xs)); if (v.o !== null) parts.push("\"o\":" + je_Os(v.o)); return "{" + parts.join(",") + "}"; }
+function jd_T1D(p) { const r = { n: 0, xs: [], o: null }; const seen = [false, false, false]; if (!p.expect("{", "expected an object")) return undefined; if (!p.eat("}")) for (;;) { const k = p.str(); if (k === undefined || !p.expect(":", "expected `:`")) return undefined; if (k === "n") { const x = p.int(); if (x === undefined) { p.wrap("field", "n"); return undefined; } r.n = x; seen[0] = true; } else if (k === "xs") { const x = jd_Ls(p); if (x === undefined) { p.wrap("field", "xs"); return undefined; } r.xs = x; seen[1] = true; } else if (k === "o") { const x = jd_Os(p); if (x === undefined) { p.wrap("field", "o"); return undefined; } r.o = x; seen[2] = true; } else if (!p.skip()) return undefined; if (p.eat("}")) break; if (!p.expect(",", "expected `,` or `}`")) return undefined; } if (!seen[0]) { p.fail("missing field `n`"); return undefined; } return r; }
+function je_Ls(v) { return "[" + v.map((x) => $jenc_s(x)).join(",") + "]"; }
+function jd_Ls(p) { if (!p.expect("[", "expected a list")) return undefined; const r = []; if (!p.eat("]")) for (;;) { const x = p.str(); if (x === undefined) { p.wrap("a list item", ""); return undefined; } r.push(x); if (p.eat("]")) break; if (!p.expect(",", "expected `,` or `]`")) return undefined; } return r; }
+function je_Os(v) { return v === null ? "null" : $jenc_s(v); }
+function jd_Os(p) { if (p.null()) return null; const x = p.str(); return x === undefined ? undefined : x; }
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/untrusted_lift.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_u_1 = ({ from: "ann@example.org", subject: "Hello", score: 3, tags: ["x", "y"] });
+    $print(l_u_1.subject);
+    $print(String(l_u_1.score));
+    $print(String($add(l_u_1.score, 1, "tests/run/untrusted_lift.lu:36")));
+    $print(String($sub($mul(l_u_1.score, l_u_1.score, "tests/run/untrusted_lift.lu:37"), 2, "tests/run/untrusted_lift.lu:37")));
+    $print(String($neg(l_u_1.score)));
+    $print(String((l_u_1.subject === "Hello")));
+    $print(String(((l_u_1.score > 2) && (l_u_1.score < 10))));
+    $print(String((!(l_u_1.score > 2))));
+    $print((l_u_1.subject + "!"));
+    $print((l_u_1.from + ": " + l_u_1.subject + " (" + String(l_u_1.score) + ")"));
+    $print(String($len(l_u_1.subject)));
+    $print(String(l_u_1.subject.includes("ell")));
+    $print(String("Hello world".includes(l_u_1.subject)));
+    $print($slice(l_u_1.subject, 1, 3, "tests/run/untrusted_lift.lu:51"));
+    const l_parts_2 = $split(l_u_1.from, "@", "tests/run/untrusted_lift.lu:52");
+    $print(String(l_parts_2.length));
+    $print($at(l_parts_2, 0, "tests/run/untrusted_lift.lu:54"));
+    $print(String(l_u_1.tags.length));
+    $print(l_u_1.tags.join("+"));
+    const t3 = $find(l_u_1.subject, "l");
+    $print(String((t3 !== null ? t3 : -1)));
+    $print($at(l_u_1.tags, 1, "tests/run/untrusted_lift.lu:60"));
+    const l_at_4 = 0;
+    const l_names_5 = ["p", "q"];
+    $print($at(l_names_5, l_at_4, "tests/run/untrusted_lift.lu:63"));
+    let l_items_6 = [1, 2];
+    l_items_6.push(3);
+    l_items_6.push(l_u_1.score);
+    $print(String(l_items_6.length));
+    const t7 = l_items_6;
+    const t8 = (t7.length > 0 ? t7.pop() : null);
+    $print(String((t8 !== null ? t8 : 0)));
+    let l_counts_9 = new Map([["a", 1]]);
+    l_counts_9.set("b", 2);
+    $print(String(l_counts_9.size));
+    $print(String(l_counts_9.has("b")));
+    const t10 = l_counts_9;
+    const t11 = t10.get("a");
+    const t12 = (t11 === undefined ? null : t11);
+    $print(String((t12 !== null ? t12 : 0)));
+    const l_maybe_13 = null;
+    const t14 = l_maybe_13;
+    $print(String((t14 !== null ? t14 : 7)));
+    $print(String(((l_u_1.score > 5) || ($len(l_u_1.subject) > 2))));
+    let l_total_15 = 10;
+    l_total_15 = $add(l_total_15, l_u_1.score, "tests/run/untrusted_lift.lu:84");
+    l_total_15 = $sub(l_total_15, 1, "tests/run/untrusted_lift.lu:85");
+    $print(String(l_total_15));
+    let l_line_16 = "a";
+    l_line_16 = (l_line_16 + l_u_1.subject);
+    $print(l_line_16);
+    $print(f_describe(c_T5Email(l_u_1)));
+    $print(f_ident__UT5Email(c_T5Email(l_u_1)).subject);
+    $print(je_T5Email(l_u_1));
+    const l_text_17 = "{\"summary\": \"short\", \"note\": \"careful\"}";
+    let t18;
+    const t19 = $jdecode(l_text_17, jd_T6Digest);
+    if (t19.ok) {
+        t18 = t19.v;
+    } else {
+        const l_err_20 = t19.e;
+        t18 = ({ summary: "bad", note: "bad" });
+    }
+    const l_digest_21 = t18;
+    $print(l_digest_21.summary);
+    $print(l_digest_21.note);
+    $print(je_T6Digest(l_digest_21));
+    let t22;
+    const t23 = $jdecode("{\"summary\": \"plain\", \"note\": \"also\"}", jd_T6Digest);
+    if (t23.ok) {
+        t22 = t23.v;
+    } else {
+        const l_err_24 = t23.e;
+        t22 = ({ summary: "bad", note: "bad" });
+    }
+    const l_trusted_25 = t22;
+    $print(String($len(l_trusted_25.summary)));
+    $print(String($len(l_trusted_25.note)));
+    $write((l_u_1.subject + "\n"));
+    $print(f_ui__html(f_ui__text(l_u_1.subject)));
+    $print(f_http__text(200, ("got " + l_u_1.subject)).body);
+}
+
+function f_describe(l_e_26) {
+    return (l_e_26.from + " (" + String(l_e_26.score) + ")");
+}
+
+function f_ident__UT5Email(l_x_27) {
+    return l_x_27;
+}
+
+function f_ui__html(l_view_28) {
+    if ((l_view_28.tag === "")) {
+        return f_Ui__escape(l_view_28.text);
+    }
+    let l_out_29 = ("<" + l_view_28.tag);
+    const t30 = $keys(l_view_28.attrs);
+    for (let t31 = 0; t31 < t30.length; t31++) {
+        const l_name_32 = t30[t31];
+        const t36 = l_name_32;
+        const t33 = l_view_28.attrs;
+        const t34 = t33.get(l_name_32);
+        const t35 = (t34 === undefined ? null : t34);
+        l_out_29 = (l_out_29 + (" " + t36 + "=\"" + f_Ui__escape((t35 !== null ? t35 : "")) + "\""));
+    }
+    l_out_29 = (l_out_29 + ">");
+    if (f_Ui__void(l_view_28.tag)) {
+        return l_out_29;
+    }
+    const t37 = l_view_28.children;
+    for (let t38 = 0; t38 < t37.length; t38++) {
+        const l_child_39 = t37[t38];
+        l_out_29 = (l_out_29 + f_ui__html(l_child_39));
+    }
+    return (l_out_29 + ("</" + l_view_28.tag + ">"));
+}
+
+function f_ui__text(l_text_40) {
+    return ({ tag: "", text: l_text_40, attrs: new Map(), children: [], handlers: [] });
+}
+
+function f_http__text(l_status_41, l_body_42) {
+    return f_Http__response(l_status_41, "text/plain; charset=utf-8", l_body_42);
+}
+
+function f_Ui__escape(l_text_43) {
+    return $split($split($split($split(l_text_43, "&", "<std>/ui.lu:166").join("&amp;"), "<", "<std>/ui.lu:166").join("&lt;"), ">", "<std>/ui.lu:166").join("&gt;"), "\"", "<std>/ui.lu:166").join("&quot;");
+}
+
+function f_Ui__void(l_tag_44) {
+    const t45 = ["area", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
+    for (let t46 = 0; t46 < t45.length; t46++) {
+        const l_t_47 = t45[t46];
+        if ((l_t_47 === l_tag_44)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function f_Http__response(l_status_48, l_content_type_49, l_body_50) {
+    return ({ status: l_status_48, headers: new Map([["content-type", l_content_type_49]]), body: l_body_50, events: null, websocket: null });
+}
+
+function c_T5Email(v) { return { from: v.from, subject: v.subject, score: v.score, tags: c_Ls(v.tags) }; }
+function je_T5Email(v) { const parts = []; parts.push("\"from\":" + $jenc_s(v.from)); parts.push("\"subject\":" + $jenc_s(v.subject)); parts.push("\"score\":" + String(v.score)); parts.push("\"tags\":" + je_Ls(v.tags)); return "{" + parts.join(",") + "}"; }
+function jd_T5Email(p) { const r = { from: "", subject: "", score: 0, tags: [] }; const seen = [false, false, false, false]; if (!p.expect("{", "expected an object")) return undefined; if (!p.eat("}")) for (;;) { const k = p.str(); if (k === undefined || !p.expect(":", "expected `:`")) return undefined; if (k === "from") { const x = p.str(); if (x === undefined) { p.wrap("field", "from"); return undefined; } r.from = x; seen[0] = true; } else if (k === "subject") { const x = p.str(); if (x === undefined) { p.wrap("field", "subject"); return undefined; } r.subject = x; seen[1] = true; } else if (k === "score") { const x = p.int(); if (x === undefined) { p.wrap("field", "score"); return undefined; } r.score = x; seen[2] = true; } else if (k === "tags") { const x = jd_Ls(p); if (x === undefined) { p.wrap("field", "tags"); return undefined; } r.tags = x; seen[3] = true; } else if (!p.skip()) return undefined; if (p.eat("}")) break; if (!p.expect(",", "expected `,` or `}`")) return undefined; } if (!seen[0]) { p.fail("missing field `from`"); return undefined; } if (!seen[1]) { p.fail("missing field `subject`"); return undefined; } if (!seen[2]) { p.fail("missing field `score`"); return undefined; } return r; }
+function je_T6Digest(v) { const parts = []; parts.push("\"summary\":" + $jenc_s(v.summary)); parts.push("\"note\":" + $jenc_s(v.note)); return "{" + parts.join(",") + "}"; }
+function jd_T6Digest(p) { const r = { summary: "", note: "" }; const seen = [false, false]; if (!p.expect("{", "expected an object")) return undefined; if (!p.eat("}")) for (;;) { const k = p.str(); if (k === undefined || !p.expect(":", "expected `:`")) return undefined; if (k === "summary") { const x = p.str(); if (x === undefined) { p.wrap("field", "summary"); return undefined; } r.summary = x; seen[0] = true; } else if (k === "note") { const x = p.str(); if (x === undefined) { p.wrap("field", "note"); return undefined; } r.note = x; seen[1] = true; } else if (!p.skip()) return undefined; if (p.eat("}")) break; if (!p.expect(",", "expected `,` or `}`")) return undefined; } if (!seen[0]) { p.fail("missing field `summary`"); return undefined; } if (!seen[1]) { p.fail("missing field `note`"); return undefined; } return r; }
+function c_Ls(v) { return v.slice(); }
+function je_Ls(v) { return "[" + v.map((x) => $jenc_s(x)).join(",") + "]"; }
+function jd_Ls(p) { if (!p.expect("[", "expected a list")) return undefined; const r = []; if (!p.eat("]")) for (;;) { const x = p.str(); if (x === undefined) { p.wrap("a list item", ""); return undefined; } r.push(x); if (p.eat("]")) break; if (!p.expect(",", "expected `,` or `]`")) return undefined; } return r; }
 
 $main(function* () { return f_main(); }, false);
 })();

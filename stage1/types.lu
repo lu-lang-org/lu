@@ -246,6 +246,50 @@ fn untrusted_inner(t: Ty) -> Ty {
     }
 }
 
+/// Whether an `Untrusted` is in the type, through lists, optionals, maps,
+/// results and handles.
+fn has_untrusted(t: Ty) -> bool {
+    return match t {
+        Untrusted(inner) => true
+        List(item) => has_untrusted(item)
+        Optional(inner) => has_untrusted(inner)
+        Map(key, value) => has_untrusted(key) || has_untrusted(value)
+        Result(value, err) => has_untrusted(value) || has_untrusted(err)
+        Handle(kind, inner) => has_untrusted(inner)
+        _ => false
+    }
+}
+
+/// The type without the labels of `Untrusted`, which are a compile-time
+/// matter: the code generators and the ownership passes see the `T`.
+fn erase_untrusted(t: Ty) -> Ty {
+    if !has_untrusted(t) {
+        return t.clone()
+    }
+    return match t {
+        Untrusted(inner) => erase_untrusted(inner)
+        List(item) => Ty.List(erase_untrusted(item))
+        Optional(inner) => Ty.Optional(erase_untrusted(inner))
+        Map(key, value) => Ty.Map(erase_untrusted(key), erase_untrusted(value))
+        Result(value, err) => Ty.Result(erase_untrusted(value), erase_untrusted(err))
+        Handle(kind, inner) => Ty.Handle(kind, erase_untrusted(inner))
+        _ => t.clone()
+    }
+}
+
+/// The type of a computation on untrusted data whose result is a `T`: an
+/// `Untrusted[T]`, or for a `T!E` an `Untrusted[T]!E` (failure is not tracked,
+/// so `?`, `or` and `catch` work as usual). No value stays no value.
+fn lift(t: Ty) -> Ty {
+    return match t {
+        Unit => t.clone()
+        Never => t.clone()
+        Bad => t.clone()
+        Result(value, err) => Ty.Result(lift(value), err.clone())
+        _ => make_untrusted(t.clone())
+    }
+}
+
 /// `Untrusted[T]`, collapsing `Untrusted[Untrusted[T]]` into `Untrusted[T]`.
 fn make_untrusted(inner: own Ty) -> Ty {
     return match inner {
@@ -614,7 +658,8 @@ fn type_key(t: Ty) -> str {
         Iface(name, args) => "T{name.len()}{name}"
         List(item) => "L{type_key(item)}"
         Optional(inner) => "O{type_key(inner)}"
-        Untrusted(inner) => "U{type_key(inner)}"
+        // The same value as its `T`: the same C type and the same generated code.
+        Untrusted(inner) => type_key(inner)
         Map(key, value) => "M{type_key(key)}{type_key(value)}"
         Result(value, err) => "R{type_key(value)}{type_key(err)}"
         // `F`, the parameter count, a mode letter and key per parameter, the result.

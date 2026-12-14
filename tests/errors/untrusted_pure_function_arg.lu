@@ -1,0 +1,12 @@
+// error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+fn effect(n: int) -> bool {
+    print("effect")
+    return true
+}
+
+fn main() {
+    let ok: Untrusted[bool] = true
+    let xs = [1, 2]
+    let both = ok && xs.any(effect)
+    print(both)
+}

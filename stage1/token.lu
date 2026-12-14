@@ -116,6 +116,10 @@ struct Diagnostic {
     /// A second place that explains the error, and what happened there.
     note: ?str
     note_at: int
+    /// The function the error is in, as the checker knows it (`Type.method`
+    /// for a method), or "" outside functions. It tells which instantiation
+    /// of a generic function an error of the expansion belongs to.
+    owner: str
 }
 
 fn keyword(word: str) -> ?Kind {

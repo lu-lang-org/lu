@@ -1272,7 +1272,9 @@ Some uses are **errors**:
 
 **Generics** need no rule of their own. A generic declaration is checked once with its type parameters abstract, then each instantiation is checked again (§7, Generics). An `Untrusted` type argument is allowed; if an instantiation would let it out (a generic body that branches on `x == y`, or passes `to_json(x)` to a `str`), the error is reported in the generic body, with a note at the instantiation.
 
-**Failure is not tracked.** An attacker can always make an operation on its data fail (it sends garbage), so `?`, `or` and `catch` work as usual on untrusted computations, and so can choose between the success path and the error path. Both paths are the program's own, with its own data. Keep ways out off the error paths of agent calls, or behind approval.
+**Writes.** Writing *to* an item at an untrusted position is an error (see "Diagnostics"): the data would choose which item changes. Writing untrusted data into an item at a trusted position is fine when the item's type is `Untrusted[...]`. `Untrusted` is a reserved type name, and it is not allowed as the key type of a map. The JSON text of a value with `Untrusted` anywhere inside it (in a field, a list or a payload) is untrusted.
+
+**Failure is not tracked.** A panic inside a pure right side (a bad index, a division by zero) can also depend on untrusted data: it is failure like any other, and is not tracked. An attacker can always make an operation on its data fail (it sends garbage), so `?`, `or` and `catch` work as usual on untrusted computations, and so can choose between the success path and the error path. Both paths are the program's own, with its own data. Keep ways out off the error paths of agent calls, or behind approval.
 
 **Showing is not an effect.** `print`, `io.write` and `ui.text` take an `Untrusted[str]`. `http.text` (a `text/plain` response) does too. The functions that can turn text into an effect do not: `http.html`, a `View`'s `attr` (an `src` or `href` attribute fetches a URL, so it can leak data), and the URLs of `http.get`, `http.post` and `http.events`.
 
@@ -1497,6 +1499,11 @@ error: expected `str`, found `Untrusted[str]`
 | An agent with a source and a trusted answer type | `` the answers of this agent depend on untrusted data from `<source>`, so its type must be `Agent[Untrusted[<T>]]` `` / `` an untrusted answer can still be shown; check what you act on with `.one_of`, `.validate` or `.trust` `` |
 | `ask_about` on an agent with a trusted answer type | `` `ask_about` gives the agent untrusted data, so its type must be `Agent[Untrusted[<T>]]` `` / as above |
 | An untrusted value in a generic body, through an instantiation (note: the instantiation) | the error in the body, as above, with `` note: in `<f>[<args>]`, instantiated here `` |
+| A write at an untrusted position (`xs[i] = v`, `xs[i].f = v`, `xs[i] += 1`) | `` cannot write at an untrusted position `` / `` whoever wrote the data would choose which item changes: use a position the program computed, or vouch for it with `.trust("why")` `` |
+| `Untrusted` as a map key type | `` a map cannot have untrusted keys: `map[Untrusted[str]]int` `` / `` its lookups would give plain answers about untrusted data; key the map by trusted data, or vouch for the key with `.trust("why")` `` |
+| A built-in method with a function argument, on untrusted data | `` `<method>` takes a function, so it cannot be called on `Untrusted[<T>]` `` / `` call it on trusted data, or vouch for the data first with `.trust("why")` `` |
+| A method of the program's own types, on untrusted data (until pure methods are lifted) | `` type `Untrusted[<T>]` has no method `<m>` `` / `` only the built-in methods of `str`, lists and maps work on untrusted data; vouch for the value with `.trust("why")` first `` |
+| `u.trust` without a call | `` `.trust` must be called with a reason `` / `` say why the value is safe to act on: `.trust("it is one of our own ids")` `` |
 
 #### Auditing
 

@@ -1713,6 +1713,14 @@ fn (g: mut JsGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg,
         return g.value_call("{r}.{method}", fn_ty, args)
     }
     let recv_ty = g.info.ty(receiver)
+    // `.trust("why")`: the same value, owned by the caller.
+    if method == "trust" && g.info.is_trusted_receiver(receiver) {
+        if (g.info.arg_modes.get(receiver.id) ?? Mode.Read) == Mode.Own {
+            return g.expr(receiver)
+        }
+        let v = g.operands([receiver.clone(), args[0].e.clone()])
+        return g.clone_of(recv_ty, v[0])
+    }
     if method == "with" && (is_handle(recv_ty, HandleKind.Mutex) || is_handle(recv_ty, HandleKind.Shared)) {
         let v = g.operands([receiver.clone(), args[0].e.clone()])
         let m = g.temp(v[0])
@@ -1872,10 +1880,6 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
 
 fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) -> str {
     let r = v[0]
-    // `.trust("why")`: the same value, owned by the caller.
-    if method == "trust" && is_untrusted(recv_ty) {
-        return g.clone_of(untrusted_inner(recv_ty), r)
-    }
     if method != "clone" {
         match recv_ty {
             Handle(kind, inner) => {
@@ -2811,7 +2815,7 @@ fn (g: mut JsGen) json_fns(key: str, t: Ty) {
             var missing = ""
             for i in 0..fields.len() {
                 let field = fields[i].name
-                let fty = fields[i].ty.clone()
+                let fty = erase_untrusted(fields[i].ty)
                 let json_name = json_key(field)
                 let quoted_key = js_string(json_name)
                 let quoted = js_string("{json_text(json_name)}:")

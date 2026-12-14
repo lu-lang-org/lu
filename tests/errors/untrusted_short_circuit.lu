@@ -1,0 +1,11 @@
+// error: `&&` skips its right side depending on an untrusted value, so the right side must be pure
+fn noisy() -> bool {
+    print("noisy")
+    return true
+}
+
+fn main() {
+    let ok: Untrusted[bool] = true
+    let both = ok && noisy()
+    print(both)
+}

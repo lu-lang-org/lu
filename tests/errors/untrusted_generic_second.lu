@@ -1,0 +1,13 @@
+// error: in `pick[Untrusted[str]]`, instantiated here
+fn pick[T: Eq](a: T, b: T) -> str {
+    if a == b {
+        return "same"
+    }
+    return "different"
+}
+
+fn main() {
+    print(pick(1, 2))
+    let u: Untrusted[str] = "x"
+    print(pick(u, u))
+}

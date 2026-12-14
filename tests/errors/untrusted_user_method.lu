@@ -1,0 +1,13 @@
+// error: type `Untrusted[Person]` has no method `name`
+struct Person {
+    label: str
+}
+
+fn (p: Person) name() -> str {
+    return p.label
+}
+
+fn main() {
+    let p: Untrusted[Person] = Person{ label: "ann" }
+    print(p.name())
+}

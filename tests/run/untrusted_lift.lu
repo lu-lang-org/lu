@@ -1,0 +1,110 @@
+// Computing on untrusted data gives untrusted data: fields, items, operators,
+// interpolation, the built-in methods and JSON are lifted. It can be shown,
+// and it leaves `Untrusted` only with `.trust`.
+import "std/http"
+import "std/io"
+import "std/ui"
+
+struct Email {
+    from: str
+    subject: str
+    score: int
+    tags: []str
+}
+
+struct Digest {
+    summary: str
+    note: Untrusted[str]
+}
+
+fn ident[T](x: own T) -> T {
+    return x
+}
+
+fn describe(e: Email) -> str {
+    return "{e.from} ({e.score})"
+}
+
+fn main() {
+    let u: Untrusted[Email] = Email{ from: "ann@example.org", subject: "Hello", score: 3, tags: ["x", "y"] }
+
+    // Fields.
+    print(u.subject)
+    print(u.score)
+
+    // Operators and comparisons.
+    print(u.score + 1)
+    print(u.score * u.score - 2)
+    print(-u.score)
+    print(u.subject == "Hello")
+    print(u.score > 2 && u.score < 10)
+    print(!(u.score > 2))
+    print(u.subject + "!")
+
+    // Interpolation.
+    print("{u.from}: {u.subject} ({u.score})")
+
+    // Built-in methods of `str` and lists, with trusted and untrusted arguments.
+    print(u.subject.len())
+    print(u.subject.contains("ell"))
+    print("Hello world".contains(u.subject))
+    print(u.subject.slice(1, 3))
+    let parts = u.from.split("@")
+    print(parts.len())
+    print(parts[0])
+    print(u.tags.len())
+    print(u.tags.join("+"))
+    print(u.subject.find("l").trust("shown only") ?? -1)
+
+    // Indexing, by an untrusted position too.
+    print(u.tags[1])
+    let at: Untrusted[int] = 0
+    let names = ["p", "q"]
+    print(names[at])
+
+    // Mutating an untrusted list, and a map.
+    var items: Untrusted[[]int] = [1, 2]
+    items.push(3)
+    items.push(u.score)
+    print(items.len())
+    print(items.pop().trust("shown only") ?? 0)
+    var counts: Untrusted[map[str]int] = {"a": 1}
+    counts.set("b", 2)
+    print(counts.len())
+    print(counts.has("b"))
+    print(counts.get("a").trust("shown only") ?? 0)
+
+    // `??`, `&&` and `||` take a pure right side.
+    let maybe: Untrusted[?int] = none
+    print(maybe ?? 7)
+    print(u.score > 5 || u.subject.len() > 2)
+
+    // Compound assignment.
+    var total: Untrusted[int] = 10
+    total += u.score
+    total -= 1
+    print(total)
+    var line: Untrusted[str] = "a"
+    line += u.subject
+    print(line)
+
+    // Vouching, and a pure function.
+    print(describe(u.trust("an email we built above")))
+    print(ident(u.clone()).subject)
+
+    // JSON: the form of `T`, and untrusted text decodes to untrusted data.
+    print(to_json(u))
+    let text: Untrusted[str] = "\{\"summary\": \"short\", \"note\": \"careful\"\}"
+    let digest = from_json[Digest](text) or err { Digest{ summary: "bad", note: "bad" } }
+    print(digest.summary)
+    print(digest.note)
+    print(to_json(digest))
+    let trusted = from_json[Digest]("\{\"summary\": \"plain\", \"note\": \"also\"\}") or err { Digest{ summary: "bad", note: "bad" } }
+    print(trusted.summary.len())
+    print(trusted.note.len())
+
+    // Showing is not an effect.
+    io.write("{u.subject}\n")
+    print(ui.html(ui.text(u.subject)))
+    print(http.text(200, "got {u.subject}").body)
+}

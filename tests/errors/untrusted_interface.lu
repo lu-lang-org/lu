@@ -1,0 +1,21 @@
+// error: an untrusted value cannot be used as the interface `Named`
+interface Named {
+    fn name() -> str
+}
+
+struct Person {
+    label: str
+}
+
+fn (p: Person) name() -> str {
+    return p.label
+}
+
+fn greet(n: Named) {
+    print(n.name())
+}
+
+fn main() {
+    let p: Untrusted[Person] = Person{ label: "ann" }
+    greet(p)
+}

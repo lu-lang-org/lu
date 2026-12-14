@@ -1,0 +1,13 @@
+// error: cannot branch on an untrusted value
+fn pick[T: Eq](a: T, b: T) -> str {
+    if a == b {
+        return "same"
+    }
+    return "different"
+}
+
+fn main() {
+    let u: Untrusted[str] = "x"
+    print(pick(u, u))
+    print(pick(1, 2))
+}

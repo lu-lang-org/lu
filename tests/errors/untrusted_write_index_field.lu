@@ -1,0 +1,11 @@
+// error: cannot write at an untrusted position
+struct Item {
+    v: str
+}
+
+fn main() {
+    var xs = [Item{ v: "a" }]
+    let i: Untrusted[int] = 0
+    xs[i].v = "q"
+    print(xs[0].v)
+}

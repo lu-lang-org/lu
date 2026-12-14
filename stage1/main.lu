@@ -276,6 +276,19 @@ fn compile(f: own Front) -> Checked {
     }
     let again = check_expanded(expanded.program, expanded.hints)
     if again.diags.len() > 0 {
+        // An instantiation can let untrusted data out of a generic body that
+        // was fine with its type parameters abstract: the error is the body's,
+        // with a note at the instantiation.
+        var found: []Diagnostic = []
+        for d in again.diags {
+            if let at = instantiation_of(expanded.origins, d) {
+                found.push(Diagnostic{ message: d.message, help: d.help, start: d.start, end: d.end, note: "in `{at.label}`, instantiated here", note_at: at.at })
+            }
+        }
+        if found.len() == again.diags.len() {
+            report(map, found, true)
+            os.exit(1)
+        }
         io.eprint("internal error: the expansion of generics produced invalid code (this is a lu bug)")
         report(map, again.diags, true)
         os.exit(1)
@@ -291,6 +304,16 @@ fn compile(f: own Front) -> Checked {
     }
     info.moves = recorded.moves
     return Checked{ map: map, program: expanded.program, info: info }
+}
+
+/// The instantiation whose code an error of the expansion is in, when the
+/// error is about untrusted data (the only error an instantiation can add).
+fn instantiation_of(origins: map[str]Origin, d: Diagnostic) -> ?Origin {
+    if !d.message.contains("ntrusted") {
+        return none
+    }
+    // The checker says which function (instance) the error is in.
+    return origins.get(d.owner)
 }
 
 /// What `lu check` does after checking: what each side cannot do. A
@@ -411,7 +434,7 @@ fn report(map: SourceMap, diags: []Diagnostic, count: bool) {
         io.eprint("error: {d.message}")
         io.eprint("  --> {map.files[i].path}:{line_col(map.files[i].src, d.start - map.files[i].base)}")
         if let help = d.help {
-            io.eprint("  = help: {help}")
+            io.eprint("  = help: {with_source(map.files[i], d, help)}")
         }
         if let note = d.note {
             let n = map.file_index(d.note_at)
@@ -424,6 +447,27 @@ fn report(map: SourceMap, diags: []Diagnostic, count: bool) {
         let s = if diags.len() == 1 { "" } else { "s" }
         io.eprint("{diags.len()} error{s} found")
     }
+}
+
+/// A hint with `@@expr@@` replaced by the source of the code the error is
+/// about (its first line, shortened when long).
+fn with_source(file: SourceFile, d: Diagnostic, help: str) -> str {
+    if !help.contains("@@expr@@") {
+        return help
+    }
+    var from = d.start - file.base
+    var to = d.end - file.base
+    if from < 0 || to > file.src.len() || from > to {
+        return help.split("@@expr@@").join("the value")
+    }
+    var text = file.src.slice(from, to)
+    if let newline = text.find("\n") {
+        text = text.slice(0, newline) + " ..."
+    }
+    if text.len() > 48 {
+        text = text.slice(0, 45) + "..."
+    }
+    return help.split("@@expr@@").join(text)
 }
 
 /// "line:column" of a byte offset, both from 1; columns count characters.

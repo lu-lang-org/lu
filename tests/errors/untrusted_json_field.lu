@@ -1,0 +1,10 @@
+// error: expected `str`, found `Untrusted[str]`
+struct Wrap {
+    data: Untrusted[str]
+}
+
+fn main() {
+    let w = Wrap{ data: "x" }
+    let s: str = to_json(w)
+    print(s)
+}

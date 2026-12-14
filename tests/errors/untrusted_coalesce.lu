@@ -1,0 +1,11 @@
+// error: `??` skips its right side depending on an untrusted value, so the right side must be pure
+fn fallback() -> int {
+    print("fallback")
+    return 0
+}
+
+fn main() {
+    let maybe: Untrusted[?int] = none
+    let n = maybe ?? fallback()
+    print(n)
+}

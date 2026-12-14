@@ -67,6 +67,7 @@ fn json_schema(info: Info, t: Ty, visiting: mut []str) -> str {
         Str => "\{\"type\":\"string\"\}"
         List(item) => "\{\"type\":\"array\",\"items\":{json_schema(info, item, mut visiting)}\}"
         Optional(inner) => "\{\"anyOf\":[{json_schema(info, inner, mut visiting)},\{\"type\":\"null\"\}]\}"
+        Untrusted(inner) => json_schema(info, inner, mut visiting)
         Map(key, value) => "\{\"type\":\"object\",\"additionalProperties\":{json_schema(info, value, mut visiting)}\}"
         Enum(name, args) => {
             var names: []str = []
@@ -105,9 +106,10 @@ fn json_struct_schema(info: Info, name: str, visiting: mut []str) -> str {
         for i in 0..s.fields.len() {
             let field = s.fields[i].name
             // An optional field may be left out: its schema is the inner one.
-            var inner = s.fields[i].ty.clone()
+            let field_ty = erase_untrusted(s.fields[i].ty)
+            var inner = field_ty.clone()
             var optional = false
-            match s.fields[i].ty {
+            match field_ty {
                 Optional(x) => {
                     inner = x.clone()
                     optional = true
@@ -154,7 +156,7 @@ fn collect_json_types(info: Info, t: Ty, out: mut map[str]Ty) {
         Struct(name, args) => {
             if let s = info.structs.get(name) {
                 for f in s.fields {
-                    collect_json_types(info, f.ty, mut out)
+                    collect_json_types(info, erase_untrusted(f.ty), mut out)
                 }
             }
         }
@@ -324,7 +326,7 @@ fn (g: mut Gen) json_codecs() {
                     var missing = ""
                     for i in 0..s.fields.len() {
                         let field = s.fields[i].name
-                        let fty = s.fields[i].ty.clone()
+                        let fty = erase_untrusted(s.fields[i].ty)
                         let key = json_key(field)
                         let fk = type_key(fty)
                         let quoted = c_string(json_text(key))

@@ -1,0 +1,23 @@
+// Untrusted and trusted values join as untrusted: the branches of an `if` or
+// a `match`, and the sides of `??`.
+fn main() {
+    let u: Untrusted[str] = "from outside"
+    let flag = 3
+    let a = if flag > 2 { u.clone() } else { "ours" }
+    print(a)
+    let b = if flag > 5 { "ours" } else { u.clone() }
+    print(b)
+    let c = match flag {
+        3 => u.clone()
+        _ => "ours"
+    }
+    print(c)
+    let maybe: ?Untrusted[str] = none
+    print(maybe ?? "fallback")
+    let present: ?Untrusted[str] = "set"
+    print(present ?? "fallback")
+    let name: Untrusted[?str] = none
+    print(name ?? "anon")
+    // Strings made from untrusted data stay usable as untrusted.
+    print(a.len())
+}

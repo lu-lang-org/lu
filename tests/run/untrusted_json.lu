@@ -1,0 +1,16 @@
+// `Untrusted[T]` is a JSON type when `T` is, with the JSON form and schema of `T`.
+struct D {
+    n: Untrusted[int]
+    xs: []Untrusted[str]
+    o: ?Untrusted[str]
+}
+fn main() {
+    let t: Untrusted[str] = "\{\"n\": 3, \"xs\": [\"a\"]\}"
+    let d = from_json[Untrusted[D]](t) or err { D{ n: 0, xs: [], o: none } }
+    print(d.n)
+    print(d.xs[0])
+    print(to_json(d))
+    let e = from_json[[]Untrusted[int]]("[1,2]") or err { [] }
+    print(e.len())
+    print(json_schema[D]().text())
+}

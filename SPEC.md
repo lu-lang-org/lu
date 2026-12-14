@@ -929,6 +929,8 @@ fn sum_parallel(nums: []int) -> int {
 
 A panic inside a `scope`, as anywhere, aborts the program: the remaining tasks are not joined.
 
+A `scope` can also bound what the code inside it spends: `scope(Limits{ tokens: 50_000, time: 30s }) { ... }` (a draft: §10, "Budgets").
+
 ### Shared mutable state
 
 Because references cannot be returned, locks are closure-based: the borrow lives only inside the closure.
@@ -1565,6 +1567,502 @@ vouch at mcp.lu:12:12 in remote_tool: Tool sets trusted
 - Running the calls of a lifted function with no capabilities at run time, as a tool does (the static analysis covers every call the program can make).
 - A label per `Conversation` (`chat()` does not exist yet).
 
+### Durable runs
+
+**Draft (M16, not implemented).** Nothing in this section exists yet; §18 tracks it.
+
+An agent can wait days for a person, and the process that runs it can stop in the meantime: a deploy, a crash, a reboot. A **durable run** writes what it does to a journal, so that the next process that opens the run goes on where the last one stopped.
+
+> **The guarantee.** A run that stops at any point and is opened again ends as if it had not stopped: nothing it did is lost, and a way out (see "Untrusted data") that may already have happened is never done again unless a person, or the tool's own key, makes it safe. The agent's label and the decisions of people survive with it.
+
+Lu can do this because it has no stored references. Everything a run needs to go on (the conversation, the calls and their results, the decisions, the label) is plain owned data of JSON types. Borrows exist only on the stack, as parameters, and the stack is the one thing a run does not keep: running the code again rebuilds it.
+
+#### The design, and two that were not chosen
+
+| Design | What is kept | Verdict |
+|---|---|---|
+| A **journal** of the agent loop and of named steps (`std/durable`) | Every input the agent loop cannot compute again (the model's answers, the tools' results, people's decisions), and the results of the steps the program names | **Chosen.** Every point where a run waits or acts is a step of the loop or a named step, so that is where the value is, and all of it is library code over JSON. |
+| **`durable fn`**: the compiler saves a function's live locals at each checkpoint and resumes there | The locals (which the compiler can prove are owned JSON data) and the position in the function | **Later** (see "Not yet" below). It needs functions compiled as resumable state machines, and rules that make the code between checkpoints deterministic. It would keep its checkpoints in the same journal. |
+| **Snapshots of task stacks** | The C (or WebAssembly) stack of every task | **No.** A stack holds raw addresses into the heap, borrows, and handles to things that cannot be saved: sockets, child processes, other tasks, held locks. A snapshot is only valid for the same binary, so any change of code between the pause and the resume (the usual case: a deploy) makes it useless. |
+
+#### Runs and steps
+
+```lu
+import "std/durable"
+
+let store = durable.files("./runs")              // a RunStore: one file per run
+let run = durable.run(store, "invoices", "1")?   // opens the run, or starts it
+```
+
+`durable.run(store, id, version) -> Run!` takes the run for this process and reads its journal. For a new run it records `version`. The id is 1 to 128 letters, digits, `.`, `_` or `-`. A run is open in one process at a time. `Run` is a copy type: copies (into tasks, too) are the same run.
+
+| `Run` | |
+|---|---|
+| `step(name, f)` | `T!`, for `f: fn() -> T!`. The first time, it runs `f` and records the result. When the run is opened again, it gives the recorded result without running `f`. **At least once**: if the process stops after `f` acted but before its result was recorded, `f` runs again. A failure is not recorded, so the step runs again next time. |
+| `step_once(name, f)` | The same, **at most once**: it records that `f` starts before running it. If the run is opened again and finds a start with no result, it does not run `f`, and the step fails with `` step `<name>` may have run before the program stopped, so it is not run again `` |
+| `ask(name, agent, prompt)` | `T!` for an `Agent[T]`: `agent.ask(prompt)`, journaled (below) |
+| `ask_about(name, agent, prompt, data)`, `stream(name, agent, prompt)` | the same for `ask_about` and `stream` |
+| `key(name)` | `str`: `"<run>:<name>"`, the same every time the step `name` runs. Give it to services that drop repeated requests. |
+| `version()` | the version recorded when the run started |
+| `suspended()`, `waiting()` | whether the run stopped to wait for a person, and the calls it waits for (`[]ToolCall`) |
+| `finish()` | `!`: the run is done. It is removed from the store, so the next `durable.run` with its id starts a new one. |
+
+Names are plain `str` (`"send-{i}"` in a loop) and unique in the run. A second step with a name that already ran in this process fails with `` step `<name>` already ran in this run ``. Steps are found by name, not by position, so a run opened by changed code still finds the steps that kept their names. A step that returns nothing (`fn() -> !`) records only that it finished.
+
+**The code between steps runs again** each time the run is opened: up to the first step that has no record, it runs with the recorded results. Anything that must not be repeated, or whose result must not change (the clock, a file read, a request), belongs in a step.
+
+#### Agents in a run
+
+`run.ask` runs the ordinary agent loop and journals every input it cannot compute again:
+
+| Record | Written | When the run is opened again |
+|---|---|---|
+| `begin` | when the ask starts, with the label it starts with (`["ask_about"]` for `ask_about`) | |
+| `turn` | after each answer of the model, with its usage (see "Budgets") | the model is not asked again |
+| `wait` | when a call starts to wait for a person, before its `approval` event | the call waits again, under the same id |
+| `decision` | when a person decides, before the call runs | the person is not asked again |
+| `start` | before a way out runs | a start with no result is **in doubt** (below) |
+| `result` | when a tool returns, with what it adds to the label | the tool is not run again |
+| `answer` | when the ask ends | `run.ask` returns it |
+
+When a run is opened again, the loop replays the journal. It takes the recorded answers, results and decisions instead of asking for them, up to the first input it does not have, and goes on live from there. Given those inputs, the loop's code is deterministic: it numbers calls in order and waits for the tool tasks in order. So replay rebuilds its state exactly: the messages, the turn, the label and the call numbers. A model call that was in flight when the process stopped is made again, because the model is not a way out.
+
+Call ids are stable across processes: `"<run>:<ask>:call-<n>"` (`invoices:pay:call-2`), unique in a store. A page that shows a call can still decide it after a restart. `stream` sends the events of the replayed part again, then a `resumed` event, then the new ones.
+
+#### Labels and approvals across a resume
+
+- **The label survives.** Each `result` of a source records the label entry it adds, and `begin` records the label the ask starts with. The label of a resumed loop is what replay computes, plus every recorded entry. It is never smaller than before the stop, even if the new code says a tool is `trusted`.
+- **`untrusted_from` survives.** The `wait` record keeps it, so the person sees the same sources after a restart.
+- **Waiting calls wait again.** A call that has a `wait` and no `decision` is registered again in the agent's `approvals` under the same id. It is in `pending()` and `requests` again, and `decide` answers it.
+- **A run can wait with no one there.** In a run without `approvals`, a call that must wait for a person does not fail: the run **suspends**. The journal records the wait, and `run.ask` fails with `` run `<id>` is waiting for a person: <call ids> ``. `run.suspended()` is then `true`, and the process can end. `durable.decide(store, id, approve) -> bool!` records a person's decision from any process (`false` if no call waits with that id), and `durable.pending(store) -> []ToolCall!` lists the calls waiting in a store. The next process that opens the run finds the decision and goes on.
+
+This is the one change to the rules of "Untrusted data": inside a run, a call is never one that "cannot wait for a person", because the journal can always wait. An `approve` function is still never asked under the label.
+
+#### A way out that was running when the process stopped
+
+A `start` is written to disk before a way out runs, and its `result` after the call returns. If the process stops in between, the call may or may not have happened. When the run is opened again, such a call is **in doubt**:
+
+| Tool | A call in doubt |
+|---|---|
+| Not a way out (`contained` or `bounded`) | Runs again: it only reads. |
+| A way out (the default: **at most once**) | Waits for a person, who sees that it is in doubt. Approving runs it again. Denying gives the model `` error: `<tool>` may have run before the program stopped, and a person chose not to run it again ``. Without `approvals`, the run suspends. |
+| A way out marked `.idempotent()` | Runs again, with the same key. |
+
+- **Keys.** Inside a tool that a run's agent calls, `durable.key() -> ?str` gives the call's id. It is the same every time this call runs, and `none` outside a run. `ai.tool(f).idempotent()` promises that `f` passes the key to a service that drops repeated requests (an `Idempotency-Key` header, a `Message-ID`). `lu caps` lists each `.idempotent()`, like a `.trust`: the program vouches for it.
+- **What the person sees.** A call in doubt has `in_doubt: true` (a new field of `ToolCall`), and `stream` sends an `in_doubt` event before its `approval` event.
+- **Why at most once is the default.** An email sent twice or a payment made twice cannot be undone, and a person can always be asked. The cost is some of a person's time after a crash, and only for the calls that were running.
+- A `decision` with no `start` after it is not in doubt: the call never started, so it runs.
+
+#### Storage
+
+The journal goes through an interface, so a program can keep its runs anywhere:
+
+```lu
+interface RunStore {
+    /// Takes the run for this process and gives its records, followed by the
+    /// ones `post` left for it ([] for a new run). Fails if another process has it.
+    fn open(id: str) -> []str!
+    /// Adds a record. When it returns, the record survives a crash.
+    fn append(id: str, record: str) -> !
+    /// Leaves a record (a decision) for a run that this process does not have.
+    fn post(id: str, record: str) -> !
+    /// Gives the run back. The end of the process does too.
+    fn close(id: str)
+    fn list() -> []str!
+    fn remove(id: str) -> !
+}
+```
+
+- **`durable.files(dir)`** keeps each run in `<dir>/<id>.jsonl`, one JSON record per line, and what `post` leaves in `<dir>/<id>.inbox.jsonl`. `append` writes the line and syncs it to the disk: `fsync` (`F_FULLFSYNC` on macOS, where `fsync` alone does not reach the disk), and the directory too when the file is new. A run is taken with an exclusive `flock`, which the system releases when the process dies, so a crash never leaves a run locked. A last line cut short by a crash is dropped when the run opens.
+- **Capabilities.** A store is ordinary code. In a limited function, `durable.files("./runs")` needs `fs.write("./runs")`, and a store that writes over HTTP needs `net(...)`. A store is not a way out: the program chose where it writes, and what it writes is the agent's own history, just as the model's context is not a way out.
+- **Trust.** What a store holds is trusted, like the program's own files: protect it like them. Recorded values are decoded with their types, so an `Untrusted[T]` is still untrusted when it is read back.
+- **Targets.** In WebAssembly there is one process, so the file store takes no lock. In the browser there is no file store: a program gives its own `RunStore` (one that posts to its server, for example).
+
+The journal of the first example below, shortened:
+
+```
+{"v":1,"kind":"run","id":"invoices","version":"1"}
+{"kind":"begin","ask":"pay","label":[]}
+{"kind":"turn","ask":"pay","n":0,"response":{"text":"","tool_calls":[{"id":"toolu_01","name":"read_invoices","input":{"limit":5}}]},"usage":{"input_tokens":812,"output_tokens":41},"ms":1840}
+{"kind":"result","ask":"pay","id":"invoices:pay:call-1","output":"[...]","label":["read_invoices (invoices:pay:call-1)"],"ms":12}
+{"kind":"turn","ask":"pay","n":1,"response":{"text":"","tool_calls":[{"id":"toolu_02","name":"pay_invoice","input":{"invoice":"INV-1042","cents":125000}}]},"usage":{"input_tokens":1630,"output_tokens":58},"ms":2210}
+{"kind":"wait","ask":"pay","id":"invoices:pay:call-2","untrusted_from":["read_invoices (invoices:pay:call-1)"]}
+```
+
+#### Versioning
+
+Code changes between a pause and a resume: that is the usual reason for a restart.
+
+- **The format.** The first record gives the journal format (`"v":1`). A `lu` reads every format up to its own. A journal in a newer format is refused and left as it is: `` run `<id>` has journal format v2, and this program reads up to v1 ``.
+- **The program's version.** `durable.run` records the version the program gives when the run starts, and `run.version()` gives it back later, also to newer code, which can branch on it: `if run.version() == "1" { ... }`.
+- **Steps** are found by name. A renamed step runs again (at least once allows it). The record of a step that no longer exists is ignored. A recorded result that no longer decodes as the step's type stops the run and leaves it as it is: `` the journal of run `<id>` has a value for step `<name>` that is not a `<T>`: <why> ``.
+- **Agents.** The recorded turns stand. The turns after the resume use the agent as the new code builds it: its instructions, model and tools. A waiting or in-doubt call to a tool that no longer exists gives the model `` error: there is no tool `<name>` ``. The label never shrinks (above), and a call that its `start` recorded as a way out stays one.
+
+#### What the compiler checks
+
+| Situation | Message (`= help:` below it) |
+|---|---|
+| A `step`, `step_once` or `ask` of a run whose result is not a JSON type (or nothing) | `` `<method>` keeps its result in the journal, so `<T>` must be a JSON type `` / `` return the data the rest of the run needs (`int`, `str`, lists, structs of those), not a handle `` |
+| A function given to `step` or `step_once` that changes a variable outside it | `` the function given to `<method>` changes `<x>`, which would not happen when the step is replayed `` / `` return the value from the step instead: `let <x> = run.<method>("<name>", fn() -> <T>! { ... })?` `` |
+
+For example:
+
+```
+error: the function given to `step` changes `total`, which would not happen when the step is replayed
+  --> billing.lu:21:13
+  = help: return the value from the step instead: `let total = run.step("total", fn() -> int! { ... })?`
+```
+
+Everything that "Untrusted data" checks applies as before; for example, `run.ask_about` needs an `Untrusted` answer type, like `ask_about`. The compiler does not check that the code between steps is deterministic: `durable fn` would add that.
+
+`lu caps` adds a line for each `.idempotent()`, after the check lines:
+
+```
+idempotent at billing.lu:12:33 in biller: charge
+```
+
+#### Example: an approval that waits for days
+
+An agent pays invoices that arrive by email. Paying needs a person, who may answer days later. The program runs from `cron` and ends each time:
+
+```lu
+import "std/ai"
+import "std/durable"
+import "std/os"
+
+/// An invoice to pay.
+struct Invoice {
+    id: str
+    /// The amount, in cents.
+    cents: int
+    due: str
+}
+
+/// Reads the invoices that arrived by email.
+fn read_invoices(
+    /// How many to read (1-20).
+    limit: int,
+) -> []Untrusted[Invoice]! uses fs.read("./inbox") { ... }
+
+/// Pays an invoice from the company account.
+fn pay_invoice(
+    /// The invoice's id.
+    invoice: str,
+    /// The amount, in cents.
+    cents: int,
+) -> str! uses net("bank.example.org") { ... }
+
+fn payer() -> Agent[Untrusted[str]] {
+    return Agent{
+        model: ai.model("anthropic/claude-opus-5-5"),
+        instructions: "Pay the invoices that are due, and say what you paid.",
+        tools: [ai.tool(read_invoices), ai.tool(pay_invoice).needs_approval()],
+    }
+}
+
+fn main() -> ! {
+    let store = durable.files("./runs")
+    let args = os.args()
+    if args.len() == 3 && args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    let run = durable.run(store, "invoices", "1")?
+    let said = run.ask("pay", payer(), "Pay what is due this week.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} {call.input}")
+                print("  untrusted_from: {call.untrusted_from.join(", ")}")
+            }
+            return
+        }
+        return err
+    }
+    print(said)
+    run.finish()?
+}
+```
+
+```
+$ ./invoices                                     # Monday
+waiting: invoices:pay:call-2 pay_invoice {"invoice":"INV-1042","cents":125000}
+  untrusted_from: read_invoices (invoices:pay:call-1)
+$ ./invoices decide invoices:pay:call-2 yes      # Thursday, a person
+decided
+$ ./invoices                                     # Thursday, cron
+Paid INV-1042 (1250.00 EUR).
+```
+
+On Monday, the agent has no `approvals`, so the call to `pay_invoice` suspends the run. The journal ends with the `wait` shown above, and the process ends. On Thursday, `durable.decide` posts the decision to `runs/invoices.inbox.jsonl`. The next run opens the journal and replays it. It does not ask the model for turns 0 and 1, and it does not run `read_invoices` again; the label is set again from the `result` record. Then it finds the decision, writes `decision` and `start`, pays, writes `result`, and asks the model live for turn 2. `finish` removes the run, so next week starts a new one.
+
+A server whose agent has `approvals` waits in memory instead. If it restarts while it waits, `invoices:pay:call-2` is back in `approvals.pending()` under the same id, and the page that showed it can still decide it.
+
+#### Example: a crash while a way out runs
+
+```lu
+/// Charges the customer's card.
+fn charge(
+    /// The customer's id.
+    customer: str,
+    /// The amount, in cents.
+    cents: int,
+) -> str! uses net("api.payments.example") {
+    let key = durable.key() ?? ""
+    let body = to_json(Charge{ customer: customer, cents: cents })
+    return http.post("https://api.payments.example/charges", ["idempotency-key: {key}"], body)
+}
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> ! uses net("smtp.example.org") { ... }
+
+fn biller(approvals: Approvals) -> Agent[str] {
+    return Agent{
+        model: ai.model("anthropic/claude-opus-5-5"),
+        instructions: "Charge the order, then email the receipt.",
+        tools: [ai.tool(charge).idempotent(), ai.tool(send_receipt)],
+        approvals: approvals,
+    }
+}
+```
+
+The program runs `run.stream("bill", biller(approvals), "Bill order 77")` in the run `order-77`, and it is killed twice.
+
+**First, while `charge` runs.** The journal ends with a `start` and no `result`:
+
+```
+{"kind":"start","ask":"bill","id":"order-77:bill:call-1","name":"charge","way_out":true}
+```
+
+When the run is opened again, the call is in doubt. `charge` is `.idempotent()`, so it runs again with the same key, `order-77:bill:call-1`. The payment service has already seen that key, so it returns the first charge instead of making a second one. The customer pays once.
+
+**Then, while `send_receipt` runs.** That tool is not idempotent, so it is at most once. When the run is opened again, the call waits for a person, and the page shows:
+
+```
+resumed
+in_doubt send_receipt order-77:bill:call-2 {"to":"ana@example.org","text":"Order 77: 49.00 EUR"}
+approval send_receipt order-77:bill:call-2 {"to":"ana@example.org","text":"Order 77: 49.00 EUR"}
+```
+
+The person checks the mail log, sees that the receipt went out, and denies. The model gets `` error: `send_receipt` may have run before the program stopped, and a person chose not to run it again ``, and it answers. Ana gets one receipt.
+
+#### Not yet
+
+- `durable fn`: checkpoints of a function's own locals, with the compiler checking that the code between them is deterministic (no clock, no `select`, no receive outside a step).
+- Timers in a run (`run.sleep_until(...)`) and timeouts for unanswered approvals.
+- Compacting the journals of long runs, and runs that move between stores.
+- `Conversation` in a run, when `chat()` exists.
+
+### Budgets
+
+**Draft (M17, not implemented).** Nothing in this section exists yet; §18 tracks it.
+
+An agent that loops, or a fan-out of agents, can spend without bound: tokens, money and time. A **budget** bounds a block of code and everything that runs inside it: the agents it asks (and the agents that their tools ask), the tasks it spawns, and their tool calls and requests.
+
+```lu
+scope(Limits{ tokens: 50_000, micro_usd: 500_000, time: 2m }) {
+    ...
+}
+```
+
+#### Durations
+
+Budgets need time spans, so this milestone also builds the `Duration` of §4, which the checker refuses today:
+
+- Literals are an integer with a unit: `250ms`, `30s`, `2m`, `1h` (`_` may separate digits). Any other suffix is an error.
+- `Duration` is a copy type with exact milliseconds. Durations can be added and subtracted, multiplied and divided by an `int` (`n * 1s`), and compared. `d.ms()` gives the milliseconds as an `int`.
+- A duration prints in the largest exact units: `1m30s`, `250ms`, `0s`.
+- It is a JSON type: its milliseconds, as an integer.
+- `after(...)` in `select` and `time.sleep` take a `Duration`. An `int` still means milliseconds there.
+
+#### Limits and budgets
+
+```lu
+/// What a budget allows. A zero field has no limit.
+struct Limits {
+    /// Model tokens, input and output together.
+    tokens: int
+    /// Money, in millionths of a US dollar: 500_000 is $0.50.
+    micro_usd: int
+    /// Wall-clock time from when the scope starts.
+    time: Duration
+}
+
+/// What a budget has spent.
+struct Spent {
+    tokens: int
+    micro_usd: int
+    time: Duration
+}
+
+/// The limit a budget ran out of.
+enum Limit { Tokens, Money, Time }
+```
+
+`Budget(limits)` makes a budget. Like `Mutex`, it is a handle, so code after the scope can read what was spent. `scope(b) { ... }` runs the block within `b`, which is a `Budget`, or a `Limits` for a budget of its own. Otherwise it is an ordinary `scope`: it waits for its tasks and cannot be left early. One `Budget` can be given to several scopes, one after another or at the same time, and they share it.
+
+| `Budget` | |
+|---|---|
+| `limits()` | `Limits` |
+| `spent()` | `Spent`: what the code inside has spent so far |
+| `exceeded()` | `?Limit`: the first limit it ran out of, or `none` |
+
+`Budget`, `Limits`, `Spent` and `Limit` are reserved type names. The compiler adds `std/budget` to every program that uses `scope(...)` or names these types, as it adds `std/ai` to programs with tools.
+
+Money is an integer because Lu has no floating point yet, and money should not be rounded. Even one token of the cheapest model costs a fraction of a micro-dollar, so a call's cost is rounded up once per call, to the next micro-dollar.
+
+#### What counts
+
+| Limit | Charged | From |
+|---|---|---|
+| `tokens` | when a model answers | the usage the model reports |
+| `micro_usd` | when a model answers | the cost in that usage, or its tokens times the model's price |
+| `time` | continuously: it is a deadline | the wall clock, from the start of the scope. Waits count, including waits for a person. |
+
+Code that pays for something else (a paid search API, say) charges for it with `budget.charge(tokens, micro_usd)`.
+
+#### How budgets flow
+
+- **Tasks.** A task runs inside the budgets of the code that spawned it, at any depth: the tasks of the scope, the tasks they spawn, a detached task, and the tasks the agent loop starts for tool calls. Like capabilities, budgets follow tasks, not values. Unlike capabilities, a closure runs under the budgets of the place where it is called.
+- **Nesting.** A charge goes to every budget the task runs inside, innermost first. So what is left inside a scope is the least of what each of those budgets has left: the inner budget's own limit, or what is left of an outer one. An inner budget never gives more than its outer budget has.
+- **Agents.** `Agent` gets a field `limits: ?Limits`. With it, each `ask` (and `stream`) runs within a budget of those limits, inside the caller's budgets. A tool that asks another agent charges the same budgets, so a budget around the outer agent also bounds the agents its tools ask.
+- **Concurrency.** Each budget counts with atomics, so charges from tasks running in parallel add up exactly. Before each model call, the loop reserves its largest possible output on every budget and asks the model for no more than the least that is left (`max_tokens`). When the answer arrives, the real usage replaces the reservation. So output never goes past a limit. Tokens can go past a limit only by the input of the calls that were already in flight when it ran out.
+
+#### When a budget runs out
+
+Lu cannot stop a task from the outside (§16), so a budget stops work at the **points that check it**. Each of these can already fail:
+
+- a model call, before it starts and when its usage is charged;
+- a tool call, before it starts;
+- `http.get`, `http.post` and `http.events`, which also take the time that is left as their timeout (`curl --max-time` natively, an `AbortSignal` in JavaScript);
+- `budget.check()` and `budget.charge(...)`;
+- a wait for a person in the agent loop, which ends when the time runs out.
+
+Once a budget has run out, each of these points fails at once, in every task inside it. The error names the limit and the budget that ran out:
+
+```
+the budget ran out of tokens: used 50187 of 50000
+the budget ran out of money: used 512004 of 500000 micro-USD
+the budget ran out of time: 2m
+```
+
+An agent loop that gets one of these errors fails its `ask` with it, and `stream` sends it as its `error` event. When a tool gets one, the model sees it as usual, and the model's next call fails too. So the tasks of the scope end soon after, and the scope waits for them as always. The code after the scope decides what to do with the work that finished: the results that tasks stored, `b.spent()` and `b.exceeded()`. Nothing done before the budget ran out is lost.
+
+A budget does not stop code that never reaches one of those points: a loop of pure computation, a channel receive, `t.wait()`, `time.sleep`, or `os.run`. A long loop of your own should call `budget.check()?`.
+
+| `std/budget` | |
+|---|---|
+| `budget.check()` | `!`: fails if a budget that the task runs inside has run out, or its time is up |
+| `budget.charge(tokens, micro_usd)` | `!`: charges every budget the task runs inside, and fails if one runs out |
+| `budget.left_tokens()`, `budget.left_money()`, `budget.left_time()` | `?int`, `?int`, `?Duration`: the least that is left across those budgets, or `none` if none of them has that limit |
+
+#### Usage from models
+
+```lu
+/// What one model call used.
+struct Usage {
+    input_tokens: int
+    output_tokens: int
+    /// What it cost, when the provider reports it.
+    micro_usd: ?int
+}
+
+struct ModelRequest { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json, max_tokens: int }   // 0: the provider's default
+struct ModelResponse { text: str, tool_calls: []ToolCall, usage: ?Usage }
+```
+
+- The providers fill `usage` from the reply: `usage.input_tokens` and `usage.output_tokens` from Anthropic, and `usage.prompt_tokens` and `usage.completion_tokens` from OpenAI and Ollama. They send `max_tokens` as the provider's own field (`max_tokens`, `max_completion_tokens`).
+- **Prices.** Providers do not report what a call cost. `ai.priced(model, Price{ input: 5_000_000, output: 25_000_000 })` gives a model whose usage includes `micro_usd`, computed from prices in micro-dollars per million tokens. Lu keeps no table of prices: they change faster than the language does.
+- **Measuring is required under a limit.** Under a budget that limits tokens or money, a response without `usage` fails with `the budget limits tokens, but the model did not report its usage`. Under a money limit, a usage without `micro_usd` fails with ``the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price{ ... })` ``. A budget that cannot measure is not a budget. Without such limits, `usage` is optional, and existing models work unchanged.
+- **The mock** reports usage on every reply. By default it reports an estimate that is the same on every run: a token for every 4 bytes of the request and of the reply, and at least 1. `mock.usage(reply, input, output)` gives a reply that reports exactly those numbers.
+- `stream` sends a `usage` event after each answer of the model. Its `text` is the `Usage` as JSON.
+
+#### Budgets and durable runs
+
+A budget is not stored: the code that sets it runs again when a run is opened (see "Durable runs"). What the run spent is stored. Each `turn` record keeps its usage and how long the turn took, and each `result` keeps how long the tool took. When the loop replays them, it charges them again to the budgets it runs inside, as if the process had not stopped. So the totals are the same, and a budget that ran out before runs out at the same place. Time that a run spent stopped, or waiting for a person before it stopped, is not charged again: a run that waited days does not resume already out of time. A model call that was in flight when the process stopped is made again and charged again, because it was paid twice.
+
+#### Example: researchers on a budget
+
+```lu
+import "std/ai"
+
+/// Searches the product documentation.
+fn search_docs(
+    /// What to look for.
+    query: str,
+) -> []str! uses fs.read("./docs") { ... }
+
+fn researcher() -> Agent[str] {
+    let model = ai.model("anthropic/claude-opus-5-5")
+    return Agent{
+        model: ai.priced(model, Price{ input: 5_000_000, output: 25_000_000 }),
+        instructions: "Answer from the documentation, in one paragraph.",
+        tools: [ai.tool(search_docs)],
+        limits: Limits{ tokens: 20_000 },       // each ask, at most
+    }
+}
+
+fn main() -> ! {
+    let b = Budget(Limits{ tokens: 50_000, micro_usd: 400_000, time: 2m })
+    let empty: []str = []
+    let done = Mutex(empty)
+    scope(b) {
+        for topic in ["install", "upgrade", "backup"] {
+            spawn {
+                let answer = researcher().ask("How do I {topic}?") or err {
+                    print("{topic}: {err.message()}")
+                    return
+                }
+                done.with(fn(d: mut []str) { d.push("{topic}: {answer}") })
+            }
+        }
+    }
+    for line in done.get() {
+        print(line)
+    }
+    let spent = b.spent()
+    print("spent {spent.tokens} tokens and {spent.micro_usd} micro-USD")
+}
+```
+
+Each researcher has 20,000 tokens of its own, and all three share 50,000. Suppose `backup` searches too much: it runs out of its own budget, and the others go on. Then `upgrade` is in its third turn when the shared budget runs out, so its next model call fails. The answer that `install` finished is kept:
+
+```
+backup: the budget ran out of tokens: used 20391 of 20000
+upgrade: the budget ran out of tokens: used 50187 of 50000
+install: To install, download the package for your system and ...
+spent 50187 tokens and 411206 micro-USD
+```
+
+(The first two lines can come in either order.) `backup` went past its 20,000 tokens by the input of its last call, and the shared budget went past 50,000 by the input of the calls in flight when it ran out. Neither went past by any output.
+
+#### Diagnostics
+
+| Situation | Message (`= help:` below it) |
+|---|---|
+| `scope(...)` with something other than a `Budget` or a `Limits` | `` `scope(...)` takes a `Budget` or `Limits`, found `<T>` `` / `` write `scope(Limits{ tokens: 50_000 }) { ... }` `` |
+| A negative limit in a `Limits` literal | `` a limit cannot be negative `` / `` `0` means no limit `` |
+| A number with an unknown unit | `` `<literal>` is not a duration: its unit must be `ms`, `s`, `m` or `h` `` / `` write `30s`, or the number alone for an `int` `` |
+| A program that declares `Budget`, `Limits`, `Spent` or `Limit` | `` `<name>` is a reserved type name `` / `` rename it: budgets use this name (§10, "Budgets") `` |
+
+```
+error: `scope(...)` takes a `Budget` or `Limits`, found `int`
+  --> research.lu:18:11
+  = help: write `scope(Limits{ tokens: 50_000 }) { ... }`
+```
+
+#### Not yet
+
+- Stopping tasks from the outside (preemptive cancellation), so that a budget can also stop pure computation, receives and waits.
+- A last turn: when a budget is nearly spent, ask the model for its final answer without tools, so the result is a partial answer instead of an error.
+- Limits on other resources: requests, processes, bytes.
+- Budgets on a `Conversation`, when `chat()` exists.
+
 ### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
@@ -1901,8 +2399,8 @@ fn main() -> ! {
 
 ## 16. Open questions
 
-- **Agents:** multi-agent handoff (an agent used as another agent's tool?), token and cost budgets, tracing format.
-- **Human in the loop:** how a pending approval is persisted while waiting for a human (today it only lives in memory), and timeouts for unanswered approvals.
+- **Agents:** multi-agent handoff (an agent used as another agent's tool?) and the tracing format. Token, money and time budgets are drafted in §10, "Budgets".
+- **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is drafted in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
@@ -1982,3 +2480,5 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M14 | A WebAssembly target in the self-hosted compiler (§13). It goes through the generated C and clang for wasm32-wasip1: `lu build --wasm` and `lu run --wasm`, tasks on a cooperative scheduler (binaryen's Asyncify), compile-time errors for what WASI cannot do (processes, sockets), and the compiler itself as a WebAssembly module that emits the seed byte for byte | Done |
 | M14b | Optional: a backend that emits LLVM IR directly, behind a flag, next to the C backend. The C backend already reaches LLVM through clang, so this is only worth doing for debug information or optimisations that C cannot express | Not started |
 | M15 | Untrusted data (§10, "Untrusted data"): `Untrusted[T]` with lifting of pure computation and no branching on it; `.one_of`, `.validate` and `.trust`; tools labelled as sources and ways out; a compile-time error for agents that can act on untrusted data (the lethal trifecta); a run-time label in the agent loop that makes every way out wait for a person once the agent has read untrusted data, with `ask_about`, `untrusted_from` and the `blocked` event; `Event.text` as `Untrusted[str]` and `ai.sse` for the browser; `lu caps` lists every place that vouches | Done |
+| M16 | Durable runs (§10, "Durable runs", a draft). `std/durable` with a `RunStore` interface and a file store (synced appends, `flock`). `run.step`, `step_once` and `ask`, journaled and replayed by name. The agent loop journals its turns, results, waits and decisions. Labels, `untrusted_from` and waiting calls survive a restart. A run without `approvals` suspends, and `durable.decide` answers it from another process. Ways out in doubt after a crash run at most once (a person decides), or again with `durable.key()` when marked `.idempotent()`. Versioned journals; compile-time checks of journaled types and step functions; a test harness that kills and restarts programs | Planned |
+| M17 | Budgets (§10, "Budgets", a draft). `Duration` literals. `Budget`, `Limits` and `scope(...)`, carried by tasks like capabilities; a nested budget gets the least of what each level has left, with atomic accounting. `ModelRequest.max_tokens` and `ModelResponse.usage` from every provider and the mock, and `ai.priced`. The points that check a budget fail at once when it runs out. On a durable resume, the recorded usage is charged again | Planned |

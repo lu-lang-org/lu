@@ -1,0 +1,62 @@
+// run: first
+// run: second
+// Time in a replay, with asks that run at the same time (SPEC §10, "Budgets and durable
+// runs"). Four asks of a run each take 200ms for their first turn, in parallel, and each
+// has a budget of its own (`limits`) that the turn runs out (its usage is 100 tokens, the
+// limit 50). Process 2 resumes them in parallel under an outer budget with a time limit:
+// the replayed time goes to the budget of each ask, and not four times over to the outer
+// budget that they share, so the outer budget only spends what really went by.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Looks something up.
+fn lookup(
+    /// What to look for.
+    what: str,
+) -> str {
+    return "found {what}"
+}
+
+/// A model that takes its time.
+struct Slow {
+    inner: Model
+}
+
+fn (s: Slow) complete(request: ModelRequest) -> ModelResponse! {
+    time.sleep(200)
+    return s.inner.complete(request)
+}
+
+fn agent(first: bool, limit: int) -> Agent[str] {
+    var script = [mock.usage(mock.text("fin"), 50, 50)]
+    if first {
+        script = [mock.usage(mock.tool_call("lookup", "\{\"what\": \"a\"\}"), 50, 50)]
+    }
+    return Agent{ model: Slow{ inner: mock.model(script) }, instructions: "x", tools: [ai.tool(lookup)], limits: Limits{ tokens: limit } }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let run = durable.run(durable.files("runs"), "r", "1")?
+    let outer = Budget(Limits{ time: 1h })
+    let answered = Atomic(0)
+    scope(outer) {
+        for name in ["a", "b", "c", "d"] {
+            spawn {
+                let ag = if mode == "first" { agent(true, 50) } else { agent(false, 1000) }
+                run.ask(name, ag, "go") or err {
+                    return
+                }
+                answered.add(1)
+            }
+        }
+    }
+    print("{mode}: {answered.get()} of 4 asks answered")
+    // Four replays of 200ms are 800ms if they are added; the real time of the second process is
+    // one live turn of 200ms in each ask, at the same time.
+    print("{mode}: outer time under 600ms: {outer.spent().time < 600ms}")
+    run.close()
+}

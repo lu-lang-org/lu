@@ -1,0 +1,44 @@
+// What a model call holds back is given back before the event of its answer is sent
+// (SPEC §10, "Budgets"): a consumer of `stream` that is slow keeps the agent waiting
+// on its channel, and the budget must not stay short of what the agent held while it
+// waits. The channel of events has room for 64, and the consumer does not read until
+// the agent has filled it and is waiting to send.
+import "std/ai"
+import "std/ai/mock"
+import "std/time"
+
+/// Looks something up.
+fn lookup(
+    /// What to look for.
+    what: str,
+) -> str {
+    return "found {what}"
+}
+
+fn one() -> ModelResponse {
+    return mock.usage(mock.tool_call("lookup", "\{\"what\": \"a\"\}"), 10, 10)
+}
+
+fn main() {
+    var script: []ModelResponse = []
+    for i in 0..30 {
+        script.push(one())
+    }
+    script.push(mock.usage(mock.text("done"), 10, 10))
+    let agent: Agent[str] = Agent{ model: mock.model(script), instructions: "x", tools: [ai.tool(lookup)], max_turns: 40 }
+    let b = Budget(Limits{ tokens: 100_000 })
+    scope(b) {
+        let events = agent.stream("go")
+        time.sleep(300)
+        // The agent is blocked sending an event by now. Nothing is held back.
+        let spent = b.spent().tokens
+        print("the agent has spent something: {spent > 0 && spent < 620}")
+        print("what is left is the limit less what was spent: {(budget.left_tokens() ?? -1) == 100_000 - spent}")
+        var count = 0
+        for e in events {
+            count += 1
+        }
+        print("events read: {count > 64}")
+    }
+    print("spent in all: {b.spent().tokens}")
+}

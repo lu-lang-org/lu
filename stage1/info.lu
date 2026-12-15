@@ -527,6 +527,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.budget_pop" => FnSig{ params: [], ret: Ty.Unit }
         "sys.budget_check" => FnSig{ params: [], ret: Ty.Str }
         "sys.budget_charge" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Str }
+        "sys.budget_time" => FnSig{ params: [param("ms", Ty.Int), param("solo", Ty.Bool)], ret: Ty.Str }
+        "sys.budget_reserve_up_to" => FnSig{ params: [param("most", Ty.Int)], ret: Ty.Int }
         "sys.budget_left" => FnSig{ params: [param("kind", Ty.Int)], ret: Ty.Int }
         "sys.budget_reserve" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Bool }
         "sys.budget_settle" => FnSig{ params: [param("held_tokens", Ty.Int), param("held_micro_usd", Ty.Int), param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Str }

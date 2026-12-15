@@ -29,9 +29,9 @@ fn seconds(left: ?Duration) -> str {
 
 fn main() {
     // A deadline that passes during `time.sleep`.
-    scope(Limits{ time: 1ms }) {
+    scope(Limits{ time: 50ms }) {
         check("before")
-        time.sleep(20)
+        time.sleep(150)
         check("after sleep")
         budget.charge(1, 0) or err {
             print("charge: {err.message()}")

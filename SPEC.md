@@ -929,7 +929,7 @@ fn sum_parallel(nums: []int) -> int {
 
 A panic inside a `scope`, as anywhere, aborts the program: the remaining tasks are not joined.
 
-A `scope` can also bound what the code inside it spends: `scope(Limits{ tokens: 50_000, time: 30s }) { ... }` (a draft: §10, "Budgets").
+A `scope` can also bound what the code inside it spends: `scope(Limits{ tokens: 50_000, time: 30s }) { ... }` (§10, "Budgets").
 
 ### Shared mutable state
 
@@ -1061,6 +1061,8 @@ let greeter: Agent[str] = Agent{        // `str`: the answer is plain text
 | `max_turns` | `int` | Maximum model round-trips per `ask`; `0` (left out) means 10. |
 | `approvals` | `?Approvals` | Where the calls of tools that need approval wait for a person (see Human in the loop). |
 | `approve` | `?fn(ToolCall) -> bool` | Decides on those calls in code instead, when there is no `approvals`. |
+| `limits` | `?Limits` | What each `ask` (and `stream`) may spend: it runs within a budget of these limits, inside the caller's (see "Budgets"). A negative limit makes the ask fail. |
+| `max_out` | `int` | The most tokens of output one model call is asked for under a token limit; `0` (left out) means 4096. A model that thinks at length needs more. |
 
 `T` must be a JSON type. An agent is an ordinary value: change a field to get a variant (`var fast = researcher()` then `fast.model = ai.model("openai/gpt-5")`), put agents in lists, or pass them to generic code:
 
@@ -1130,7 +1132,7 @@ A `Conversation` is an ordinary owned value: it can be moved into a task or sent
 
 ```lu
 struct Event {
-    kind: str             // "text", "tool_call", "approval", "blocked", "tool_result", "answer", "error", "done", and "resumed" and "in_doubt" in a durable run
+    kind: str             // "text", "tool_call", "approval", "blocked", "tool_result", "usage", "answer", "error", "done", and "resumed" and "in_doubt" in a durable run
     text: Untrusted[str]  // the model's text, a tool's input or output, the answer (as JSON), the error, or why a call was blocked
     name: str             // the tool, for tool, approval and blocked events
     id: str               // the call, for tool, approval and blocked events
@@ -1573,7 +1575,7 @@ vouch at mcp.lu:12:12 in remote_tool: Tool sets trusted
 
 ### Durable runs
 
-**Implemented (M16).** The file layer under the store ("The journal file layer"), the store, runs, steps and the compiler checks of steps ("Runs and steps, in detail"), agents in a run (`ask`, `ask_about`, `stream`, labels, approvals across restarts, suspension, `durable.decide` and `durable.pending`; "Agents in a run, in detail"), and ways out in doubt, `durable.key()` and `.idempotent()` ("A way out that was running when the process stopped"). What is left is listed in "Limits" and "Not yet" at the end of the section; the usage and time of each turn that budgets need (the `turn` and `result` records have no `usage` or `ms` yet) belong to M17. §18 tracks it.
+**Implemented (M16).** The file layer under the store ("The journal file layer"), the store, runs, steps and the compiler checks of steps ("Runs and steps, in detail"), agents in a run (`ask`, `ask_about`, `stream`, labels, approvals across restarts, suspension, `durable.decide` and `durable.pending`; "Agents in a run, in detail"), and ways out in doubt, `durable.key()` and `.idempotent()` ("A way out that was running when the process stopped"). What is left is listed in "Limits" and "Not yet" at the end of the section. Budgets read the usage and time that the `turn` and `result` records keep (M17).
 
 An agent can wait days for a person, and the process that runs it can stop in the meantime: a deploy, a crash, a reboot. A **durable run** writes what it does to a journal, so that the next process that opens the run goes on where the last one stopped.
 
@@ -1623,11 +1625,11 @@ Names are plain `str` (`"send-{i}"` in a loop) and unique in the run. A second s
 | Record | Written | When the run is opened again |
 |---|---|---|
 | `begin` | when the ask starts, with the label it starts with (`["ask_about"]` for `ask_about`) | |
-| `turn` | after each answer of the model, with its usage (see "Budgets") | the model is not asked again |
+| `turn` | after each answer of the model, with its `usage` (when the model reports it) and `ms`, how long the call took (see "Budgets") | the model is not asked again, and the usage and time are charged to the budgets again |
 | `wait` | when a call starts to wait for a person, before its `approval` event, with the call's `name` and `input` and the `untrusted_from` | the call waits again, under the same id |
 | `decision` | when a person (or the agent's `approve` function) decides, before the call runs | the person is not asked again |
 | `start` | before a way out runs | a start with no result is **in doubt** (below) |
-| `result` | when a tool returns, with what it adds to the label | the tool is not run again |
+| `result` | when a tool returns, with what it adds to the label and `ms`, how long it ran | the tool is not run again, and its time is charged to the budgets again |
 | `answer` | when the ask ends | `run.ask` returns it |
 
 When a run is opened again, the loop replays the journal. It takes the recorded answers, results and decisions instead of asking for them, up to the first input it does not have, and goes on live from there. Given those inputs, the loop's code is deterministic: it numbers calls in order and waits for the tool tasks in order. So replay rebuilds its state exactly: the messages, the turn, the label and the call numbers. A model call that was in flight when the process stopped is made again, because the model is not a way out.
@@ -1748,7 +1750,7 @@ The journal of the first example below, shortened:
 
 #### Agents in a run, in detail
 
-`Run.ask`, `Run.ask_about`, `Run.stream`, `Run.suspended`, `Run.waiting`, `durable.decide`, `durable.pending` and `durable.key`, and the `resumed` and `in_doubt` events. The usage and time of each turn that budgets need (`turn` has no `usage` or `ms`) come with M17.
+`Run.ask`, `Run.ask_about`, `Run.stream`, `Run.suspended`, `Run.waiting`, `durable.decide`, `durable.pending` and `durable.key`, and the `resumed` and `in_doubt` events. Each `turn` also keeps its `usage` and `ms`, and each `result` its `ms`, for budgets (see "Budgets and durable runs").
 
 - **Generic functions, like steps.** `ask`, `ask_about` and `stream` are the generic functions `Durable__ask[T]`, `Durable__ask_about[T]` and `Durable__stream[T]`, which the checker calls with the run first (`run.ask(name, agent, prompt)`; `ask_about` has the data last). `std/durable` imports `std/ai`, so a program that imports one has the other's code (and `ai.` names).
 - **The records.** One line each, with the `kind` and the `ask`:
@@ -1965,7 +1967,7 @@ What a durable run does not do, so that nobody counts on it:
 - **Replay costs the length of the journal.** Opening a run reads the whole journal and replays the ask: there is no snapshot and no compaction.
 - **The inbox is an approval channel** and stays until `finish` (see "Trust" and the limits of the file store above).
 - **A removed tool's `wait` stays listed** by `durable.pending` until the ask runs again and gives the call its `result`.
-- **No usage or time in the journal yet.** The records have no `usage` or `ms`, so a budget (M17) does not see what a run spent before a restart.
+- **A reopened run charges its past again.** A `turn` keeps its `usage` and `ms`, and a `result` its `ms`, and an ask that is run again (resumed, or finished and asked again, with `ask` or `stream`) charges them to the budgets (see "Budgets and durable runs"). So a run that is opened twice in one process, inside one budget, is charged for its turns twice: the budget counts what the code in it replays as well as what it spends.
 
 #### Not yet
 
@@ -1976,7 +1978,7 @@ What a durable run does not do, so that nobody counts on it:
 
 ### Budgets
 
-**Draft (M17, in progress).** Implemented so far: `Duration` (S1); `scope(...)`, `Budget`, `Limits`, the per-task budget stack, the time deadline at the points that check it, and `std/budget` (S2-S3); `Usage`, `Price`, `ModelRequest.max_tokens`, `ModelResponse.usage`, provider usage, `ai.priced` and the mock's usage (S4). Not yet: charging a model call and the agent's `limits` (S5), the `usage` event and durable replay (S6-S7). §18 tracks it.
+**Implemented (M17).** `Duration`; `scope(...)`, `Budget`, `Limits` and `std/budget`; time limits at the points that check a budget; `Usage`, `Price`, `ModelRequest.max_tokens`, `ModelResponse.usage`, the usage the providers and the mock report, and `ai.priced`; the metering of the agent loop, `Agent.limits` and the `usage` event; and the replay of recorded usage and time in durable runs. What is left is listed under "Limits and not yet" at the end of the section. §18 tracks it.
 
 An agent that loops, or a fan-out of agents, can spend without bound: tokens, money and time. A **budget** bounds a block of code and everything that runs inside it: the agents it asks (and the agents that their tools ask), the tasks it spawns, and their tool calls and requests.
 
@@ -1988,7 +1990,7 @@ scope(Limits{ tokens: 50_000, micro_usd: 500_000, time: 2m }) {
 
 #### Durations
 
-Budgets need time spans, so this milestone also builds the `Duration` of §4. **`Duration` is implemented** (M17 S1); the rest of this section is still a draft.
+Budgets need time spans, so this milestone also builds the `Duration` of §4.
 
 - Literals are an integer with a unit: `250ms`, `30s`, `2m`, `1h` (`_` may separate digits). Any other suffix is an error. A literal has one unit: `1m30s` is not a literal, write `90s`. A minus sign in front of a literal is part of it (`-5s`).
 - `Duration` is a copy type with exact milliseconds (a 64-bit integer underneath, with the overflow checks of `int`). Durations can be added and subtracted, multiplied by an `int` on either side (`n * 1s`) and divided by an `int` (`d / 4`, truncating), and compared with `==`, `!=`, `<`, `<=`, `>` and `>=`. A duration mixed with an `int` in `+`, `-` or a comparison, `d * d`, `d / d` and `d % n` are errors, and there is no unary minus on a value (write `0s - d`). `d.ms()` gives the milliseconds as an `int`. A duration satisfies the bounds `Eq` and `Ordered`, but not `Hash`, so it is not a map key. A `const` can be a duration (`const TIMEOUT = 2m`).
@@ -2031,7 +2033,7 @@ enum Limit { Tokens, Money, Time }
 
 `Budget`, `Limits`, `Spent` and `Limit` are reserved type names. The compiler adds `std/budget` to every program that uses `scope(...)` or names these types, as it adds `std/ai` to programs with tools.
 
-What the implementation settles:
+The rules:
 
 - `Limits`, `Spent` and `Budget` are copy types. A negative limit is an error: at compile time in a `Limits{ ... }` literal, and a panic in `Budget(limits)` otherwise. `0` means no limit.
 - `scope(x) { body }` is syntax for entering `x`'s budget, running `body` and leaving it. `return`, `break`, `continue` and `?` cannot leave a `scope`, so leaving is always paired. `x` that is neither a `Budget` nor a `Limits` is an error.
@@ -2056,18 +2058,19 @@ Code that pays for something else (a paid search API, say) charges for it with `
 
 - **Tasks.** A task runs inside the budgets of the code that spawned it, at any depth: the tasks of the scope, the tasks they spawn, a detached task, and the tasks the agent loop starts for tool calls. Like capabilities, budgets follow tasks, not values. Unlike capabilities, a closure runs under the budgets of the place where it is called.
 - **Nesting.** A charge goes to every budget the task runs inside, innermost first. So what is left inside a scope is the least of what each of those budgets has left: the inner budget's own limit, or what is left of an outer one. An inner budget never gives more than its outer budget has.
-- **Agents.** `Agent` gets a field `limits: ?Limits`. With it, each `ask` (and `stream`) runs within a budget of those limits, inside the caller's budgets. A tool that asks another agent charges the same budgets, so a budget around the outer agent also bounds the agents its tools ask.
-- **Concurrency.** Each budget counts under one lock (all the budgets a charge goes to change together), so charges from tasks running in parallel add up exactly. Before each model call, the loop reserves its largest possible output on every budget and asks the model for no more than the least that is left (`max_tokens`). When the answer arrives, the real usage replaces the reservation. So output never goes past a limit. Tokens can go past a limit only by the input of the calls that were already in flight when it ran out.
+- **Agents.** `Agent` has a field `limits: ?Limits`. With it, each `ask` (and `stream`) runs within a budget of those limits, inside the caller's budgets, and each ask has a budget of its own. A tool that asks another agent charges the same budgets, so a budget around the outer agent also bounds the agents its tools ask.
+- **Concurrency.** Each budget counts under one lock (all the budgets a charge goes to change together), so charges from tasks running in parallel add up exactly. Under a token limit, before each model call the loop holds back on every budget, in one step, the most the answer may have, and asks the model for no more than that (`max_tokens`): the least of what is left across the budgets (held tokens are not left) and `Agent.max_out` (4096 when it is left out). A call that finds other calls holding tokens of the same limit takes at most half of what is left, so calls that run at the same time share it, and none is refused while tokens are free. A call that finds everything left held by others waits until they answer. When the answer arrives, the real usage replaces what was held, before the `usage` event is sent (a consumer of `stream` that is slow does not keep tokens held). If the budget has nothing left, the call does not start: `the budget has no tokens left for another model call`. So the output of a model that honors `max_tokens` never goes past a limit.
+- **The bound.** Tokens can go past a limit only by the input of the calls that were in flight when it ran out: the input is known only once the model has answered, so it is not held back. With a model that honors `max_tokens`, the tokens used never exceed the limit by more than the input of the calls in flight at the moment the last call was let start, and at most one call of each task is in flight. Every task counts: the tasks of the scope, those that tools spawn, and the agents that tools ask, each with its own call in flight, so a budget that bounds many parallel agents can pass its limit by that many inputs. A model that ignores `max_tokens` is charged for what it reports, and can pass the limit by more. Money is not held back (the loop knows no prices): it can go past a limit by the cost of the calls in flight, and with only a money limit the answer has no `max_tokens` from the loop.
 
 #### When a budget runs out
 
 Lu cannot stop a task from the outside (§16), so a budget stops work at the **points that check it**. Each of these can already fail:
 
 - a model call, before it starts and when its usage is charged;
-- a tool call, before it starts;
+- a tool call, before it starts (also after a wait for a person, and after the question of a call in doubt): the call does not run, nothing is recorded for it (in a durable run too, so a resume with more budget runs it), and the ask fails with the budget's error;
 - `http.get`, `http.post` and `http.events`, which also take the time that is left as their timeout (`curl --max-time` natively, an `AbortSignal` in JavaScript);
 - `budget.check()` and `budget.charge(...)`;
-- a wait for a person in the agent loop, which ends when the time runs out: nobody decided, so no decision is recorded. Without a durable run the call is denied. In a durable run the call stays undecided: it has no decision and no result, the ask fails with the budget's error, and a resume with more time asks the person again. (`http.get`, `http.post` and `http.events` are implemented; natively the time left is `--max-time`, and the error is the budget's, not "request failed".)
+- a wait for a person in the agent loop, which ends when the time runs out: nobody decided, so no decision is recorded. Without a durable run the call is denied. In a durable run the call stays undecided: it has no decision and no result, the ask fails with the budget's error, and a resume with more time asks the person again. (Natively the time left of `http.get`, `http.post` and `http.events` is `--max-time`, and the error is the budget's, not "request failed".)
 
 Once a budget has run out, each of these points fails at once, in every task inside it. The error names the limit and the budget that ran out:
 
@@ -2077,7 +2080,7 @@ the budget ran out of money: used 512004 of 500000 micro-USD
 the budget ran out of time: 2m
 ```
 
-An agent loop that gets one of these errors fails its `ask` with it, and `stream` sends it as its `error` event. When a tool gets one, the model sees it as usual, and the model's next call fails too. So the tasks of the scope end soon after, and the scope waits for them as always. The code after the scope decides what to do with the work that finished: the results that tasks stored, `b.spent()` and `b.exceeded()`. Nothing done before the budget ran out is lost.
+An agent loop that gets one of these errors fails its `ask` with it, and `stream` sends it as its `error` event. When a tool gets one from inside (an `http.get` that ran out of time, say), the model sees it as usual, and the model's next call fails too. So the tasks of the scope end soon after, and the scope waits for them as always. The code after the scope decides what to do with the work that finished: the results that tasks stored, `b.spent()` and `b.exceeded()`. Nothing done before the budget ran out is lost.
 
 A budget does not stop code that never reaches one of those points: a loop of pure computation, a channel receive, `t.wait()`, `time.sleep`, or `os.run`. A long loop of your own should call `budget.check()?`.
 
@@ -2107,13 +2110,21 @@ struct ModelResponse { text: str, tool_calls: []ToolCall, usage: ?Usage }
 
 - The providers fill `usage` from the reply: `usage.input_tokens` and `usage.output_tokens` from Anthropic, and `usage.prompt_tokens` and `usage.completion_tokens` from OpenAI and Ollama. They send `max_tokens` as the provider's own field: `max_tokens` to Anthropic (4096 when it is 0) and to Ollama, `max_completion_tokens` to OpenAI (nothing when it is 0, for those two). A struct literal can leave out a field whose type has a zero value, so existing `ModelRequest` literals (`max_tokens` is 0) and `ModelResponse` literals (`usage` is `none`) still compile. A `usage` that is partial (one number missing, read as 0) or empty (read as `none`) still decodes.
 - **Prices.** Providers do not report what a call cost. `ai.priced(model, Price{ input: 5_000_000, output: 25_000_000 })` gives a model whose usage includes `micro_usd`, computed from prices in micro-dollars per million tokens. Lu keeps no table of prices: they change faster than the language does. The cost is `(input_tokens * price.input + output_tokens * price.output)` divided by a million and rounded up once per call; a call that would cost more than about $4,500 is clamped to that, instead of overflowing. A usage that already has a `micro_usd` keeps it, and a reply without usage stays without. A negative price makes the model fail every call.
-- **Measuring is required under a limit.** Under a budget that limits tokens or money, a response without `usage` fails with `the budget limits tokens, but the model did not report its usage`. Under a money limit, a usage without `micro_usd` fails with ``the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price{ ... })` ``. A budget that cannot measure is not a budget. Without such limits, `usage` is optional, and existing models work unchanged.
+- **Measuring is required under a limit.** Under a budget that limits tokens or money, a response without `usage` fails with `the budget limits tokens, but the model did not report its usage` (`money` in the place of `tokens` when only money is limited). Under a money limit, a usage without `micro_usd` fails with ``the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price{ ... })` ``. A budget that cannot measure is not a budget. The usage that is there is charged all the same, and the error comes after it. Without such limits, `usage` is optional, and existing models work unchanged.
 - **The mock** reports usage on every reply. By default it reports an estimate that is the same on every run: a token for every 4 bytes of the request and of the reply, and at least 1. `mock.usage(reply, input, output)` gives a reply that reports exactly those numbers.
-- `stream` sends a `usage` event after each answer of the model. Its `text` is the `Usage` as JSON.
+- `stream` sends a `usage` event after each answer of the model that reports usage (also for the turns a durable run replays). Its `text` is the `Usage` as JSON, and `micro_usd` is left out when the model has no price.
 
 #### Budgets and durable runs
 
-A budget is not stored: the code that sets it runs again when a run is opened (see "Durable runs"). What the run spent is stored. Each `turn` record keeps its usage and how long the turn took, and each `result` keeps how long the tool took. When the loop replays them, it charges them again to the budgets it runs inside, as if the process had not stopped. So the totals are the same, and a budget that ran out before runs out at the same place. Time that a run spent stopped, or waiting for a person before it stopped, is not charged again: a run that waited days does not resume already out of time. A model call that was in flight when the process stopped is made again and charged again, because it was paid twice.
+A budget is not stored: the code that sets it runs again when a run is opened (see "Durable runs"). What the run spent is stored. Each `turn` record keeps its `usage` and `ms`, how long the model call took, and each `result` keeps its `ms`, how long the tool ran. When the loop replays a turn, it charges the recorded usage (tokens, and `micro_usd` when it has it) and time to the budgets it runs inside, as if the process had not stopped; the tools of a turn run in parallel, so the turn's recorded tools count as the longest of their times. So the totals are the same, and a budget that ran out before runs out at the same place: the replay fails at the turn where the limit was passed, without asking the model. A new limit applies to the full total, replayed turns included. An ask that had already answered is charged the same way when it is asked again, with `ask` or `stream` alike (its turns are not run again, only charged).
+
+Replayed time is charged to every budget the task runs inside, except when the agent has `limits`: then it is charged to the ask's own budget only. Asks that replay at the same time (in tasks of one scope) share their outer budget, and each adds its own time to it as if they ran one after the other: with `limits` the outer budget is not charged for them, and without `limits` it is, over-charged by the overlap. The first is the way to bound a run that replays many asks in parallel.
+
+Time that a run spent stopped, or waiting for a person (before or after the stop), is not charged again: a run that waited days does not resume already out of time. Only the time of the model calls and tools is. A model call that was in flight when the process stopped is made again and charged again, because it was paid twice.
+
+A journal from before budgets has no `usage` or `ms`: it still resumes, and its turns charge nothing, even under a limit on tokens or money (a replayed turn is not a model that failed to report). The `usage` of a recorded turn is checked when the journal is read (tokens and cost between 0 and 2^53 - 1, the largest `int` of JavaScript): one that is not is an error of the ask, and a recorded `ms` that is negative or past 2^53 - 1 counts as 0. A model's own usage is checked the same way before it is charged and written down: a negative usage would evade the budget, and a huge one would overflow the sums. The wall clock can jump back, so the time of a call that measures below 0 is recorded as 0.
+
+A run that is opened again in the same process is charged again for the turns it replays, inside one budget, as in another process (see "Limits" of durable runs).
 
 #### Example: researchers on a budget
 
@@ -2185,8 +2196,13 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
   = help: write `scope(Limits{ tokens: 50_000 }) { ... }`
 ```
 
-#### Not yet
+#### Limits and not yet
 
+- **A budget stops work only at its points** (see "When a budget runs out"): not pure computation, receives, `t.wait()`, `time.sleep` or `os.run`.
+- **The output is held back, the input is not,** so tokens can pass a limit by the input of the calls in flight (see "How budgets flow"). Money is not held back at all. The loop asks for at most `Agent.max_out` tokens of output (4096 when left out) in one call when a budget limits tokens, whatever the limit leaves.
+- **A model that ignores `max_tokens`** is charged for what it reports, and can pass a limit by its output.
+- **A budget that is spent exactly** (used equal to its limit) is not out yet, but has nothing left: the next model call fails with `the budget has no tokens left for another model call`.
+- **Time in a replay is approximate:** the `ms` of a turn is measured by the process that ran it, the turn's tools are charged as the longest of them, and parallel asks without `limits` add their replayed times to the budget they share (see "Budgets and durable runs").
 - Stopping tasks from the outside (preemptive cancellation), so that a budget can also stop pure computation, receives and waits.
 - A last turn: when a budget is nearly spent, ask the model for its final answer without tools, so the result is a partial answer instead of an error.
 - Limits on other resources: requests, processes, bytes.
@@ -2195,7 +2211,7 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 ### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, streaming token by token, a timeout for an `ask` or an approval, and `test fn`.
+- **Not yet:** `chat()` and `Conversation`, streaming token by token, and `test fn`. (A timeout for an `ask` or an approval is a time limit of a budget.)
 - `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu
@@ -2208,7 +2224,7 @@ copy struct Price { input: int, output: int }   // micro-USD for each million to
 struct ModelResponse { text: str, tool_calls: []ToolCall, usage: ?Usage }
 interface Model { fn complete(request: ModelRequest) -> ModelResponse! }
 struct Tool { spec: ToolSpec, run: fn(Json) -> Untrusted[str]!, approval: bool, trusted: bool, contained: bool, bounded: bool, private: bool, idempotent: bool }
-struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int, approvals: ?Approvals, approve: ?fn(ToolCall) -> bool }
+struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int, approvals: ?Approvals, approve: ?fn(ToolCall) -> bool, limits: ?Limits, max_out: int }
 ```
 
 - A `Tool` can also be built by hand, from a `ToolSpec` and a `fn(Json) -> Untrusted[str]!`: `ai.tool` writes both for a function. A tool built by hand is a source and a way out unless it says otherwise (see "Untrusted data").
@@ -2532,7 +2548,7 @@ fn main() -> ! {
 
 ## 16. Open questions
 
-- **Agents:** multi-agent handoff (an agent used as another agent's tool?) and the tracing format. Token, money and time budgets are drafted in §10, "Budgets".
+- **Agents:** multi-agent handoff (an agent used as another agent's tool?) and the tracing format. Token, money and time budgets are in §10, "Budgets".
 - **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
@@ -2614,4 +2630,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M14b | Optional: a backend that emits LLVM IR directly, behind a flag, next to the C backend. The C backend already reaches LLVM through clang, so this is only worth doing for debug information or optimisations that C cannot express | Not started |
 | M15 | Untrusted data (§10, "Untrusted data"): `Untrusted[T]` with lifting of pure computation and no branching on it; `.one_of`, `.validate` and `.trust`; tools labelled as sources and ways out; a compile-time error for agents that can act on untrusted data (the lethal trifecta); a run-time label in the agent loop that makes every way out wait for a person once the agent has read untrusted data, with `ask_about`, `untrusted_from` and the `blocked` event; `Event.text` as `Untrusted[str]` and `ai.sse` for the browser; `lu caps` lists every place that vouches | Done |
 | M16 | Durable runs (§10, "Durable runs"). `std/durable` with a `RunStore` interface and a file store (synced appends, `flock`). `run.step`, `step_once` and `ask`, journaled and replayed by name. The agent loop journals its turns, results, waits and decisions. Labels, `untrusted_from` and waiting calls survive a restart. A run without `approvals` suspends, and `durable.decide` answers it from another process. A `start` record is synced before each way out: one that was running at a crash is in doubt and runs at most once (a person decides, `in_doubt` on the `ToolCall` and in the events), or again with `durable.key()` when marked `.idempotent()` (listed by `lu caps`); a read-only tool runs again. Versioned journals (the record of the way out and the run's version win over new code); compile-time checks of journaled types and step functions; a test harness that kills and restarts programs; `examples/durable_invoices.lu`. The usage and time of each turn are M17; the remaining limits are in "Limits" | Done |
-| M17 | Budgets (§10, "Budgets", a draft). `Duration` literals. `Budget`, `Limits` and `scope(...)`, carried by tasks like capabilities; a nested budget gets the least of what each level has left, with atomic accounting. `ModelRequest.max_tokens` and `ModelResponse.usage` from every provider and the mock, and `ai.priced`. The points that check a budget fail at once when it runs out. On a durable resume, the recorded usage is charged again | Planned |
+| M17 | Budgets (§10, "Budgets"). `Duration` literals. `Budget`, `Limits` and `scope(...)`, carried by tasks like capabilities; a nested budget gets the least of what each level has left, with atomic accounting. `ModelRequest.max_tokens` and `ModelResponse.usage` from every provider and the mock, and `ai.priced`. The agent loop charges every model call (the output held back before the call, the usage settled after), `Agent.limits` gives each ask a budget, and the `usage` event reports each answer. The points that check a budget fail at once when it runs out. On a durable resume, the recorded usage and time of the turns and tools are charged again. `examples/budget_research.lu`. The limits are in "Limits and not yet" | Done |

@@ -1,0 +1,75 @@
+// `stream` sends a `usage` event after each answer of the model that reports its
+// usage, and the error of a budget that ran out as its `error` event (SPEC §10,
+// "Budgets"). A call that comes after the budget ran out does not start.
+import "std/ai"
+import "std/ai/mock"
+
+/// Looks something up.
+fn lookup(
+    /// What to look for.
+    what: str,
+) -> str {
+    print("lookup ran")
+    return "found {what}"
+}
+
+fn call(input: int, output: int) -> ModelResponse {
+    return mock.usage(mock.tool_call("lookup", "\{\"what\": \"x\"\}"), input, output)
+}
+
+fn show(events: chan[Event]) {
+    for e in events {
+        if e.kind == "tool_call" || e.kind == "tool_result" {
+            print("{e.kind} {e.name}")
+        } else if e.kind == "done" {
+            print("done")
+        } else {
+            print("{e.kind}: {e.text}")
+        }
+    }
+}
+
+// A model that does not say what its calls used.
+struct Silent {
+    n: int
+}
+
+fn (m: Silent) complete(request: ModelRequest) -> ModelResponse! {
+    return ModelResponse{ text: "silent", tool_calls: [] }
+}
+
+fn main() {
+    // Each answer is followed by its usage: the numbers the model gave.
+    let agent: Agent[str] = Agent{ model: mock.model([call(120, 30), mock.usage(mock.text("done"), 200, 8)]), instructions: "Look things up.", tools: [ai.tool(lookup)] }
+    show(agent.stream("go"))
+
+    // A model that does not report usage sends none.
+    let quiet: Agent[str] = Agent{ model: Silent{ n: 0 }, instructions: "x" }
+    show(quiet.stream("go"))
+
+    // Under a limit, the error of the budget is the `error` event. The event of the answer
+    // that went past the limit comes first.
+    let b = Budget(Limits{ tokens: 100 })
+    scope(b) {
+        let tight: Agent[str] = Agent{ model: mock.model([call(120, 30), mock.text("never asked")]), instructions: "x", tools: [ai.tool(lookup)] }
+        show(tight.stream("go"))
+    }
+
+    // A tool call does not start when the budget ran out before it: here the function that
+    // approves the call spends the rest of the budget, and the tool does not run.
+    let gate = Budget(Limits{ tokens: 500 })
+    scope(gate) {
+        let guarded: Agent[str] = Agent{
+            model: mock.model([call(100, 50), mock.text("never asked")]),
+            instructions: "x",
+            tools: [ai.tool(lookup).needs_approval()],
+            approve: fn(c: ToolCall) -> bool {
+                budget.charge(1000, 0) or err { return true }
+                return true
+            },
+        }
+        print(guarded.ask("go") or err { "failed: {err.message()}" })
+    }
+    let s = gate.spent()
+    print("gate spent {s.tokens} tokens")
+}

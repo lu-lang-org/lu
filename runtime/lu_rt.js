@@ -845,6 +845,44 @@ function $budget_charge(tokens, micro) {
     return $budget_failed(Date.now());
 }
 
+// Time that went by before (the turns of a durable run that is replayed) is added to every budget.
+// With `own`, only the budget of the innermost scope (the ask's own) gets it.
+function $budget_time(ms, own) {
+    const all = $budgets();
+    if (ms > 0 && own && all.length > 0) {
+        all[0].acc = $budget_add(all[0].acc, ms);
+    } else if (ms > 0) {
+        for (const b of all) b.acc = $budget_add(b.acc, ms);
+    }
+    return $budget_failed(Date.now());
+}
+
+// Holds back up to `most` tokens of the answer of a model call on every budget (-1: no budget
+// limits tokens, 0: nothing left to hold). While others hold tokens, a call takes half of what is left.
+function $budget_reserve_up_to(most) {
+    const all = $budgets();
+    let least = -1;
+    let contended = false;
+    let heldByOthers = false;
+    for (const b of all) {
+        if (b.lim_tokens <= 0) continue;
+        const gone = b.used_tokens + b.res_tokens;
+        const left = gone >= b.lim_tokens ? 0 : b.lim_tokens - gone;
+        if (least < 0 || left < least) least = left;
+        if (b.res_tokens > 0) contended = true;
+        if (left === 0 && b.used_tokens < b.lim_tokens) heldByOthers = true;
+    }
+    if (least < 0) return -1;
+    if (least === 0 && heldByOthers) return -2;
+    let hold = least;
+    if (contended && hold > 1) hold = Math.floor(hold / 2);
+    if (hold > most) hold = most;
+    if (hold > 0) {
+        for (const b of all) b.res_tokens = $budget_add(b.res_tokens, hold);
+    }
+    return hold;
+}
+
 // What is left of a limit (0 tokens, 1 money, 2 time in ms): the least over the stack, or -1.
 function $budget_left(kind) {
     const now = Date.now();

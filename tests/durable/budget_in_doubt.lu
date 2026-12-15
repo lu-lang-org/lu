@@ -1,0 +1,56 @@
+// run: first
+// run: resume
+// crash: 1 after start order-77:bill:call-1
+// A tool does not start when the budget ran out while the call waited for a person
+// (SPEC §10, "Budgets"). Process 1 stops right after the `start` of `send_receipt` was
+// written, so the call is in doubt. In process 2 a person says yes, but first the budget
+// is spent (the person's task charges it): the call is not run again, no second `start`
+// is written, and the ask fails with the budget's error.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script = [mock.text("Receipt sent.")]
+    if first {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\"\}"),
+            mock.text("Receipt sent."),
+        ]
+    }
+    let approvals = ai.approvals()
+    let agent: Agent[str] = Agent{ model: mock.model(script), instructions: "Email the receipt.", tools: [ai.tool(send_receipt)], approvals: approvals }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    if first {
+        let said = run.ask("bill", agent, "Bill order 77.")?
+        print("answer: {said}")
+        return
+    }
+    scope(Limits{ tokens: 500 }) {
+        spawn {
+            if let request = <-approvals.requests {
+                budget.charge(1000, 0) or err {
+                    print("the person's task spent the budget: {err.message()}")
+                }
+                print("decided: {approvals.decide(request.id, true)}")
+            }
+        }
+        let said = run.ask("bill", agent, "Bill order 77.") or err { "failed: {err.message()}" }
+        print(said)
+    }
+    let journal = fs.read_file("runs/order-77.jsonl")?
+    print("starts in the journal: {journal.split("\"kind\":\"start\"").len() - 1}")
+    run.close()
+}

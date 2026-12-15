@@ -1,5 +1,6 @@
 // A wait for a person ends when the time of the budget is up (SPEC §10, "Budgets"):
-// the call is denied, and it does not wait any more.
+// the call is denied, it does not wait any more, and the model is not asked again
+// (the budget has run out), so the ask fails with the budget's error.
 import "std/ai"
 
 /// Does something that needs a person's approval.
@@ -18,9 +19,9 @@ struct Scripted {
 fn (m: Scripted) complete(request: ModelRequest) -> ModelResponse! {
     if request.messages.len() == 1 {
         let input = json("\{\"what\": \"x\"\}")?
-        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: m.id, name: "danger", input: input }] }
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: m.id, name: "danger", input: input }], usage: Usage{ input_tokens: 1, output_tokens: 1, micro_usd: none } }
     }
-    return ModelResponse{ text: "finished: {request.messages[request.messages.len() - 1].content}", tool_calls: [] }
+    return ModelResponse{ text: "finished: {request.messages[request.messages.len() - 1].content}", tool_calls: [], usage: Usage{ input_tokens: 1, output_tokens: 1, micro_usd: none } }
 }
 
 fn main() -> ! {

@@ -1,0 +1,44 @@
+// run: write
+// run: resume
+// A journal from before budgets (SPEC §10, "Budgets and durable runs"): its `turn` has
+// no `usage` and no `ms`, and its `result` has no `ms`. Process 1 writes it by hand.
+// Process 2 resumes it under a limit on tokens: the old turn charges nothing (it did not
+// say what it used), the new one charges what it used, and the run finishes.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Looks a page up.
+fn lookup(
+    /// Which page.
+    n: int,
+) -> str {
+    return "page {n}"
+}
+
+fn main() -> ! {
+    if os.args()[0] == "write" {
+        let header = "\{\"v\":1,\"kind\":\"run\",\"id\":\"old\",\"version\":\"1\"\}\n"
+        let begin = "\{\"kind\":\"begin\",\"ask\":\"tally\",\"label\":[]\}\n"
+        let turn = "\{\"kind\":\"turn\",\"ask\":\"tally\",\"n\":0,\"response\":\{\"text\":\"\",\"tool_calls\":[\{\"id\":\"call_1\",\"name\":\"lookup\",\"input\":\{\"n\": 1\},\"untrusted_from\":[]\}]\}\}\n"
+        let result = "\{\"kind\":\"result\",\"ask\":\"tally\",\"id\":\"old:tally:call-1\",\"output\":\"page 1\",\"label\":[]\}\n"
+        fs.write_file("old.jsonl", "{header}{begin}{turn}{result}")?
+        print("wrote an old journal")
+        return
+    }
+    let agent = Agent[str]{
+        model: mock.model([mock.usage(mock.text("one page"), 70, 5)]),
+        instructions: "Look pages up.",
+        tools: [ai.tool(lookup)],
+    }
+    let run = durable.run(durable.files("."), "old", "1")?
+    let b = Budget(Limits{ tokens: 1000 })
+    scope(b) {
+        let said = run.ask("tally", agent, "Look one page up.") or err { "failed: {err.message()}" }
+        print("answer: {said}")
+    }
+    print("spent {b.spent().tokens} tokens")
+    run.finish()?
+}

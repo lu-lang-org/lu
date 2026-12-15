@@ -1,0 +1,60 @@
+// run: first
+// run: ask
+// run: stream
+// An ask that had already answered charges what it spent when it is asked again, the
+// same whether it is `ask` or `stream` (SPEC §10, "Budgets and durable runs"). The run has
+// three model calls of 100 tokens. Process 1 runs it. Process 2 asks again, and process 3
+// streams it again: neither asks the model (it would say so), and both charge the 300.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Looks something up.
+fn lookup(
+    /// What to look for.
+    what: str,
+) -> str {
+    return "found {what}"
+}
+
+fn turn() -> ModelResponse {
+    return mock.usage(mock.tool_call("lookup", "\{\"what\": \"a\"\}"), 50, 50)
+}
+
+/// A model that says when it is asked.
+struct Counting {
+    inner: Model
+}
+
+fn (c: Counting) complete(request: ModelRequest) -> ModelResponse! {
+    print("model: asked with {request.messages.len()} messages")
+    return c.inner.complete(request)
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    var script: []ModelResponse = []
+    if mode == "first" {
+        script = [turn(), turn(), mock.usage(mock.text("done"), 50, 50)]
+    }
+    let agent: Agent[str] = Agent{ model: Counting{ inner: mock.model(script) }, instructions: "x", tools: [ai.tool(lookup)] }
+    let run = durable.run(durable.files("runs"), "r", "1")?
+    let outer = Budget(Limits{ tokens: 100_000 })
+    scope(outer) {
+        if mode == "stream" {
+            var usage = 0
+            for e in run.stream("go", agent, "Go.") {
+                if e.kind == "usage" {
+                    usage += 1
+                }
+            }
+            print("{mode}: usage events {usage}")
+        } else {
+            let said = run.ask("go", agent, "Go.") or err { "failed: {err.message()}" }
+            print("{mode}: {said}")
+        }
+    }
+    print("{mode}: outer spent {outer.spent().tokens}")
+    run.close()
+}

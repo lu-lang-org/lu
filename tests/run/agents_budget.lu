@@ -1,0 +1,220 @@
+// Budgets meter the agent loop (SPEC §10, "Budgets", "What counts"): every answer
+// of the model charges its usage to the budgets the ask runs inside, a call
+// that comes after the budget ran out does not start, and a model that cannot be
+// measured is an error under a limit. The mock reports exact numbers here.
+import "std/ai"
+import "std/ai/mock"
+
+/// Looks something up.
+fn lookup(
+    /// What to look for.
+    what: str,
+) -> str {
+    return "found {what}"
+}
+
+/// A reply that calls `lookup`, and says it used `input` and `output` tokens.
+fn call(input: int, output: int) -> ModelResponse {
+    return mock.usage(mock.tool_call("lookup", "\{\"what\": \"x\"\}"), input, output)
+}
+
+/// Asks a helper agent, which uses 120 tokens.
+fn delegate(
+    /// The question.
+    question: str,
+) -> str {
+    let helper = agent(mock.model([mock.usage(mock.text("the helper answers"), 100, 20)]))
+    return helper.ask(question) or err { "helper failed: {err.message()}" }
+}
+
+fn agent(model: own Model) -> Agent[str] {
+    return Agent{ model: model, instructions: "Look things up.", tools: [ai.tool(lookup)] }
+}
+
+fn said(b: Budget) -> str {
+    let s = b.spent()
+    return "{s.tokens} tokens, {s.micro_usd} micro-USD"
+}
+
+// A model that does not say what its calls used.
+struct Silent {
+    n: int
+}
+
+fn (m: Silent) complete(request: ModelRequest) -> ModelResponse! {
+    return ModelResponse{ text: "silent", tool_calls: [] }
+}
+
+// A model that reports a usage that cannot be charged.
+struct Odd {
+    input: int
+    output: int
+}
+
+fn (m: Odd) complete(request: ModelRequest) -> ModelResponse! {
+    return ModelResponse{ text: "odd", tool_calls: [], usage: Usage{ input_tokens: m.input, output_tokens: m.output, micro_usd: none } }
+}
+
+// A model that tells the loop which limit on its answer it was given.
+struct Asked {
+    n: int
+}
+
+fn (m: Asked) complete(request: ModelRequest) -> ModelResponse! {
+    return mock.usage(mock.text("asked for {request.max_tokens}"), 10, 5)
+}
+
+fn main() {
+    // Tokens: the second answer takes the budget past its limit, and the ask fails with it.
+    let tokens = Budget(Limits{ tokens: 1000 })
+    scope(tokens) {
+        let model = mock.model([call(400, 100), call(450, 100), mock.text("never asked")])
+        let answer = agent(model).ask("go") or err { "failed: {err.message()}" }
+        print(answer)
+    }
+    print("tokens: {said(tokens)}")
+
+    // Money: a priced model costs micro-USD. At $1 and $2 for each million tokens,
+    // 100 in and 50 out cost 200; the third answer takes the budget from 400 to 600.
+    let money = Budget(Limits{ micro_usd: 500 })
+    scope(money) {
+        let model = ai.priced(mock.model([call(100, 50), call(100, 50), call(100, 50), mock.text("never asked")]), Price{ input: 1_000_000, output: 2_000_000 })
+        let answer = agent(model).ask("go") or err { "failed: {err.message()}" }
+        print(answer)
+    }
+    print("money: {said(money)}")
+
+    // Without a limit on tokens or money, the usage is still counted (the estimate of the mock
+    // for the second answer), and nothing stops the ask.
+    let free = Budget(Limits{ time: 1h })
+    scope(free) {
+        let model = mock.model([call(400, 100), mock.text("done")])
+        print(agent(model).ask("go") or err { "failed: {err.message()}" })
+    }
+    print("free: {said(free)}")
+
+    // A model that does not report usage cannot be metered under a limit on tokens or money.
+    let silent_tokens = Budget(Limits{ tokens: 1000 })
+    scope(silent_tokens) {
+        print(agent(Silent{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+    }
+    let silent_money = Budget(Limits{ micro_usd: 1000 })
+    scope(silent_money) {
+        print(agent(Silent{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+    }
+    // Without a limit it is fine, as before.
+    print(agent(Silent{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+
+    // A usage that has no price cannot be charged under a limit on money.
+    let unpriced = Budget(Limits{ micro_usd: 1000 })
+    scope(unpriced) {
+        print(agent(mock.model([mock.text("unpriced")])).ask("go") or err { "failed: {err.message()}" })
+    }
+    print("unpriced: {said(unpriced)}")
+
+    // `limits` on the agent: each ask has a budget of its own, inside the caller's.
+    // The inner limit runs out first (600 of the outer 2000)...
+    let outer = Budget(Limits{ tokens: 2000 })
+    scope(outer) {
+        var inner = agent(mock.model([call(300, 50), call(300, 50), mock.text("never asked")]))
+        inner.limits = Limits{ tokens: 600 }
+        print(inner.ask("go") or err { "failed: {err.message()}" })
+    }
+    print("outer after the inner limit: {said(outer)}")
+    // ...and the outer one first when it is the smaller (700 of the inner 5000).
+    let small = Budget(Limits{ tokens: 700 })
+    scope(small) {
+        var inner = agent(mock.model([call(300, 50), call(300, 50), mock.text("never asked")]))
+        inner.limits = Limits{ tokens: 5000 }
+        print(inner.ask("go") or err { "failed: {err.message()}" })
+    }
+    print("small outer: {said(small)}")
+
+    // The limits of an agent are for each ask: a budget made by the ask is not shared by the next.
+    var each = agent(mock.model([mock.usage(mock.text("one"), 300, 100), mock.usage(mock.text("two"), 300, 100)]))
+    each.limits = Limits{ tokens: 500 }
+    print(each.ask("go") or err { "failed: {err.message()}" })
+    print(each.ask("go") or err { "failed: {err.message()}" })
+
+    // The model is asked for no more than what is left (and no more than 4096).
+    let room = Budget(Limits{ tokens: 1000 })
+    scope(room) {
+        print(agent(Asked{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+        print("left: {budget.left_tokens() ?? -1}")
+    }
+    let roomy = Budget(Limits{ tokens: 100_000 })
+    scope(roomy) {
+        print(agent(Asked{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+    }
+    print(agent(Asked{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+    // The asked-for limit is the smallest left of the budgets, not the least of what each started with.
+    let wide = Budget(Limits{ tokens: 100_000 })
+    scope(wide) {
+        scope(Limits{ tokens: 700 }) {
+            print(agent(Asked{ n: 0 }).ask("go") or err { "failed: {err.message()}" })
+        }
+    }
+
+    // A tool that asks an agent of its own charges the budgets of the outer one.
+    let delegating = Budget(Limits{ tokens: 1000 })
+    scope(delegating) {
+        let model = mock.model([
+            mock.usage(mock.tool_call("delegate", "\{\"question\": \"q\"\}"), 200, 50),
+            mock.usage(mock.text("all done"), 200, 50),
+        ])
+        let boss: Agent[str] = Agent{ model: model, instructions: "Delegate.", tools: [ai.tool(delegate)] }
+        print(boss.ask("go") or err { "failed: {err.message()}" })
+    }
+    print("delegating: {said(delegating)}")
+    // ...and when it runs out inside the helper's call, the boss does not ask its model again.
+    let tight = Budget(Limits{ tokens: 300 })
+    scope(tight) {
+        let model = mock.model([
+            mock.usage(mock.tool_call("delegate", "\{\"question\": \"q\"\}"), 200, 50),
+            mock.text("never asked"),
+        ])
+        let boss: Agent[str] = Agent{ model: model, instructions: "Delegate.", tools: [ai.tool(delegate)] }
+        print(boss.ask("go") or err { "failed: {err.message()}" })
+    }
+    print("tight: {said(tight)}")
+
+    // A usage that is negative would evade the budget: it is an error, whether or not a budget
+    // is there, and nothing stays held. (A huge one is `agents_budget_huge.lu`.)
+    let odd = Budget(Limits{ tokens: 1000 })
+    scope(odd) {
+        print(agent(Odd{ input: -500, output: 5 }).ask("go") or err { "failed: {err.message()}" })
+        print(agent(Odd{ input: 10, output: -1 }).ask("go") or err { "failed: {err.message()}" })
+        print("odd: {said(odd)}, left {budget.left_tokens() ?? -1}")
+    }
+    print(agent(Odd{ input: -1, output: 0 }).ask("go") or err { "failed: {err.message()}" })
+
+    // Negative limits on an agent are an error of the ask, not a panic.
+    var negative = agent(mock.model([mock.text("never asked")]))
+    let minus_one = 0 - 1
+    negative.limits = Limits{ tokens: minus_one }
+    print(negative.ask("go") or err { "failed: {err.message()}" })
+
+    // `max_out` is the most output one call is asked for (4096 when left out), still no more than is left.
+    var capped = agent(Asked{ n: 0 })
+    capped.max_out = 100
+    let wide_room = Budget(Limits{ tokens: 100_000 })
+    scope(wide_room) {
+        print(capped.ask("go") or err { "failed: {err.message()}" })
+    }
+    capped.max_out = 20_000
+    scope(wide_room) {
+        print(capped.ask("go") or err { "failed: {err.message()}" })
+    }
+    let narrow_room = Budget(Limits{ tokens: 60 })
+    scope(narrow_room) {
+        print(capped.ask("go") or err { "failed: {err.message()}" })
+    }
+
+    // A budget that is spent exactly has nothing left for another call.
+    let exact = Budget(Limits{ tokens: 500 })
+    scope(exact) {
+        let model = mock.model([call(400, 100), mock.text("never asked")])
+        print(agent(model).ask("go") or err { "failed: {err.message()}" })
+    }
+    print("exact: {said(exact)}")
+}

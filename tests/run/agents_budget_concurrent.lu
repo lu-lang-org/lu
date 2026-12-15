@@ -1,0 +1,119 @@
+// Agents that run at the same time under one budget (SPEC §10, "Budgets",
+// "Concurrency"): before each call the loop holds back the most the answer may have
+// and asks the model for no more, so the output can never go past the limit. What
+// can go past it is the input of the calls in flight when it ran out. Which task gets
+// how much depends on timing, so the test checks the invariant, not the numbers:
+//
+//     tokens used <= limit + the input of the calls in flight (8 tasks, 100 each)
+//
+// and that nothing stays held back once the calls are over.
+import "std/ai"
+import "std/time"
+
+/// Looks something up.
+fn lookup(
+    /// What to look for.
+    what: str,
+) -> str {
+    return "found {what}"
+}
+
+// A model that always calls the tool. Each call has 100 tokens of input, and an answer
+// of as many tokens as it was allowed (at most 300).
+struct Greedy {
+    n: int
+}
+
+fn (m: Greedy) complete(request: ModelRequest) -> ModelResponse! {
+    // The call takes a moment, so that the calls of the other tasks overlap with it.
+    time.sleep(2)
+    let allowed = if request.max_tokens > 0 { request.max_tokens } else { 300 }
+    let output = if allowed < 300 { allowed } else { 300 }
+    let input = json("\{\"what\": \"x\"\}")?
+    return ModelResponse{
+        text: "",
+        tool_calls: [ToolCall{ id: "c", name: "lookup", input: input }],
+        usage: Usage{ input_tokens: 100, output_tokens: output, micro_usd: none },
+    }
+}
+
+/// Asks until the budget says no; how many asks that was.
+fn work() -> int {
+    let agent: Agent[str] = Agent{ model: Greedy{ n: 0 }, instructions: "Look things up.", tools: [ai.tool(lookup)], max_turns: 3 }
+    var asks = 0
+    for {
+        agent.ask("go") or err {
+            if err.message().starts_with("the budget") {
+                return asks
+            }
+        }
+        asks += 1
+    }
+    return asks
+}
+
+fn round(limit: int, tasks: int) {
+    let b = Budget(Limits{ tokens: limit })
+    scope(b) {
+        for i in 0..tasks {
+            spawn work()
+        }
+    }
+    let used = b.spent().tokens
+    print("limit {limit}, {tasks} tasks: used within the bound: {used <= limit + tasks * 100}, spent something: {used > 0}")
+    // Nothing is held back any more: what is left is the limit less what was used.
+    scope(b) {
+        let expected = if used >= limit { 0 } else { limit - used }
+        print("  left is exact: {(budget.left_tokens() ?? -1) == expected}")
+    }
+}
+
+// A model that answers at once, after a moment, with a small usage.
+struct Quick {
+    n: int
+}
+
+fn (m: Quick) complete(request: ModelRequest) -> ModelResponse! {
+    time.sleep(20)
+    return ModelResponse{ text: "ok", tool_calls: [], usage: Usage{ input_tokens: 50, output_tokens: 50, micro_usd: none } }
+}
+
+/// Asks `asks` times, and how many asks failed (for any reason).
+fn asks_in_a_row(asks: int) -> int {
+    let agent: Agent[str] = Agent{ model: Quick{ n: 0 }, instructions: "x" }
+    var failed = 0
+    for i in 0..asks {
+        agent.ask("go") or err {
+            failed += 1
+        }
+    }
+    return failed
+}
+
+/// Parallel asks that together need far less than the budget all succeed: what one holds
+/// for its answer is not taken from the others (each takes at most half of what is left
+/// while others hold some), however many there are.
+fn room(limit: int, tasks: int, asks: int) {
+    let b = Budget(Limits{ tokens: limit })
+    var failed = 0
+    scope(b) {
+        var running: []Task[int] = []
+        for i in 0..tasks {
+            running.push(spawn asks_in_a_row(asks))
+        }
+        for t in own running {
+            failed += t.wait()
+        }
+    }
+    print("room {limit}, {tasks} tasks x {asks} asks: {failed} failed, spent {b.spent().tokens}")
+}
+
+fn main() {
+    room(20_000, 8, 1)
+    room(20_000, 8, 5)
+    room(5_000, 20, 2)
+    round(20_000, 8)
+    round(5_000, 8)
+    round(1_000, 8)
+    round(100_000, 3)
+}

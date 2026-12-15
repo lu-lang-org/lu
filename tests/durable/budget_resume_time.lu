@@ -1,0 +1,60 @@
+// run: first
+// run: second
+// run: third
+// crash: 1 after turn slow:1
+// Time in a durable run (SPEC §10, "Budgets and durable runs"). Each turn of the model
+// takes at least 40ms, and the journal keeps how long it took. Process 1 stops after
+// two turns. Process 2 resumes the run under a time limit of 60ms: the turns it replays
+// took more than that together, so it runs out of time without asking the model, although
+// replaying them takes almost no time. Process 3 resumes it again with a generous limit
+// (a run that waited for days does not come back out of time: only the time the turns
+// took is charged, never the time the run was stopped): it finishes, and its total time
+// is at least what the replayed turns took.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Looks a page up.
+fn lookup(
+    /// Which page.
+    n: int,
+) -> str {
+    return "page {n}"
+}
+
+/// A model that takes its time.
+struct Slow {
+    inner: Model
+}
+
+fn (s: Slow) complete(request: ModelRequest) -> ModelResponse! {
+    print("model: asked with {request.messages.len()} messages")
+    time.sleep(40)
+    return s.inner.complete(request)
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: Slow{ inner: mock.model(script) }, instructions: "Look pages up.", tools: [ai.tool(lookup)] }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    var script = [mock.text("three pages")]
+    var limit = 1h
+    if mode == "first" {
+        script = [mock.tool_call("lookup", "\{\"n\": 1\}"), mock.tool_call("lookup", "\{\"n\": 2\}"), mock.tool_call("lookup", "\{\"n\": 3\}"), mock.text("three pages")]
+    } else if mode == "second" {
+        script = []
+        limit = 60ms
+    }
+    let run = durable.run(durable.files("runs"), "slow", "1")?
+    let b = Budget(Limits{ time: limit })
+    scope(b) {
+        let said = run.ask("slow", agent(script), "Look three pages up.") or err { "failed: {err.message()}" }
+        print("{mode}: {said}")
+    }
+    print("{mode}: spent at least 70ms: {b.spent().time >= 70ms}")
+    run.close()
+}

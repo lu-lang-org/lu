@@ -1,0 +1,60 @@
+// run: first
+// run: second
+// run: third
+// A budget that ran out in a run runs out at the same place when the run is resumed
+// (SPEC §10, "Budgets and durable runs"). The limit is 400 tokens, and the third
+// answer of the model (the usage of the turns is 120, 180 and 240) takes the total
+// to 540. Process 1 fails there. Process 2 resumes the run under the same limit: the
+// replay charges the three turns and fails at the third, and the model is not asked
+// (it would say so). Process 3 has a limit that allows the run to finish: the new
+// limit applies to the full total, the replayed turns included.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Looks a page up.
+fn lookup(
+    /// Which page.
+    n: int,
+) -> str {
+    return "page {n}"
+}
+
+fn tool_turn(n: int, input: int, output: int) -> ModelResponse {
+    return mock.usage(mock.tool_call("lookup", "\{\"n\": {n}\}"), input, output)
+}
+
+/// A model that says when it is asked.
+struct Counting {
+    inner: Model
+}
+
+fn (c: Counting) complete(request: ModelRequest) -> ModelResponse! {
+    print("model: asked with {request.messages.len()} messages")
+    return c.inner.complete(request)
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: Counting{ inner: mock.model(script) }, instructions: "Look pages up.", tools: [ai.tool(lookup)] }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    var script: []ModelResponse = []
+    var limit = 400
+    if mode == "first" {
+        script = [tool_turn(1, 100, 20), tool_turn(2, 150, 30), tool_turn(3, 200, 40)]
+    } else if mode == "third" {
+        script = [mock.usage(mock.text("three pages"), 50, 10)]
+        limit = 2000
+    }
+    let run = durable.run(durable.files("runs"), "pages", "1")?
+    let b = Budget(Limits{ tokens: limit })
+    scope(b) {
+        let said = run.ask("tally", agent(script), "Look three pages up.") or err { "failed: {err.message()}" }
+        print("{mode}: {said}")
+    }
+    print("{mode}: spent {b.spent().tokens} tokens")
+    run.close()
+}

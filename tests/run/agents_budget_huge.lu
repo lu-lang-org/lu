@@ -1,0 +1,26 @@
+// js: no, an int past 2^53 - 1 does not exist there
+// A usage so large that the sums would overflow is an error of the ask, not a panic
+// (SPEC §10, "Budgets and durable runs"): under a budget and without one.
+import "std/ai"
+
+// A model that reports a huge usage.
+struct Huge {
+    input: int
+}
+
+fn (m: Huge) complete(request: ModelRequest) -> ModelResponse! {
+    return ModelResponse{ text: "huge", tool_calls: [], usage: Usage{ input_tokens: m.input, output_tokens: 5, micro_usd: none } }
+}
+
+fn main() {
+    let b = Budget(Limits{ tokens: 1000 })
+    scope(b) {
+        for input in [9_223_372_036_854_775_807, 9_007_199_254_740_992, 9_007_199_254_740_991] {
+            let agent: Agent[str] = Agent{ model: Huge{ input: input }, instructions: "x" }
+            print(agent.ask("go") or err { "failed: {err.message()}" })
+        }
+        print("left {budget.left_tokens() ?? -1}")
+    }
+    let agent: Agent[str] = Agent{ model: Huge{ input: 9_223_372_036_854_775_807 }, instructions: "x" }
+    print(agent.ask("go") or err { "failed: {err.message()}" })
+}

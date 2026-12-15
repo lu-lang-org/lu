@@ -1,0 +1,89 @@
+// Researchers on a budget (SPEC §10, "Budgets").
+//
+// Three agents answer a question each from the documentation. Each has 20,000 tokens
+// of its own (`limits`), and all three share one budget of 50,000 tokens, $0.40 and
+// two minutes. A model that costs $5 and $25 for each million tokens is `ai.priced`.
+// The model here is scripted, so that the program runs on its own and prints the same
+// numbers every time (put `ai.model("anthropic/claude-opus-5-5")` in its place for a
+// real one); the researchers run one after another to keep the lines in order.
+//
+// - `install` answers at once.
+// - `backup` searches too much, and runs out of its own 20,000 tokens.
+// - `upgrade` is in its third turn when the shared budget runs out, so its next call
+//   fails. The answer that `install` finished is kept.
+//
+//     lu run examples/budget_research.lu
+import "std/ai"
+import "std/ai/mock"
+
+/// Searches the product documentation.
+fn search_docs(
+    /// What to look for.
+    query: str,
+) -> []str {
+    return ["{query}: see the section of the same name."]
+}
+
+/// What the model says for a topic: the calls it makes and what each used (in tokens
+/// in and out). The last of a topic that finishes is its answer.
+fn script(topic: str) -> []ModelResponse {
+    let search = "\{\"query\": \"{topic}\"\}"
+    if topic == "install" {
+        return [mock.usage(mock.text("To install, download the package for your system."), 10_000, 400)]
+    }
+    if topic == "backup" {
+        return [
+            mock.usage(mock.tool_call("search_docs", search), 8_000, 200),
+            mock.usage(mock.tool_call("search_docs", search), 9_000, 300),
+            mock.usage(mock.tool_call("search_docs", search), 2_800, 100),
+            mock.usage(mock.text("never reached"), 100, 10),
+        ]
+    }
+    return [
+        mock.usage(mock.tool_call("search_docs", search), 9_000, 200),
+        mock.usage(mock.tool_call("search_docs", search), 9_500, 300),
+        mock.usage(mock.tool_call("search_docs", search), 400, 100),
+        mock.usage(mock.text("never reached"), 100, 10),
+    ]
+}
+
+fn researcher(topic: str) -> Agent[str] {
+    let model = ai.priced(mock.model(script(topic)), Price{ input: 5_000_000, output: 25_000_000 })
+    return Agent{
+        model: model,
+        instructions: "Answer from the documentation, in one paragraph.",
+        tools: [ai.tool(search_docs)],
+        limits: Limits{ tokens: 20_000 },
+    }
+}
+
+fn main() -> ! {
+    let b = Budget(Limits{ tokens: 50_000, micro_usd: 400_000, time: 2m })
+    let empty: []str = []
+    let done = Mutex(empty)
+    scope(b) {
+        for topic in ["install", "backup", "upgrade"] {
+            let researching = spawn {
+                let answer = researcher(topic).ask("How do I {topic}?") or err {
+                    done.with(fn(d: mut []str) { d.push("{topic}: {err.message()}") })
+                    return
+                }
+                done.with(fn(d: mut []str) { d.push("{topic}: {answer}") })
+            }
+            researching.wait()
+        }
+    }
+    for line in done.get() {
+        print(line)
+    }
+    let spent = b.spent()
+    print("spent {spent.tokens} tokens and {spent.micro_usd} micro-USD")
+    if let limit = b.exceeded() {
+        let which = match limit {
+            Tokens => "tokens"
+            Money => "money"
+            Time => "time"
+        }
+        print("the shared budget ran out of {which}")
+    }
+}

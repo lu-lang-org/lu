@@ -1126,6 +1126,22 @@ static lu_str lu_budget_charge(int64_t tokens, int64_t micro) {
     return lu_budget_message(fail);
 }
 
+/* Adds `ms` of time that went by before, as the recorded turns of a durable run
+ * that is replayed took, to every budget of the stack, then checks them. */
+static lu_str lu_budget_time(int64_t ms, bool own) {
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    if (ms > 0 && own && lu_budget_top) {
+        /* only the budget of the innermost scope (the ask's own) */
+        lu_budget_top->b->acc = lu_budget_add(lu_budget_top->b->acc, ms);
+    } else if (ms > 0) {
+        LU_BUDGETS_EACH(f) f->b->acc = lu_budget_add(f->b->acc, ms);
+    }
+    lu_bfail fail = lu_budget_failed(now);
+    lu_budget_unlock();
+    return lu_budget_message(fail);
+}
+
 /* What is left of one limit (0 tokens, 1 money, 2 time in ms): the least over
  * the stack, or -1 if no budget has that limit. */
 static int64_t lu_budget_left(int64_t kind) {
@@ -1166,6 +1182,41 @@ static bool lu_budget_reserve(int64_t tokens, int64_t micro) {
     }
     lu_budget_unlock();
     return ok;
+}
+
+/* Holds back, in one step, the most tokens (up to `most`) a model call may
+ * answer with, on every budget of the stack. -1 when no budget limits tokens;
+ * 0 when nothing is left to hold; else the number held (give it to settle).
+ * A call alone gets all that is left (up to `most`). While other calls hold
+ * tokens of a limit, a call takes at most half of what is left, so parallel
+ * calls share what there is. -2 when what is left is all held by other calls
+ * (it comes back when they answer: the caller waits and tries again). */
+static int64_t lu_budget_reserve_up_to(int64_t most) {
+    int64_t least = -1;
+    bool contended = false, held_by_others = false;
+    lu_budget_lock();
+    LU_BUDGETS_EACH(f) {
+        lu_budget *b = f->b;
+        if (b->lim_tokens <= 0) continue;
+        int64_t gone = lu_budget_add(b->used_tokens, b->res_tokens);
+        int64_t left = gone >= b->lim_tokens ? 0 : b->lim_tokens - gone;
+        if (least < 0 || left < least) least = left;
+        if (b->res_tokens > 0) contended = true;
+        if (left == 0 && b->used_tokens < b->lim_tokens) held_by_others = true;
+    }
+    int64_t hold = -1;
+    if (least == 0 && held_by_others) {
+        hold = -2;
+    } else if (least >= 0) {
+        hold = least;
+        if (contended && hold > 1) hold = hold / 2;
+        if (hold > most) hold = most;
+        if (hold > 0) {
+            LU_BUDGETS_EACH(f) f->b->res_tokens = lu_budget_add(f->b->res_tokens, hold);
+        }
+    }
+    lu_budget_unlock();
+    return hold;
 }
 
 /* The call answered: the real usage replaces what was held back. */

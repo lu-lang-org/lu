@@ -1,0 +1,54 @@
+// run: first
+// run: resume
+// A run that has to suspend is suspended before its budget's error is reported (SPEC
+// §10, "Budgets and durable runs"). The model calls two tools in one turn: `note`, which
+// takes at least 60ms, and `danger`, which needs a person, and nobody can be asked. The
+// run suspends on `danger` (process 1). Process 2 resumes it under a time limit of 30ms:
+// replaying the turn charges the 60ms `note` took, so the budget runs out, but `danger`
+// still waits for its person, and the run is suspended, as it has to be for
+// `durable.decide` to find it.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Takes a note.
+fn note(
+    /// The text.
+    text: str,
+) -> str {
+    time.sleep(60)
+    return "noted {text}"
+}
+
+/// Does something that needs a person.
+fn danger(
+    /// What to do.
+    what: str,
+) -> str {
+    return "did {what}"
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var turn = mock.tool_call("note", "\{\"text\": \"a\"\}")
+    let second = mock.tool_call("danger", "\{\"what\": \"b\"\}")
+    turn.tool_calls.push(second.tool_calls[0].clone())
+    var script = [turn, mock.text("finished")]
+    if !first {
+        script = [mock.text("finished")]
+    }
+    let agent: Agent[str] = Agent{ model: mock.model(script), instructions: "x", tools: [ai.tool(note), ai.tool(danger).needs_approval()] }
+    let run = durable.run(durable.files("runs"), "r", "1")?
+    var limit = 1h
+    if !first {
+        limit = 30ms
+    }
+    scope(Limits{ time: limit }) {
+        let said = run.ask("go", agent, "Go.") or err { "failed: {err.message()}" }
+        print("{said}")
+    }
+    print("suspended: {run.suspended()}")
+    run.close()
+}

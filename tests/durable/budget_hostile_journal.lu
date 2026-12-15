@@ -1,0 +1,46 @@
+// run: write
+// run: resume
+// A journal that was edited by hand, or damaged (SPEC §10, "Budgets and durable runs"). The
+// `usage` of a recorded turn is checked when the journal is read: one that is negative, or so
+// large that the sums would overflow, makes the ask fail with an error that names the record,
+// instead of a panic or a budget that is evaded. A recorded time that is negative counts as 0.
+// Process 1 writes three journals, one for each. Process 2 resumes them under a budget.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+fn journal(id: str, usage: str, ms: str) -> str {
+    let header = "\{\"v\":1,\"kind\":\"run\",\"id\":\"{id}\",\"version\":\"1\"\}\n"
+    let begin = "\{\"kind\":\"begin\",\"ask\":\"go\",\"label\":[]\}\n"
+    let turn = "\{\"kind\":\"turn\",\"ask\":\"go\",\"n\":0,\"response\":\{\"text\":\"recorded\",\"tool_calls\":[]\},\"usage\":{usage},\"ms\":{ms}\}\n"
+    return "{header}{begin}{turn}"
+}
+
+fn resume(id: str) {
+    let agent: Agent[str] = Agent{ model: mock.model([mock.text("never asked")]), instructions: "x" }
+    let run = durable.run(durable.files("."), id, "1") or err { panic(err.message()) }
+    let b = Budget(Limits{ tokens: 1000, time: 1h })
+    scope(b) {
+        let said = run.ask("go", agent, "Go.") or err { "failed: {err.message()}" }
+        print("{id}: {said}")
+    }
+    let s = b.spent()
+    print("{id}: spent {s.tokens} tokens, time is not negative: {s.time >= 0ms}")
+    run.close()
+}
+
+fn main() -> ! {
+    if os.args()[0] == "write" {
+        fs.write_file("huge.jsonl", journal("huge", "\{\"input_tokens\":9223372036854775807,\"output_tokens\":5\}", "10"))?
+        fs.write_file("negative.jsonl", journal("negative", "\{\"input_tokens\":-100,\"output_tokens\":5\}", "10"))?
+        fs.write_file("backwards.jsonl", journal("backwards", "\{\"input_tokens\":30,\"output_tokens\":5\}", "-99999"))?
+        print("wrote three journals")
+        return
+    }
+    resume("huge")
+    resume("negative")
+    resume("backwards")
+    return
+}

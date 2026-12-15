@@ -10,6 +10,7 @@
 import "std/os"
 import "std/http"
 import "std/sys"
+import "std/time"
 
 // ------------------------------------------------------- provider-neutral types
 
@@ -151,12 +152,19 @@ struct Agent[T] {
     approvals: ?Approvals
     /// Decides on those calls in code instead (`false` denies the call).
     approve: ?fn(ToolCall) -> bool
+    /// What each `ask` (and `stream`) may spend: it runs within a budget of these
+    /// limits, inside the budgets of the caller (SPEC §10, "Budgets").
+    limits: ?Limits
+    /// The most tokens of output one model call is asked for under a token limit; 0
+    /// (left out) means 4096. A model that thinks at length needs more.
+    max_out: int
 }
 
 /// What happens while an agent works, as `stream` reports it.
 struct Event {
-    /// "text", "tool_call", "approval", "blocked", "tool_result", "answer",
-    /// "error" or "done"; and, for an agent in a durable run (see `Run.stream`),
+    /// "text", "tool_call", "approval", "blocked", "tool_result", "usage", "answer",
+    /// "error" or "done" ("usage" comes after each answer of the model that reports
+    /// its usage; its text is the `Usage` as JSON); and, for an agent in a durable run (see `Run.stream`),
     /// "resumed", once the events of the journal have been sent again and before the
     /// first new one, and "in_doubt", before the "approval" of a call that was
     /// running when the process stopped.
@@ -200,6 +208,10 @@ struct Ai__TurnRec {
     ask: str
     n: int
     response: Ai__RecResponse
+    /// What the call used, and how long the model took (a journal from before budgets
+    /// has neither: the turn then charges nothing when it is replayed).
+    usage: ?Usage
+    ms: ?int
 }
 
 /// A tool call as the journal keeps it: the fields of format v1 as they were first
@@ -330,6 +342,15 @@ struct Ai__ResultRec {
     output: str
     /// What the call adds to the label (empty, or one entry).
     label: []str
+    /// How long the tool ran, in milliseconds (not the wait for a person). A record
+    /// from before budgets has none.
+    ms: ?int
+}
+
+/// What a tool's task gives back: its output, and how long it took.
+struct Ai__Took {
+    text: str
+    ms: int
 }
 
 struct Ai__AnswerRec {
@@ -374,6 +395,8 @@ struct Ai__Journal {
     start_label: []str
     /// The answers of the model, by the number of the turn.
     turns: map[int]ModelResponse
+    /// How long the model took for each of those turns (0 when the record does not say).
+    turn_ms: map[int]int
     results: map[str]Ai__ResultRec
     /// The calls that waited for a person (the id of each).
     waits: map[str]bool
@@ -405,6 +428,7 @@ fn Ai__bad_record(run: str, ask: str, kind: str, why: str) -> str {
 /// was left in its inbox). Other asks and other kinds of records are not its own.
 fn Ai__journal(run: str, ask: str, nonce: str, lines: []str, rec: own Ai__Recorder) -> Ai__Journal! {
     let turns: map[int]ModelResponse = {}
+    let turn_ms: map[int]int = {}
     let results: map[str]Ai__ResultRec = {}
     let waits: map[str]bool = {}
     let decisions: map[str]bool = {}
@@ -416,7 +440,7 @@ fn Ai__journal(run: str, ask: str, nonce: str, lines: []str, rec: own Ai__Record
     let doubt_decisions: map[str]bool = {}
     let doubt_decided: map[str]bool = {}
     let key_prefix = if nonce == "" { "{run}:{ask}:" } else { "{run}:{nonce}:{ask}:" }
-    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", key_prefix: key_prefix, rec: rec, begun: false, start_label: [], turns: turns, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, starts: starts, doubt_waits: doubt_waits, doubt_decisions: doubt_decisions, doubt_decided: doubt_decided, answer: none }
+    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", key_prefix: key_prefix, rec: rec, begun: false, start_label: [], turns: turns, turn_ms: turn_ms, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, starts: starts, doubt_waits: doubt_waits, doubt_decisions: doubt_decisions, doubt_decided: doubt_decided, answer: none }
     for line in lines {
         let head = ai__from_json[Ai__Head](line) or err {
             return error("the journal of run `{run}` has a record that is not valid: {err.message()}")
@@ -435,7 +459,14 @@ fn Ai__journal(run: str, ask: str, nonce: str, lines: []str, rec: own Ai__Record
             let r = ai__from_json[Ai__TurnRec](line) or err {
                 return error(Ai__bad_record(run, ask, kind, err.message()))
             }
-            j.turns.set(r.n, Ai__from_rec(r.response))
+            let problem = Ai__usage_problem(r.usage)
+            if !problem.is_empty() {
+                return error(Ai__bad_record(run, ask, kind, problem))
+            }
+            var said = Ai__from_rec(r.response)
+            said.usage = r.usage
+            j.turns.set(r.n, said)
+            j.turn_ms.set(r.n, Ai__ms(r.ms ?? 0))
         } else if kind == "wait" {
             let r = ai__from_json[Ai__WaitHead](line) or err {
                 return error(Ai__bad_record(run, ask, kind, err.message()))
@@ -726,6 +757,181 @@ fn Ai__sources(label: []str) -> str {
     return names.join(", ")
 }
 
+fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journal: ?Ai__Journal) -> T! {
+    // With `limits`, the ask runs within a budget of its own, inside the caller's.
+    if let lim = a.limits {
+        if lim.tokens < 0 || lim.micro_usd < 0 || lim.time < 0ms {
+            return error("a limit cannot be negative: `0` means no limit")
+        }
+        let b = budget__new(lim)
+        sys.budget_push(b.budget__cell)
+        let answer = Ai__loop(a, prompt, events, read, journal) or err {
+            sys.budget_pop()
+            return error(err.message())
+        }
+        sys.budget_pop()
+        return answer
+    }
+    return Ai__loop(a, prompt, events, read, journal)
+}
+
+// What a model call costs a budget (SPEC §10, "Budgets"). Under a token limit,
+// the loop holds back the most the answer may have before it asks the model, and
+// asks for no more: so the output of a call cannot go past the limit. The input of
+// the call is only known once the model has answered, so the tokens used can go
+// past a limit by the input of the calls that were in flight when it ran out.
+// Money is not held back (the loop knows no prices): it can go past a limit by
+// the cost of the calls in flight.
+
+/// The most tokens of output the loop holds back for one call, and asks for, when
+/// the agent does not say (`Agent.max_out`).
+const AI__MAX_OUT = 4096
+
+/// The largest number a usage may have: past it, a sum of them could overflow.
+const AI__MAX_USAGE = 9_007_199_254_740_991
+
+/// Before a model call: fails if a budget the task runs inside has run out.
+/// Under a token limit it holds back, in one step, the most the answer may have
+/// (up to `most`; the number it returns, which is the `max_tokens` to ask for), or
+/// fails if nothing is left to hold. 0 when no budget limits tokens: nothing is held.
+fn Ai__hold(most: int) -> int! {
+    for {
+        let why = sys.budget_check()
+        if !why.is_empty() {
+            return error(why)
+        }
+        let hold = sys.budget_reserve_up_to(if most > 0 { most } else { AI__MAX_OUT })
+        if hold == -2 {
+            // What is left is held by calls that have not answered: it comes back when they
+            // do (or the budget runs out, which the check above notices). Wait for them.
+            time.sleep(2)
+            continue
+        }
+        if hold < 0 {
+            return 0
+        }
+        if hold == 0 {
+            return error("the budget has no tokens left for another model call")
+        }
+        return hold
+    }
+    return 0
+}
+
+/// Why a usage cannot be charged (negative, or so large that sums overflow), or "".
+/// A model that reports a negative usage would evade its budget.
+fn Ai__usage_problem(usage: ?Usage) -> str {
+    if let u = usage {
+        if u.input_tokens < 0 || u.output_tokens < 0 || u.input_tokens > AI__MAX_USAGE || u.output_tokens > AI__MAX_USAGE {
+            return "the model reported a usage that is not valid: tokens must be between 0 and 2^53 - 1"
+        }
+        if let cost = u.micro_usd {
+            if cost < 0 || cost > AI__MAX_USAGE {
+                return "the model reported a usage that is not valid: a cost must be between 0 and 2^53 - 1"
+            }
+        }
+    }
+    return ""
+}
+
+/// How long something took, from two readings of the clock: never negative (the
+/// wall clock can jump back).
+fn Ai__elapsed(began: int) -> int {
+    let took = time.now_ms() - began
+    return if took < 0 { 0 } else { took }
+}
+
+/// A call ended without usage to charge (it failed): gives back what it held.
+fn Ai__release(hold: int) {
+    if hold > 0 {
+        sys.budget_settle(hold, 0, 0, 0)
+    }
+}
+
+/// A call answered: replaces what it held with its real usage on every budget,
+/// and fails if one has run out. Under a token or money limit, a model that does
+/// not say what the call used (or what it cost) cannot be metered: that is an error
+/// (the usage that is there is still charged).
+fn Ai__settle(hold: int, usage: ?Usage) -> ! {
+    var tokens = 0
+    var micro = 0
+    var missing = ""
+    if let u = usage {
+        tokens = u.input_tokens + u.output_tokens
+        if let cost = u.micro_usd {
+            micro = cost
+        } else if sys.budget_left(1) >= 0 {
+            missing = "the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price\{ ... \})`"
+        }
+    } else if sys.budget_left(0) >= 0 {
+        missing = "the budget limits tokens, but the model did not report its usage"
+    } else if sys.budget_left(1) >= 0 {
+        missing = "the budget limits money, but the model did not report its usage"
+    }
+    let why = sys.budget_settle(hold, 0, tokens, micro)
+    if !why.is_empty() {
+        return error(why)
+    }
+    if !missing.is_empty() {
+        return error(missing)
+    }
+}
+
+/// The `usage` event of an answer that reports its usage.
+fn Ai__usage_event(events: ?chan[Event], usage: ?Usage, label: []str) {
+    if let u = usage {
+        Ai__emit(events, Ai__event("usage", ai__to_json(u), "", "", label))
+    }
+}
+
+/// Replay of a recorded turn: charges its usage and the time it took to the
+/// budgets the task runs inside, as if the process had not stopped (a turn from
+/// a journal without usage charges nothing). With `solo` (the agent has `limits`),
+/// the time goes to the ask's own budget only: asks that replay at the same time
+/// would otherwise each add theirs to a wall-clock budget that they share.
+fn Ai__replay_charge(usage: ?Usage, ms: int, solo: bool) -> ! {
+    if let u = usage {
+        let why = sys.budget_charge(u.input_tokens + u.output_tokens, u.micro_usd ?? 0)
+        if !why.is_empty() {
+            return error(why)
+        }
+    }
+    if ms > 0 {
+        let why = sys.budget_time(ms, solo)
+        if !why.is_empty() {
+            return error(why)
+        }
+    }
+}
+
+/// An ask that had already answered: its recorded turns are charged to the budgets
+/// as a replayed ask charges them (a turn took as long as its model call and its
+/// slowest tool), so `ask` and `stream` charge the same.
+fn Ai__charge_recorded(j: Ai__Journal, solo: bool) -> ! {
+    var seq = 0
+    var n = 0
+    for j.turns.has(n) {
+        let response = j.turns.get(n) ?? ModelResponse{ text: "", tool_calls: [] }
+        var slowest = 0
+        for c in response.tool_calls {
+            seq += 1
+            if let r = j.results.get("{j.prefix}call-{seq}") {
+                let took = Ai__ms(r.ms ?? 0)
+                if took > slowest {
+                    slowest = took
+                }
+            }
+        }
+        Ai__replay_charge(response.usage, (j.turn_ms.get(n) ?? 0) + slowest, solo)?
+        n += 1
+    }
+}
+
+/// The milliseconds a journal says something took: a negative or absurd record counts as 0.
+fn Ai__ms(ms: int) -> int {
+    return if ms < 0 || ms > AI__MAX_USAGE { 0 } else { ms }
+}
+
 /// `read` is the label the conversation starts with: the source calls the agent
 /// has read data from. It grows when the agent runs a tool whose results are not
 /// `trusted`, and it never shrinks. While it is set, a call of a way-out tool
@@ -742,12 +948,14 @@ fn Ai__sources(label: []str) -> str {
 /// label and the numbers of its calls. A call that waits for a person where
 /// nobody can be asked (no `approvals`) is written down, and the ask ends
 /// with an error, so that the run can stop and go on later.
-fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journal: ?Ai__Journal) -> T! {
+fn Ai__loop[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journal: ?Ai__Journal) -> T! {
     if let j = journal {
         // An ask that is done answers from its record (`stream` goes through the
         // loop instead, to send the events again).
         if events.is_none() {
             if let done = j.answer {
+                // Its turns are charged as a replay charges them, as `stream` does.
+                Ai__charge_recorded(j, a.limits.is_some())?
                 return Ai__recorded_answer[T](j, done)
             }
         }
@@ -793,21 +1001,63 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
     }
     let turns = if a.max_turns > 0 { a.max_turns } else { 10 }
     for turn in 0..turns {
-        let request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema, max_tokens: 0 }
+        var request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema, max_tokens: 0 }
         var response = ModelResponse{ text: "", tool_calls: [] }
         var recorded = false
         if let j = journal {
             if let r = j.turns.get(turn) {
                 response = r.clone()
                 recorded = true
+                // The turn is replayed: it costs the budgets what it cost before.
+                var over = ""
+                Ai__replay_charge(response.usage, j.turn_ms.get(turn) ?? 0, a.limits.is_some()) or err {
+                    over = err.message()
+                }
+                Ai__usage_event(events, response.usage, label)
+                if !over.is_empty() {
+                    return error(over)
+                }
             }
         }
         if !recorded {
             Ai__resume(events, mut live)
-            response = a.model.complete(request)?
+            // A budget that has run out stops the loop before the call; under a token
+            // limit the call holds back its output and is asked for no more.
+            let hold = Ai__hold(a.max_out)?
+            request.max_tokens = hold
+            let began = if journal.is_some() { time.now_ms() } else { 0 }
+            response = a.model.complete(request) or err {
+                Ai__release(hold)
+                return error(err.message())
+            }
+            // A usage that cannot be charged (negative, or too large to add up) is an
+            // error before it is written down: it would otherwise evade the budget.
+            let problem = Ai__usage_problem(response.usage)
+            if !problem.is_empty() {
+                Ai__release(hold)
+                return error(problem)
+            }
             if let j = journal {
-                let record = "\{\"kind\":\"turn\",\"ask\":{ai__to_json(j.ask)},\"n\":{turn},\"response\":{ai__to_json(Ai__to_rec(response))}\}"
-                Ai__record(j, "turn", "{j.ask}:{turn}", record)?
+                var more = ""
+                if let u = response.usage {
+                    more = ",\"usage\":{ai__to_json(u)}"
+                }
+                let record = "\{\"kind\":\"turn\",\"ask\":{ai__to_json(j.ask)},\"n\":{turn},\"response\":{ai__to_json(Ai__to_rec(response))}{more},\"ms\":{Ai__elapsed(began)}\}"
+                Ai__record(j, "turn", "{j.ask}:{turn}", record) or err {
+                    Ai__release(hold)
+                    return error(err.message())
+                }
+            }
+            // Settled first, so that what was held is free again while the event waits for
+            // a consumer that is slow; the event of an answer that went past the limit is
+            // still sent before the ask fails with it.
+            var over = ""
+            Ai__settle(hold, response.usage) or err {
+                over = err.message()
+            }
+            Ai__usage_event(events, response.usage, label)
+            if !over.is_empty() {
+                return error(over)
             }
         }
         if response.tool_calls.is_empty() {
@@ -850,7 +1100,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
         var ids: []str = []
         var names: []str = []
         // Each tool runs in its own task, once approved if it needs it.
-        var tasks: []Task[str] = []
+        var tasks: []Task[Ai__Took] = []
         // In a durable run, per call: its result is already in the journal; it
         // waits for a person and nobody can be asked (the ask ends after the turn);
         // and what it adds to the label.
@@ -918,7 +1168,8 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                     reads.push(entry.clone())
                 }
                 let output = r.output.clone()
-                tasks.push(spawn { return output })
+                let took = Ai__ms(r.ms ?? 0)
+                tasks.push(spawn { return Ai__Took{ text: output, ms: took } })
                 kept.push(true)
                 parked.push(false)
                 adds.push("")
@@ -1008,6 +1259,16 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                     denied = "error: this tool needs a person's approval, and the agent has no `approvals`"
                 }
             }
+            // A tool call is a point where a budget that ran out stops the work: the call
+            // does not start. Nothing is recorded, as for an approval whose wait ended: the
+            // ask fails with the budget's error, and a resume with more budget runs the call.
+            if !park && denied == "" {
+                let why = sys.budget_check()
+                if !why.is_empty() {
+                    park = true
+                    expired = why
+                }
+            }
             // In a durable run, the key of the call (`durable.key()`) is the id of the
             // call, and a way out is written down before it runs (SPEC §10, "A way out
             // that was running when the process stopped"): a `start` with no `result`
@@ -1087,6 +1348,15 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                                 }
                             }
                         }
+                        // The wait for a person (or the model's time) may have used up the budget:
+                        // the tool does not start, and no `start` is written for it.
+                        if !park && denied == "" {
+                            let why = sys.budget_check()
+                            if !why.is_empty() {
+                                park = true
+                                expired = why
+                            }
+                        }
                         if !park && denied == "" && !tool.is_none() && (way_out || tries > 0) {
                             Ai__save_start(j, call.id, call.name, way_out || was_way_out, idem_now)?
                         }
@@ -1100,16 +1370,20 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
             // and under the label the gate above is what contains them.
             let input = call.input.trust("the arguments of a call go to the tool the model chose, and the agent loop labels what the model has read")
             var add = ""
+            let timed = journal.is_some()
             if park {
-                tasks.push(spawn { return "" })
+                tasks.push(spawn { return Ai__Took{ text: "", ms: 0 } })
             } else if denied != "" {
-                tasks.push(spawn { return denied })
+                tasks.push(spawn { return Ai__Took{ text: denied, ms: 0 } })
             } else {
                 // The task has the key of its call, and none outside a run: a tool that asks
-                // an agent of its own does not hand its key to that agent's tools.
+                // an agent of its own does not hand its key to that agent's tools. In a run it
+                // also says how long the tool took, for the journal.
                 tasks.push(spawn {
                     sys.task_key_set(task_key)
-                    return Ai__run_tool(run, name, input)
+                    let began = if timed { time.now_ms() } else { 0 }
+                    let text = Ai__run_tool(run, name, input)
+                    return Ai__Took{ text: text, ms: if timed { Ai__elapsed(began) } else { 0 } }
                 })
                 if source {
                     // Whether it succeeds or fails, what it returns is on its way to the model.
@@ -1125,20 +1399,34 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
             label.push(r.clone())
         }
         var i = 0
+        // The tools of a turn run in parallel: a replayed turn took as long as its slowest one.
+        var replayed_ms = 0
         for t in own tasks {
-            let output = t.wait()
+            let took = t.wait()
+            let output = took.text
             if !parked[i] {
                 Ai__emit(events, Ai__event("tool_result", output, names[i], ids[i], label))
+                if kept[i] && took.ms > replayed_ms {
+                    replayed_ms = took.ms
+                }
                 if let j = journal {
                     if !kept[i] {
                         let entries: []str = if adds[i] == "" { [] } else { [adds[i].clone()] }
-                        let record = "\{\"kind\":\"result\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(ids[i])},\"output\":{ai__to_json(output)},\"label\":{ai__to_json(entries)}\}"
+                        let record = "\{\"kind\":\"result\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(ids[i])},\"output\":{ai__to_json(output)},\"label\":{ai__to_json(entries)},\"ms\":{took.ms}\}"
                         Ai__record(j, "result", ids[i], record)?
                     }
                 }
                 messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: response.tool_calls[i].id })
             }
             i += 1
+        }
+        // The time of the replayed tools: charged after the turn is settled, but its
+        // error (the budget ran out) comes after the run is suspended, if it must be.
+        var late = ""
+        if replayed_ms > 0 {
+            Ai__replay_charge(none, replayed_ms, a.limits.is_some()) or err {
+                late = err.message()
+            }
         }
         if waiting.len() > 0 {
             if let j = journal {
@@ -1149,6 +1437,9 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                 j.rec.suspend(j.ask, waiting)
                 return error("run `{j.run}` is waiting for a person: {wanted.join(", ")}")
             }
+        }
+        if late != "" {
+            return error(late)
         }
         if expired != "" {
             return error(expired)

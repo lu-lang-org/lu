@@ -1,0 +1,53 @@
+// run: first
+// run: second
+// run: whole
+// crash: 1 after turn tally:1
+// Budgets in a durable run (SPEC §10, "Budgets and durable runs"). The usage of each
+// answer of the model is in the journal, and a resumed run charges what it replays to
+// the budget of the new process, so the totals are the same as in a run that never
+// stopped. Process 1 stops after the second answer is on the disk. Process 2 resumes
+// the run with a model that only has the answers after that, and prints what it spent.
+// Process 3 is a run of its own that did not stop, with all the answers: the same totals.
+// The price is 1 micro-USD for each token, so the money is the tokens.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Looks a page up.
+fn lookup(
+    /// Which page.
+    n: int,
+) -> str {
+    return "page {n}"
+}
+
+fn tool_turn(n: int, input: int, output: int) -> ModelResponse {
+    return mock.usage(mock.tool_call("lookup", "\{\"n\": {n}\}"), input, output)
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    let model = ai.priced(mock.model(script), Price{ input: 1_000_000, output: 1_000_000 })
+    return Agent{ model: model, instructions: "Look pages up.", tools: [ai.tool(lookup)] }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    var script = [tool_turn(3, 200, 40), mock.usage(mock.text("three pages"), 50, 10)]
+    var name = "resumed"
+    if mode != "second" {
+        script = [tool_turn(1, 100, 20), tool_turn(2, 150, 30), tool_turn(3, 200, 40), mock.usage(mock.text("three pages"), 50, 10)]
+    }
+    if mode == "whole" {
+        name = "whole"
+    }
+    let run = durable.run(durable.files("runs"), name, "1")?
+    let b = Budget(Limits{ tokens: 10_000, micro_usd: 10_000 })
+    scope(b) {
+        let said = run.ask("tally", agent(script), "Look three pages up.") or err { "failed: {err.message()}" }
+        print("{mode}: {said}")
+    }
+    let s = b.spent()
+    print("{mode}: spent {s.tokens} tokens, {s.micro_usd} micro-USD")
+    run.close()
+}

@@ -1,0 +1,74 @@
+// A binding of a `match` or `if let` on an item of a list stays valid when the
+// arm grows the list (and so moves its items), and a `?` in the middle of a
+// list or map literal leaves nothing behind.
+enum E {
+    A(s: str, n: int)
+    B
+}
+
+struct H {
+    e: E
+    o: ?str
+}
+
+fn res(ok: bool) -> int! {
+    if ok {
+        return 1
+    }
+    return error("bad")
+}
+
+fn list_of(ok: bool) -> int {
+    let l = try {
+        [1, res(ok)?, 3]
+    } catch e {
+        [0]
+    }
+    return l.len()
+}
+
+fn map_of(ok: bool) -> int {
+    let m = try {
+        {1: 1, 2: res(ok)?}
+    } catch e {
+        {0: 0}
+    }
+    return m.len()
+}
+
+fn main() {
+    var xs = [E.A("hello{1}", 1)]
+    match xs[0] {
+        A(s, n) => {
+            for i in 0..100 {
+                xs.push(E.A("pad{i}", i))
+            }
+            print(s)
+            print(n)
+        }
+        B => {}
+    }
+    var ys: []?str = ["opt{1}"]
+    if let s = ys[0] {
+        for i in 0..100 {
+            ys.push("q{i}")
+        }
+        print(s)
+    }
+    var h = H{ e: E.A("fld{1}", 2), o: "of{1}" }
+    match h.e {
+        A(s, n) => {
+            h.e = E.B
+            print("replaced")
+        }
+        B => {}
+    }
+    if let s = h.o {
+        h.o = none
+        print("cleared")
+    }
+    print(list_of(true))
+    print(list_of(false))
+    print(map_of(true))
+    print(map_of(false))
+}

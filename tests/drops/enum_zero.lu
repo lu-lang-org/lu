@@ -1,0 +1,154 @@
+// Enums, optionals and results that own values with a `drop` method. Each
+// value is dropped exactly once, however it leaves the place that held it:
+// moved out whole, moved out of in one arm of a `match`, or abandoned by an
+// early `?` or `try`.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+// The first variant holds a value with a `drop` method: a zeroed enum must not
+// look like a live `Held`.
+enum Slot {
+    Held(g: Guard)
+    Empty
+    Pair(a: Guard, b: Guard)
+}
+
+fn eat(g: own Guard) {
+    print("eat {g.name}")
+}
+
+fn take_slot(s: own Slot) {
+    print("took the slot")
+}
+
+fn moved_whole() {
+    let s = Slot.Held(guard("held"))
+    take_slot(s)
+    print("after take")
+}
+
+fn moved_in_one_arm(flag: bool) {
+    let s = Slot.Pair(guard("left"), guard("right"))
+    match s {
+        Pair(a, b) => {
+            if flag {
+                eat(a)
+            }
+            print("arm done")
+        }
+        _ => print("other")
+    }
+    print("after match")
+}
+
+fn moved_in_other_arm() {
+    let s = Slot.Held(guard("only"))
+    match s {
+        Held(g) => eat(g)
+        Empty => print("empty")
+        Pair(a, b) => print("pair")
+    }
+    print("after other arm")
+}
+
+fn reassigned() {
+    var s = Slot.Held(guard("first"))
+    s = Slot.Pair(guard("p1"), guard("p2"))
+    print("reassigned")
+    s = Slot.Empty
+    print("emptied")
+}
+
+fn maybe(flag: bool, name: str) -> ?Guard {
+    if flag {
+        return guard(name)
+    }
+    return none
+}
+
+fn optionals() {
+    var o = maybe(true, "opt")
+    if let g = o {
+        eat(g)
+    }
+    print("moved out of the optional")
+    o = maybe(true, "again")
+    o = none
+    print("cleared")
+    let p = maybe(true, "kept")
+    let q = p ?? guard("unused")
+    print("q = {q.name}")
+}
+
+fn fails(flag: bool, name: str) -> Guard! {
+    if flag {
+        return error("failed {name}")
+    }
+    return guard(name)
+}
+
+fn results() {
+    let a = fails(false, "ok-value") or err {
+        print("unexpected")
+        guard("fallback")
+    }
+    print("a = {a.name}")
+    let b = fails(true, "bad") or err {
+        print("handler: {err.message()}")
+        guard("fallback")
+    }
+    print("b = {b.name}")
+}
+
+fn early(flag: bool) -> int! {
+    let a = guard("a")
+    let g = fails(flag, "inner")?
+    let b = guard("b")
+    return 1
+}
+
+fn caught(flag: bool) -> int {
+    let outer = guard("outer")
+    let n = try {
+        let t = guard("t")
+        let g = fails(flag, "in-try")?
+        let u = guard("u")
+        1
+    } catch err {
+        let c = guard("catch")
+        print("caught {err.message()}")
+        -1
+    }
+    return n
+}
+
+fn main() {
+    print("-- moved whole")
+    moved_whole()
+    print("-- one arm moves")
+    moved_in_one_arm(true)
+    moved_in_one_arm(false)
+    print("-- other arm moves")
+    moved_in_other_arm()
+    print("-- reassigned")
+    reassigned()
+    print("-- optionals")
+    optionals()
+    print("-- results")
+    results()
+    print("-- early")
+    print(early(true) or 0)
+    print(early(false) or 0)
+    print("-- try")
+    print(caught(true))
+    print(caught(false))
+}

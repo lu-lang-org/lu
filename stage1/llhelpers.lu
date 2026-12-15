@@ -48,6 +48,7 @@ fn (g: mut LGen) begin_helper(name: str, shown: str) {
     g.body = []
     g.scopes = []
     g.loops = []
+    g.tries = []
     g.cleanups = []
     g.temp_frames = []
     g.cur_label = "entry"
@@ -94,6 +95,9 @@ fn (g: mut LGen) helper(req: HelperReq) {
     } else if req.kind == "mapset" {
         g.mapset_helper(t)
         g.end_helper(name, "ptr %m, ptr %k, ptr %v")
+    } else if req.kind == "mapget" || req.kind == "mapremove" {
+        g.mapget_helper(t, req.kind == "mapremove")
+        g.end_helper(name, "ptr %out, ptr %m, ptr %k")
     } else {
         g.mapout_helper(t, req.kind == "mapkeys")
         g.end_helper(name, "ptr %out, ptr %m")
@@ -173,8 +177,95 @@ fn (g: mut LGen) drop_helper(t: Ty) {
             g.call_rt("free", "ptr {alive}")
             g.call_rt("free", "ptr {slots}")
         }
+        Enum(name, args) => {
+            g.drop_enum(name)
+        }
+        Optional(inner) => {
+            let flag_p = g.gep_at(t, "%p", 0)
+            let some = g.load(flag_p, "i8")
+            let run = g.label("some")
+            let done = g.label("none")
+            g.term("br i1 {some}, label %{run}, label %{done}")
+            g.open(run)
+            let v = g.gep_at(t, "%p", 1)
+            g.drop_at(v, inner)
+            g.enter(done)
+        }
+        Result(value, err) => {
+            // A result with nothing in it (zeros) drops a zero error, which is nothing.
+            let flag_p = g.gep_at(t, "%p", 0)
+            let ok = g.load(flag_p, "i8")
+            let good = g.label("ok")
+            let bad = g.label("err")
+            let done = g.label("done")
+            g.term("br i1 {ok}, label %{good}, label %{bad}")
+            g.open(good)
+            if !is_unit(value) {
+                let v = g.gep_at(t, "%p", 1)
+                g.drop_at(v, value)
+            }
+            g.term("br label %{done}")
+            g.open(bad)
+            let ep = g.gep_at(t, "%p", res_err_idx(value))
+            g.drop_at(ep, err)
+            g.enter(done)
+        }
         _ => {}
     }
+}
+
+/// An enum: the `drop` method (if any) while it holds a variant, then the
+/// fields of the variant it holds, in order; a recursive field is freed too.
+fn (g: mut LGen) drop_enum(name: str) {
+    let tag_p = g.gep_at(Ty.Enum(name, []), "%p", 0)
+    let tag = g.val("load i32, ptr {tag_p}")
+    let full = g.val("icmp ne i32 {tag}, 0")
+    let run = g.label("held")
+    let done = g.label("empty")
+    g.term("br i1 {full}, label %{run}, label %{done}")
+    g.open(run)
+    if g.info.method(name, "drop").is_some() {
+        g.ins("call void @{method_name(name, "drop")}(ptr %p)")
+    }
+    if let e = g.info.enums.get(name) {
+        for idx in 0..e.variants.len() {
+            let vi = e.variants[idx].clone()
+            var any = false
+            for k in 0..vi.fields.len() {
+                if vi.boxed[k] || needs_drop(g.info, erase_untrusted(vi.fields[k].ty)) {
+                    any = true
+                }
+            }
+            if !any {
+                continue
+            }
+            let is_it = g.val("icmp eq i32 {tag}, {idx + 1}")
+            let body = g.label("variant")
+            let next = g.label("other")
+            g.term("br i1 {is_it}, label %{body}, label %{next}")
+            g.open(body)
+            for k in 0..vi.fields.len() {
+                let fty = vi.fields[k].ty.clone()
+                if vi.boxed[k] {
+                    let slot = g.variant_slot(name, vi, "%p", k)
+                    let bx = g.val("load ptr, ptr {slot}")
+                    let there = g.val("icmp ne ptr {bx}, null")
+                    let free_it = g.label("box")
+                    let skip = g.label("nobox")
+                    g.term("br i1 {there}, label %{free_it}, label %{skip}")
+                    g.open(free_it)
+                    g.drop_at(bx, fty)
+                    g.call_rt("free", "ptr {bx}")
+                    g.enter(skip)
+                } else if needs_drop(g.info, erase_untrusted(fty)) {
+                    let slot = g.variant_slot(name, vi, "%p", k)
+                    g.drop_at(slot, fty)
+                }
+            }
+            g.enter(next)
+        }
+    }
+    g.enter(done)
 }
 
 fn (g: mut LGen) clone_helper(t: Ty) {
@@ -251,7 +342,83 @@ fn (g: mut LGen) clone_helper(t: Ty) {
             g.enter(next)
             g.counter_end(n)
         }
+        Enum(name, args) => {
+            g.clone_enum(name)
+        }
+        Optional(inner) => {
+            let from_flag = g.gep_at(t, "%src", 0)
+            let some = g.load(from_flag, "i8")
+            let to_flag = g.gep_at(t, "%out", 0)
+            g.store(to_flag, "i8", some)
+            let run = g.label("some")
+            let done = g.label("none")
+            g.term("br i1 {some}, label %{run}, label %{done}")
+            g.open(run)
+            let from = g.gep_at(t, "%src", 1)
+            let to = g.gep_at(t, "%out", 1)
+            g.clone_into(to, from, inner)
+            g.enter(done)
+        }
+        Result(value, err) => {
+            let from_flag = g.gep_at(t, "%src", 0)
+            let ok = g.load(from_flag, "i8")
+            let to_flag = g.gep_at(t, "%out", 0)
+            g.store(to_flag, "i8", ok)
+            let good = g.label("ok")
+            let bad = g.label("err")
+            let done = g.label("done")
+            g.term("br i1 {ok}, label %{good}, label %{bad}")
+            g.open(good)
+            if !is_unit(value) {
+                let from = g.gep_at(t, "%src", 1)
+                let to = g.gep_at(t, "%out", 1)
+                g.clone_into(to, from, value)
+            }
+            g.term("br label %{done}")
+            g.open(bad)
+            let from_err = g.gep_at(t, "%src", res_err_idx(value))
+            let to_err = g.gep_at(t, "%out", res_err_idx(value))
+            g.clone_into(to_err, from_err, err)
+            g.enter(done)
+        }
         _ => {}
+    }
+}
+
+/// A copy of an enum: the tag, and the fields of the variant it holds (a
+/// recursive field gets a box of its own).
+fn (g: mut LGen) clone_enum(name: str) {
+    let t = Ty.Enum(name, [])
+    let tag_p = g.gep_at(t, "%src", 0)
+    let tag = g.val("load i32, ptr {tag_p}")
+    let to_tag = g.gep_at(t, "%out", 0)
+    g.ins("store i32 {tag}, ptr {to_tag}")
+    if let e = g.info.enums.get(name) {
+        for idx in 0..e.variants.len() {
+            let vi = e.variants[idx].clone()
+            if vi.fields.len() == 0 {
+                continue
+            }
+            let is_it = g.val("icmp eq i32 {tag}, {idx + 1}")
+            let body = g.label("variant")
+            let next = g.label("other")
+            g.term("br i1 {is_it}, label %{body}, label %{next}")
+            g.open(body)
+            for k in 0..vi.fields.len() {
+                let fty = vi.fields[k].ty.clone()
+                let from_slot = g.variant_slot(name, vi, "%src", k)
+                let to_slot = g.variant_slot(name, vi, "%out", k)
+                if vi.boxed[k] {
+                    let old = g.val("load ptr, ptr {from_slot}")
+                    let fresh = g.call_rt_val("alloc", "ptr", "i64 {g.lay(fty).size}")
+                    g.clone_into(fresh, old, fty)
+                    g.ins("store ptr {fresh}, ptr {to_slot}")
+                } else {
+                    g.clone_into(to_slot, from_slot, fty)
+                }
+            }
+            g.enter(next)
+        }
     }
 }
 
@@ -284,6 +451,51 @@ fn (g: mut LGen) mapset_helper(t: Ty) {
     g.term("ret void")
     g.open(add)
     g.call_rt("map_insert", "ptr %m, ptr %k, ptr %v, i64 {kind}, i64 {ksize}, i64 {vsize}")
+}
+
+/// `get(key)` of a map: an optional copy of the value. With `remove`, the
+/// entry goes: its value moves into the optional and its key dies.
+fn (g: mut LGen) mapget_helper(t: Ty, remove: bool) {
+    var key = Ty.Bad
+    var value = Ty.Bad
+    match t {
+        Map(k, v) => {
+            key = k.clone()
+            value = v.clone()
+        }
+        _ => {}
+    }
+    let opt = Ty.Optional(value.clone())
+    g.ins("store {ll_mem(opt)} zeroinitializer, ptr %out")
+    let kind = key_kind(key)
+    let ksize = g.lay(key).size
+    var found = ""
+    if remove {
+        found = g.call_rt_val("map_remove", "i64", "ptr %m, ptr %k, i64 {kind}, i64 {ksize}")
+    } else {
+        found = g.call_rt_val("map_find", "i64", "ptr %m, ptr %k, i64 {kind}, i64 {ksize}")
+    }
+    let exists = g.val("icmp sge i64 {found}, 0")
+    let hit = g.label("hit")
+    let miss = g.label("miss")
+    g.term("br i1 {exists}, label %{hit}, label %{miss}")
+    g.open(hit)
+    let flag = g.gep_at(opt, "%out", 0)
+    g.ins("store i8 1, ptr {flag}")
+    let to = g.gep_at(opt, "%out", 1)
+    let vals_p = g.gep_map("%m", 1)
+    let vals = g.val("load ptr, ptr {vals_p}")
+    let from = g.gep_item(value, vals, found)
+    if remove {
+        g.copy_agg(to, from, value)
+        let keys_p = g.gep_map("%m", 0)
+        let keys = g.val("load ptr, ptr {keys_p}")
+        let dead = g.gep_item(key, keys, found)
+        g.drop_at(dead, key)
+    } else {
+        g.clone_into(to, from, value)
+    }
+    g.enter(miss)
 }
 
 /// `keys()` (`keys` is true) or `values()` of a map: a list of copies.

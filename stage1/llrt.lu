@@ -80,7 +80,17 @@ fn rt_table() -> []RtFn {
         rt_fn("memdup", "lu_hl_memdup", RtTy.Ptr, [RtTy.Ptr, RtTy.I64], false),
         rt_fn("list_push", "lu_hl_list_push", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.I64], false),
         rt_fn("map_find", "lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
-        rt_fn("map_insert", "lu_hl_map_insert", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64, RtTy.I64], false)
+        rt_fn("map_insert", "lu_hl_map_insert", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64, RtTy.I64], false),
+        rt_fn("map_remove", "lu_hl_map_remove", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
+        rt_fn("str_find", "lu_str_find", RtTy.I64, [RtTy.Str, RtTy.Str], false),
+        rt_fn("str_parse_int", "lu_str_parse_int", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("main_fail", "lu_hl_main_fail", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("fs_read_file", "lu_fs_read_file", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_write_file", "lu_fs_write_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_list_dir", "lu_hl_fs_list_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("os_env", "lu_os_env", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("os_run", "lu_os_run", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("io_read_line", "lu_io_read_line", RtTy.Bool, [RtTy.Ptr], false)
     ]
 }
 
@@ -234,6 +244,24 @@ fn shim_helpers() -> []str {
     c.push("    return lu_str_join_sep(l.len, l.ptr, sep);\n")
     c.push("\}\n")
 
+    // A `main` that failed: the message goes to the standard error, as in the C backend.
+    c.push("_Static_assert(sizeof(lu_error) == 24 && _Alignof(lu_error) == 8 && offsetof(lu_error, message) == 0, \"lu_error does not have the layout of %lu_error\");\n")
+    c.push("static void lu_hl_main_fail(void *err) \{\n")
+    c.push("    lu_str m = ((lu_error *)err)->message;\n")
+    c.push("    fflush(stdout);\n")
+    c.push("    fprintf(stderr, \"error: %.*s\\n\", (int)m.len, (const char *)m.ptr);\n")
+    c.push("    lu_str_release(m);\n")
+    c.push("\}\n")
+
+    c.push("static bool lu_hl_fs_list_dir(lu_str path, void *list, lu_error *err) \{\n")
+    c.push("    lu_str *names = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_fs_list_dir(path, &names, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &names[i], (int64_t)sizeof(lu_str));\n")
+    c.push("    lu_free(names);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+
     c.push("static lu_ll_list lu_hl_os_args(void) \{\n")
     c.push("    lu_ll_list out = \{0\};\n")
     c.push("    for (int i = 1; i < lu_argc; i++) \{\n")
@@ -261,6 +289,16 @@ fn shim_helpers() -> []str {
     c.push("    if (m->nslots == 0) return -1;\n")
     c.push("    int64_t s = m->slots[lu_hl_map_slot(m, key, kind, ksize)];\n")
     c.push("    return s > 0 ? s - 1 : -1;\n")
+    c.push("\}\n")
+    // Takes an entry out of the map: its position (the program takes the value and drops the key), or -1.
+    c.push("static int64_t lu_hl_map_remove(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("    lu_ll_map *m = map;\n")
+    c.push("    if (m->nslots == 0) return -1;\n")
+    c.push("    int64_t slot = lu_hl_map_slot(m, key, kind, ksize);\n")
+    c.push("    int64_t s = m->slots[slot];\n")
+    c.push("    if (s <= 0) return -1;\n")
+    c.push("    m->alive[s - 1] = false; m->slots[slot] = -1; m->len--;\n")
+    c.push("    return s - 1;\n")
     c.push("\}\n")
     c.push("/* Compacts the live entries (keeping their order) and rebuilds the index. */\n")
     c.push("static void lu_hl_map_rebuild(lu_ll_map *m, int64_t need, int64_t kind, int64_t ksize, int64_t vsize) \{\n")

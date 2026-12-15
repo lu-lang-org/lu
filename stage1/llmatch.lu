@@ -1,0 +1,853 @@
+// LLVM backend (M14b): enums, `match`, optionals (`?T`) and results (`T!`), and
+// the operators on them: `??`, `?`, `or` and `try`/`catch` (the twins of the
+// same parts of `cgen.lu` and `drops.lu`).
+//
+// - An enum is `{ i32 tag, [N x i64] payload }`. The variants are numbered from
+//   1: tag 0 is no variant, what a place that was moved out of holds (zeros), and
+//   dropping it does nothing, whatever the variant 0 of the C backend would hold.
+// - `?T` is `{ i8 some, T value }` and `T!E` is `{ i8 ok, T value, E err }` (no
+//   value when `T` is nothing). Zeros are `none` and an error that is empty.
+// - A `match` on a value the arm owns (a temporary) takes the payload apart: the
+//   bindings own the parts, the parts nobody binds are dropped after them. On a
+//   place, a binding is the place of the field: moving out of it leaves zeros
+//   there, so the owner of the place can drop it whether or not an arm moved.
+
+/// A variant of an enum, by its position (an empty one if there is none).
+fn (g: LGen) variant(ename: str, idx: int) -> VariantInfo {
+    if let e = g.info.enums.get(ename) {
+        if idx >= 0 && idx < e.variants.len() {
+            return e.variants[idx].clone()
+        }
+    }
+    return VariantInfo{ name: "" }
+}
+
+fn (g: LGen) variant_index(ename: str, name: str) -> int {
+    if let e = g.info.enums.get(ename) {
+        return e.variant_index(name)
+    }
+    return -1
+}
+
+/// The position of the error in a result, after the flag and the value.
+fn res_err_idx(value: Ty) -> int {
+    return if is_unit(value) { 1 } else { 2 }
+}
+
+fn result_value(t: Ty) -> Ty {
+    return match t {
+        Result(value, err) => value.clone()
+        _ => Ty.Bad
+    }
+}
+
+fn result_err(t: Ty) -> Ty {
+    return match t {
+        Result(value, err) => err.clone()
+        _ => Ty.Bad
+    }
+}
+
+fn optional_inner(t: Ty) -> Ty {
+    return match t {
+        Optional(inner) => inner.clone()
+        _ => Ty.Bad
+    }
+}
+
+/// The memory of the field `k` of a variant, in the enum at `base`: where the
+/// value is, or the pointer to its box when the field is recursive.
+fn (g: mut LGen) variant_slot(ename: str, vi: VariantInfo, base: str, k: int) -> str {
+    let payload = g.val("getelementptr inbounds %Lu_{ename}, ptr {base}, i32 0, i32 1")
+    return g.val("getelementptr inbounds %Lu_{ename}.{vi.name}, ptr {payload}, i32 0, i32 {k}")
+}
+
+/// The memory of the value of a field of a variant: the content of the box of a
+/// recursive field.
+fn (g: mut LGen) variant_field(ename: str, vi: VariantInfo, base: str, k: int) -> str {
+    let slot = g.variant_slot(ename, vi, base, k)
+    if vi.boxed[k] {
+        return g.val("load ptr, ptr {slot}")
+    }
+    return slot
+}
+
+// ------------------------------------------------------------ constructing
+
+/// `Shape.Circle(r)` and `Shape.Empty`: the value of a variant.
+fn (g: mut LGen) variant_value(e: Expr, ename: str, idx: int, args: []Arg) -> str {
+    let t = g.ety(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let vi = g.variant(ename, idx)
+    let slot = g.new_slot(t)
+    g.clear(slot, t)
+    let tag = g.gep_at(t, slot, 0)
+    g.ins("store i32 {idx + 1}, ptr {tag}")
+    for k in 0..args.len() {
+        let v = g.ev(args[k].e)
+        g.at = e.span.start
+        let fty = erase_untrusted(vi.fields[k].ty)
+        let p = g.variant_slot(ename, vi, slot, k)
+        if vi.boxed[k] {
+            let bx = g.call_rt_val("alloc", "ptr", "i64 {g.lay(fty).size}")
+            g.store_v(bx, fty, v)
+            g.ins("store ptr {bx}, ptr {p}")
+        } else {
+            g.store_v(p, fty, v)
+        }
+    }
+    return slot
+}
+
+/// `none`.
+fn (g: mut LGen) none_value(e: Expr) -> str {
+    let t = g.ety(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let slot = g.new_slot(t)
+    g.clear(slot, t)
+    return slot
+}
+
+/// Whether the context converts the value of `e` into an optional or a result.
+fn (g: LGen) wrapping(e: Expr) -> bool {
+    if let c = g.info.coercions.get(e.id) {
+        return match c {
+            Some(target) => true
+            Ok(target) => true
+            Err(target) => true
+            OkSome(target) => true
+            _ => false
+        }
+    }
+    return false
+}
+
+/// The value `v` of `e`, in the optional or the result its context wants: a
+/// new value that holds `v` (whose bytes are copied).
+fn (g: mut LGen) wrap(e: Expr, v: str) -> str {
+    if let c = g.info.coercions.get(e.id) {
+        let from = g.ety(e)
+        match c {
+            Some(target) => {
+                let t = erase_untrusted(target)
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let flag = g.gep_at(t, slot, 0)
+                g.ins("store i8 1, ptr {flag}")
+                let p = g.gep_at(t, slot, 1)
+                g.store_v(p, from, v)
+                return slot
+            }
+            Ok(target) => {
+                let t = erase_untrusted(target)
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let flag = g.gep_at(t, slot, 0)
+                g.ins("store i8 1, ptr {flag}")
+                if has_value(from) {
+                    let p = g.gep_at(t, slot, 1)
+                    g.store_v(p, from, v)
+                }
+                return slot
+            }
+            Err(target) => {
+                let t = erase_untrusted(target)
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let p = g.gep_at(t, slot, res_err_idx(result_value(t)))
+                g.store_v(p, from, v)
+                return slot
+            }
+            OkSome(target) => {
+                let t = erase_untrusted(target)
+                let opt = result_value(t)
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let flag = g.gep_at(t, slot, 0)
+                g.ins("store i8 1, ptr {flag}")
+                let o = g.gep_at(t, slot, 1)
+                let some = g.gep_at(opt, o, 0)
+                g.ins("store i8 1, ptr {some}")
+                let p = g.gep_at(opt, o, 1)
+                g.store_v(p, from, v)
+                return slot
+            }
+            _ => {}
+        }
+    }
+    return v
+}
+
+// ------------------------------------------------------------------- match
+
+/// `match` as a value.
+fn (g: mut LGen) match_value(e: Expr) -> str {
+    let t = g.ety(e)
+    if !has_value(t) {
+        g.match_into(e, "", Ty.Unit)
+        return ""
+    }
+    if !g.ty_ok(t) {
+        return "0"
+    }
+    var slot = ""
+    if ll_scalar(t) != "" {
+        slot = g.alloca_ty(t)
+    } else {
+        slot = g.new_slot(t)
+    }
+    g.match_into(e, slot, t)
+    g.at = e.span.start
+    return g.load_v(slot, t)
+}
+
+/// An arm's value (or nothing, when `slot` is empty): stored at `slot`.
+fn (g: mut LGen) arm_body(body: ArmBody, slot: str, t: Ty) {
+    match body {
+        Expr(x) => {
+            g.begin_temps()
+            if slot != "" && has_value(g.vty(x)) {
+                let v = g.ev(x)
+                g.at = x.span.start
+                g.store_v(slot, t, v)
+            } else {
+                g.discard(x)
+            }
+            g.end_temps()
+        }
+        Block(b) => {
+            if slot != "" {
+                g.value_block(b, slot, t)
+            } else {
+                g.block(b)
+            }
+        }
+    }
+}
+
+/// A `match`: the arms are tried in order, and each one that matches runs its
+/// body. The value of the arm, if the match has one, is stored at `slot`.
+fn (g: mut LGen) match_into(e: Expr, slot: str, t: Ty) {
+    match e.kind {
+        Match(scrutinee, arms) => {
+            let st = g.vty(scrutinee)
+            if !g.ty_ok(st) {
+                return
+            }
+            // A scrutinee that is a new value belongs to the arm that matches it.
+            let owns = owned_rvalue(g.info, scrutinee) && needs_drop(g.info, st)
+            var sv = ""
+            if owns {
+                sv = g.ev(scrutinee)
+            } else {
+                sv = g.borrow(scrutinee)
+            }
+            g.at = e.span.start
+            let ename = type_name(st) ?? ""
+            var tag = ""
+            if is_enum_ty(st) {
+                let tag_p = g.gep_at(st, sv, 0)
+                tag = g.val("load i32, ptr {tag_p}")
+            }
+            let end_l = g.label("endmatch")
+            var wild = false
+            for i in 0..arms.len() {
+                let arm = arms[i].clone()
+                g.at = arm.pattern.span.start
+                var cond = ""
+                match arm.pattern.kind {
+                    Wildcard => {}
+                    Int(v) => {
+                        cond = g.val("icmp eq i64 {sv}, {v}")
+                    }
+                    Bool(b) => {
+                        cond = g.val("icmp eq i1 {sv}, {b}")
+                    }
+                    Str(text) => {
+                        let lit = g.lit(text)
+                        let same_text = g.call_rt_val("str_eq", "i64", "ptr {sv}, ptr {lit}")
+                        cond = g.val("icmp ne i64 {same_text}, 0")
+                    }
+                    Variant(name, has_bindings, bindings) => {
+                        cond = g.val("icmp eq i32 {tag}, {g.variant_index(ename, name) + 1}")
+                    }
+                }
+                var next = ""
+                if cond != "" {
+                    let arm_l = g.label("arm")
+                    next = g.label("test")
+                    g.term("br i1 {cond}, label %{arm_l}, label %{next}")
+                    g.open(arm_l)
+                } else {
+                    wild = true
+                }
+                g.scopes.push({})
+                let mark = g.cleanups.len()
+                g.bind_arm(arm.pattern, ename, scrutinee, sv, st, owns)
+                g.arm_body(arm.body, slot, t)
+                g.end_scope(mark)
+                g.scopes.pop()
+                g.jump(end_l)
+                if wild {
+                    break
+                }
+                g.open(next)
+            }
+            if !wild {
+                g.at = e.span.start
+                let text = g.cstr("unreachable match")
+                g.call_rt("panic", "ptr {text}, i64 {site_of(position(g.lt, e.span.start))}")
+                g.term("unreachable")
+            }
+            g.open(end_l)
+        }
+        _ => {}
+    }
+}
+
+/// Whether the binding is moved somewhere, or has a field moved out. The plan
+/// is keyed by source position, which the copies of a generic function share:
+/// a binding counts as moved if any copy moves it. That is harmless: the
+/// answer only picks between taking a variable apart and aliasing it, and both
+/// are correct for a binding that is not moved in some copy.
+fn (g: LGen) binding_moves(b: Binding) -> bool {
+    return b.name != "_" && (g.plan.flagged.has(b.span.start) || g.plan.leaky.has(b.span.start) || g.plan.part_paths.has(b.span.start))
+}
+
+/// Whether the scrutinee is a variable the function owns, which an arm that
+/// moves a binding out takes apart.
+fn (g: LGen) owned_variable(scrutinee: Expr) -> bool {
+    match scrutinee.kind {
+        Ident(name) => {
+            if g.info.fn_refs.has(scrutinee.id) {
+                return false
+            }
+            if let local = g.lookup(name) {
+                for c in g.cleanups {
+                    if c.addr == local.addr && !c.temp {
+                        return true
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// What a pattern binds, at the start of its arm, and what the arm owns.
+fn (g: mut LGen) bind_arm(p: Pattern, ename: str, scrutinee: Expr, sv: str, st: Ty, owns: bool) {
+    match p.kind {
+        Variant(name, has_bindings, bindings) => {
+            let vi = g.variant(ename, g.variant_index(ename, name))
+            if has_bindings {
+                if owns && g.info.method(ename, "drop").is_none() {
+                    // The arm takes the value apart: nothing else is left to drop.
+                    g.take_apart(ename, vi, sv, bindings)
+                    return
+                }
+                if !owns && g.info.method(ename, "drop").is_none() && g.owned_variable(scrutinee) {
+                    var moves = false
+                    for b in bindings {
+                        moves = moves || g.binding_moves(b)
+                    }
+                    if moves {
+                        // The arm moves a binding out: the variable is gone as a whole.
+                        let whole = g.take(sv, st)
+                        g.take_apart(ename, vi, whole, bindings)
+                        return
+                    }
+                }
+                g.bind_alias(ename, vi, sv, bindings)
+            }
+        }
+        _ => {}
+    }
+    if owns {
+        g.cleanups.push(LCleanup{ addr: sv, ty: st.clone() })
+    }
+}
+
+/// The bindings of a pattern that look at the fields of the matched value.
+fn (g: mut LGen) bind_alias(ename: str, vi: VariantInfo, base: str, bindings: []Binding) {
+    for k in 0..bindings.len() {
+        if bindings[k].name == "_" || k >= vi.fields.len() {
+            continue
+        }
+        let fty = erase_untrusted(vi.fields[k].ty)
+        let a = g.variant_field(ename, vi, base, k)
+        if ll_scalar(fty) != "" || !g.binding_moves(bindings[k]) {
+            // A number is copied: the matched value may change while the arm runs.
+            // So is anything the arm only reads: the container of the place may
+            // grow (and move its items) meanwhile, which would leave a pointer
+            // into it dangling. The copy owns nothing (it is not registered).
+            let slot = g.alloca_ty(fty)
+            g.copy_agg(slot, a, fty)
+            g.declare(bindings[k].name, LLocal{ addr: slot, ty: fty })
+        } else {
+            // A binding that is moved out must zero the place it came from.
+            g.declare(bindings[k].name, LLocal{ addr: a, ty: fty })
+        }
+    }
+}
+
+/// The arm of a value it owns takes the payload apart: each binding is a local
+/// of the arm, which owns it; the parts nobody binds are dropped after them,
+/// and the box of a recursive field is freed.
+fn (g: mut LGen) take_apart(ename: str, vi: VariantInfo, base: str, bindings: []Binding) {
+    // The parts nobody binds go first: they are dropped last.
+    for k in 0..vi.fields.len() {
+        if k < bindings.len() && bindings[k].name != "_" {
+            continue
+        }
+        let fty = erase_untrusted(vi.fields[k].ty)
+        let a = g.variant_field(ename, vi, base, k)
+        if vi.boxed[k] {
+            g.cleanups.push(LCleanup{ addr: a, ty: fty, boxed: true })
+        } else if needs_drop(g.info, fty) {
+            g.cleanups.push(LCleanup{ addr: a, ty: fty })
+        }
+    }
+    for k in 0..vi.fields.len() {
+        if k >= bindings.len() || bindings[k].name == "_" {
+            continue
+        }
+        let fty = erase_untrusted(vi.fields[k].ty)
+        let a = g.variant_field(ename, vi, base, k)
+        let slot = g.alloca_ty(fty)
+        g.copy_agg(slot, a, fty)
+        if vi.boxed[k] {
+            g.call_rt("free", "ptr {a}")
+        }
+        g.declare(bindings[k].name, LLocal{ addr: slot, ty: fty.clone() })
+        g.own_local(slot, fty)
+    }
+}
+
+// ---------------------------------------------------------------- if let
+
+/// `if let x = opt { ... } else { ... }`: the branch runs with `x` bound to the
+/// value, when there is one. With a value of its own, `slot` gets the value of
+/// the branch.
+fn (g: mut LGen) if_let(e: Expr, slot: str, t: Ty) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            let base = g.cleanups.len()
+            let opt_ty = g.vty(cond)
+            if !g.ty_ok(opt_ty) {
+                return
+            }
+            let inner = optional_inner(opt_ty)
+            // The value of a new optional belongs to the branch.
+            let owns = owned_rvalue(g.info, cond) && needs_drop(g.info, inner)
+            var ov = ""
+            if owns {
+                ov = g.ev(cond)
+            } else {
+                ov = g.borrow(cond)
+            }
+            g.at = e.span.start
+            let flag_p = g.gep_at(opt_ty, ov, 0)
+            let some = g.load(flag_p, "i8")
+            let then_l = g.label("some")
+            let else_l = g.label("none")
+            let end_l = g.label("endif")
+            g.term("br i1 {some}, label %{then_l}, label %{else_l}")
+            // What the condition made dies when the branch ends, or in the other branch.
+            let held = g.cleanups.clone()
+            g.open(then_l)
+            g.scopes.push({})
+            var vp = g.gep_at(opt_ty, ov, 1)
+            var taken = false
+            if let b = binding {
+                if !owns && b.name != "_" && ll_scalar(inner) == "" && g.binding_moves(b) && g.owned_variable(cond) {
+                    // The branch moves the binding out: the variable is gone as a whole.
+                    let whole = g.take(ov, opt_ty)
+                    vp = g.gep_at(opt_ty, whole, 1)
+                    taken = true
+                }
+                if b.name != "_" {
+                    // A binding that only reads a place is a copy: the container of
+                    // the place may grow (and move its items) while the branch runs.
+                    if ll_scalar(inner) != "" || (!owns && !taken && !g.binding_moves(b)) {
+                        let local = g.alloca_ty(inner)
+                        g.copy_agg(local, vp, inner)
+                        g.declare(b.name, LLocal{ addr: local, ty: inner.clone() })
+                    } else {
+                        g.declare(b.name, LLocal{ addr: vp, ty: inner.clone() })
+                        if owns || taken {
+                            g.own_local(vp, inner)
+                        }
+                    }
+                } else if owns {
+                    g.cleanups.push(LCleanup{ addr: vp, ty: inner.clone() })
+                }
+            }
+            if slot != "" {
+                g.value_block(then, slot, t)
+            } else {
+                g.block(then)
+            }
+            g.end_scope(base)
+            g.scopes.pop()
+            g.jump(end_l)
+            g.cleanups = held
+            g.open(else_l)
+            g.drop_lines(base)
+            g.truncate_cleanups(base)
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        if slot != "" {
+                            g.value_block(b, slot, t)
+                        } else {
+                            g.block(b)
+                        }
+                    }
+                    If(x) => {
+                        if slot != "" {
+                            g.if_value(x, slot, t)
+                        } else {
+                            g.if_stmt(x)
+                        }
+                    }
+                }
+            }
+            g.jump(end_l)
+            g.open(end_l)
+        }
+        _ => {}
+    }
+}
+
+// ----------------------------------------------------------------------- ??
+
+/// `opt ?? fallback`: the value of the optional, or else the fallback, which
+/// only runs when there is none. When the fallback is an optional itself, so is
+/// the result.
+fn (g: mut LGen) qq(e: Expr, left: Expr, right: Expr) -> str {
+    let opt_ty = g.vty(left)
+    if !g.ty_ok(opt_ty) {
+        return "0"
+    }
+    let inner = optional_inner(opt_ty)
+    let rty = g.vty(right)
+    let whole = same(rty, opt_ty)
+    var res_ty = inner.clone()
+    if whole {
+        res_ty = opt_ty.clone()
+    }
+    let lv = g.ev(left)
+    g.at = e.span.start
+    let flag_p = g.gep_at(opt_ty, lv, 0)
+    let some = g.load(flag_p, "i8")
+    var slot = ""
+    if ll_scalar(res_ty) != "" {
+        slot = g.alloca_ty(res_ty)
+    } else {
+        slot = g.new_slot(res_ty)
+    }
+    let some_l = g.label("has")
+    let none_l = g.label("fallback")
+    let end_l = g.label("endqq")
+    g.term("br i1 {some}, label %{some_l}, label %{none_l}")
+    g.open(some_l)
+    var src = lv
+    if !whole {
+        src = g.gep_at(opt_ty, lv, 1)
+    }
+    let present = g.load_v(src, res_ty)
+    g.store_v(slot, res_ty, present)
+    g.jump(end_l)
+    g.open(none_l)
+    g.at = right.span.start
+    if has_value(rty) {
+        let rv = g.ev(right)
+        g.at = right.span.start
+        g.store_v(slot, res_ty, rv)
+    } else {
+        g.discard(right)
+    }
+    g.jump(end_l)
+    g.open(end_l)
+    g.at = e.span.start
+    return g.load_v(slot, res_ty)
+}
+
+/// `opt ?? place` where the result is only read: the value is a temporary when
+/// the optional had one, and the place itself otherwise.
+fn (g: mut LGen) qq_borrowed(e: Expr, left: Expr, right: Expr) -> str {
+    let opt_ty = g.vty(left)
+    if !g.ty_ok(opt_ty) {
+        return "null"
+    }
+    let inner = optional_inner(opt_ty)
+    let whole = same(g.vty(right), opt_ty)
+    var res_ty = inner.clone()
+    if whole {
+        res_ty = opt_ty.clone()
+    }
+    let lv = g.ev(left)
+    g.at = e.span.start
+    let flag_p = g.gep_at(opt_ty, lv, 0)
+    let some = g.load(flag_p, "i8")
+    let temp = g.new_slot(res_ty)
+    let held = g.hold(temp, res_ty)
+    let some_l = g.label("has")
+    let none_l = g.label("fallback")
+    let end_l = g.label("endqq")
+    g.term("br i1 {some}, label %{some_l}, label %{none_l}")
+    g.open(some_l)
+    var src = lv
+    if !whole {
+        src = g.gep_at(opt_ty, lv, 1)
+    }
+    g.copy_agg(held, src, res_ty)
+    g.jump(end_l)
+    let from_some = g.cur_label
+    g.open(none_l)
+    let place = g.place_of(right)
+    g.jump(end_l)
+    let from_none = g.cur_label
+    g.open(end_l)
+    return g.val("phi ptr [ {held}, %{from_some} ], [ {place}, %{from_none} ]")
+}
+
+// ------------------------------------------------------------ ?, or, try
+
+/// The error `err_p` (of type `from`) as the type the function (or the `try`)
+/// gives: the same, or a general error made of its `message()`.
+fn (g: mut LGen) fail_with(err_p: str, from: Ty) {
+    var to = Ty.ErrorT
+    if g.tries.len() > 0 {
+        to = g.tries[g.tries.len() - 1].ty.clone()
+    } else {
+        to = result_err(g.ret)
+    }
+    var src = err_p
+    if !same(from, to) {
+        // The message is a new string; an `Error` is a string.
+        let tn = type_name(from) ?? ""
+        let msg = g.new_slot(Ty.Str)
+        g.ins("call void @{method_name(tn, "message")}(ptr {msg}, ptr {err_p})")
+        src = msg
+        to = Ty.ErrorT
+    }
+    if g.tries.len() > 0 {
+        let t = g.tries[g.tries.len() - 1].clone()
+        g.copy_agg(t.err, src, to)
+        g.exit_drops(t.depth)
+        g.term("br label %{t.label}")
+        return
+    }
+    g.exit_drops(0)
+    let dst = g.gep_at(g.ret, "%ret", res_err_idx(result_value(g.ret)))
+    g.copy_agg(dst, src, to)
+    let flag = g.gep_at(g.ret, "%ret", 0)
+    g.ins("store i8 0, ptr {flag}")
+    g.term("ret void")
+}
+
+/// `fallible?`: the value, or the function (or the `try`) fails with the error.
+fn (g: mut LGen) propagate(e: Expr, inner: Expr) -> str {
+    let rt = g.vty(inner)
+    if !g.ty_ok(rt) {
+        return "0"
+    }
+    let value = result_value(rt)
+    let err_ty = result_err(rt)
+    let r = g.ev(inner)
+    g.at = e.span.start
+    let flag_p = g.gep_at(rt, r, 0)
+    let ok = g.load(flag_p, "i8")
+    let good = g.label("good")
+    let bad = g.label("fail")
+    g.term("br i1 {ok}, label %{good}, label %{bad}")
+    g.open(bad)
+    let ep = g.gep_at(rt, r, res_err_idx(value))
+    g.fail_with(ep, err_ty)
+    g.open(good)
+    if has_value(value) {
+        let vp = g.gep_at(rt, r, 1)
+        return g.load_v(vp, value)
+    }
+    return ""
+}
+
+/// `value or fallback` and `value or err { ... }`: the value, or what the
+/// handler gives (stored at `slot`; empty when nobody takes it).
+fn (g: mut LGen) or_into(e: Expr, slot: str, t: Ty) {
+    match e.kind {
+        Or(value, binding, handler) => {
+            let rt = g.vty(value)
+            if !g.ty_ok(rt) {
+                return
+            }
+            let inner = result_value(rt)
+            let err_ty = result_err(rt)
+            let r = g.ev(value)
+            g.at = e.span.start
+            let flag_p = g.gep_at(rt, r, 0)
+            let ok = g.load(flag_p, "i8")
+            let good = g.label("good")
+            let bad = g.label("handler")
+            let end_l = g.label("endor")
+            g.term("br i1 {ok}, label %{good}, label %{bad}")
+            g.open(good)
+            if has_value(inner) {
+                let vp = g.gep_at(rt, r, 1)
+                if slot != "" {
+                    let v = g.load_v(vp, inner)
+                    g.store_v(slot, t, v)
+                } else {
+                    // The value is not used: it dies at once.
+                    g.drop_at(vp, inner)
+                }
+            }
+            g.jump(end_l)
+            g.open(bad)
+            let ep = g.gep_at(rt, r, res_err_idx(inner))
+            g.scopes.push({})
+            let mark = g.cleanups.len()
+            match handler {
+                Value(fallback) => {
+                    // Nobody takes the error: it dies after the fallback.
+                    g.own_error(ep, err_ty)
+                    if slot != "" && has_value(g.vty(fallback)) {
+                        g.assign_value(fallback, slot, t)
+                    } else {
+                        g.begin_temps()
+                        g.discard(fallback)
+                        g.end_temps()
+                    }
+                }
+                Block(block) => {
+                    // The error belongs to the handler.
+                    var named = false
+                    if let b = binding {
+                        if b.name != "_" {
+                            named = true
+                            g.declare(b.name, LLocal{ addr: ep, ty: err_ty.clone() })
+                            g.own_local(ep, err_ty)
+                        }
+                    }
+                    if !named {
+                        g.own_error(ep, err_ty)
+                    }
+                    if slot != "" {
+                        g.value_block(block, slot, t)
+                    } else {
+                        g.block(block)
+                    }
+                }
+            }
+            g.end_scope(mark)
+            g.scopes.pop()
+            g.jump(end_l)
+            g.open(end_l)
+        }
+        _ => {}
+    }
+}
+
+/// An error that no name takes is dropped at the end of its handler.
+fn (g: mut LGen) own_error(addr: str, t: Ty) {
+    if needs_drop(g.info, t) {
+        g.cleanups.push(LCleanup{ addr: addr, ty: t.clone() })
+    }
+}
+
+/// The value of an expression, stored at `slot`.
+fn (g: mut LGen) assign_value(x: Expr, slot: str, t: Ty) {
+    g.begin_temps()
+    let v = g.ev(x)
+    g.at = x.span.start
+    g.store_v(slot, t, v)
+    g.end_temps()
+}
+
+fn (g: mut LGen) or_value(e: Expr) -> str {
+    let t = g.ety(e)
+    if !has_value(t) {
+        g.or_into(e, "", Ty.Unit)
+        return ""
+    }
+    if !g.ty_ok(t) {
+        return "0"
+    }
+    var slot = ""
+    if ll_scalar(t) != "" {
+        slot = g.alloca_ty(t)
+    } else {
+        slot = g.new_slot(t)
+    }
+    g.or_into(e, slot, t)
+    g.at = e.span.start
+    return g.load_v(slot, t)
+}
+
+/// `try { ... } catch err { ... }`: a `?` in the body jumps to the handler with the error.
+fn (g: mut LGen) try_into(e: Expr, slot: str, t: Ty) {
+    match e.kind {
+        TryCatch(body, binding, handler) => {
+            let err_ty = g.info.catch_types.get(e.id) ?? Ty.ErrorT
+            if !g.ty_ok(err_ty) {
+                return
+            }
+            let label = g.label("catch")
+            let end_l = g.label("endtry")
+            let es = g.new_slot(err_ty)
+            g.tries.push(TryCtx{ label: label, err: es, ty: err_ty.clone(), depth: g.cleanups.len() })
+            if slot != "" {
+                g.value_block(body, slot, t)
+            } else {
+                g.block(body)
+            }
+            g.tries.pop()
+            g.jump(end_l)
+            g.open(label)
+            g.scopes.push({})
+            let mark = g.cleanups.len()
+            if binding.name != "_" {
+                g.declare(binding.name, LLocal{ addr: es, ty: err_ty.clone() })
+                g.own_local(es, err_ty)
+            } else {
+                g.own_error(es, err_ty)
+            }
+            if slot != "" {
+                g.value_block(handler, slot, t)
+            } else {
+                g.block(handler)
+            }
+            g.end_scope(mark)
+            g.scopes.pop()
+            g.jump(end_l)
+            g.open(end_l)
+        }
+        _ => {}
+    }
+}
+
+fn (g: mut LGen) try_value(e: Expr) -> str {
+    let t = g.ety(e)
+    if !has_value(t) {
+        g.try_into(e, "", Ty.Unit)
+        return ""
+    }
+    if !g.ty_ok(t) {
+        return "0"
+    }
+    var slot = ""
+    if ll_scalar(t) != "" {
+        slot = g.alloca_ty(t)
+    } else {
+        slot = g.new_slot(t)
+    }
+    g.try_into(e, slot, t)
+    g.at = e.span.start
+    return g.load_v(slot, t)
+}

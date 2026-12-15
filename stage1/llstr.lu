@@ -50,6 +50,51 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         }
         return ""
     }
+    if key == "fs.read_file" || key == "fs.write_file" || key == "fs.list_dir" || key == "os.env" || key == "os.run" || key == "io.read_line" {
+        let ops = g.operands(modes, tys, exprs)
+        g.at = e.span.start
+        let all = ops_text(ops)
+        let out = g.new_slot(sig.ret)
+        g.clear(out, sig.ret)
+        // Where the success value and the error go in the result.
+        var value_ty = Ty.Unit
+        var err_idx = -1
+        var ok = ""
+        match sig.ret {
+            Result(v, err) => {
+                value_ty = v.clone()
+                err_idx = res_err_idx(v)
+            }
+            _ => {}
+        }
+        let vp = g.gep_at(sig.ret, out, 1)
+        var ep = ""
+        if err_idx >= 0 {
+            ep = g.gep_at(sig.ret, out, err_idx)
+        }
+        if key == "fs.read_file" {
+            ok = g.call_rt_val("fs_read_file", "i64", "{all}, ptr {vp}, ptr {ep}")
+        } else if key == "fs.write_file" {
+            ok = g.call_rt_val("fs_write_file", "i64", "{all}, ptr {ep}")
+        } else if key == "fs.list_dir" {
+            ok = g.call_rt_val("fs_list_dir", "i64", "{all}, ptr {vp}, ptr {ep}")
+        } else if key == "os.env" {
+            ok = g.call_rt_val("os_env", "i64", "{all}, ptr {vp}")
+        } else if key == "io.read_line" {
+            ok = g.call_rt_val("io_read_line", "i64", "ptr {vp}")
+        } else {
+            let list = ops[1].v
+            let data_p = g.gep_list(list, 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let len_p = g.gep_list(list, 1)
+            let len = g.load(len_p, "i64")
+            ok = g.call_rt_val("os_run", "i64", "ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {vp}, ptr {ep}")
+        }
+        let flag = g.val("icmp ne i64 {ok}, 0")
+        let fp = g.gep_at(sig.ret, out, 0)
+        g.store(fp, "i8", flag)
+        return out
+    }
     g.fail("`{key}`")
     return ""
 }

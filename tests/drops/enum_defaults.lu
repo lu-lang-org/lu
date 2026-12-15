@@ -1,0 +1,64 @@
+// An optional defaults to `none`. A value moved out of a list, a map or a
+// field leaves a place that must not be dropped again.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop [{g.name}]")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+enum Kind {
+    Owned(g: Guard)
+    Plain
+}
+
+struct Holder {
+    kind: Kind
+    spare: ?Guard
+    label: str
+}
+
+fn take(k: own Kind) {
+    print("took a kind")
+}
+
+fn main() {
+    print("-- default")
+    let h = Holder{ kind: Kind.Plain }
+    print("made a holder")
+    print("-- move out of a field")
+    var h2 = Holder{ kind: Kind.Plain }
+    h2.kind = Kind.Owned(guard("field"))
+    take(h2.kind)
+    print("moved the field")
+    print("-- list of optionals")
+    var xs: []?Guard = []
+    xs.push(guard("one"))
+    xs.push(none)
+    xs.push(guard("three"))
+    let last = xs.pop()
+    print("popped")
+    if let o = last {
+        if let g = o {
+            print("last is {g.name}")
+        }
+    }
+    print("-- list of enums")
+    var ks: []Kind = []
+    ks.push(Kind.Owned(guard("k1")))
+    ks.push(Kind.Plain)
+    let k = ks.pop()
+    print("popped a kind")
+    print("-- map of optionals")
+    var m: map[str]Kind = {}
+    m.set("a", Kind.Owned(guard("ma")))
+    m.set("b", Kind.Plain)
+    m.set("a", Kind.Plain)
+    print("replaced")
+    print("-- end")
+}

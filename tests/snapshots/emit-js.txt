@@ -112102,7 +112102,7 @@ function f_reassigned() {
     const l_a_26 = f_consume(l_it_25);
     l_it_25 = f_item("second");
     l_it_25 = f_item("third");
-    return $add(l_a_26, l_it_25.tags.length, "tests/run/destruction.lu:54");
+    return $add(l_a_26, l_it_25.tags.length, "tests/run/destruction.lu:53");
 }
 
 function f_leaving(l_limit_27) {
@@ -112114,12 +112114,12 @@ function f_leaving(l_limit_27) {
             continue;
         }
         if ((l_i_30 === l_limit_27)) {
-            return $add(l_seen_29, l_outer_28.tags.length, "tests/run/destruction.lu:66");
+            return $add(l_seen_29, l_outer_28.tags.length, "tests/run/destruction.lu:65");
         }
         if ((l_i_30 === 8)) {
             break;
         }
-        l_seen_29 = $add(l_seen_29, l_inner_31.tags.length, "tests/run/destruction.lu:71");
+        l_seen_29 = $add(l_seen_29, l_inner_31.tags.length, "tests/run/destruction.lu:70");
     }
     return l_seen_29;
 }
@@ -112173,7 +112173,7 @@ function f_owned_loop() {
     for (let t54 = 0; t54 < t53.length; t54++) {
         const l_it_55 = t53[t54];
         const l_extra_56 = f_item("extra");
-        l_total_52 = $add(l_total_52, $add(f_consume(l_it_55), l_extra_56.tags.length, "tests/run/destruction.lu:122"), "tests/run/destruction.lu:122");
+        l_total_52 = $add(l_total_52, $add(f_consume(l_it_55), l_extra_56.tags.length, "tests/run/destruction.lu:121"), "tests/run/destruction.lu:121");
     }
     return l_total_52;
 }
@@ -112182,8 +112182,8 @@ function f_containers() {
     let l_items_57 = [];
     l_items_57.push(f_item("a"));
     l_items_57.push(f_item("b"));
-    $set_at(l_items_57, 0, f_item("c"), "tests/run/destruction.lu:131");
-    $at(l_items_57, 1, "tests/run/destruction.lu:132").name = ("renamed" + "!");
+    $set_at(l_items_57, 0, f_item("c"), "tests/run/destruction.lu:130");
+    $at(l_items_57, 1, "tests/run/destruction.lu:131").name = ("renamed" + "!");
     const t58 = l_items_57;
     const l_last_59 = (t58.length > 0 ? t58.pop() : null);
     let l_by_name_60 = new Map();
@@ -112197,9 +112197,9 @@ function f_containers() {
     let l_names_64 = new Map();
     l_names_64.set("a", [("x" + "1")]);
     l_names_64.set("a", [("y" + "2")]);
-    let l_n_65 = $add(l_items_57.length, l_by_name_60.size, "tests/run/destruction.lu:142");
+    let l_n_65 = $add(l_items_57.length, l_by_name_60.size, "tests/run/destruction.lu:141");
     if (((l_last_59 !== null) && (l_gone_63 !== null))) {
-        l_n_65 = $add(l_n_65, 100, "tests/run/destruction.lu:144");
+        l_n_65 = $add(l_n_65, 100, "tests/run/destruction.lu:143");
     }
     return l_n_65;
 }
@@ -112211,7 +112211,7 @@ function f_text() {
     const l_t_67 = l_s_66;
     let l_u_68 = (l_t_67 + "!");
     l_u_68 = (l_u_68 + l_u_68);
-    const l_parts_69 = $split(l_u_68, "c", "tests/run/destruction.lu:156");
+    const l_parts_69 = $split(l_u_68, "c", "tests/run/destruction.lu:155");
     const l_joined_70 = l_parts_69.join("-");
     const l_kept_71 = l_joined_70;
     return $len(l_kept_71);
@@ -112224,29 +112224,29 @@ function f_shapes() {
     let l_n_75 = 0;
     const t76 = l_b_73;
     if (t76.$t === 0) {
-        l_n_75 = $add(l_n_75, 1, "tests/run/destruction.lu:169");
+        l_n_75 = $add(l_n_75, 1, "tests/run/destruction.lu:168");
     } else if (t76.$t === 1) {
         const l_t_77 = t76.text;
-        l_n_75 = $add(l_n_75, $len(l_t_77), "tests/run/destruction.lu:172");
+        l_n_75 = $add(l_n_75, $len(l_t_77), "tests/run/destruction.lu:171");
     } else if (t76.$t === 2) {
         const l_i_78 = t76.item;
         const l_e_79 = t76.extra;
-        l_n_75 = $add(l_n_75, l_e_79.length, "tests/run/destruction.lu:175");
+        l_n_75 = $add(l_n_75, l_e_79.length, "tests/run/destruction.lu:174");
     } else {
-        $panic("unreachable match", "tests/run/destruction.lu:167");
+        $panic("unreachable match", "tests/run/destruction.lu:166");
     }
     const t80 = l_c_74;
     if (t80.$t === 0) {
-        l_n_75 = $add(l_n_75, 1, "tests/run/destruction.lu:180");
+        l_n_75 = $add(l_n_75, 1, "tests/run/destruction.lu:179");
     } else if (t80.$t === 1) {
         const l_t_81 = t80.text;
-        l_n_75 = $add(l_n_75, $len(l_t_81), "tests/run/destruction.lu:183");
+        l_n_75 = $add(l_n_75, $len(l_t_81), "tests/run/destruction.lu:182");
     } else if (t80.$t === 2) {
         const l_i_82 = t80.item;
         const l_e_83 = t80.extra;
-        l_n_75 = $add(l_n_75, $add($len(l_i_82.name), l_e_83.length, "tests/run/destruction.lu:186"), "tests/run/destruction.lu:186");
+        l_n_75 = $add(l_n_75, $add($len(l_i_82.name), l_e_83.length, "tests/run/destruction.lu:185"), "tests/run/destruction.lu:185");
     } else {
-        $panic("unreachable match", "tests/run/destruction.lu:178");
+        $panic("unreachable match", "tests/run/destruction.lu:177");
     }
     return l_n_75;
 }
@@ -112274,7 +112274,7 @@ function f_chained(l_ok_86) {
 }
 
 function f_fallible(l_ok_90) {
-    const l_name_91 = $repeat("x", 3, "tests/run/destruction.lu:77");
+    const l_name_91 = $repeat("x", 3, "tests/run/destruction.lu:76");
     if ((!l_ok_90)) {
         const l_why_92 = ("bad " + l_name_91);
         return $fail($error(l_why_92));
@@ -113242,13 +113242,13 @@ function f_area(l_s_4) {
         t5 = 0;
     } else if (t6.$t === 1) {
         const l_r_7 = t6.radius;
-        t5 = $mul($mul(3, l_r_7, "tests/run/enums.lu:11"), l_r_7, "tests/run/enums.lu:11");
+        t5 = $mul($mul(3, l_r_7, "tests/run/enums.lu:10"), l_r_7, "tests/run/enums.lu:10");
     } else if (t6.$t === 2) {
         const l_w_8 = t6.w;
         const l_h_9 = t6.h;
-        t5 = $mul(l_w_8, l_h_9, "tests/run/enums.lu:12");
+        t5 = $mul(l_w_8, l_h_9, "tests/run/enums.lu:11");
     } else {
-        $panic("unreachable match", "tests/run/enums.lu:9");
+        $panic("unreachable match", "tests/run/enums.lu:8");
     }
     return t5;
 }
@@ -113271,7 +113271,7 @@ function f_describe(l_s_10) {
         }
         t11 = t15;
     } else {
-        $panic("unreachable match", "tests/run/enums.lu:17");
+        $panic("unreachable match", "tests/run/enums.lu:16");
     }
     return t11;
 }
@@ -113282,19 +113282,19 @@ $main(function* () { return f_main(); }, false);
 === tests/run/errors.lu (exit 1)
 --- stderr
 error: `fs.exists` is not available in the browser
-  --> tests/run/errors.lu:108:11
+  --> tests/run/errors.lu:107:11
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.read_file` is not available in the browser
-  --> tests/run/errors.lu:109:19
+  --> tests/run/errors.lu:108:19
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.write_file` is not available in the browser
-  --> tests/run/errors.lu:67:5
+  --> tests/run/errors.lu:66:5
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.read_file` is not available in the browser
-  --> tests/run/errors.lu:68:12
+  --> tests/run/errors.lu:67:12
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 4 errors found
@@ -113363,7 +113363,7 @@ function f_show(l_e_4) {
         const l_inner_12 = t6.inner;
         t5 = ("-" + f_show(l_inner_12));
     } else {
-        $panic("unreachable match", "tests/run/expr_tree.lu:19");
+        $panic("unreachable match", "tests/run/expr_tree.lu:18");
     }
     return t5;
 }
@@ -113377,16 +113377,16 @@ function f_eval(l_e_13) {
     } else if (t15.$t === 1) {
         const l_l_17 = t15.left;
         const l_r_18 = t15.right;
-        t14 = $add(f_eval(l_l_17), f_eval(l_r_18), "tests/run/expr_tree.lu:12");
+        t14 = $add(f_eval(l_l_17), f_eval(l_r_18), "tests/run/expr_tree.lu:11");
     } else if (t15.$t === 2) {
         const l_l_19 = t15.left;
         const l_r_20 = t15.right;
-        t14 = $mul(f_eval(l_l_19), f_eval(l_r_20), "tests/run/expr_tree.lu:13");
+        t14 = $mul(f_eval(l_l_19), f_eval(l_r_20), "tests/run/expr_tree.lu:12");
     } else if (t15.$t === 3) {
         const l_inner_21 = t15.inner;
         t14 = $neg(f_eval(l_inner_21));
     } else {
-        $panic("unreachable match", "tests/run/expr_tree.lu:10");
+        $panic("unreachable match", "tests/run/expr_tree.lu:9");
     }
     return t14;
 }
@@ -113550,7 +113550,7 @@ function f_main() {
     } else if (t24.$t === 1) {
         $print("node");
     } else {
-        $panic("unreachable match", "tests/run/generics.lu:93");
+        $panic("unreachable match", "tests/run/generics.lu:92");
     }
 }
 
@@ -113568,14 +113568,14 @@ function f_first__s(l_items_28) {
     if ((l_items_28.length === 0)) {
         return null;
     }
-    return $at(l_items_28, 0, "tests/run/generics.lu:10");
+    return $at(l_items_28, 0, "tests/run/generics.lu:9");
 }
 
 function f_first__i(l_items_29) {
     if ((l_items_29.length === 0)) {
         return null;
     }
-    return $at(l_items_29, 0, "tests/run/generics.lu:10");
+    return $at(l_items_29, 0, "tests/run/generics.lu:9");
 }
 
 function m_8Stack__s_push(l_s_30, l_item_31) {
@@ -113616,7 +113616,7 @@ function f_insert__i(l_t_38, l_v_39) {
         }
         t40 = t45;
     } else {
-        $panic("unreachable match", "tests/run/generics.lu:35");
+        $panic("unreachable match", "tests/run/generics.lu:34");
     }
     return t40;
 }
@@ -113632,7 +113632,7 @@ function f_walk__i(l_t_46, l_out_47) {
         l_out_47.v.push(l_x_50);
         f_walk__i(l_r_51, l_out_47);
     } else {
-        $panic("unreachable match", "tests/run/generics.lu:42");
+        $panic("unreachable match", "tests/run/generics.lu:41");
     }
 }
 
@@ -113658,7 +113658,7 @@ function f_main() {
     $print(String((l_f_1 === 0)));
     $print(String((1 === l_f_1)));
     const l_xs_2 = [e_8Maybe__i_Nothing, ({ $t: 1, v: 4 })];
-    $print(String($add(f_val($at(l_xs_2, 0, "tests/run/generics_inference.lu:66")), f_val($at(l_xs_2, 1, "tests/run/generics_inference.lu:66")), "tests/run/generics_inference.lu:66")));
+    $print(String($add(f_val($at(l_xs_2, 0, "tests/run/generics_inference.lu:65")), f_val($at(l_xs_2, 1, "tests/run/generics_inference.lu:65")), "tests/run/generics_inference.lu:65")));
     $print(String(f_count__i([], 3)));
     const t3 = f_find_box(3);
     const l_found_4 = (t3 !== null ? t3 : ({ v: null }));
@@ -113704,13 +113704,13 @@ function f_val(l_m_18) {
         const l_v_21 = t20.v;
         t19 = l_v_21;
     } else {
-        $panic("unreachable match", "tests/run/generics_inference.lu:37");
+        $panic("unreachable match", "tests/run/generics_inference.lu:36");
     }
     return t19;
 }
 
 function f_count__i(l_items_22, l_extra_23) {
-    return $add(l_items_22.length, 1, "tests/run/generics_inference.lu:33");
+    return $add(l_items_22.length, 1, "tests/run/generics_inference.lu:32");
 }
 
 function f_find_box(l_n_24) {
@@ -113728,14 +113728,14 @@ function f_first_ok__e(l_items_26) {
     if ((l_items_26.length === 0)) {
         return $fail($error("empty"));
     }
-    return $ok($at(l_items_26, 0, "tests/run/generics_inference.lu:47"));
+    return $ok($at(l_items_26, 0, "tests/run/generics_inference.lu:46"));
 }
 
 function f_first_ok__s(l_items_27) {
     if ((l_items_27.length === 0)) {
         return $fail($error("empty"));
     }
-    return $ok($at(l_items_27, 0, "tests/run/generics_inference.lu:47"));
+    return $ok($at(l_items_27, 0, "tests/run/generics_inference.lu:46"));
 }
 
 
@@ -113793,8 +113793,8 @@ function f_main() {
     m_17Stack__T8Pair__is_push(t18, ({ first: 2, second: "two" }));
     l_stack_16 = t18.v;
     const l_copied_19 = c_T17Stack__T8Pair__is(l_stack_16);
-    $at(l_stack_16.items, 0, "tests/run/generics_more.lu:113").second = "uno";
-    $print(($at(l_copied_19.items, 0, "tests/run/generics_more.lu:114").second + " " + $at(l_stack_16.items, 0, "tests/run/generics_more.lu:114").second + " " + String(l_copied_19.items.length)));
+    $at(l_stack_16.items, 0, "tests/run/generics_more.lu:112").second = "uno";
+    $print(($at(l_copied_19.items, 0, "tests/run/generics_more.lu:113").second + " " + $at(l_stack_16.items, 0, "tests/run/generics_more.lu:113").second + " " + String(l_copied_19.items.length)));
     const t20 = f_largest__i([3, 9, 4]);
     $print(String((t20 !== null ? t20 : -1)));
     const l_none_found_21 = [];
@@ -113809,7 +113809,7 @@ function f_count__i(l_items_23, l_target_24) {
     for (let t27 = 0; t27 < t26.length; t27++) {
         const l_x_28 = t26[t27];
         if ((l_x_28 === l_target_24)) {
-            l_n_25 = $add(l_n_25, 1, "tests/run/generics_more.lu:11");
+            l_n_25 = $add(l_n_25, 1, "tests/run/generics_more.lu:10");
         }
     }
     return l_n_25;
@@ -113821,7 +113821,7 @@ function f_count__s(l_items_29, l_target_30) {
     for (let t33 = 0; t33 < t32.length; t33++) {
         const l_x_34 = t32[t33];
         if ((l_x_34 === l_target_30)) {
-            l_n_31 = $add(l_n_31, 1, "tests/run/generics_more.lu:11");
+            l_n_31 = $add(l_n_31, 1, "tests/run/generics_more.lu:10");
         }
     }
     return l_n_31;
@@ -113833,7 +113833,7 @@ function f_count__T5Color(l_items_35, l_target_36) {
     for (let t39 = 0; t39 < t38.length; t39++) {
         const l_x_40 = t38[t39];
         if ((l_x_40 === l_target_36)) {
-            l_n_37 = $add(l_n_37, 1, "tests/run/generics_more.lu:11");
+            l_n_37 = $add(l_n_37, 1, "tests/run/generics_more.lu:10");
         }
     }
     return l_n_37;
@@ -113849,7 +113849,7 @@ function f_tally__s(l_keys_41) {
         const t46 = l_counts_42;
         const t47 = t46.get(l_k_45);
         const t48 = (t47 === undefined ? null : t47);
-        t49.set(t50, $add((t48 !== null ? t48 : 0), 1, "tests/run/generics_more.lu:20"));
+        t49.set(t50, $add((t48 !== null ? t48 : 0), 1, "tests/run/generics_more.lu:19"));
     }
     return l_counts_42;
 }
@@ -113864,7 +113864,7 @@ function f_tally__i(l_keys_51) {
         const t56 = l_counts_52;
         const t57 = t56.get(l_k_55);
         const t58 = (t57 === undefined ? null : t57);
-        t59.set(t60, $add((t58 !== null ? t58 : 0), 1, "tests/run/generics_more.lu:20"));
+        t59.set(t60, $add((t58 !== null ? t58 : 0), 1, "tests/run/generics_more.lu:19"));
     }
     return l_counts_52;
 }
@@ -113904,7 +113904,7 @@ function m_8Maybe__i_or_else(l_m_75, l_fallback_76) {
         const l_v_79 = t78.value;
         t77 = l_v_79;
     } else {
-        $panic("unreachable match", "tests/run/generics_more.lu:42");
+        $panic("unreachable match", "tests/run/generics_more.lu:41");
     }
     return t77;
 }
@@ -113918,7 +113918,7 @@ function m_8Maybe__s_or_else(l_m_80, l_fallback_81) {
         const l_v_84 = t83.value;
         t82 = l_v_84;
     } else {
-        $panic("unreachable match", "tests/run/generics_more.lu:42");
+        $panic("unreachable match", "tests/run/generics_more.lu:41");
     }
     return t82;
 }
@@ -113935,7 +113935,7 @@ function m_8Maybe__i_is_just(l_m_86) {
     } else if (t88.$t === 1) {
         t87 = true;
     } else {
-        $panic("unreachable match", "tests/run/generics_more.lu:49");
+        $panic("unreachable match", "tests/run/generics_more.lu:48");
     }
     return t87;
 }
@@ -114663,10 +114663,10 @@ $main(function* () { return f_main(); }, false);
 function f_main() {
     let l_nums_1 = [3, 1, 4, 1, 5];
     $print(String(l_nums_1.length));
-    $print(String($at(l_nums_1, 2, "tests/run/lists.lu:22")));
-    $set_at(l_nums_1, 2, 40, "tests/run/lists.lu:23");
-    $set_at(l_nums_1, 0, $add($at(l_nums_1, 0, "tests/run/lists.lu:24"), 10, "tests/run/lists.lu:24"), "tests/run/lists.lu:24");
-    $print(String($add($at(l_nums_1, 0, "tests/run/lists.lu:25"), $at(l_nums_1, 2, "tests/run/lists.lu:25"), "tests/run/lists.lu:25")));
+    $print(String($at(l_nums_1, 2, "tests/run/lists.lu:21")));
+    $set_at(l_nums_1, 2, 40, "tests/run/lists.lu:22");
+    $set_at(l_nums_1, 0, $add($at(l_nums_1, 0, "tests/run/lists.lu:23"), 10, "tests/run/lists.lu:23"), "tests/run/lists.lu:23");
+    $print(String($add($at(l_nums_1, 0, "tests/run/lists.lu:24"), $at(l_nums_1, 2, "tests/run/lists.lu:24"), "tests/run/lists.lu:24")));
     l_nums_1.push(9);
     $print(String(l_nums_1.length));
     let l_empty_2 = [];
@@ -114690,13 +114690,13 @@ function f_main() {
     const t11 = { v: l_items_9 };
     f_add_item(t11, "pear", 3);
     l_items_9 = t11.v;
-    $at(l_items_9, 1, "tests/run/lists.lu:44").qty = $add($at(l_items_9, 1, "tests/run/lists.lu:44").qty, 1, "tests/run/lists.lu:44");
+    $at(l_items_9, 1, "tests/run/lists.lu:43").qty = $add($at(l_items_9, 1, "tests/run/lists.lu:43").qty, 1, "tests/run/lists.lu:43");
     $print(String(f_total(l_items_9)));
     let l_copied_12 = c_LT4Item(l_items_9);
-    $at(l_copied_12, 0, "tests/run/lists.lu:48").qty = 100;
-    $print((String($at(l_items_9, 0, "tests/run/lists.lu:49").qty) + " " + String($at(l_copied_12, 0, "tests/run/lists.lu:49").qty)));
+    $at(l_copied_12, 0, "tests/run/lists.lu:47").qty = 100;
+    $print((String($at(l_items_9, 0, "tests/run/lists.lu:48").qty) + " " + String($at(l_copied_12, 0, "tests/run/lists.lu:48").qty)));
     let l_grid_13 = [[1, 2], [3]];
-    $at(l_grid_13, 1, "tests/run/lists.lu:52").push(4);
+    $at(l_grid_13, 1, "tests/run/lists.lu:51").push(4);
     l_grid_13.push([]);
     let l_cells_14 = 0;
     const t15 = l_grid_13;
@@ -114705,13 +114705,13 @@ function f_main() {
         const t18 = l_row_17;
         for (let t19 = 0; t19 < t18.length; t19++) {
             const l_cell_20 = t18[t19];
-            l_cells_14 = $add(l_cells_14, l_cell_20, "tests/run/lists.lu:57");
+            l_cells_14 = $add(l_cells_14, l_cell_20, "tests/run/lists.lu:56");
         }
     }
     $print((String(l_grid_13.length) + " rows, sum " + String(l_cells_14)));
     const l_deep_21 = c_LLi(l_grid_13);
-    $set_at($at(l_grid_13, 0, "tests/run/lists.lu:62"), 0, 99, "tests/run/lists.lu:62");
-    $print((String($at($at(l_deep_21, 0, "tests/run/lists.lu:63"), 0, "tests/run/lists.lu:63")) + " " + String($at($at(l_grid_13, 0, "tests/run/lists.lu:63"), 0, "tests/run/lists.lu:63"))));
+    $set_at($at(l_grid_13, 0, "tests/run/lists.lu:61"), 0, 99, "tests/run/lists.lu:61");
+    $print((String($at($at(l_deep_21, 0, "tests/run/lists.lu:62"), 0, "tests/run/lists.lu:62")) + " " + String($at($at(l_grid_13, 0, "tests/run/lists.lu:62"), 0, "tests/run/lists.lu:62"))));
     const t22 = ["x", "y"];
     for (let t23 = 0; t23 < t22.length; t23++) {
         const l_word_24 = t22[t23];
@@ -114728,7 +114728,7 @@ function f_total(l_items_28) {
     const t30 = l_items_28;
     for (let t31 = 0; t31 < t30.length; t31++) {
         const l_item_32 = t30[t31];
-        l_sum_29 = $add(l_sum_29, l_item_32.qty, "tests/run/lists.lu:10");
+        l_sum_29 = $add(l_sum_29, l_item_32.qty, "tests/run/lists.lu:9");
     }
     return l_sum_29;
 }
@@ -114777,11 +114777,11 @@ function f_main() {
     }
     let l_big_17 = new Map();
     for (let l_i_18 = 0; l_i_18 < 1000; l_i_18++) {
-        l_big_17.set(l_i_18, $mul(l_i_18, l_i_18, "tests/run/maps.lu:33"));
+        l_big_17.set(l_i_18, $mul(l_i_18, l_i_18, "tests/run/maps.lu:32"));
     }
     for (let l_i_19 = 0; l_i_19 < 500; l_i_19++) {
         const t20 = l_big_17;
-        const t21 = $mul(l_i_19, 2, "tests/run/maps.lu:36");
+        const t21 = $mul(l_i_19, 2, "tests/run/maps.lu:35");
         const t22 = t20.get(t21);
         if (t22 !== undefined) t20.delete(t21);
         (t22 === undefined ? null : t22);
@@ -114811,7 +114811,7 @@ function f_main() {
 
 function f_word_counts(l_text_40) {
     let l_counts_41 = new Map();
-    const t42 = $split(l_text_40, " ", "tests/run/maps.lu:4");
+    const t42 = $split(l_text_40, " ", "tests/run/maps.lu:3");
     for (let t43 = 0; t43 < t42.length; t43++) {
         const l_word_44 = t42[t43];
         if ((l_word_44.length === 0)) {
@@ -114822,12 +114822,115 @@ function f_word_counts(l_text_40) {
         const t45 = l_counts_41;
         const t46 = t45.get(l_word_44);
         const t47 = (t46 === undefined ? null : t46);
-        t48.set(t49, $add((t47 !== null ? t47 : 0), 1, "tests/run/maps.lu:8"));
+        t48.set(t49, $add((t47 !== null ? t47 : 0), 1, "tests/run/maps.lu:7"));
     }
     return l_counts_41;
 }
 
 function c_Mis(v) { return new Map(v); }
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/match_grow.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+const e_1E_B = { $t: 1 };
+
+function f_main() {
+    let l_xs_1 = [({ $t: 0, s: ("hello" + String(1)), n: 1 })];
+    const t2 = $at(l_xs_1, 0, "tests/run/match_grow.lu:41");
+    if (t2.$t === 0) {
+        const l_s_3 = t2.s;
+        const l_n_4 = t2.n;
+        for (let l_i_5 = 0; l_i_5 < 100; l_i_5++) {
+            l_xs_1.push(({ $t: 0, s: ("pad" + String(l_i_5)), n: l_i_5 }));
+        }
+        $print(l_s_3);
+        $print(String(l_n_4));
+    } else if (t2.$t === 1) {
+    } else {
+        $panic("unreachable match", "tests/run/match_grow.lu:41");
+    }
+    let l_ys_6 = [("opt" + String(1))];
+    const t7 = $at(l_ys_6, 0, "tests/run/match_grow.lu:52");
+    if (t7 !== null) {
+        const l_s_8 = t7;
+        for (let l_i_9 = 0; l_i_9 < 100; l_i_9++) {
+            l_ys_6.push(("q" + String(l_i_9)));
+        }
+        $print(l_s_8);
+    }
+    let l_h_10 = ({ e: ({ $t: 0, s: ("fld" + String(1)), n: 2 }), o: ("of" + String(1)) });
+    const t11 = l_h_10.e;
+    if (t11.$t === 0) {
+        const l_s_12 = t11.s;
+        const l_n_13 = t11.n;
+        l_h_10.e = e_1E_B;
+        $print("replaced");
+    } else if (t11.$t === 1) {
+    } else {
+        $panic("unreachable match", "tests/run/match_grow.lu:59");
+    }
+    const t14 = l_h_10.o;
+    if (t14 !== null) {
+        const l_s_15 = t14;
+        l_h_10.o = null;
+        $print("cleared");
+    }
+    $print(String(f_list_of(true)));
+    $print(String(f_list_of(false)));
+    $print(String(f_map_of(true)));
+    $print(String(f_map_of(false)));
+}
+
+function f_list_of(l_ok_16) {
+    let t17;
+    let t19;
+    c18: {
+        const t20 = f_res(l_ok_16);
+        if (!t20.ok) {
+            t19 = t20.e;
+            break c18;
+        }
+        t17 = [1, t20.v, 3];
+    }
+    if (t19 !== undefined) {
+        const l_e_21 = t19;
+        t17 = [0];
+    }
+    const l_l_22 = t17;
+    return l_l_22.length;
+}
+
+function f_map_of(l_ok_23) {
+    let t24;
+    let t26;
+    c25: {
+        const t27 = f_res(l_ok_23);
+        if (!t27.ok) {
+            t26 = t27.e;
+            break c25;
+        }
+        t24 = new Map([[1, 1], [2, t27.v]]);
+    }
+    if (t26 !== undefined) {
+        const l_e_28 = t26;
+        t24 = new Map([[0, 0]]);
+    }
+    const l_m_29 = t24;
+    return l_m_29.size;
+}
+
+function f_res(l_ok_30) {
+    if (l_ok_30) {
+        return $ok(1);
+    }
+    return $fail($error("bad"));
+}
+
 
 $main(function* () { return f_main(); }, false);
 })();
@@ -114853,7 +114956,7 @@ function f_main() {
         if (t2 === 3) {
             break;
         } else {
-            l_count_1 = $add(l_count_1, 1, "tests/run/match_literals.lu:51");
+            l_count_1 = $add(l_count_1, 1, "tests/run/match_literals.lu:50");
         }
     }
     $print(String(l_count_1));
@@ -114895,7 +114998,7 @@ function f_yes_no(l_b_9) {
     } else if (t11 === false) {
         t10 = "no";
     } else {
-        $panic("unreachable match", "tests/run/match_literals.lu:20");
+        $panic("unreachable match", "tests/run/match_literals.lu:19");
     }
     return t10;
 }
@@ -114903,7 +115006,7 @@ function f_yes_no(l_b_9) {
 function f_first_even(l_limit_12) {
     const t13 = l_limit_12;
     for (let l_i_14 = 1; l_i_14 < t13; l_i_14++) {
-        const t15 = $rem(l_i_14, 2, "tests/run/match_literals.lu:28");
+        const t15 = $rem(l_i_14, 2, "tests/run/match_literals.lu:27");
         if (t15 === 0) {
             return l_i_14;
         } else {
@@ -114954,7 +115057,7 @@ function f_new_counter(l_name_8) {
 }
 
 function m_7Counter_bump(l_c_9, l_by_10) {
-    l_c_9.v.count = $add(l_c_9.v.count, l_by_10, "tests/run/methods.lu:12");
+    l_c_9.v.count = $add(l_c_9.v.count, l_by_10, "tests/run/methods.lu:11");
 }
 
 function f_twice(l_c_11) {
@@ -114984,7 +115087,7 @@ function m_5Light_name(l_l_15) {
     } else if (t17 === 2) {
         t16 = "green";
     } else {
-        $panic("unreachable match", "tests/run/methods.lu:47");
+        $panic("unreachable match", "tests/run/methods.lu:46");
     }
     return t16;
 }
@@ -114999,7 +115102,7 @@ function m_5Light_next(l_l_18) {
     } else if (t20 === 1) {
         t19 = 0;
     } else {
-        $panic("unreachable match", "tests/run/methods.lu:39");
+        $panic("unreachable match", "tests/run/methods.lu:38");
     }
     return t19;
 }
@@ -115031,16 +115134,16 @@ function f_main() {
     } else if (t5.$t === 1) {
         t4 = 0;
     } else {
-        $panic("unreachable match", "tests/run/names.lu:47");
+        $panic("unreachable match", "tests/run/names.lu:46");
     }
     m_3Box_add(t3, t4);
     l_b_1 = t3.v;
     $print(String(l_b_1.n));
     let l_total_7 = 0;
     for (let l_i_8 = 0; l_i_8 < 300; l_i_8++) {
-        l_total_7 = $add(l_total_7, 1, "tests/run/names.lu:55");
+        l_total_7 = $add(l_total_7, 1, "tests/run/names.lu:54");
     }
-    $print(String($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add(l_total_7, 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57"), 1, "tests/run/names.lu:57")));
+    $print(String($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add(l_total_7, 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56"), 1, "tests/run/names.lu:56")));
 }
 
 function m_3A_b_c(l_a_9) {
@@ -115052,7 +115155,7 @@ function m_1A_b_c(l_a_10) {
 }
 
 function m_3Box_add(l_b_11, l_by_12) {
-    l_b_11.v.n = $add(l_b_11.v.n, l_by_12, "tests/run/names.lu:31");
+    l_b_11.v.n = $add(l_b_11.v.n, l_by_12, "tests/run/names.lu:30");
 }
 
 
@@ -115150,7 +115253,7 @@ function f_first_even(l_nums_38) {
     const t39 = l_nums_38;
     for (let t40 = 0; t40 < t39.length; t40++) {
         const l_n_41 = t39[t40];
-        if (($rem(l_n_41, 2, "tests/run/optionals.lu:18") === 0)) {
+        if (($rem(l_n_41, 2, "tests/run/optionals.lu:17") === 0)) {
             return l_n_41;
         }
     }
@@ -115183,13 +115286,13 @@ function f_max_of(l_t_42) {
         }
         t43 = l_best_48;
     } else {
-        $panic("unreachable match", "tests/run/optionals.lu:31");
+        $panic("unreachable match", "tests/run/optionals.lu:30");
     }
     return t43;
 }
 
 function f_count_call(l_c_53) {
-    l_c_53.v = $add(l_c_53.v, 1, "tests/run/optionals.lu:47");
+    l_c_53.v = $add(l_c_53.v, 1, "tests/run/optionals.lu:46");
     return 0;
 }
 
@@ -115199,6 +115302,10 @@ $main(function* () { return f_main(); }, false);
 })();
 === tests/run/os_run.lu (exit 1)
 --- stderr
+error: `os.run` is not available in the browser
+  --> tests/run/os_run.lu:9:11
+  = help: the program has no `fn browser()`, so all of it runs in JavaScript
+
 error: `os.run` is not available in the browser
   --> tests/run/os_run.lu:10:11
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
@@ -115212,23 +115319,19 @@ error: `os.run` is not available in the browser
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `os.run` is not available in the browser
-  --> tests/run/os_run.lu:13:11
+  --> tests/run/os_run.lu:14:11
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `os.run` is not available in the browser
-  --> tests/run/os_run.lu:15:11
+  --> tests/run/os_run.lu:15:19
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `os.run` is not available in the browser
-  --> tests/run/os_run.lu:16:19
+  --> tests/run/os_run.lu:17:19
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `os.run` is not available in the browser
-  --> tests/run/os_run.lu:18:19
-  = help: the program has no `fn browser()`, so all of it runs in JavaScript
-
-error: `os.run` is not available in the browser
-  --> tests/run/os_run.lu:20:20
+  --> tests/run/os_run.lu:19:20
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 8 errors found
@@ -115459,10 +115562,10 @@ function f_main() {
     $print(String((t9 !== null ? t9 : 42)));
     let l_accs_10 = [({ n: 0 }), ({ n: 0 })];
     const t11 = f_idx(1);
-    const t12 = { v: $at(l_accs_10, t11, "tests/run/s3_edges.lu:32") };
+    const t12 = { v: $at(l_accs_10, t11, "tests/run/s3_edges.lu:31") };
     m_3Acc_add(t12, f_val(1), f_val(2));
-    $set_at(l_accs_10, t11, t12.v, "tests/run/s3_edges.lu:32");
-    $print(String($at(l_accs_10, 1, "tests/run/s3_edges.lu:33").n));
+    $set_at(l_accs_10, t11, t12.v, "tests/run/s3_edges.lu:31");
+    $print(String($at(l_accs_10, 1, "tests/run/s3_edges.lu:32").n));
     let l_items_13 = [1, 2];
     const t14 = l_items_13;
     for (let t15 = 0; t15 < t14.length; t15++) {
@@ -115471,18 +115574,18 @@ function f_main() {
         l_items_17.push(l_x_16);
         $print(String(l_items_17.length));
     }
-    $print(String($add(f_pick(true).length, f_pick(false).length, "tests/run/s3_edges.lu:42")));
+    $print(String($add(f_pick(true).length, f_pick(false).length, "tests/run/s3_edges.lu:41")));
     const l_found_18 = 7;
     const t19 = l_found_18;
     if (t19 === null) {
-        $panic("missing", "tests/run/s3_edges.lu:44");
+        $panic("missing", "tests/run/s3_edges.lu:43");
     }
     $print(String(t19));
-    $print(String($len($repeat("", 4000000000, "tests/run/s3_edges.lu:45"))));
+    $print(String($len($repeat("", 4000000000, "tests/run/s3_edges.lu:44"))));
 }
 
 function m_3Acc_add(l_a_20, l_x_21, l_y_22) {
-    l_a_20.v.n = $add(l_a_20.v.n, $add(l_x_21, l_y_22, "tests/run/s3_edges.lu:7"), "tests/run/s3_edges.lu:7");
+    l_a_20.v.n = $add(l_a_20.v.n, $add(l_x_21, l_y_22, "tests/run/s3_edges.lu:6"), "tests/run/s3_edges.lu:6");
 }
 
 function f_idx(l_i_23) {
@@ -115552,13 +115655,13 @@ function f_main() {
     if (!t8.ok) {
         return t8;
     }
-    $print(String($add(t7.v, t8.v, "tests/run/s4_edges.lu:50")));
+    $print(String($add(t7.v, t8.v, "tests/run/s4_edges.lu:49")));
     const t9 = f_opt(3);
     if (!t9.ok) {
         return t9;
     }
     if (t9.v === null) {
-        $panic("missing", "tests/run/s4_edges.lu:51");
+        $panic("missing", "tests/run/s4_edges.lu:50");
     }
     $print(String(t9.v));
     let l_lists_10 = new Map([["k", [1, 2, 3]]]);
@@ -115566,18 +115669,18 @@ function f_main() {
     const t12 = t11.get("k");
     const t13 = (t12 === undefined ? null : c_Li(t12));
     let l_l_14 = (t13 !== null ? t13 : []);
-    $set_at(l_l_14, 0, 99, "tests/run/s4_edges.lu:55");
+    $set_at(l_l_14, 0, 99, "tests/run/s4_edges.lu:54");
     const t15 = l_lists_10;
     const t16 = t15.get("k");
     const t17 = (t16 === undefined ? null : c_Li(t16));
-    $print(String($at((t17 !== null ? t17 : []), 0, "tests/run/s4_edges.lu:56")));
+    $print(String($at((t17 !== null ? t17 : []), 0, "tests/run/s4_edges.lu:55")));
     const t18 = Array.from(l_lists_10.values(), (x) => c_Li(x));
     for (let t19 = 0; t19 < t18.length; t19++) {
         const l_values_20 = t18[t19];
         $print(String(l_values_20.length));
     }
     let l_counts_21 = new Map();
-    const t22 = $split("a b a", " ", "tests/run/s4_edges.lu:62");
+    const t22 = $split("a b a", " ", "tests/run/s4_edges.lu:61");
     for (let t23 = 0; t23 < t22.length; t23++) {
         const l_w_24 = t22[t23];
         const t28 = l_counts_21;
@@ -115585,7 +115688,7 @@ function f_main() {
         const t25 = l_counts_21;
         const t26 = t25.get(l_w_24);
         const t27 = (t26 === undefined ? null : t26);
-        t28.set(t29, $add((t27 !== null ? t27 : 0), 1, "tests/run/s4_edges.lu:63"));
+        t28.set(t29, $add((t27 !== null ? t27 : 0), 1, "tests/run/s4_edges.lu:62"));
     }
     const t30 = l_counts_21;
     const t31 = t30.get("a");
@@ -115614,7 +115717,7 @@ function f_evens(l_limit_34) {
     let l_out_35 = [];
     const t36 = l_limit_34;
     for (let l_i_37 = 0; l_i_37 < t36; l_i_37++) {
-        if (($rem(l_i_37, 2, "tests/run/s4_edges.lu:21") === 0)) {
+        if (($rem(l_i_37, 2, "tests/run/s4_edges.lu:20") === 0)) {
             l_out_35.push(l_i_37);
         }
     }
@@ -115799,7 +115902,7 @@ $main(function* () { return (yield* f_main()); }, false);
 === tests/run/std_io.lu (exit 1)
 --- stderr
 error: `fs.list_dir` is not available in the browser
-  --> tests/run/std_io.lu:22:17
+  --> tests/run/std_io.lu:21:17
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found
@@ -115815,8 +115918,8 @@ function f_main() {
     const l_t_2 = $trim(l_s_1);
     $print(("[" + l_t_2 + "]"));
     $print(String($len(l_t_2)));
-    $print(String($byte(l_t_2, 0, "tests/run/string_methods.lu:7")));
-    $print($slice(l_t_2, 7, 9, "tests/run/string_methods.lu:8"));
+    $print(String($byte(l_t_2, 0, "tests/run/string_methods.lu:6")));
+    $print($slice(l_t_2, 7, 9, "tests/run/string_methods.lu:7"));
     $print(String(l_t_2.includes("lu")));
     $print(String(l_t_2.startsWith("hello")));
     $print(String(l_t_2.endsWith("planet")));
@@ -115824,15 +115927,15 @@ function f_main() {
     $print(String((t3 !== null ? t3 : -1)));
     const t4 = $find(l_t_2, "mars");
     $print(String((t4 !== null ? t4 : -1)));
-    const l_parts_5 = $split("a,b,,c", ",", "tests/run/string_methods.lu:15");
+    const l_parts_5 = $split("a,b,,c", ",", "tests/run/string_methods.lu:14");
     $print(String(l_parts_5.length));
     const t6 = l_parts_5;
     for (let t7 = 0; t7 < t6.length; t7++) {
         const l_p_8 = t6[t7];
         $print(("<" + l_p_8 + ">"));
     }
-    $print($repeat("ab", 3, "tests/run/string_methods.lu:20"));
-    $print((($chr(65, "tests/run/string_methods.lu:21") + $chr(241, "tests/run/string_methods.lu:21")) + $chr(128512, "tests/run/string_methods.lu:21")));
+    $print($repeat("ab", 3, "tests/run/string_methods.lu:19"));
+    $print((($chr(65, "tests/run/string_methods.lu:20") + $chr(241, "tests/run/string_methods.lu:20")) + $chr(128512, "tests/run/string_methods.lu:20")));
     $print(String($len("ñ")));
     const t9 = $parse_int("42");
     const l_n_10 = (t9 !== null ? t9 : 0);
@@ -115840,14 +115943,14 @@ function f_main() {
     const l_bad_12 = (t11 !== null ? t11 : -1);
     const t13 = $parse_int("-7");
     const l_neg_14 = (t13 !== null ? t13 : 0);
-    $print(String($add($add(l_n_10, l_bad_12, "tests/run/string_methods.lu:27"), l_neg_14, "tests/run/string_methods.lu:27")));
+    $print(String($add($add(l_n_10, l_bad_12, "tests/run/string_methods.lu:26"), l_neg_14, "tests/run/string_methods.lu:26")));
     let l_digits_15 = 0;
     const l_text_16 = "a1b22c333";
     const t17 = $len(l_text_16);
     for (let l_i_18 = 0; l_i_18 < t17; l_i_18++) {
-        const l_b_19 = $byte(l_text_16, l_i_18, "tests/run/string_methods.lu:32");
+        const l_b_19 = $byte(l_text_16, l_i_18, "tests/run/string_methods.lu:31");
         if (((l_b_19 >= 48) && (l_b_19 <= 57))) {
-            l_digits_15 = $add(l_digits_15, 1, "tests/run/string_methods.lu:34");
+            l_digits_15 = $add(l_digits_15, 1, "tests/run/string_methods.lu:33");
         }
     }
     $print(String(l_digits_15));
@@ -115994,7 +116097,7 @@ $main(function* () { return (yield* f_main()); }, false);
 === tests/run/typed_errors.lu (exit 1)
 --- stderr
 error: `fs.read_file` is not available in the browser
-  --> tests/run/typed_errors.lu:100:23
+  --> tests/run/typed_errors.lu:99:23
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found

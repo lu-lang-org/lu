@@ -25,12 +25,14 @@ fn (g: mut LGen) new_slot(t: Ty) -> str {
     return slot
 }
 
-/// Whether a value of type `t` holds a struct with a `drop` method by value
-/// (itself or through the fields of structs): the ones whose zero memory is not
-/// a value that is alive.
+/// Whether the default of type `t` is not zeros: a struct with a `drop` method
+/// by value (itself or through the fields of structs), whose zero memory is not
+/// a value that is alive, and an enum, whose zero memory is no variant at all
+/// (see `enum_layout`) while its default is the first one.
 fn (g: LGen) holds_drop(t: Ty) -> bool {
     return match erase_untrusted(t) {
         Struct(name, args) => g.struct_holds_drop(name)
+        Enum(name, args) => true
         _ => false
     }
 }
@@ -76,6 +78,18 @@ fn (g: mut LGen) set_alive(addr: str, t: Ty) {
                 }
             }
         }
+        Enum(name, args) => {
+            // The default of an enum is its first variant, with the defaults of its fields.
+            let tag = g.gep_at(Ty.Enum(name, []), addr, 0)
+            g.ins("store i32 1, ptr {tag}")
+            let vi = g.variant(name, 0)
+            for k in 0..vi.fields.len() {
+                if g.holds_drop(vi.fields[k].ty) && !vi.boxed[k] {
+                    let p = g.variant_slot(name, vi, addr, k)
+                    g.set_alive(p, vi.fields[k].ty)
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -113,7 +127,8 @@ fn (g: mut LGen) drop_at(addr: str, t: Ty) {
     if !needs_drop(g.info, u) {
         return
     }
-    if is_str(u) {
+    // An error is a string, at offset 0.
+    if is_str(u) || is_error_type(u) {
         g.call_rt("str_release", "ptr {addr}")
         return
     }
@@ -129,7 +144,8 @@ fn (g: mut LGen) clear(addr: str, t: Ty) {
 /// Takes the value at `src` out of its place: a copy of its bytes in memory of
 /// its own, and the place left empty.
 fn (g: mut LGen) take(src: str, t: Ty) -> str {
-    let slot = g.alloca_ty(t)
+    // Zero when the function starts: a part of it may be held as a temporary.
+    let slot = g.new_slot(t)
     g.copy_agg(slot, src, t)
     g.clear(src, t)
     return slot
@@ -139,7 +155,7 @@ fn (g: mut LGen) take(src: str, t: Ty) -> str {
 /// string counts one more, and so do the strings inside a `copy struct`), in
 /// memory of its own.
 fn (g: mut LGen) dup(src: str, t: Ty) -> str {
-    let slot = g.alloca_ty(t)
+    let slot = g.new_slot(t)
     g.clone_into(slot, src, t)
     return slot
 }
@@ -147,11 +163,17 @@ fn (g: mut LGen) dup(src: str, t: Ty) -> str {
 /// A deep copy of the value at `src` written at `dst`, which owns nothing.
 fn (g: mut LGen) clone_into(dst: str, src: str, t: Ty) {
     let u = erase_untrusted(t)
-    if is_str(u) {
+    if is_str(u) || is_error_type(u) {
         g.call_rt("str_retain", "ptr {dst}, ptr {src}")
         return
     }
     if is_struct(u) || is_list(u) || is_map(u) {
+        let name = g.request("clone", u)
+        g.ins("call void {name}(ptr {dst}, ptr {src})")
+        return
+    }
+    // An enum, an optional or a result that owns nothing is copied as it is.
+    if (is_enum_ty(u) || is_optional(u) || is_result(u)) && needs_drop(g.info, u) {
         let name = g.request("clone", u)
         g.ins("call void {name}(ptr {dst}, ptr {src})")
         return
@@ -199,6 +221,9 @@ fn (g: mut LGen) drop_lines(mark: int) {
             g.drop_rest(c)
         } else {
             g.drop_at(c.addr, c.ty)
+            if c.boxed {
+                g.call_rt("free", "ptr {c.addr}")
+            }
             if c.temp {
                 g.clear(c.addr, c.ty)
             }

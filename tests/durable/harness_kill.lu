@@ -1,0 +1,20 @@
+// run: slow
+// run: after
+// kill: 1 ready
+// The harness reads the output until `ready`, then kills the process with
+// SIGKILL: what it wrote to disk before is still there, and nothing after.
+import "std/fs"
+import "std/os"
+import "std/time"
+
+fn main() -> ! {
+    if os.args()[0] == "slow" {
+        print("started")
+        fs.write_file("marker.txt", "written before the kill")?
+        print("ready")
+        time.sleep(60s)
+        print("never printed")
+        return
+    }
+    print(fs.read_file("marker.txt")?)
+}

@@ -15,6 +15,8 @@ enum Ty {
     Bad
     /// `Json`: the text of any JSON value, kept as it is.
     Json
+    /// `Duration`: a time span in exact milliseconds. An `int` underneath.
+    Duration
     /// A struct or enum, with the type arguments of a generic one.
     Struct(name: str, args: []Ty)
     Enum(name: str, args: []Ty)
@@ -101,6 +103,7 @@ fn same(a: Ty, b: Ty) -> bool {
         ErrorT => is_kind(b, 6)
         Bad => is_kind(b, 7)
         Json => is_kind(b, 8)
+        Duration => is_kind(b, 9)
         Struct(name, args) => match b {
             Struct(other, b_args) => name == other && same_list(args, b_args)
             _ => false
@@ -187,9 +190,14 @@ fn is_kind(t: Ty, kind: int) -> bool {
         ErrorT => 6
         Bad => 7
         Json => 8
+        Duration => 9
         _ => 0
     }
     return k == kind
+}
+
+fn is_duration(t: Ty) -> bool {
+    return is_kind(t, 9)
 }
 
 fn is_int(t: Ty) -> bool {
@@ -540,6 +548,7 @@ fn show(t: Ty) -> str {
         ErrorT => "Error"
         Bad => "<error>"
         Json => "Json"
+        Duration => "Duration"
         Struct(name, args) => show_named(name, args)
         Enum(name, args) => show_named(name, args)
         Iface(name, args) => show_named(name, args)
@@ -653,6 +662,7 @@ fn type_key(t: Ty) -> str {
         Bool => "b"
         Str => "s"
         Json => "j"
+        Duration => "d"
         Struct(name, args) => "T{name.len()}{name}"
         Enum(name, args) => "T{name.len()}{name}"
         Iface(name, args) => "T{name.len()}{name}"

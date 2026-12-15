@@ -1007,6 +1007,21 @@ fn main @105-109
         call print @417-422 @417-425
           arg
             ident n @423-424
+=== tests/parse/durations.lu (exit 0)
+fn main @3-7
+  block @10-82
+    let wait @20-24
+      binary + @27-42
+        duration 30000ms @27-30
+        binary * @33-42
+          duration 250ms @33-38
+          int 2 @41-42
+    let back @51-55
+      duration -300000ms @58-61
+    method sleep @71-76 @66-80
+      ident time @66-70
+      arg
+        duration 3600000ms @77-79
 === tests/parse/err_big_int.lu (exit 0)
 error 20 39 integer literal is too large for `int`
 === tests/parse/err_call_expr.lu (exit 0)

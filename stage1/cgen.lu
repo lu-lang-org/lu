@@ -144,6 +144,7 @@ fn c_param(mode: Mode, t: Ty, name: str) -> str {
 fn c_type(t: Ty) -> str {
     return match t {
         Int => "int64_t"
+        Duration => "int64_t"
         Bool => "bool"
         Str => "lu_str"
         Json => "lu_str"
@@ -240,6 +241,7 @@ fn str_literal(text: str) -> str {
 fn has_effects(e: Expr) -> bool {
     return match e.kind {
         Int(value) => false
+        Duration(ms) => false
         Bool(value) => false
         None => false
         Ident(name) => false
@@ -607,6 +609,8 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
                 Ty.Str
             } else if name == "Json" {
                 Ty.Json
+            } else if name == "Duration" {
+                Ty.Duration
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
@@ -782,6 +786,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
                 let t = g.info.consts.get(decl.name) ?? Ty.Bad
                 let value = match decl.value.kind {
                     Int(v) => int_literal(v)
+                    Duration(ms) => int_literal(ms)
                     Bool(b) => "{b}"
                     Str(segments) => {
                         var text = ""
@@ -2111,6 +2116,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         Int(v) => {
             return int_literal(v)
         }
+        Duration(ms) => {
+            return int_literal(ms)
+        }
         Bool(b) => {
             return "{b}"
         }
@@ -2505,6 +2513,10 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
         Json => {
             // `text()`: another owned reference to the same text.
             return "lu_str_retain({r})"
+        }
+        Duration => {
+            // `ms()`: the milliseconds, which is the value itself.
+            return r
         }
         Map(key, value) => {
             return match method {
@@ -3103,6 +3115,9 @@ fn (g: Gen) as_str(e: Expr, c: str) -> str {
     }
     if is_bool(t) {
         return "lu_bool_to_str({c})"
+    }
+    if is_duration(t) {
+        return "lu_duration_to_str({c})"
     }
     return c
 }
@@ -3733,7 +3748,18 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let some = g.fresh("t_some")
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})"
     }
+    if name == "durable_open" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_durable_open({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "durable_append" || name == "durable_post" {
+        let r = c_type(fallible(Ty.Unit))
+        let f = if name == "durable_append" { "lu_durable_append" } else { "lu_durable_post" }
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = {f}({cs[0]}, {cs[1]}, &{err}); ({r})\{{ok}, {err}\}; \})"
+    }
     return match name {
+        "durable_close" => "lu_durable_close({cs[0]})"
+        "durable_crash_point" => "lu_durable_crash_point({cs[0]}, {cs[1]}, {cs[2]})"
         "close" => "lu_sock_close({cs[0]})"
         "shutdown" => "lu_sock_shutdown({cs[0]})"
         "timeout" => "lu_sock_timeout({cs[0]}, {cs[1]})"

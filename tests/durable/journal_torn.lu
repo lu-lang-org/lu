@@ -1,0 +1,33 @@
+// run: tear
+// run: repair
+// run: read
+// A crash can cut the last line short. The first process makes such a
+// journal (two records, then the start of a third); the second finds the
+// two, and the file is repaired, so its new record starts on a line of its
+// own; the third finds all three.
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+const JOURNAL = "runs/torn.jsonl"
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    if mode == "tear" {
+        let fresh = durable.journal_open(JOURNAL, "torn")?
+        durable.journal_close(JOURNAL)
+        fs.write_file(JOURNAL, "\{\"a\":1\}\n\{\"b\":2\}\n\{\"c\":")?
+        print("wrote {fs.read_file(JOURNAL)?.len()} bytes")
+        return
+    }
+    let records = durable.journal_open(JOURNAL, "torn")?
+    print("{records.len()} records")
+    if mode == "repair" {
+        print("the file has {fs.read_file(JOURNAL)?.len()} bytes")
+        durable.journal_append(JOURNAL, "\{\"d\":4\}")?
+    }
+    for r in records {
+        print(r)
+    }
+    durable.journal_close(JOURNAL)
+}

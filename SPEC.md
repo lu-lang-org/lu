@@ -901,7 +901,7 @@ select {
 }
 ```
 
-`select` waits until one case can proceed and runs it; if several can, it picks one. A receive case binds `?T` (`none` when the channel is closed). `after(ms)` fires when nothing else happened for that many milliseconds (a `Duration` such as `5s` once Lu has one). `select` is a statement.
+`select` waits until one case can proceed and runs it; if several can, it picks one. A receive case binds `?T` (`none` when the channel is closed). `after(t)` fires when nothing else happened for `t`: a `Duration` such as `5s`, or an `int` of milliseconds. `select` is a statement.
 
 A value in a send case is treated as *possibly moved* after the `select`, so it cannot be used afterwards.
 
@@ -1569,7 +1569,7 @@ vouch at mcp.lu:12:12 in remote_tool: Tool sets trusted
 
 ### Durable runs
 
-**Draft (M16, not implemented).** Nothing in this section exists yet; §18 tracks it.
+**Draft (M16, in progress).** Only the file layer under the store exists (see "Today: the journal file layer"); the rest of this section is not implemented yet. §18 tracks it.
 
 An agent can wait days for a person, and the process that runs it can stop in the meantime: a deploy, a crash, a reboot. A **durable run** writes what it does to a journal, so that the next process that opens the run goes on where the last one stopped.
 
@@ -1677,6 +1677,29 @@ interface RunStore {
 - **Capabilities.** A store is ordinary code. In a limited function, `durable.files("./runs")` needs `fs.write("./runs")`, and a store that writes over HTTP needs `net(...)`. A store is not a way out: the program chose where it writes, and what it writes is the agent's own history, just as the model's context is not a way out.
 - **Trust.** What a store holds is trusted, like the program's own files: protect it like them. Recorded values are decoded with their types, so an `Untrusted[T]` is still untrusted when it is read back.
 - **Targets.** In WebAssembly there is one process, so the file store takes no lock. In the browser there is no file store: a program gives its own `RunStore` (one that posts to its server, for example).
+- **Limits of the file store.**
+  - **WebAssembly takes no lock**, so nothing stops two WebAssembly processes from using one journal at the same time: that is not safe, and the program must make sure it does not happen.
+  - **The lock is on the file.** `flock` locks the file, not its name, but the process finds a journal it already holds by the path as written, so the same file under two spellings (`./runs/a.jsonl`, `runs/a.jsonl`, a symlink) is refused as "open in another process" (the second open cannot take the lock), not recognised as the same run.
+  - **No checksums.** A record is a line, and nothing protects it beyond the disk: a line that was damaged but still ends in a newline is not detected by the file layer. Only a last line without its newline is dropped.
+  - **Garbage lines.** `post` to a file that ends in half a line starts a new line, so the half line stays a line of its own, which is not valid JSON. A reader of an inbox skips the lines it cannot decode; a run's own journal never has them, and a value that does not decode stops the run (see "Versioning").
+
+#### Today: the journal file layer
+
+**Implemented (M16 S1 and S2).** What is built so far is the file layer that the store and the runs will stand on, in `std/durable`. A *journal* is a file of lines, one record each:
+
+| `std/durable` | |
+|---|---|
+| `durable.journal_open(path, name)` | `[]str!`: takes the journal at `path` for this process and gives its records. A new file (and its directory, one level) is made and synced. It takes an exclusive `flock` (none in WebAssembly), and fails with `` run `<name>` is open in another process `` if another process has it, or `` run `<name>` is already open in this process `` if this one does. A last line without its newline, which a crash cut short, is not a record: it is cut off the file. |
+| `durable.journal_append(path, record)` | `!`: adds a record (no newline in it) to a journal this process has taken, and returns when the disk has it: `F_FULLFSYNC` on macOS, `fsync` elsewhere (and WebAssembly). It fails with `` cannot write to `<path>`: the journal is not open `` if this process has not taken it. |
+| `durable.journal_post(path, record)` | `!`: the same append to a journal this process does not hold, with no lock: a decision left for the next process to open the run (`<id>.inbox.jsonl`). |
+| `durable.journal_close(path)` | gives the journal back. The end of the process does too. |
+| `durable.crash_point(when, kind, id)` | does nothing, unless the process was started with `LU_DURABLE_CRASH="<when> <kind> <id>"` (`when` is `after` or `before`) and the call has exactly those values: then it flushes standard output and standard error and exits with status 137 (125 in WebAssembly, since wasmtime refuses 126 and above). The run code calls it right before and right after it writes each record, so a test can stop it between any two steps (see `tests/durable.rs`). |
+
+- **Capabilities.** The journal functions are `fs.write(<path>)` for `uses` clauses and for the checks at run time: a limited function that opens or appends needs `fs.write("<dir>")`, and a path outside it is refused as for `fs.write_file`. `lu caps` lists them like any other write. `crash_point` touches nothing and needs no capability.
+- **Targets.** They work natively and in WebAssembly. In the browser they are not available: the program is refused at the call that reaches them, like `fs.read_file` (`` `durable.journal_open` is not available in the browser ``).
+- **A failed append is undone.** If a write or sync fails (disk full, a file size limit), the file is cut back to what it was, so a journal never keeps half a record. If that cut fails too, the journal is marked broken in this process and every later append fails.
+- **A post** to a file that ends in half a line (a crash) puts its record on a line of its own.
+- **Test hook.** With `LU_LINE_BUFFERED` set in the environment, standard output is line-buffered, so a harness that reads a pipe sees each line as it is printed (§13).
 
 The journal of the first example below, shortened:
 
@@ -1860,7 +1883,7 @@ The person checks the mail log, sees that the receipt went out, and denies. The 
 
 ### Budgets
 
-**Draft (M17, not implemented).** Nothing in this section exists yet; §18 tracks it.
+**Draft (M17, in progress).** Only `Duration` exists (see "Durations"); the rest of this section is not implemented yet. §18 tracks it.
 
 An agent that loops, or a fan-out of agents, can spend without bound: tokens, money and time. A **budget** bounds a block of code and everything that runs inside it: the agents it asks (and the agents that their tools ask), the tasks it spawns, and their tool calls and requests.
 
@@ -1872,11 +1895,11 @@ scope(Limits{ tokens: 50_000, micro_usd: 500_000, time: 2m }) {
 
 #### Durations
 
-Budgets need time spans, so this milestone also builds the `Duration` of §4, which the checker refuses today:
+Budgets need time spans, so this milestone also builds the `Duration` of §4. **`Duration` is implemented** (M17 S1); the rest of this section is still a draft.
 
-- Literals are an integer with a unit: `250ms`, `30s`, `2m`, `1h` (`_` may separate digits). Any other suffix is an error.
-- `Duration` is a copy type with exact milliseconds. Durations can be added and subtracted, multiplied and divided by an `int` (`n * 1s`), and compared. `d.ms()` gives the milliseconds as an `int`.
-- A duration prints in the largest exact units: `1m30s`, `250ms`, `0s`.
+- Literals are an integer with a unit: `250ms`, `30s`, `2m`, `1h` (`_` may separate digits). Any other suffix is an error. A literal has one unit: `1m30s` is not a literal, write `90s`. A minus sign in front of a literal is part of it (`-5s`).
+- `Duration` is a copy type with exact milliseconds (a 64-bit integer underneath, with the overflow checks of `int`). Durations can be added and subtracted, multiplied by an `int` on either side (`n * 1s`) and divided by an `int` (`d / 4`, truncating), and compared with `==`, `!=`, `<`, `<=`, `>` and `>=`. A duration mixed with an `int` in `+`, `-` or a comparison, `d * d`, `d / d` and `d % n` are errors, and there is no unary minus on a value (write `0s - d`). `d.ms()` gives the milliseconds as an `int`. A duration satisfies the bounds `Eq` and `Ordered`, but not `Hash`, so it is not a map key. A `const` can be a duration (`const TIMEOUT = 2m`).
+- A duration prints, and interpolates into a string, in the largest exact units: `1m30s`, `250ms`, `0s`, `1h1m1s500ms`, `-5s`.
 - It is a JSON type: its milliseconds, as an integer.
 - `after(...)` in `select` and `time.sleep` take a `Duration`. An `int` still means milliseconds there.
 
@@ -2329,6 +2352,8 @@ The output is a plain wasm32-wasip1 module for any WASI host. A program that spa
 
 - **Stack.** Every function `lu` generates checks the stack pointer on entry. A task's C stack is a block of memory of its own: 8 MiB for each of the first 32 tasks alive, 1 MiB for the next ones up to 256, and 256 KiB after that, so a few deep tasks and thousands of small ones fit in the 4 GiB of a WebAssembly memory. The main task has the 64 MiB of the module. A task that runs out panics with "a task's stack overflowed in WebAssembly"; `-DLU_WASM_STACK=<bytes>` in `LU_CFLAGS` gives every task that size.
 - **Suspending.** A task that waits is saved frame by frame in a buffer sized when it waits: 256 bytes for each function it has running (`-DLU_WASM_FRAME=<bytes>` changes it; the real cost is about 40 to 150) plus 8 KiB, up to 512 MiB (`-DLU_WASM_UNWIND_MAX=<bytes>`). A task deeper than that when it waits panics with "a task is too deep to suspend in WebAssembly".
+
+Test hooks: programs read two more environment variables for the durable-run tests (`tests/durable.rs`). `LU_DURABLE_CRASH="<after|before> <kind> <id>"` makes `durable.crash_point` stop the process there (§10, "Durable runs"). `LU_LINE_BUFFERED=1` makes standard output line-buffered, so a test that kills the process at a line sees it. When unset they cost one `getenv`: at start-up for `LU_LINE_BUFFERED`, and at the first crash point for `LU_DURABLE_CRASH`.
 
 Debugging memory: native programs read two environment variables at run time. `LU_LEAKS=1` prints `lu: N allocations leaked` on standard error when the program ends normally (`LU_LEAKS=2` also prints the call stacks that allocated the leaked blocks; build with `LU_CFLAGS="-O0 -g"` for readable frames). `LU_POISON=1` fills freed blocks with `0xDD` and keeps them, so a use after free reads garbage and a double free aborts with `lu: invalid free`.
 

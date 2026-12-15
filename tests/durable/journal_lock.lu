@@ -1,0 +1,42 @@
+// run: hold
+// run: contend
+// run: after
+// hold: 1 open
+// wasm: no, WebAssembly has one process and takes no file lock
+// A journal is open in one process at a time. The first process holds it
+// while the second tries (and fails, but can still post a record to the
+// run's inbox, which is another file); once the first is gone, the lock is
+// free, also though it was killed and never closed the journal.
+import "std/durable"
+import "std/os"
+import "std/time"
+
+const JOURNAL = "runs/lock.jsonl"
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    if mode == "hold" {
+        let records = durable.journal_open(JOURNAL, "lock")?
+        durable.journal_append(JOURNAL, "\{\"holder\":true\}")?
+        print("open")
+        time.sleep(60s)
+        return
+    }
+    if mode == "contend" {
+        durable.journal_open(JOURNAL, "lock") or err {
+            print("refused: {err.message()}")
+        }
+        durable.journal_post("runs/lock.inbox.jsonl", "\{\"decision\":\"yes\"\}")?
+        print("posted")
+        return
+    }
+    let records = durable.journal_open(JOURNAL, "lock")?
+    print("{records.len()} records: {records[0]}")
+    durable.journal_open(JOURNAL, "lock") or err {
+        print("again: {err.message()}")
+    }
+    durable.journal_close(JOURNAL)
+    let again = durable.journal_open(JOURNAL, "lock")?
+    print("closed and opened again: {again.len()} records")
+    durable.journal_close(JOURNAL)
+}

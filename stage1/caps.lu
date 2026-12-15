@@ -32,6 +32,11 @@ fn effect_of(module: str, name: str) -> int {
     if module == "sys" && is_socket_native(name) {
         return NET
     }
+    // The journal of a durable run is a file: `fs.write(<path>)` covers it. The
+    // crash point (a test hook) touches nothing.
+    if module == "sys" && name.starts_with("durable_") && name != "durable_crash_point" {
+        return FS_WRITE
+    }
     if module == "os" && name == "env" {
         return ENV
     }
@@ -365,6 +370,7 @@ fn (w: mut Walker) expr(e: Expr) {
     w.owns(w.info.ty(e), e.span)
     match e.kind {
         Int(v) => {}
+        Duration(ms) => {}
         Bool(b) => {}
         None => {}
         TypePath(n, args) => {}

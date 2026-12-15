@@ -1,0 +1,12 @@
+// error: `durable.journal_open` is not available in the browser
+import "std/durable"
+
+fn load() -> []str! {
+    return durable.journal_open("runs/a.jsonl", "a")
+}
+
+fn main() {}
+
+fn browser() -> ! {
+    print("{load()?.len()}")
+}

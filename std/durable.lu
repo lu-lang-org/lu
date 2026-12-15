@@ -1,0 +1,61 @@
+// std/durable: durable runs (SPEC §10, "Durable runs"), written in Lu over the
+// journal primitives of `std/sys`.
+//
+// The compiler adds this file to programs that import `std/durable`. A
+// function `durable__journal_open` is `durable.journal_open`. What is here
+// today is the file layer that the rest of the module (runs, steps, stores)
+// is built on: a journal is a file of lines, one record each, that survives
+// a crash.
+//
+// A journal is written to `fs.write(<path>)`: a limited function that uses
+// one needs that capability, and no other.
+
+import "std/sys"
+
+/// Takes the journal at `path` for this process and gives its records, in
+/// order. The file (and its directory, one level) is made when it is new. A
+/// journal is open in one process at a time: if another one has it, this
+/// fails with ``run `<name>` is open in another process``. A last line that
+/// a crash cut short is not a record, and is removed. Give the journal back
+/// with `journal_close`; the end of the process does too.
+fn durable__journal_open(path: str, name: str) -> []str! {
+    let text = sys.durable_open(path, name)?
+    var records: []str = []
+    if text.is_empty() {
+        return records
+    }
+    // The text ends with a newline, so the last piece is empty.
+    let lines = text.split("\n")
+    for i in 0..lines.len() - 1 {
+        records.push(lines[i])
+    }
+    return records
+}
+
+/// Adds a record (a line: no newline in it) to a journal this process has
+/// taken. When it returns, the record survives a crash: it is on the disk
+/// (`F_FULLFSYNC` on macOS, `fsync` elsewhere).
+fn durable__journal_append(path: str, record: Untrusted[str]) -> ! {
+    sys.durable_append(path, record)?
+}
+
+/// Leaves a record in a journal that this process does not hold, for the
+/// process that opens it next (a person's decision, for example). It does
+/// not take the lock, and it also syncs.
+fn durable__journal_post(path: str, record: Untrusted[str]) -> ! {
+    sys.durable_post(path, record)?
+}
+
+/// Gives the journal back, so another process can take it.
+fn durable__journal_close(path: str) {
+    sys.durable_close(path)
+}
+
+/// A place where a test can stop the process: the harness of
+/// `tests/durable.rs` sets `LU_DURABLE_CRASH` to `<after|before> <kind> <id>`,
+/// and the call with those three values flushes the output and exits with
+/// status 137. Anywhere else it does nothing. A program calls it before and
+/// after it writes the record `kind` with the id `id`.
+fn durable__crash_point(when: str, kind: str, id: str) {
+    sys.durable_crash_point(when, kind, id)
+}

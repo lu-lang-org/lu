@@ -1,0 +1,27 @@
+// run: ok
+// run: code
+// run: fail
+// run: panic
+// exit: 2 3
+// exit: 3 1
+// stderr: 3 something broke
+// exit: 4 101
+// stderr: 4 boom
+// Exit statuses and standard error: the default is 0, and `// exit:` and
+// `// stderr:` say what else a process does.
+import "std/os"
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    print("mode: {mode}")
+    if mode == "code" {
+        os.exit(3)
+    }
+    if mode == "fail" {
+        return error("something broke")
+    }
+    if mode == "panic" {
+        panic("boom")
+    }
+    print("done")
+}

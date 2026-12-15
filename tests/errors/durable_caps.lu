@@ -1,0 +1,10 @@
+// error: `save` may write files, but its `uses` clause does not allow it
+import "std/durable"
+
+fn save(record: str) -> ! uses fs.read("./runs") {
+    durable.journal_append("./runs/a.jsonl", record)?
+}
+
+fn main() -> ! {
+    save("x")?
+}

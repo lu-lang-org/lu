@@ -1,0 +1,20 @@
+// run:
+// run:
+// crash: 1 before record 2
+// A crash before the write: record 1 is on disk and record 2 never is (the
+// output has `wrote 1` and nothing after it).
+import "std/durable"
+
+const JOURNAL = "runs/before.jsonl"
+
+fn main() -> ! {
+    let old = durable.journal_open(JOURNAL, "before")?
+    print("found {old.len()} records")
+    for n in 1..4 {
+        durable.crash_point("before", "record", "{n}")
+        durable.journal_append(JOURNAL, "\{\"n\":{n}\}")?
+        durable.crash_point("after", "record", "{n}")
+        print("wrote {n}")
+    }
+    durable.journal_close(JOURNAL)
+}

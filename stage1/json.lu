@@ -63,6 +63,7 @@ fn with_description(schema: str, doc: str) -> str {
 fn json_schema(info: Info, t: Ty, visiting: mut []str) -> str {
     return match t {
         Int => "\{\"type\":\"integer\"\}"
+        Duration => "\{\"type\":\"integer\"\}"
         Bool => "\{\"type\":\"boolean\"\}"
         Str => "\{\"type\":\"string\"\}"
         List(item) => "\{\"type\":\"array\",\"items\":{json_schema(info, item, mut visiting)}\}"
@@ -167,6 +168,7 @@ fn collect_json_types(info: Info, t: Ty, out: mut map[str]Ty) {
 fn is_json_builtin(t: Ty) -> bool {
     return match t {
         Int => true
+        Duration => true
         Bool => true
         Str => true
         _ => false

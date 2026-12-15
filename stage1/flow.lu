@@ -285,6 +285,7 @@ fn reads_overlap(e: Expr, path: []str) -> bool {
         }
         Propagate(inner) => reads_overlap(inner, path)
         Int(value) => false
+        Duration(ms) => false
         Bool(value) => false
         None => false
         Ident(name) => false

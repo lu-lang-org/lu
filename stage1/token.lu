@@ -1,9 +1,11 @@
 // Tokens produced by the lexer.
 
-/// Token kinds. `Ident`, `Int` and `Str` carry a payload in `Token`.
+/// Token kinds. `Ident`, `Int`, `Duration` and `Str` carry a payload in `Token`.
 enum Kind {
     Ident
     Int
+    /// A number with a unit (`30s`): `neg_value` is its milliseconds.
+    Duration
     Str
 
     // Keywords
@@ -168,6 +170,7 @@ fn (k: Kind) ends_statement() -> bool {
     return match k {
         Ident => true
         Int => true
+        Duration => true
         Str => true
         True => true
         False => true
@@ -212,6 +215,7 @@ fn (k: Kind) name() -> str {
     return match k {
         Ident => "Ident"
         Int => "Int"
+        Duration => "Duration"
         Str => "Str"
         Fn => "Fn"
         Let => "Let"

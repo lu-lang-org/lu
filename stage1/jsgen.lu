@@ -224,6 +224,9 @@ fn generate_js(program: Program, info: Info, map: SourceMap, r: Reach, entry: st
                         Int(v) => {
                             value = g.int_literal(v, c.value.span)
                         }
+                        Duration(ms) => {
+                            value = g.int_literal(ms, c.value.span)
+                        }
                         Bool(b) => {
                             value = "{b}"
                         }
@@ -522,6 +525,8 @@ fn (g: JsGen) resolve(t: TypeExpr) -> Ty {
                 Ty.Str
             } else if name == "Json" {
                 Ty.Json
+            } else if name == "Duration" {
+                Ty.Duration
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
@@ -636,6 +641,7 @@ fn (g: mut JsGen) clone_of(t: Ty, js: str) -> str {
 fn (g: JsGen) zero(t: Ty) -> str {
     return match t {
         Int => "0"
+        Duration => "0"
         Bool => "false"
         Str => "\"\""
         Json => "\"\""
@@ -1217,6 +1223,9 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
         Int(v) => {
             return g.int_literal(v, e.span)
         }
+        Duration(ms) => {
+            return g.int_literal(ms, e.span)
+        }
         Bool(b) => {
             return "{b}"
         }
@@ -1513,6 +1522,9 @@ fn (g: JsGen) as_str(e: Expr, js: str) -> str {
     let t = untrusted_inner(g.info.final_ty(e))
     if is_int(t) || is_bool(t) {
         return "String({js})"
+    }
+    if is_duration(t) {
+        return "$duration_str({js})"
     }
     return js
 }
@@ -1982,6 +1994,10 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
             return "{r}.message"
         }
         Json => {
+            return r
+        }
+        Duration => {
+            // `ms()`: the milliseconds, which is the value itself.
             return r
         }
         Map(key, value) => {
@@ -2556,7 +2572,7 @@ fn (g: mut JsGen) json_call(e: Expr, args: []Arg) -> str {
 }
 
 fn (g: mut JsGen) json_enc(t: Ty, v: str) -> str {
-    if is_int(t) {
+    if is_int(t) || is_duration(t) {
         return "String({v})"
     }
     if is_bool(t) {
@@ -2574,7 +2590,7 @@ fn (g: mut JsGen) json_enc(t: Ty, v: str) -> str {
 }
 
 fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
-    if is_int(t) {
+    if is_int(t) || is_duration(t) {
         return "{p}.int()"
     }
     if is_bool(t) {
@@ -2593,7 +2609,7 @@ fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
 
 /// A decoder function for a type: `(p) => value`, undefined on failure.
 fn (g: mut JsGen) json_decoder(t: Ty) -> str {
-    if is_int(t) || is_bool(t) || is_str(t) || is_json(t) {
+    if is_int(t) || is_duration(t) || is_bool(t) || is_str(t) || is_json(t) {
         return "(p) => {g.json_dec(t, "p")}"
     }
     let key = type_key(t)

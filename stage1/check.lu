@@ -241,7 +241,7 @@ fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
         c.error("`{name}` is a built-in function and cannot be redefined", span)
     } else if !c.allow_reserved && name.contains("__") && span.start < c.std_from {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
-    } else if name == "Error" || name == "Json" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Atomic" {
+    } else if name == "Error" || name == "Json" || name == "Duration" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
     } else if name == "Eq" || name == "Ordered" || name == "Hash" || name == "Clone" {
         c.error("`{name}` is a built-in bound and cannot be redefined", span)
@@ -317,13 +317,13 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable"
                 if known || std_only {
                     // Imports apply to the whole module, so several files may import the same module.
                     let parts = path.split("/")
                     c.imports.set(parts[parts.len() - 1], true)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock` and `std/ui`")
+                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui` and `std/durable`")
                 }
             }
             Interface(i) => {
@@ -561,7 +561,7 @@ fn (c: mut Checker) fn_sig(f: FnDecl) -> FnSig {
 }
 
 fn is_builtin_type(name: str) -> bool {
-    for n in ["int", "bool", "str", "Error", "Json", "map", "chan", "Task", "Mutex", "Shared", "Atomic"] {
+    for n in ["int", "bool", "str", "Error", "Json", "Duration", "map", "chan", "Task", "Mutex", "Shared", "Atomic"] {
         if n == name {
             return true
         }
@@ -624,6 +624,7 @@ fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
     }
     return match t {
         Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        Duration => bound == "Eq" || bound == "Ordered"
         Bool => bound == "Eq"
         Str => bound == "Eq" || bound == "Hash"
         Untrusted(inner) => c.satisfies(inner, bound)
@@ -1226,6 +1227,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if name == "Json" {
                 return Ty.Json
             }
+            if name == "Duration" {
+                return Ty.Duration
+            }
             // A task that returns nothing.
             if name == "Task" {
                 return Ty.Handle(HandleKind.Task, Ty.Unit)
@@ -1263,7 +1267,7 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
 }
 
 fn is_unsupported_number(name: str) -> bool {
-    for n in ["uint", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "byte", "f32", "f64", "rune", "Duration"] {
+    for n in ["uint", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "byte", "f32", "f64", "rune"] {
         if n == name {
             return true
         }
@@ -1341,6 +1345,9 @@ fn (c: Checker) named(name: str) -> Ty {
     if name == "Json" {
         return Ty.Json
     }
+    if name == "Duration" {
+        return Ty.Duration
+    }
     if c.is_type_param(name) {
         return Ty.Param(name)
     }
@@ -1356,6 +1363,7 @@ fn (c: Checker) named(name: str) -> Ty {
 fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
     return match t {
         Int => true
+        Duration => true
         Bool => true
         Str => true
         Bad => true
@@ -1386,6 +1394,7 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
 fn (c: mut Checker) check_const(decl: ConstDecl) {
     let is_literal = match decl.value.kind {
         Int(value) => true
+        Duration(ms) => true
         Bool(value) => true
         Str(segments) => {
             var plain = true
@@ -1410,8 +1419,8 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
     let ty = c.check_value(decl.value, none)
     if let declared_expr = decl.ty {
         let declared = c.resolve_type(declared_expr)
-        if !is_int(declared) && !is_bool(declared) && !is_str(declared) && !is_bad(declared) {
-            c.error("a constant must be an `int`, `bool` or `str`", declared_expr.span)
+        if !is_int(declared) && !is_duration(declared) && !is_bool(declared) && !is_str(declared) && !is_bad(declared) {
+            c.error("a constant must be an `int`, `Duration`, `bool` or `str`", declared_expr.span)
         }
         c.expect_type(ty, declared, decl.value.span)
         c.info.consts.set(decl.name, declared)
@@ -2713,6 +2722,9 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Int(value) => {
             ty = Ty.Int
         }
+        Duration(ms) => {
+            ty = Ty.Duration
+        }
         Bool(value) => {
             ty = Ty.Bool
         }
@@ -2725,7 +2737,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                         // Interpolating untrusted data gives untrusted text.
                         let held = untrusted_inner(t)
                         tainted = tainted || is_untrusted(t)
-                        if !is_int(held) && !is_bool(held) && !is_str(held) && !is_bad(held) {
+                        if !is_int(held) && !is_duration(held) && !is_bool(held) && !is_str(held) && !is_bad(held) {
                             c.error("cannot interpolate a value of type `{show(t)}`", x.span)
                         }
                     }
@@ -3237,12 +3249,27 @@ fn (c: Checker) module_ref(receiver: Expr) -> ?str {
     }
 }
 
+/// Checks a span of time: a `Duration`, or an `int` of milliseconds.
+fn (c: mut Checker) check_millis(e: Expr) {
+    let t = c.check_value(e, none)
+    if !is_duration(t) {
+        c.expect_type(t, Ty.Int, e.span)
+    }
+}
+
 fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Span, args: []Arg, expected: ?Ty) -> Ty {
     // A module written in Lu (`std/ai`): `ai.model(x)` calls `ai__model`.
     let lu_name = "{module}__{name}"
     if module_fn(module, name).is_none() && c.info.fns.has(lu_name) {
         c.info.lu_module_calls.set(e.id, lu_name)
         return c.check_call(e, lu_name, span, [], args, expected)
+    }
+    // `time.sleep` takes a `Duration`, or an `int` of milliseconds.
+    if module == "time" && name == "sleep" && args.len() == 1 && !args[0].mut_mark {
+        c.info.arg_modes.set(args[0].e.id, Mode.Read)
+        c.check_millis(args[0].e)
+        c.info.module_calls.set(e.id, true)
+        return Ty.Unit
     }
     if let sig = module_fn(module, name) {
         c.check_args("`{module}.{name}`", span, sig.params, [], args)
@@ -3494,7 +3521,7 @@ fn (c: mut Checker) check_select(e: Expr, arms: []SelectArm) {
                 if timeouts > 1 {
                     c.error("a `select` has at most one `after` case", arm.span)
                 }
-                c.check_against(ms, Ty.Int)
+                c.check_millis(ms)
             }
         }
         match arm.body {
@@ -3713,6 +3740,7 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
     return match t {
         // A type parameter is checked in each expansion.
         Int => none
+        Duration => none
         Bool => none
         Str => none
         Json => none
@@ -4007,6 +4035,9 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
         if is_int(l) && is_int(r) {
             return Ty.Int
         }
+        if is_duration(l) && is_duration(r) {
+            return Ty.Duration
+        }
         if is_str(l) && is_str(r) {
             return Ty.Str
         }
@@ -4014,6 +4045,15 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
         return Ty.Bad
     }
     if arithmetic {
+        // Durations add and subtract with durations, and are scaled by an `int`.
+        if is_duration(l) || is_duration(r) {
+            let scaled = (op == "*" && ((is_duration(l) && is_int(r)) || (is_int(l) && is_duration(r)))) || (op == "/" && is_duration(l) && is_int(r))
+            if (op == "-" && is_duration(l) && is_duration(r)) || scaled {
+                return Ty.Duration
+            }
+            c.error(mismatch, span)
+            return Ty.Duration
+        }
         if !is_int(l) || !is_int(r) {
             c.error(mismatch, span)
         }
@@ -4026,6 +4066,7 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
         }
         match l {
             Int => {}
+            Duration => {}
             Bool => {}
             Str => {}
             Enum(name, args) => {
@@ -4061,7 +4102,7 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
             if !c.satisfies(l, "Ordered") {
                 c.error_help("values of type `{param}` cannot be ordered with `{op}`", span, "add a bound to the type parameter: `{param}: Ordered`")
             }
-        } else if !is_int(l) || !is_int(r) {
+        } else if !(is_int(l) && is_int(r)) && !(is_duration(l) && is_duration(r)) {
             c.error(mismatch, span)
         }
         return Ty.Bool
@@ -4600,6 +4641,9 @@ fn (c: mut Checker) check_untrusted_method(e: Expr, receiver: Expr, recv_ty: Ty,
             Json => {
                 found = builtin_method(recv_ty, method)
             }
+            Duration => {
+                found = builtin_method(recv_ty, method)
+            }
             _ => {}
         }
     }
@@ -4888,7 +4932,7 @@ fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
     if callee == "print" {
         let t = c.check_value(args[0].e, none)
         let printable = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
-        if !is_int(printable) && !is_bool(printable) && !is_str(printable) && !is_bad(printable) {
+        if !is_int(printable) && !is_duration(printable) && !is_bool(printable) && !is_str(printable) && !is_bad(printable) {
             c.error_help("cannot print a value of type `{show(t)}`", args[0].e.span, "print its parts, e.g. `print(\"\{p.x\}\")`")
         }
     } else if callee == "panic" || callee == "error" {

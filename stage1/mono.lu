@@ -302,6 +302,7 @@ fn type_code(t: Ty) -> str {
         Unit => "v"
         ErrorT => "e"
         Json => "j"
+        Duration => "d"
         List(item) => "L{type_code(item)}"
         Optional(inner) => "O{type_code(inner)}"
         Untrusted(inner) => "U{type_code(inner)}"
@@ -506,6 +507,8 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
                 Ty.ErrorT
             } else if name == "Json" {
                 Ty.Json
+            } else if name == "Duration" {
+                Ty.Duration
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if let bound = env.get(name) {
@@ -576,6 +579,7 @@ fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
         Str => TypeKind.Named("str")
         ErrorT => TypeKind.Named("Error")
         Json => TypeKind.Named("Json")
+        Duration => TypeKind.Named("Duration")
         Struct(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         Enum(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         Iface(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
@@ -899,6 +903,7 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
     }
     let kind = match e.kind {
         Int(v) => ExprKind.Int(v)
+        Duration(ms) => ExprKind.Duration(ms)
         Bool(b) => ExprKind.Bool(b)
         None => ExprKind.None
         Ident(n) => ExprKind.Ident(n)

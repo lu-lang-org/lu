@@ -58,6 +58,23 @@ function $print(s) {
     $out(s + "\n");
 }
 
+// A `Duration` (milliseconds) in the largest exact units: `1m30s`, `250ms`, `0s`.
+function $duration_str(ms) {
+    if (ms === 0) {
+        return "0s";
+    }
+    let m = Math.abs(ms);
+    let out = ms < 0 ? "-" : "";
+    for (const [unit, name] of [[3600000, "h"], [60000, "m"], [1000, "s"], [1, "ms"]]) {
+        const k = Math.floor(m / unit);
+        m -= k * unit;
+        if (k > 0) {
+            out += k + name;
+        }
+    }
+    return out;
+}
+
 // -------------------------------------------------------------------- integers
 
 const $MAX = Number.MAX_SAFE_INTEGER;

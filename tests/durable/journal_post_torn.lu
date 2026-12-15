@@ -1,0 +1,24 @@
+// run:
+// A record posted to a file that a crash left with half a line goes on a
+// line of its own: the half line stays garbage by itself, and is not merged
+// into the new record. (Whoever reads a journal that others post to, an
+// inbox, skips the lines that are not records.)
+import "std/durable"
+import "std/fs"
+
+const INBOX = "runs/torn.inbox.jsonl"
+
+fn main() -> ! {
+    let fresh = durable.journal_open(INBOX, "torn")?
+    durable.journal_close(INBOX)
+    fs.write_file(INBOX, "\{\"a\":1\}\n\{\"b\":")?
+    durable.journal_post(INBOX, "\{\"c\":3\}")?
+    durable.journal_post(INBOX, "\{\"d\":4\}")?
+    print(fs.read_file(INBOX)?)
+    let records = durable.journal_open(INBOX, "torn")?
+    print("{records.len()} lines")
+    for r in records {
+        print(r)
+    }
+    durable.journal_close(INBOX)
+}

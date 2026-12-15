@@ -59,6 +59,7 @@ fn valid_programs() -> Vec<PathBuf> {
     lu_files(&tests.join("run"), &mut programs);
     lu_files(&tests.join("js"), &mut programs);
     lu_files(&tests.join("dom"), &mut programs);
+    lu_files(&tests.join("durable"), &mut programs);
     programs.push(tests.join("fullstack").join("app.lu"));
     lu_files(&repo().join("examples"), &mut programs);
     programs.sort();
@@ -180,6 +181,7 @@ fn parse_snapshot() {
 fn caps_snapshot() {
     let mut programs = files_in("run");
     programs.extend(files_in("js"));
+    programs.extend(files_in("durable"));
     snapshot("caps", "caps", programs);
 }
 
@@ -415,7 +417,7 @@ fn render_stdlib() -> String {
     let mut out = String::from(
         "// Generated from `std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
     );
-    let modules = ["http", "ai", "ui"];
+    let modules = ["http", "ai", "ui", "durable"];
     for m in modules {
         let src = std::fs::read_to_string(repo().join("std").join(format!("{m}.lu"))).unwrap();
         out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));

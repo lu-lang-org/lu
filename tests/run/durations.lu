@@ -1,0 +1,91 @@
+// `Duration`: literals with a unit, exact milliseconds, arithmetic, printing,
+// JSON, and `after(...)` and `time.sleep` taking a duration or an `int`.
+import "std/time"
+
+struct Settings {
+    pause: Duration
+    steps: []Duration
+    limit: ?Duration
+}
+
+const TIMEOUT = 2m
+
+fn twice(d: Duration) -> Duration {
+    return d * 2
+}
+
+fn longest[T: Ordered](a: T, b: T) -> T {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+fn main() {
+    // Printing uses the largest exact units.
+    print(90s)
+    print(250ms)
+    print(0s)
+    print(1h)
+    print(3661500ms)
+    print(-5s)
+    print(1_000ms)
+    print(TIMEOUT)
+
+    let a = 90s
+    let b = 250ms
+    print("{a + b} {a - b} {3 * b} {b * 3} {a / 4}")
+    print(a.ms())
+    print((a - 91s).ms())
+    print(twice(a))
+    // A minus sign in front of a literal takes the method call after it.
+    print(-5s.ms())
+
+    // Comparison.
+    print(a > b)
+    print(a < b)
+    print(a >= 90_000ms)
+    print(b <= 250ms)
+    print(a == 90s + 0ms)
+    print(a != b)
+    print(longest(a, b))
+
+    // In a collection and an optional.
+    let all = [1s, 500ms, 2m]
+    var total = 0s
+    for d in all {
+        total = total + d
+    }
+    print(total)
+    let by_name = {"fast": 10ms, "slow": 1h}
+    print(by_name.get("slow") ?? 0s)
+    let none_yet: ?Duration = none
+    print(none_yet ?? 7s)
+
+    // JSON: the milliseconds, as an integer.
+    let s = Settings{ pause: 2s, steps: [1s, 1500ms], limit: 3m }
+    print(to_json(s))
+    let back = from_json[Settings]("\{\"pause\":1500,\"steps\":[10,20],\"limit\":null\}") or err { Settings{} }
+    print(back.pause)
+    print(back.steps[1])
+    print(back.limit.is_none())
+    let zero = Settings{}
+    print(zero.pause)
+
+    // `after` and `time.sleep` take a duration, or an `int` of milliseconds.
+    time.sleep(10ms)
+    time.sleep(5)
+    let never = chan[int]()
+    select {
+        v = <-never => print("received")
+        after(20ms) => print("timeout")
+    }
+    select {
+        v = <-never => print("received")
+        after(TIMEOUT / 6000) => print("timeout again")
+    }
+    select {
+        v = <-never => print("received")
+        after(15) => print("timeout in milliseconds")
+    }
+}

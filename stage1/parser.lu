@@ -192,6 +192,7 @@ fn (p: Parser) describe() -> str {
     return match p.peek() {
         Ident => "identifier `{p.tokens[p.pos].text}`"
         Int => "integer `{magnitude(p.tokens[p.pos].neg_value)}`"
+        Duration => "duration `{magnitude(p.tokens[p.pos].neg_value)}ms`"
         Str => "string literal"
         Semi => "end of statement"
         Eof => "end of file"
@@ -931,6 +932,13 @@ fn (p: mut Parser) unary() -> Expr! {
         let end = p.bump()
         return p.node(ExprKind.Int(value), join(start, end))
     }
+    if k == Kind.Minus && p.at(Kind.Duration) {
+        let value = p.tokens[p.pos].neg_value
+        let end = p.bump()
+        // `-5s.ms()` is `(-5s).ms()`: the literal takes the postfix operations.
+        let literal = p.node(ExprKind.Duration(value), join(start, end))
+        return p.postfix_rest(literal)
+    }
     let operand = p.unary()?
     let span = join(start, operand.span)
     let op = if k == Kind.Minus { "-" } else { "!" }
@@ -938,7 +946,13 @@ fn (p: mut Parser) unary() -> Expr! {
 }
 
 fn (p: mut Parser) postfix() -> Expr! {
-    var e = p.primary()?
+    let first = p.primary()?
+    return p.postfix_rest(first)
+}
+
+/// The `.field`, `.method(...)`, `[index]` and `?` that follow `first`.
+fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
+    var e = first
     for {
         let k = p.peek()
         if k == Kind.Dot {
@@ -987,6 +1001,14 @@ fn (p: mut Parser) primary() -> Expr! {
             return p.fail("integer literal is too large for `int`", span)
         }
         return p.node(ExprKind.Int(-neg), span)
+    }
+    if k == Kind.Duration {
+        let neg = p.tokens[p.pos].neg_value
+        p.bump()
+        if neg == MIN_INT {
+            return p.fail("duration literal is too large", span)
+        }
+        return p.node(ExprKind.Duration(-neg), span)
     }
     if k == Kind.True || k == Kind.False {
         p.bump()

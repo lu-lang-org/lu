@@ -1,0 +1,20 @@
+// run:
+// What a journal refuses: a record with a newline, and a write to a journal
+// this process has not taken.
+import "std/durable"
+
+fn main() -> ! {
+    durable.journal_append("runs/none.jsonl", "\{\"a\":1\}") or err {
+        print(err.message())
+    }
+    let records = durable.journal_open("runs/errors.jsonl", "errors")?
+    print("{records.len()} records")
+    durable.journal_append("runs/errors.jsonl", "two\nlines") or err {
+        print(err.message())
+    }
+    durable.journal_append("runs/errors.jsonl", "fine")?
+    durable.journal_close("runs/errors.jsonl")
+    durable.journal_append("runs/errors.jsonl", "too late") or err {
+        print(err.message())
+    }
+}

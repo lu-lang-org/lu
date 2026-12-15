@@ -541,6 +541,29 @@ static lu_str lu_int_to_str(int64_t v) {
     return r;
 }
 
+/* A `Duration` (milliseconds) in the largest exact units: `1m30s`, `250ms`, `0s`. */
+static lu_str lu_duration_to_str(int64_t ms) {
+    char tmp[96];
+    int n = 0;
+    if (ms == 0) {
+        memcpy(tmp, "0s", 2);
+        n = 2;
+    } else {
+        uint64_t m = ms < 0 ? (uint64_t)0 - (uint64_t)ms : (uint64_t)ms;
+        if (ms < 0) tmp[n++] = '-';
+        static const uint64_t unit[4] = {3600000, 60000, 1000, 1};
+        static const char *const name[4] = {"h", "m", "s", "ms"};
+        for (int i = 0; i < 4; i++) {
+            uint64_t k = m / unit[i];
+            m %= unit[i];
+            if (k > 0) n += snprintf(tmp + n, sizeof tmp - (size_t)n, "%llu%s", (unsigned long long)k, name[i]);
+        }
+    }
+    lu_str r = lu_str_new(n);
+    memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
+    return r;
+}
+
 static lu_str lu_bool_to_str(bool v) {
     return v ? LU_STR("true", 4) : LU_STR("false", 5);
 }
@@ -1134,6 +1157,343 @@ static bool lu_fs_exists(lu_str path) {
     bool exists = stat(cpath, &st) == 0;
     lu_free(cpath);
     return exists;
+}
+
+/* -------------------------------------------- durable journals (SPEC §10)
+ *
+ * A journal is a file of lines, one record each (`std/durable` writes JSON).
+ * Everything here is `fs.write(<path>)` for the capability check.
+ *
+ * - lu_durable_open takes the journal for this process: it creates the file
+ *   (and its directory, one level) if it is new, takes an exclusive `flock`,
+ *   reads the records, and cuts off a last line that a crash left unfinished.
+ *   The system releases the lock when the process dies, so a crash never
+ *   leaves a journal locked. WebAssembly has one process: no lock there.
+ * - lu_durable_append adds a record, and does not return until the disk has
+ *   it: `fsync`, or `F_FULLFSYNC` on macOS, where `fsync` alone only reaches
+ *   the drive's cache.
+ * - lu_durable_post leaves a record in a journal that this process does not
+ *   hold (a person's decision, for a run another process will open).
+ * - lu_durable_crash_point stops the process where a test asks (`LU_DURABLE_CRASH`).
+ */
+#ifndef LU_WASM
+#include <sys/file.h>
+#endif
+#ifndef O_CLOEXEC
+#define O_CLOEXEC 0
+#endif
+
+typedef struct lu_journal {
+    char *path;
+    int fd;
+    /* A write failed and could not be cut off again: no more appends. */
+    bool failed;
+    struct lu_journal *next;
+} lu_journal;
+
+static lu_journal *lu_journals = NULL;
+static pthread_mutex_t lu_journals_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Waits until the file's bytes are on the disk. */
+static bool lu_durable_sync(int fd) {
+#ifdef F_FULLFSYNC
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+    /* A file system without it (a network share, say): fall back to fsync. */
+#endif
+    int r;
+    do r = fsync(fd); while (r != 0 && errno == EINTR);
+    return r == 0;
+}
+
+/* The directory part of a path, as a new C string ("." for a bare name). */
+static char *lu_durable_parent(const char *path) {
+    const char *slash = strrchr(path, '/');
+    size_t n = slash ? (size_t)(slash - path) : 0;
+    char *dir = lu_alloc((int64_t)n + 2);
+    if (!slash) {
+        strcpy(dir, ".");
+    } else if (n == 0) {
+        strcpy(dir, "/");
+    } else {
+        memcpy(dir, path, n);
+        dir[n] = '\0';
+    }
+    return dir;
+}
+
+/* Makes a new directory entry survive a crash. A directory that cannot be synced (some file systems) is not an error. */
+static void lu_durable_sync_dir(const char *dir) {
+    int fd = open(dir, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)lu_durable_sync(fd);
+    close(fd);
+}
+
+/* "<before>`<name>`<after>" */
+static lu_error lu_durable_note(const char *before, lu_str name, const char *after) {
+    int64_t n = (int64_t)strlen(before) + name.len + (int64_t)strlen(after) + 8;
+    lu_str m = lu_str_new(n);
+    m.len = snprintf((char *)m.ptr, (size_t)n, "%s`%.*s`%s", before, (int)name.len, (const char *)name.ptr, after);
+    return (lu_error){m};
+}
+
+/* Opens a journal file, creating it (and its directory) when it is new. */
+static int lu_durable_open_fd(lu_str path, int flags, bool *created, lu_error *err) {
+    if (memchr(path.ptr, 0, (size_t)path.len)) {
+        *err = lu_durable_note("cannot open ", path, ": the path contains a NUL byte");
+        return -1;
+    }
+    char *cpath = lu_cstr(path);
+    char *dir = lu_durable_parent(cpath);
+    struct stat st;
+    bool made_dir = false;
+    if (stat(dir, &st) != 0 && errno == ENOENT && mkdir(dir, 0777) == 0) made_dir = true;
+    int fd = open(cpath, flags | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    *created = fd >= 0;
+    if (fd < 0 && errno == EEXIST) fd = open(cpath, flags | O_CLOEXEC);
+    int saved = errno;
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot open", path);
+    } else if (*created || made_dir) {
+        lu_durable_sync_dir(dir);
+        if (made_dir) {
+            char *up = lu_durable_parent(dir);
+            lu_durable_sync_dir(up);
+            lu_free(up);
+        }
+    }
+    lu_free(dir);
+    lu_free(cpath);
+    return fd;
+}
+
+static bool lu_durable_write_all(int fd, const uint8_t *p, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        p += w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
+/* Writes `record` and a newline in one `write`, and syncs. */
+static bool lu_durable_write_record(int fd, lu_str path, lu_str record, bool lead_newline, bool *broken, lu_error *err) {
+    if (memchr(record.ptr, '\n', (size_t)record.len)) {
+        *err = lu_durable_note("cannot write to ", path, ": a record cannot contain a newline");
+        return false;
+    }
+    /* Where the file ends now: a write that fails halfway (disk full, file
+     * size limit) is cut off again, so no half record stays in the journal. */
+    off_t end = lseek(fd, 0, SEEK_END);
+    size_t lead = lead_newline ? 1 : 0;
+    uint8_t *line = lu_alloc(record.len + 2);
+    if (lead) line[0] = '\n';
+    if (record.len > 0) memcpy(line + lead, record.ptr, (size_t)record.len);
+    line[lead + (size_t)record.len] = '\n';
+    bool ok = lu_durable_write_all(fd, line, lead + (size_t)record.len + 1);
+    int saved = errno;
+    lu_free(line);
+    errno = saved;
+    const char *verb = "cannot write to";
+    if (ok && !lu_durable_sync(fd)) {
+        ok = false;
+        verb = "cannot sync";
+    }
+    if (ok) return true;
+    *err = lu_error_from_errno(verb, path);
+    if (end < 0 || ftruncate(fd, end) != 0) *broken = true;
+    return false;
+}
+
+static lu_journal *lu_journal_find(lu_str path) {
+    for (lu_journal *j = lu_journals; j; j = j->next) {
+        if ((int64_t)strlen(j->path) == path.len && memcmp(j->path, path.ptr, (size_t)path.len) == 0) return j;
+    }
+    return NULL;
+}
+
+/* Takes the journal at `path` for this process and gives its complete lines
+ * (each ends with a newline). `name` is how the run is called in errors. */
+static bool lu_durable_open(lu_str path, lu_str name, lu_str *content, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    pthread_mutex_lock(&lu_journals_mu);
+    bool ok = false;
+    if (lu_journal_find(path)) {
+        *err = lu_durable_note("run ", name, " is already open in this process");
+        goto done;
+    }
+    bool created = false;
+    int fd = lu_durable_open_fd(path, O_RDWR | O_APPEND, &created, err);
+    if (fd < 0) goto done;
+#ifndef LU_WASM
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        int saved = errno;
+        close(fd);
+        if (saved == EWOULDBLOCK) {
+            *err = lu_durable_note("run ", name, " is open in another process");
+        } else {
+            errno = saved;
+            *err = lu_error_from_errno("cannot lock", path);
+        }
+        goto done;
+    }
+#endif
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        *err = lu_error_from_errno("cannot read", path);
+        close(fd);
+        goto done;
+    }
+    int64_t size = (int64_t)st.st_size;
+    uint8_t *buf = lu_sbuf_alloc(size > 0 ? size : 1);
+    int64_t got = 0;
+    while (got < size) {
+        ssize_t r = pread(fd, buf + got, (size_t)(size - got), (off_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += r;
+    }
+    if (got < size) {
+        *err = lu_error_from_errno("cannot read", path);
+        lu_sbuf_free(buf);
+        close(fd);
+        goto done;
+    }
+    /* Keep up to the last newline: what follows is a record that a crash cut short. */
+    int64_t keep = size;
+    while (keep > 0 && buf[keep - 1] != '\n') keep--;
+    if (keep < size) {
+        if (ftruncate(fd, (off_t)keep) != 0 || !lu_durable_sync(fd)) {
+            *err = lu_error_from_errno("cannot repair", path);
+            lu_sbuf_free(buf);
+            close(fd);
+            goto done;
+        }
+    }
+    if (!lu_utf8_valid(buf, keep)) {
+        *err = lu_durable_note("cannot read ", path, ": the journal is not valid UTF-8");
+        lu_sbuf_free(buf);
+        close(fd);
+        goto done;
+    }
+    if (keep == 0) {
+        lu_sbuf_free(buf);
+        *content = (lu_str){0};
+    } else {
+        *content = lu_str_adopt(buf, keep);
+    }
+    /* The table is plain malloc: a journal still open at exit is not a leak (the end of the process closes it). */
+    lu_journal *j = malloc(sizeof *j);
+    char *kept = lu_cstr(path);
+    j->path = strdup(kept);
+    lu_free(kept);
+    j->fd = fd;
+    j->failed = false;
+    j->next = lu_journals;
+    lu_journals = j;
+    ok = true;
+done:
+    pthread_mutex_unlock(&lu_journals_mu);
+    return ok;
+}
+
+/* Adds a record to a journal this process has taken, and waits for the disk. */
+static bool lu_durable_append(lu_str path, lu_str record, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    /* The lock is held across the write: a `journal_close` from another task
+     * cannot close the file under it. */
+    pthread_mutex_lock(&lu_journals_mu);
+    lu_journal *j = lu_journal_find(path);
+    bool ok = false;
+    if (!j) {
+        *err = lu_durable_note("cannot write to ", path, ": the journal is not open");
+    } else if (j->failed) {
+        *err = lu_durable_note("cannot write to ", path, ": an earlier write failed and could not be undone, so the journal is not safe to use");
+    } else {
+        ok = lu_durable_write_record(j->fd, path, record, false, &j->failed, err);
+    }
+    pthread_mutex_unlock(&lu_journals_mu);
+    return ok;
+}
+
+/* Leaves a record in a journal that this process does not hold. */
+static bool lu_durable_post(lu_str path, lu_str record, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    bool created = false;
+    int fd = lu_durable_open_fd(path, O_RDWR | O_APPEND, &created, err);
+    if (fd < 0) return false;
+    /* A file that ends in the middle of a line (a crash cut it short): the
+     * record starts a line of its own, and the partial line stays garbage by itself. */
+    bool lead = false;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        uint8_t last = '\n';
+        if (pread(fd, &last, 1, st.st_size - 1) == 1 && last != '\n') lead = true;
+    }
+    bool broken = false;
+    bool ok = lu_durable_write_record(fd, path, record, lead, &broken, err);
+    close(fd);
+    return ok;
+}
+
+/* Gives the journal back. */
+static void lu_durable_close(lu_str path) {
+    pthread_mutex_lock(&lu_journals_mu);
+    for (lu_journal **p = &lu_journals; *p; p = &(*p)->next) {
+        lu_journal *j = *p;
+        if ((int64_t)strlen(j->path) == path.len && memcmp(j->path, path.ptr, (size_t)path.len) == 0) {
+            *p = j->next;
+#ifndef LU_WASM
+            flock(j->fd, LOCK_UN);
+#endif
+            close(j->fd);
+            free(j->path);
+            free(j);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&lu_journals_mu);
+}
+
+/* A test says where the process must stop: `LU_DURABLE_CRASH="<after|before> <kind> <id>"`.
+ * The program calls this around each record it writes; at the named one, the
+ * process flushes its output and exits with 137, as a killed one does (125 in
+ * WebAssembly: wasmtime refuses 126 and above). */
+static void lu_durable_crash_point(lu_str when, lu_str kind, lu_str id) {
+    static const char *spec = NULL;
+    static int looked = 0;
+    if (!looked) {
+        spec = getenv("LU_DURABLE_CRASH");
+        looked = 1;
+    }
+    if (!spec) return;
+    size_t want = (size_t)(when.len + kind.len + id.len + 2);
+    if (strlen(spec) != want) return;
+    char *text = lu_alloc((int64_t)want + 1);
+    snprintf(text, want + 1, "%.*s %.*s %.*s", (int)when.len, (const char *)when.ptr, (int)kind.len, (const char *)kind.ptr, (int)id.len,
+             (const char *)id.ptr);
+    bool hit = strcmp(text, spec) == 0;
+    lu_free(text);
+    if (!hit) return;
+    fflush(stdout);
+    fflush(stderr);
+#ifdef LU_WASM
+    /* wasmtime refuses an exit status of 126 or more. */
+    _exit(125);
+#else
+    _exit(137);
+#endif
+}
+
+/* The durable tests read the output of a process they kill at a line: it has
+ * to be there when the program has printed it. */
+__attribute__((constructor)) static void lu_stdout_lines(void) {
+    if (getenv("LU_LINE_BUFFERED")) setvbuf(stdout, NULL, _IOLBF, 0);
 }
 
 static int lu_compare_str(const void *a, const void *b) {
@@ -2505,6 +2865,10 @@ static bool lu_jdec_i(lu_jp *p, int64_t *out) {
     *out = (int64_t)v;
     return true;
 }
+
+/* A `Duration` is its milliseconds, as an integer. */
+#define lu_jenc_d lu_jenc_i
+#define lu_jdec_d lu_jdec_i
 
 static bool lu_jdec_b(lu_jp *p, bool *out) {
     if (lu_jp_word(p, "true")) { *out = true; return true; }

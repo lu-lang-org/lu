@@ -1,0 +1,19 @@
+// run: first
+// run: second third
+// run:
+// Three processes, one after the other, in one directory: what a process
+// leaves in a file the next one reads, and each gets the arguments of its
+// `// run:` line.
+import "std/fs"
+import "std/os"
+
+fn main() -> ! {
+    let args = os.args()
+    var seen = ""
+    if fs.exists("seen.txt") {
+        seen = fs.read_file("seen.txt")?
+    }
+    print("args: [{args.join(",")}] ({args.len()})")
+    print("seen before: {seen.len()}")
+    fs.write_file("seen.txt", seen + "x")?
+}

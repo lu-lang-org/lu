@@ -1,0 +1,26 @@
+// run:
+// A journal is `fs.write(<path>)`: a function with `uses fs.write("./runs")`
+// can write to the journals in `./runs`, and to no others.
+import "std/durable"
+
+fn save(path: str, record: str) -> ! uses fs.write("./runs") {
+    durable.journal_append(path, record)?
+}
+
+fn open_in_runs(path: str) -> []str! uses fs.write("./runs") {
+    return durable.journal_open(path, "caps")
+}
+
+fn main() -> ! {
+    let records = open_in_runs("runs/caps.jsonl")?
+    print("{records.len()} records")
+    save("runs/caps.jsonl", "ok")?
+    print("saved")
+    save("elsewhere/caps.jsonl", "no") or err {
+        print(err.message())
+    }
+    open_in_runs("elsewhere/caps.jsonl") or err {
+        print(err.message())
+    }
+    durable.journal_close("runs/caps.jsonl")
+}

@@ -1252,6 +1252,9 @@ fn (g: mut Gen) as_str_held(e: Expr, c: str) -> str {
     if is_int(t) {
         return g.hold("lu_int_to_str({c})", Ty.Str)
     }
+    if is_duration(t) {
+        return g.hold("lu_duration_to_str({c})", Ty.Str)
+    }
     return g.as_str(e, c)
 }
 

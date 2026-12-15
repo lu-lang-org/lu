@@ -402,6 +402,7 @@ fn (i: Info) is_plain(name: str) -> bool {
 fn (i: Info) is_copy(t: Ty) -> bool {
     return match t {
         Int => true
+        Duration => true
         Bool => true
         Str => true
         ErrorT => true
@@ -499,6 +500,12 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.ws_send" => FnSig{ params: [param("socket", Ty.Int), param("text", Ty.Str), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
         "sys.ws_recv" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.Str)) }
         "sys.ws_close" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: Ty.Unit }
+        // The journals of durable runs (`std/durable`).
+        "sys.durable_open" => FnSig{ params: [param("path", Ty.Str), param("name", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.durable_append" => FnSig{ params: [param("path", Ty.Str), param("record", make_untrusted(Ty.Str))], ret: fallible(Ty.Unit) }
+        "sys.durable_post" => FnSig{ params: [param("path", Ty.Str), param("record", make_untrusted(Ty.Str))], ret: fallible(Ty.Unit) }
+        "sys.durable_close" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Unit }
+        "sys.durable_crash_point" => FnSig{ params: [param("when", Ty.Str), param("kind", Ty.Str), param("id", Ty.Str)], ret: Ty.Unit }
         _ => none
     }
 }
@@ -568,6 +575,12 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
         Json => {
             if name == "text" {
                 return read_method([], Ty.Str)
+            }
+            return none
+        }
+        Duration => {
+            if name == "ms" {
+                return read_method([], Ty.Int)
             }
             return none
         }

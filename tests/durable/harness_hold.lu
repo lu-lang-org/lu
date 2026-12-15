@@ -1,0 +1,21 @@
+// run: holder
+// run: other
+// run: last
+// hold: 1 holding
+// A held process keeps running while the next one goes (it is killed when
+// that one ends), so the two are alive at the same time.
+import "std/fs"
+import "std/os"
+import "std/time"
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    if mode == "holder" {
+        fs.write_file("held.txt", "the holder was here")?
+        print("holding")
+        time.sleep(60s)
+        print("never printed")
+        return
+    }
+    print("{mode}: {fs.read_file("held.txt")?}")
+}

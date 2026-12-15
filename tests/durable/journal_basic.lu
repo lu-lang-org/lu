@@ -1,0 +1,40 @@
+// run: write 1 4
+// run: read
+// run: write 4 5
+// run: read
+// crash: 1 after record 3
+// A durable journal: the process stops right after the third record is on
+// disk (the crash point after `journal_append`), and the next process finds
+// the three records and goes on adding.
+import "std/durable"
+import "std/os"
+
+const JOURNAL = "runs/basic.jsonl"
+
+fn write_records(first: int, last: int) -> ! {
+    let old = durable.journal_open(JOURNAL, "basic")?
+    print("found {old.len()} records")
+    for n in first..last {
+        let record = "\{\"n\":{n}\}"
+        durable.crash_point("before", "record", "{n}")
+        durable.journal_append(JOURNAL, record)?
+        durable.crash_point("after", "record", "{n}")
+        print("wrote {n}")
+    }
+    durable.journal_close(JOURNAL)
+}
+
+fn main() -> ! {
+    let args = os.args()
+    if args[0] == "write" {
+        let first = args[1].parse_int() ?? 0
+        let last = args[2].parse_int() ?? 0
+        return write_records(first, last)
+    }
+    let records = durable.journal_open(JOURNAL, "basic")?
+    print("{records.len()} records")
+    for r in records {
+        print(r)
+    }
+    durable.journal_close(JOURNAL)
+}

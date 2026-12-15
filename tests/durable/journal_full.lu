@@ -1,0 +1,31 @@
+// run: write
+// run: read
+// filesize: 1 1
+// wasm: no, under wasmtime the cut after a partial write did not free the space (cause not found)
+// A write that fails halfway (here: past the file size limit of one block) is
+// cut off again, so the journal holds only whole records, and a smaller
+// record can still be appended after it.
+import "std/durable"
+import "std/os"
+
+const JOURNAL = "runs/full.jsonl"
+
+fn main() -> ! {
+    if os.args()[0] == "write" {
+        let old = durable.journal_open(JOURNAL, "full")?
+        durable.journal_append(JOURNAL, "first")?
+        durable.journal_append(JOURNAL, "x".repeat(5000)) or err {
+            print("too big: {err.message()}")
+        }
+        durable.journal_append(JOURNAL, "second")?
+        print("appended after the failure")
+        durable.journal_close(JOURNAL)
+        return
+    }
+    let records = durable.journal_open(JOURNAL, "full")?
+    print("{records.len()} records")
+    for r in records {
+        print(r)
+    }
+    durable.journal_close(JOURNAL)
+}

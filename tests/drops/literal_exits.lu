@@ -81,6 +81,46 @@ fn defaults(ok: bool) -> int! {
     return d.first.name.len()
 }
 
+struct Zed {
+    id: int
+}
+
+fn (z: mut Zed) drop() {
+    print("drop zed {z.id}")
+}
+
+fn zed(id: int) -> Zed {
+    return Zed{ id: id }
+}
+
+fn zed_res(ok: bool, id: int) -> Zed! {
+    if ok {
+        return zed(id)
+    }
+    return error("bad zed")
+}
+
+struct Inner {
+    a: Zed
+    z: Zed
+}
+
+struct Outer {
+    i: Inner
+    z: Zed
+    b: Zed
+}
+
+fn nested_defaults(ok: bool) -> int! {
+    let o = Outer{ i: Inner{ a: zed(1) }, b: zed_res(ok, 2)? }
+    return o.b.id
+}
+
+fn inner_defaults(ok: bool) -> int! {
+    let o = Outer{ i: Inner{ a: zed(3), z: zed_res(ok, 4)? }, b: zed(5) }
+    return o.b.id
+}
+
 fn call_args(ok: bool) -> int! {
     return take(guard("c1-{ok}"), res(ok, "c2")?)
 }
@@ -94,6 +134,8 @@ fn main() {
         print(map_values(ok) or 0)
         print(struct_fields(ok) or 0)
         print(defaults(ok) or 0)
+        print(nested_defaults(ok) or 0)
+        print(inner_defaults(ok) or 0)
         print(call_args(ok) or 0)
     }
 }

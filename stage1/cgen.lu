@@ -2383,7 +2383,8 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                     }
                     let fty = sf.ty.clone()
                     if !given && !has_vars(fty) && needs_drop(g.info, fty) {
-                        let zero = "(({c_type(fty)})\{0\})"
+                        // The comment makes the name its own: an inner literal removes only its defaults.
+                        let zero = "(({c_type(fty)})\{0\}) /*{g.fresh("dflt")}*/"
                         g.cleanups.push(Cleanup{ key: -1, c_name: zero, ty: fty.clone() })
                         defaults.push(zero)
                     }

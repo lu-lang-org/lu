@@ -5272,6 +5272,9 @@ error: the LLVM backend does not support the type `Shape` (tests/drops/interface
 %Lu_Pair = type { %Lu_Guard, %Lu_Guard }
 %Lu_Spare = type { %lu_str, i8 }
 %Lu_Defaulted = type { %Lu_Guard, %Lu_Spare, %Lu_Guard }
+%Lu_Zed = type { i64, i8 }
+%Lu_Inner = type { %Lu_Zed, %Lu_Zed }
+%Lu_Outer = type { %Lu_Inner, %Lu_Zed, %Lu_Zed }
 
 @.s.0 = private unnamed_addr constant [5 x i8] c"drop "
 @.l.0 = private unnamed_addr constant %lu_str { ptr @.s.0, i64 5, ptr null }
@@ -5309,12 +5312,16 @@ error: the LLVM backend does not support the type `Shape` (tests/drops/interface
 @.l.16 = private unnamed_addr constant %lu_str { ptr @.s.16, i64 3, ptr null }
 @.s.17 = private unnamed_addr constant [2 x i8] c"d2"
 @.l.17 = private unnamed_addr constant %lu_str { ptr @.s.17, i64 2, ptr null }
-@.s.18 = private unnamed_addr constant [3 x i8] c"c1-"
-@.l.18 = private unnamed_addr constant %lu_str { ptr @.s.18, i64 3, ptr null }
-@.s.19 = private unnamed_addr constant [2 x i8] c"c2"
-@.l.19 = private unnamed_addr constant %lu_str { ptr @.s.19, i64 2, ptr null }
-@.s.20 = private unnamed_addr constant [3 x i8] c"-- "
+@.s.18 = private unnamed_addr constant [9 x i8] c"drop zed "
+@.l.18 = private unnamed_addr constant %lu_str { ptr @.s.18, i64 9, ptr null }
+@.s.19 = private unnamed_addr constant [7 x i8] c"bad zed"
+@.l.19 = private unnamed_addr constant %lu_str { ptr @.s.19, i64 7, ptr null }
+@.s.20 = private unnamed_addr constant [3 x i8] c"c1-"
 @.l.20 = private unnamed_addr constant %lu_str { ptr @.s.20, i64 3, ptr null }
+@.s.21 = private unnamed_addr constant [2 x i8] c"c2"
+@.l.21 = private unnamed_addr constant %lu_str { ptr @.s.21, i64 2, ptr null }
+@.s.22 = private unnamed_addr constant [3 x i8] c"-- "
+@.l.22 = private unnamed_addr constant %lu_str { ptr @.s.22, i64 3, ptr null }
 
 declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
@@ -5989,512 +5996,818 @@ good.317:
   ret void, !dbg !118
 }
 
-define internal void @lu_fn_call_args(ptr %ret, i1 %p0) #1 !dbg !119 {
+define internal void @lu_m_3Zed_drop(ptr %p0) #1 !dbg !119 {
 entry:
-  %a334 = alloca i8, align 1
-  %a336 = alloca [2 x %lu_str], align 8
-  %a339 = alloca %lu_str, align 8
-  %a345 = alloca %lu_str, align 8
-  store %lu_str zeroinitializer, ptr %a345
-  %a346 = alloca %Lu_Guard, align 8
-  store %Lu_Guard zeroinitializer, ptr %a346
-  %a349 = alloca { i8, %Lu_Guard, %lu_error }, align 8
-  store { i8, %Lu_Guard, %lu_error } zeroinitializer, ptr %a349
-  %a361 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a361
-  %t335 = zext i1 %p0 to i8, !dbg !120
-  store i8 %t335, ptr %a334, !dbg !120
-  %t337 = getelementptr inbounds [2 x %lu_str], ptr %a336, i64 0, i64 0, !dbg !121
-  %t338 = load %lu_str, ptr @.l.18, !dbg !121
-  store %lu_str %t338, ptr %t337, !dbg !121
-  %t341 = load i8, ptr %a334, !dbg !122
-  %t340 = trunc i8 %t341 to i1, !dbg !122
-  %t342 = zext i1 %t340 to i64, !dbg !122
-  call void @lu_ll_bool_to_str(ptr %a339, i64 %t342), !dbg !122
-  %t343 = getelementptr inbounds [2 x %lu_str], ptr %a336, i64 0, i64 1, !dbg !122
-  %t344 = load %lu_str, ptr %a339, !dbg !122
-  store %lu_str %t344, ptr %t343, !dbg !122
-  call void @lu_ll_str_join(ptr %a345, i64 2, ptr %a336), !dbg !121
-  call void @lu_fn_guard(ptr %a346, ptr %a345), !dbg !123
-  %t348 = load i8, ptr %a334, !dbg !124
-  %t347 = trunc i8 %t348 to i1, !dbg !124
-  call void @lu_fn_res(ptr %a349, i1 %t347, ptr @.l.19), !dbg !125
-  %t350 = getelementptr inbounds { i8, %Lu_Guard, %lu_error }, ptr %a349, i32 0, i32 0, !dbg !125
-  %t352 = load i8, ptr %t350, !dbg !125
-  %t351 = trunc i8 %t352 to i1, !dbg !125
-  br i1 %t351, label %good.353, label %fail.354, !dbg !125
-fail.354:
-  %t355 = getelementptr inbounds { i8, %Lu_Guard, %lu_error }, ptr %a349, i32 0, i32 2, !dbg !125
-  call void @lu_drop_T5Guard(ptr %a346), !dbg !125
-  call void @lu_ll_str_release(ptr %a345), !dbg !125
-  store %lu_str zeroinitializer, ptr %a345, !dbg !125
-  %t356 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 2, !dbg !125
-  %t357 = load %lu_error, ptr %t355, !dbg !125
-  store %lu_error %t357, ptr %t356, !dbg !125
-  %t358 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 0, !dbg !125
-  store i8 0, ptr %t358, !dbg !125
-  ret void, !dbg !125
-good.353:
-  %t359 = getelementptr inbounds { i8, %Lu_Guard, %lu_error }, ptr %a349, i32 0, i32 1, !dbg !125
-  %t360 = call i64 @lu_fn_take(ptr %a346, ptr %t359), !dbg !126
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a361, !dbg !126
-  %t362 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a361, i32 0, i32 0, !dbg !126
-  store i8 1, ptr %t362, !dbg !126
-  %t363 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a361, i32 0, i32 1, !dbg !126
-  store i64 %t360, ptr %t363, !dbg !126
-  call void @lu_ll_str_release(ptr %a345), !dbg !127
-  store %lu_str zeroinitializer, ptr %a345, !dbg !127
-  %t364 = load { i8, i64, %lu_error }, ptr %a361, !dbg !127
-  store { i8, i64, %lu_error } %t364, ptr %ret, !dbg !127
-  ret void, !dbg !127
+  %a334 = alloca [2 x %lu_str], align 8
+  %a337 = alloca %lu_str, align 8
+  %a342 = alloca %lu_str, align 8
+  store %lu_str zeroinitializer, ptr %a342
+  %t335 = getelementptr inbounds [2 x %lu_str], ptr %a334, i64 0, i64 0, !dbg !120
+  %t336 = load %lu_str, ptr @.l.18, !dbg !120
+  store %lu_str %t336, ptr %t335, !dbg !120
+  %t338 = getelementptr inbounds %Lu_Zed, ptr %p0, i32 0, i32 0, !dbg !121
+  %t339 = load i64, ptr %t338, !dbg !121
+  call void @lu_ll_int_to_str(ptr %a337, i64 %t339), !dbg !121
+  %t340 = getelementptr inbounds [2 x %lu_str], ptr %a334, i64 0, i64 1, !dbg !121
+  %t341 = load %lu_str, ptr %a337, !dbg !121
+  store %lu_str %t341, ptr %t340, !dbg !121
+  call void @lu_ll_str_join(ptr %a342, i64 2, ptr %a334), !dbg !120
+  call void @lu_ll_str_release(ptr %t340), !dbg !120
+  call void @lu_ll_print(ptr %a342), !dbg !122
+  call void @lu_ll_str_release(ptr %a342), !dbg !122
+  store %lu_str zeroinitializer, ptr %a342, !dbg !122
+  ret void, !dbg !123
 }
 
-define internal void @lu_fn_main() #1 !dbg !128 {
+define internal void @lu_fn_zed(ptr %ret, i64 %p0) #1 !dbg !124 {
 entry:
-  %a365 = alloca %lu_list, align 8
-  store %lu_list zeroinitializer, ptr %a365
-  %a374 = alloca i64, align 8
-  %a386 = alloca [2 x %lu_str], align 8
-  %a389 = alloca %lu_str, align 8
-  %a395 = alloca %lu_str, align 8
-  store %lu_str zeroinitializer, ptr %a395
-  %a396 = alloca %lu_str, align 8
-  %a397 = alloca i64, align 8
-  %a400 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a400
-  %a411 = alloca %lu_str, align 8
-  %a412 = alloca i64, align 8
-  %a415 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a415
-  %a426 = alloca %lu_str, align 8
-  %a427 = alloca i64, align 8
-  %a430 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a430
-  %a441 = alloca %lu_str, align 8
-  %a442 = alloca i64, align 8
-  %a445 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a445
-  %a456 = alloca %lu_str, align 8
-  %a457 = alloca i64, align 8
-  %a460 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a460
-  %a471 = alloca %lu_str, align 8
-  %a472 = alloca i64, align 8
-  %a475 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a475
-  %a486 = alloca %lu_str, align 8
-  %a487 = alloca i64, align 8
-  %a490 = alloca { i8, i64, %lu_error }, align 8
-  store { i8, i64, %lu_error } zeroinitializer, ptr %a490
-  %t366 = call ptr @lu_ll_alloc(i64 2), !dbg !129
-  %t367 = getelementptr inbounds i8, ptr %t366, i64 0, !dbg !130
-  %t368 = zext i1 false to i8, !dbg !130
-  store i8 %t368, ptr %t367, !dbg !130
-  %t369 = getelementptr inbounds i8, ptr %t366, i64 1, !dbg !131
-  %t370 = zext i1 true to i8, !dbg !131
-  store i8 %t370, ptr %t369, !dbg !131
-  %t371 = getelementptr inbounds %lu_list, ptr %a365, i32 0, i32 0, !dbg !129
-  store ptr %t366, ptr %t371, !dbg !129
-  %t372 = getelementptr inbounds %lu_list, ptr %a365, i32 0, i32 1, !dbg !129
-  store i64 2, ptr %t372, !dbg !129
-  %t373 = getelementptr inbounds %lu_list, ptr %a365, i32 0, i32 2, !dbg !129
-  store i64 2, ptr %t373, !dbg !129
-  store i64 0, ptr %a374, !dbg !132
-  br label %each.375, !dbg !132
-each.375:
-  %t379 = load i64, ptr %a374, !dbg !132
-  %t380 = getelementptr inbounds %lu_list, ptr %a365, i32 0, i32 1, !dbg !132
-  %t381 = load i64, ptr %t380, !dbg !132
-  %t382 = icmp slt i64 %t379, %t381, !dbg !132
-  br i1 %t382, label %do.376, label %endeach.378, !dbg !132
-do.376:
-  %t383 = getelementptr inbounds %lu_list, ptr %a365, i32 0, i32 0, !dbg !132
-  %t384 = load ptr, ptr %t383, !dbg !132
-  %t385 = getelementptr inbounds i8, ptr %t384, i64 %t379, !dbg !132
-  %t387 = getelementptr inbounds [2 x %lu_str], ptr %a386, i64 0, i64 0, !dbg !133
-  %t388 = load %lu_str, ptr @.l.20, !dbg !133
-  store %lu_str %t388, ptr %t387, !dbg !133
-  %t391 = load i8, ptr %t385, !dbg !134
-  %t390 = trunc i8 %t391 to i1, !dbg !134
-  %t392 = zext i1 %t390 to i64, !dbg !134
-  call void @lu_ll_bool_to_str(ptr %a389, i64 %t392), !dbg !134
-  %t393 = getelementptr inbounds [2 x %lu_str], ptr %a386, i64 0, i64 1, !dbg !134
-  %t394 = load %lu_str, ptr %a389, !dbg !134
-  store %lu_str %t394, ptr %t393, !dbg !134
-  call void @lu_ll_str_join(ptr %a395, i64 2, ptr %a386), !dbg !133
-  call void @lu_ll_print(ptr %a395), !dbg !135
-  call void @lu_ll_str_release(ptr %a395), !dbg !135
-  store %lu_str zeroinitializer, ptr %a395, !dbg !135
-  %t399 = load i8, ptr %t385, !dbg !136
-  %t398 = trunc i8 %t399 to i1, !dbg !136
-  call void @lu_fn_list_items(ptr %a400, i1 %t398), !dbg !137
-  %t401 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a400, i32 0, i32 0, !dbg !137
-  %t403 = load i8, ptr %t401, !dbg !137
-  %t402 = trunc i8 %t403 to i1, !dbg !137
-  br i1 %t402, label %good.404, label %handler.405, !dbg !137
-good.404:
-  %t407 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a400, i32 0, i32 1, !dbg !137
-  %t408 = load i64, ptr %t407, !dbg !137
-  store i64 %t408, ptr %a397, !dbg !137
-  br label %endor.406, !dbg !137
-handler.405:
-  %t409 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a400, i32 0, i32 2, !dbg !137
-  store i64 0, ptr %a397, !dbg !138
-  call void @lu_ll_str_release(ptr %t409), !dbg !138
-  br label %endor.406, !dbg !138
-endor.406:
-  %t410 = load i64, ptr %a397, !dbg !137
-  call void @lu_ll_int_to_str(ptr %a396, i64 %t410), !dbg !137
-  call void @lu_ll_print(ptr %a396), !dbg !139
-  call void @lu_ll_str_release(ptr %a396), !dbg !139
-  %t414 = load i8, ptr %t385, !dbg !140
-  %t413 = trunc i8 %t414 to i1, !dbg !140
-  call void @lu_fn_nested_lists(ptr %a415, i1 %t413), !dbg !141
-  %t416 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a415, i32 0, i32 0, !dbg !141
-  %t418 = load i8, ptr %t416, !dbg !141
-  %t417 = trunc i8 %t418 to i1, !dbg !141
-  br i1 %t417, label %good.419, label %handler.420, !dbg !141
-good.419:
-  %t422 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a415, i32 0, i32 1, !dbg !141
-  %t423 = load i64, ptr %t422, !dbg !141
-  store i64 %t423, ptr %a412, !dbg !141
-  br label %endor.421, !dbg !141
-handler.420:
-  %t424 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a415, i32 0, i32 2, !dbg !141
-  store i64 0, ptr %a412, !dbg !142
-  call void @lu_ll_str_release(ptr %t424), !dbg !142
-  br label %endor.421, !dbg !142
-endor.421:
-  %t425 = load i64, ptr %a412, !dbg !141
-  call void @lu_ll_int_to_str(ptr %a411, i64 %t425), !dbg !141
-  call void @lu_ll_print(ptr %a411), !dbg !143
-  call void @lu_ll_str_release(ptr %a411), !dbg !143
-  %t429 = load i8, ptr %t385, !dbg !144
-  %t428 = trunc i8 %t429 to i1, !dbg !144
-  call void @lu_fn_nested_guards(ptr %a430, i1 %t428), !dbg !145
-  %t431 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a430, i32 0, i32 0, !dbg !145
-  %t433 = load i8, ptr %t431, !dbg !145
-  %t432 = trunc i8 %t433 to i1, !dbg !145
-  br i1 %t432, label %good.434, label %handler.435, !dbg !145
-good.434:
-  %t437 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a430, i32 0, i32 1, !dbg !145
-  %t438 = load i64, ptr %t437, !dbg !145
-  store i64 %t438, ptr %a427, !dbg !145
-  br label %endor.436, !dbg !145
-handler.435:
-  %t439 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a430, i32 0, i32 2, !dbg !145
-  store i64 0, ptr %a427, !dbg !146
-  call void @lu_ll_str_release(ptr %t439), !dbg !146
-  br label %endor.436, !dbg !146
-endor.436:
-  %t440 = load i64, ptr %a427, !dbg !145
-  call void @lu_ll_int_to_str(ptr %a426, i64 %t440), !dbg !145
-  call void @lu_ll_print(ptr %a426), !dbg !147
-  call void @lu_ll_str_release(ptr %a426), !dbg !147
-  %t444 = load i8, ptr %t385, !dbg !148
-  %t443 = trunc i8 %t444 to i1, !dbg !148
-  call void @lu_fn_map_values(ptr %a445, i1 %t443), !dbg !149
-  %t446 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a445, i32 0, i32 0, !dbg !149
-  %t448 = load i8, ptr %t446, !dbg !149
-  %t447 = trunc i8 %t448 to i1, !dbg !149
-  br i1 %t447, label %good.449, label %handler.450, !dbg !149
-good.449:
-  %t452 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a445, i32 0, i32 1, !dbg !149
-  %t453 = load i64, ptr %t452, !dbg !149
-  store i64 %t453, ptr %a442, !dbg !149
-  br label %endor.451, !dbg !149
-handler.450:
-  %t454 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a445, i32 0, i32 2, !dbg !149
-  store i64 0, ptr %a442, !dbg !150
-  call void @lu_ll_str_release(ptr %t454), !dbg !150
-  br label %endor.451, !dbg !150
-endor.451:
-  %t455 = load i64, ptr %a442, !dbg !149
-  call void @lu_ll_int_to_str(ptr %a441, i64 %t455), !dbg !149
-  call void @lu_ll_print(ptr %a441), !dbg !151
-  call void @lu_ll_str_release(ptr %a441), !dbg !151
-  %t459 = load i8, ptr %t385, !dbg !152
-  %t458 = trunc i8 %t459 to i1, !dbg !152
-  call void @lu_fn_struct_fields(ptr %a460, i1 %t458), !dbg !153
-  %t461 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a460, i32 0, i32 0, !dbg !153
-  %t463 = load i8, ptr %t461, !dbg !153
-  %t462 = trunc i8 %t463 to i1, !dbg !153
-  br i1 %t462, label %good.464, label %handler.465, !dbg !153
-good.464:
-  %t467 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a460, i32 0, i32 1, !dbg !153
-  %t468 = load i64, ptr %t467, !dbg !153
-  store i64 %t468, ptr %a457, !dbg !153
-  br label %endor.466, !dbg !153
-handler.465:
-  %t469 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a460, i32 0, i32 2, !dbg !153
-  store i64 0, ptr %a457, !dbg !154
-  call void @lu_ll_str_release(ptr %t469), !dbg !154
-  br label %endor.466, !dbg !154
-endor.466:
-  %t470 = load i64, ptr %a457, !dbg !153
-  call void @lu_ll_int_to_str(ptr %a456, i64 %t470), !dbg !153
-  call void @lu_ll_print(ptr %a456), !dbg !155
-  call void @lu_ll_str_release(ptr %a456), !dbg !155
-  %t474 = load i8, ptr %t385, !dbg !156
-  %t473 = trunc i8 %t474 to i1, !dbg !156
-  call void @lu_fn_defaults(ptr %a475, i1 %t473), !dbg !157
-  %t476 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a475, i32 0, i32 0, !dbg !157
-  %t478 = load i8, ptr %t476, !dbg !157
-  %t477 = trunc i8 %t478 to i1, !dbg !157
-  br i1 %t477, label %good.479, label %handler.480, !dbg !157
-good.479:
-  %t482 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a475, i32 0, i32 1, !dbg !157
-  %t483 = load i64, ptr %t482, !dbg !157
-  store i64 %t483, ptr %a472, !dbg !157
-  br label %endor.481, !dbg !157
-handler.480:
-  %t484 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a475, i32 0, i32 2, !dbg !157
-  store i64 0, ptr %a472, !dbg !158
-  call void @lu_ll_str_release(ptr %t484), !dbg !158
-  br label %endor.481, !dbg !158
-endor.481:
-  %t485 = load i64, ptr %a472, !dbg !157
-  call void @lu_ll_int_to_str(ptr %a471, i64 %t485), !dbg !157
-  call void @lu_ll_print(ptr %a471), !dbg !159
-  call void @lu_ll_str_release(ptr %a471), !dbg !159
-  %t489 = load i8, ptr %t385, !dbg !160
-  %t488 = trunc i8 %t489 to i1, !dbg !160
-  call void @lu_fn_call_args(ptr %a490, i1 %t488), !dbg !161
-  %t491 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a490, i32 0, i32 0, !dbg !161
-  %t493 = load i8, ptr %t491, !dbg !161
-  %t492 = trunc i8 %t493 to i1, !dbg !161
-  br i1 %t492, label %good.494, label %handler.495, !dbg !161
-good.494:
-  %t497 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a490, i32 0, i32 1, !dbg !161
-  %t498 = load i64, ptr %t497, !dbg !161
-  store i64 %t498, ptr %a487, !dbg !161
-  br label %endor.496, !dbg !161
-handler.495:
-  %t499 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a490, i32 0, i32 2, !dbg !161
-  store i64 0, ptr %a487, !dbg !162
-  call void @lu_ll_str_release(ptr %t499), !dbg !162
-  br label %endor.496, !dbg !162
-endor.496:
-  %t500 = load i64, ptr %a487, !dbg !161
-  call void @lu_ll_int_to_str(ptr %a486, i64 %t500), !dbg !161
-  call void @lu_ll_print(ptr %a486), !dbg !163
-  call void @lu_ll_str_release(ptr %a486), !dbg !163
-  br label %step.377, !dbg !163
-step.377:
-  %t501 = load i64, ptr %a374, !dbg !132
-  %t502 = add nsw i64 %t501, 1, !dbg !132
-  store i64 %t502, ptr %a374, !dbg !132
-  br label %each.375, !dbg !132
-endeach.378:
-  call void @lu_drop_Lb(ptr %a365), !dbg !132
-  store %lu_list zeroinitializer, ptr %a365, !dbg !132
+  %a343 = alloca i64, align 8
+  %a344 = alloca %Lu_Zed, align 8
+  store %Lu_Zed zeroinitializer, ptr %a344
+  store i64 %p0, ptr %a343, !dbg !125
+  %t345 = load i64, ptr %a343, !dbg !126
+  %t346 = getelementptr inbounds %Lu_Zed, ptr %a344, i32 0, i32 0, !dbg !127
+  store i64 %t345, ptr %t346, !dbg !127
+  %t347 = getelementptr inbounds %Lu_Zed, ptr %a344, i32 0, i32 1, !dbg !128
+  store i8 1, ptr %t347, !dbg !128
+  %t348 = load %Lu_Zed, ptr %a344, !dbg !129
+  store %Lu_Zed %t348, ptr %ret, !dbg !129
+  ret void, !dbg !129
+}
+
+define internal void @lu_fn_zed_res(ptr %ret, i1 %p0, i64 %p1) #1 !dbg !130 {
+entry:
+  %a349 = alloca i8, align 1
+  %a351 = alloca i64, align 8
+  %a357 = alloca %Lu_Zed, align 8
+  store %Lu_Zed zeroinitializer, ptr %a357
+  %a358 = alloca { i8, %Lu_Zed, %lu_error }, align 8
+  store { i8, %Lu_Zed, %lu_error } zeroinitializer, ptr %a358
+  %a363 = alloca %lu_str, align 8
+  %a365 = alloca %lu_error, align 8
+  store %lu_error zeroinitializer, ptr %a365
+  %a367 = alloca { i8, %Lu_Zed, %lu_error }, align 8
+  store { i8, %Lu_Zed, %lu_error } zeroinitializer, ptr %a367
+  %t350 = zext i1 %p0 to i8, !dbg !131
+  store i8 %t350, ptr %a349, !dbg !131
+  store i64 %p1, ptr %a351, !dbg !131
+  %t353 = load i8, ptr %a349, !dbg !132
+  %t352 = trunc i8 %t353 to i1, !dbg !132
+  br i1 %t352, label %then.354, label %endif.355, !dbg !133
+then.354:
+  %t356 = load i64, ptr %a351, !dbg !134
+  call void @lu_fn_zed(ptr %a357, i64 %t356), !dbg !135
+  store { i8, %Lu_Zed, %lu_error } zeroinitializer, ptr %a358, !dbg !135
+  %t359 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a358, i32 0, i32 0, !dbg !135
+  store i8 1, ptr %t359, !dbg !135
+  %t360 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a358, i32 0, i32 1, !dbg !135
+  %t361 = load %Lu_Zed, ptr %a357, !dbg !135
+  store %Lu_Zed %t361, ptr %t360, !dbg !135
+  %t362 = load { i8, %Lu_Zed, %lu_error }, ptr %a358, !dbg !136
+  store { i8, %Lu_Zed, %lu_error } %t362, ptr %ret, !dbg !136
+  ret void, !dbg !136
+endif.355:
+  %t364 = load %lu_str, ptr @.l.19, !dbg !137
+  store %lu_str %t364, ptr %a363, !dbg !137
+  %t366 = load %lu_str, ptr %a363, !dbg !138
+  store %lu_str %t366, ptr %a365, !dbg !138
+  store { i8, %Lu_Zed, %lu_error } zeroinitializer, ptr %a367, !dbg !138
+  %t368 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a367, i32 0, i32 2, !dbg !138
+  %t369 = load %lu_error, ptr %a365, !dbg !138
+  store %lu_error %t369, ptr %t368, !dbg !138
+  %t370 = load { i8, %Lu_Zed, %lu_error }, ptr %a367, !dbg !139
+  store { i8, %Lu_Zed, %lu_error } %t370, ptr %ret, !dbg !139
+  ret void, !dbg !139
+}
+
+define internal void @lu_fn_nested_defaults(ptr %ret, i1 %p0) #1 !dbg !140 {
+entry:
+  %a371 = alloca i8, align 1
+  %a373 = alloca %Lu_Outer, align 8
+  store %Lu_Outer zeroinitializer, ptr %a373
+  %a376 = alloca %Lu_Inner, align 8
+  store %Lu_Inner zeroinitializer, ptr %a376
+  %a379 = alloca %Lu_Zed, align 8
+  store %Lu_Zed zeroinitializer, ptr %a379
+  %a386 = alloca { i8, %Lu_Zed, %lu_error }, align 8
+  store { i8, %Lu_Zed, %lu_error } zeroinitializer, ptr %a386
+  %a402 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a402
+  %t372 = zext i1 %p0 to i8, !dbg !141
+  store i8 %t372, ptr %a371, !dbg !141
+  store %Lu_Outer zeroinitializer, ptr %a373, !dbg !142
+  %t374 = getelementptr inbounds %Lu_Outer, ptr %a373, i32 0, i32 1, !dbg !142
+  store %Lu_Zed zeroinitializer, ptr %t374, !dbg !142
+  %t375 = getelementptr inbounds %Lu_Zed, ptr %t374, i32 0, i32 1, !dbg !142
+  store i8 1, ptr %t375, !dbg !142
+  store %Lu_Inner zeroinitializer, ptr %a376, !dbg !143
+  %t377 = getelementptr inbounds %Lu_Inner, ptr %a376, i32 0, i32 1, !dbg !143
+  store %Lu_Zed zeroinitializer, ptr %t377, !dbg !143
+  %t378 = getelementptr inbounds %Lu_Zed, ptr %t377, i32 0, i32 1, !dbg !143
+  store i8 1, ptr %t378, !dbg !143
+  call void @lu_fn_zed(ptr %a379, i64 1), !dbg !144
+  %t380 = getelementptr inbounds %Lu_Inner, ptr %a376, i32 0, i32 0, !dbg !145
+  %t381 = load %Lu_Zed, ptr %a379, !dbg !145
+  store %Lu_Zed %t381, ptr %t380, !dbg !145
+  %t382 = getelementptr inbounds %Lu_Outer, ptr %a373, i32 0, i32 0, !dbg !146
+  %t383 = load %Lu_Inner, ptr %a376, !dbg !146
+  store %Lu_Inner %t383, ptr %t382, !dbg !146
+  %t385 = load i8, ptr %a371, !dbg !147
+  %t384 = trunc i8 %t385 to i1, !dbg !147
+  call void @lu_fn_zed_res(ptr %a386, i1 %t384, i64 2), !dbg !148
+  %t387 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a386, i32 0, i32 0, !dbg !148
+  %t389 = load i8, ptr %t387, !dbg !148
+  %t388 = trunc i8 %t389 to i1, !dbg !148
+  br i1 %t388, label %good.390, label %fail.391, !dbg !148
+fail.391:
+  %t392 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a386, i32 0, i32 2, !dbg !148
+  call void @lu_drop_T5Inner(ptr %a376), !dbg !148
+  call void @lu_drop_T3Zed(ptr %t374), !dbg !148
+  %t393 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 2, !dbg !148
+  %t394 = load %lu_error, ptr %t392, !dbg !148
+  store %lu_error %t394, ptr %t393, !dbg !148
+  %t395 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 0, !dbg !148
+  store i8 0, ptr %t395, !dbg !148
+  ret void, !dbg !148
+good.390:
+  %t396 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a386, i32 0, i32 1, !dbg !148
+  %t397 = getelementptr inbounds %Lu_Outer, ptr %a373, i32 0, i32 2, !dbg !149
+  %t398 = load %Lu_Zed, ptr %t396, !dbg !149
+  store %Lu_Zed %t398, ptr %t397, !dbg !149
+  %t399 = getelementptr inbounds %Lu_Outer, ptr %a373, i32 0, i32 2, !dbg !150
+  %t400 = getelementptr inbounds %Lu_Zed, ptr %t399, i32 0, i32 0, !dbg !150
+  %t401 = load i64, ptr %t400, !dbg !150
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a402, !dbg !150
+  %t403 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a402, i32 0, i32 0, !dbg !150
+  store i8 1, ptr %t403, !dbg !150
+  %t404 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a402, i32 0, i32 1, !dbg !150
+  store i64 %t401, ptr %t404, !dbg !150
+  call void @lu_drop_T5Outer(ptr %a373), !dbg !151
+  %t405 = load { i8, i64, %lu_error }, ptr %a402, !dbg !151
+  store { i8, i64, %lu_error } %t405, ptr %ret, !dbg !151
+  ret void, !dbg !151
+}
+
+define internal void @lu_fn_inner_defaults(ptr %ret, i1 %p0) #1 !dbg !152 {
+entry:
+  %a406 = alloca i8, align 1
+  %a408 = alloca %Lu_Outer, align 8
+  store %Lu_Outer zeroinitializer, ptr %a408
+  %a411 = alloca %Lu_Inner, align 8
+  store %Lu_Inner zeroinitializer, ptr %a411
+  %a412 = alloca %Lu_Zed, align 8
+  store %Lu_Zed zeroinitializer, ptr %a412
+  %a417 = alloca { i8, %Lu_Zed, %lu_error }, align 8
+  store { i8, %Lu_Zed, %lu_error } zeroinitializer, ptr %a417
+  %a432 = alloca %Lu_Zed, align 8
+  store %Lu_Zed zeroinitializer, ptr %a432
+  %a438 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a438
+  %t407 = zext i1 %p0 to i8, !dbg !153
+  store i8 %t407, ptr %a406, !dbg !153
+  store %Lu_Outer zeroinitializer, ptr %a408, !dbg !154
+  %t409 = getelementptr inbounds %Lu_Outer, ptr %a408, i32 0, i32 1, !dbg !154
+  store %Lu_Zed zeroinitializer, ptr %t409, !dbg !154
+  %t410 = getelementptr inbounds %Lu_Zed, ptr %t409, i32 0, i32 1, !dbg !154
+  store i8 1, ptr %t410, !dbg !154
+  call void @lu_fn_zed(ptr %a412, i64 3), !dbg !155
+  %t413 = getelementptr inbounds %Lu_Inner, ptr %a411, i32 0, i32 0, !dbg !156
+  %t414 = load %Lu_Zed, ptr %a412, !dbg !156
+  store %Lu_Zed %t414, ptr %t413, !dbg !156
+  %t416 = load i8, ptr %a406, !dbg !157
+  %t415 = trunc i8 %t416 to i1, !dbg !157
+  call void @lu_fn_zed_res(ptr %a417, i1 %t415, i64 4), !dbg !158
+  %t418 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a417, i32 0, i32 0, !dbg !158
+  %t420 = load i8, ptr %t418, !dbg !158
+  %t419 = trunc i8 %t420 to i1, !dbg !158
+  br i1 %t419, label %good.421, label %fail.422, !dbg !158
+fail.422:
+  %t423 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a417, i32 0, i32 2, !dbg !158
+  call void @lu_drop_T3Zed(ptr %a412), !dbg !158
+  call void @lu_drop_T3Zed(ptr %t409), !dbg !158
+  %t424 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 2, !dbg !158
+  %t425 = load %lu_error, ptr %t423, !dbg !158
+  store %lu_error %t425, ptr %t424, !dbg !158
+  %t426 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 0, !dbg !158
+  store i8 0, ptr %t426, !dbg !158
+  ret void, !dbg !158
+good.421:
+  %t427 = getelementptr inbounds { i8, %Lu_Zed, %lu_error }, ptr %a417, i32 0, i32 1, !dbg !158
+  %t428 = getelementptr inbounds %Lu_Inner, ptr %a411, i32 0, i32 1, !dbg !159
+  %t429 = load %Lu_Zed, ptr %t427, !dbg !159
+  store %Lu_Zed %t429, ptr %t428, !dbg !159
+  %t430 = getelementptr inbounds %Lu_Outer, ptr %a408, i32 0, i32 0, !dbg !160
+  %t431 = load %Lu_Inner, ptr %a411, !dbg !160
+  store %Lu_Inner %t431, ptr %t430, !dbg !160
+  call void @lu_fn_zed(ptr %a432, i64 5), !dbg !161
+  %t433 = getelementptr inbounds %Lu_Outer, ptr %a408, i32 0, i32 2, !dbg !162
+  %t434 = load %Lu_Zed, ptr %a432, !dbg !162
+  store %Lu_Zed %t434, ptr %t433, !dbg !162
+  %t435 = getelementptr inbounds %Lu_Outer, ptr %a408, i32 0, i32 2, !dbg !163
+  %t436 = getelementptr inbounds %Lu_Zed, ptr %t435, i32 0, i32 0, !dbg !163
+  %t437 = load i64, ptr %t436, !dbg !163
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a438, !dbg !163
+  %t439 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a438, i32 0, i32 0, !dbg !163
+  store i8 1, ptr %t439, !dbg !163
+  %t440 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a438, i32 0, i32 1, !dbg !163
+  store i64 %t437, ptr %t440, !dbg !163
+  call void @lu_drop_T5Outer(ptr %a408), !dbg !164
+  %t441 = load { i8, i64, %lu_error }, ptr %a438, !dbg !164
+  store { i8, i64, %lu_error } %t441, ptr %ret, !dbg !164
   ret void, !dbg !164
 }
 
-define internal void @lu_drop_T5Guard(ptr %p) #1 !dbg !165 {
+define internal void @lu_fn_call_args(ptr %ret, i1 %p0) #1 !dbg !165 {
 entry:
-  %t504 = getelementptr inbounds %Lu_Guard, ptr %p, i32 0, i32 1, !dbg !166
-  %t505 = load i8, ptr %t504, !dbg !166
-  %t506 = icmp ne i8 %t505, 0, !dbg !166
-  br i1 %t506, label %alive.507, label %dead.503, !dbg !166
-alive.507:
-  call void @lu_m_5Guard_drop(ptr %p), !dbg !166
-  %t508 = getelementptr inbounds %Lu_Guard, ptr %p, i32 0, i32 0, !dbg !166
-  call void @lu_ll_str_release(ptr %t508), !dbg !166
-  br label %dead.503, !dbg !166
-dead.503:
-  ret void, !dbg !166
+  %a442 = alloca i8, align 1
+  %a444 = alloca [2 x %lu_str], align 8
+  %a447 = alloca %lu_str, align 8
+  %a453 = alloca %lu_str, align 8
+  store %lu_str zeroinitializer, ptr %a453
+  %a454 = alloca %Lu_Guard, align 8
+  store %Lu_Guard zeroinitializer, ptr %a454
+  %a457 = alloca { i8, %Lu_Guard, %lu_error }, align 8
+  store { i8, %Lu_Guard, %lu_error } zeroinitializer, ptr %a457
+  %a469 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a469
+  %t443 = zext i1 %p0 to i8, !dbg !166
+  store i8 %t443, ptr %a442, !dbg !166
+  %t445 = getelementptr inbounds [2 x %lu_str], ptr %a444, i64 0, i64 0, !dbg !167
+  %t446 = load %lu_str, ptr @.l.20, !dbg !167
+  store %lu_str %t446, ptr %t445, !dbg !167
+  %t449 = load i8, ptr %a442, !dbg !168
+  %t448 = trunc i8 %t449 to i1, !dbg !168
+  %t450 = zext i1 %t448 to i64, !dbg !168
+  call void @lu_ll_bool_to_str(ptr %a447, i64 %t450), !dbg !168
+  %t451 = getelementptr inbounds [2 x %lu_str], ptr %a444, i64 0, i64 1, !dbg !168
+  %t452 = load %lu_str, ptr %a447, !dbg !168
+  store %lu_str %t452, ptr %t451, !dbg !168
+  call void @lu_ll_str_join(ptr %a453, i64 2, ptr %a444), !dbg !167
+  call void @lu_fn_guard(ptr %a454, ptr %a453), !dbg !169
+  %t456 = load i8, ptr %a442, !dbg !170
+  %t455 = trunc i8 %t456 to i1, !dbg !170
+  call void @lu_fn_res(ptr %a457, i1 %t455, ptr @.l.21), !dbg !171
+  %t458 = getelementptr inbounds { i8, %Lu_Guard, %lu_error }, ptr %a457, i32 0, i32 0, !dbg !171
+  %t460 = load i8, ptr %t458, !dbg !171
+  %t459 = trunc i8 %t460 to i1, !dbg !171
+  br i1 %t459, label %good.461, label %fail.462, !dbg !171
+fail.462:
+  %t463 = getelementptr inbounds { i8, %Lu_Guard, %lu_error }, ptr %a457, i32 0, i32 2, !dbg !171
+  call void @lu_drop_T5Guard(ptr %a454), !dbg !171
+  call void @lu_ll_str_release(ptr %a453), !dbg !171
+  store %lu_str zeroinitializer, ptr %a453, !dbg !171
+  %t464 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 2, !dbg !171
+  %t465 = load %lu_error, ptr %t463, !dbg !171
+  store %lu_error %t465, ptr %t464, !dbg !171
+  %t466 = getelementptr inbounds { i8, i64, %lu_error }, ptr %ret, i32 0, i32 0, !dbg !171
+  store i8 0, ptr %t466, !dbg !171
+  ret void, !dbg !171
+good.461:
+  %t467 = getelementptr inbounds { i8, %Lu_Guard, %lu_error }, ptr %a457, i32 0, i32 1, !dbg !171
+  %t468 = call i64 @lu_fn_take(ptr %a454, ptr %t467), !dbg !172
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a469, !dbg !172
+  %t470 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a469, i32 0, i32 0, !dbg !172
+  store i8 1, ptr %t470, !dbg !172
+  %t471 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a469, i32 0, i32 1, !dbg !172
+  store i64 %t468, ptr %t471, !dbg !172
+  call void @lu_ll_str_release(ptr %a453), !dbg !173
+  store %lu_str zeroinitializer, ptr %a453, !dbg !173
+  %t472 = load { i8, i64, %lu_error }, ptr %a469, !dbg !173
+  store { i8, i64, %lu_error } %t472, ptr %ret, !dbg !173
+  ret void, !dbg !173
 }
 
-define internal void @lu_drop_LT5Guard(ptr %p) #1 !dbg !167 {
+define internal void @lu_fn_main() #1 !dbg !174 {
 entry:
-  %a513 = alloca i64, align 8
-  %t509 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !168
-  %t510 = load i64, ptr %t509, !dbg !168
-  %t511 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !168
-  %t512 = load ptr, ptr %t511, !dbg !168
-  store i64 0, ptr %a513, !dbg !168
-  br label %lp.514, !dbg !168
-lp.514:
-  %t517 = load i64, ptr %a513, !dbg !168
-  %t518 = icmp slt i64 %t517, %t510, !dbg !168
-  br i1 %t518, label %lb.515, label %le.516, !dbg !168
-lb.515:
-  %t519 = getelementptr inbounds %Lu_Guard, ptr %t512, i64 %t517, !dbg !168
-  call void @lu_drop_T5Guard(ptr %t519), !dbg !168
-  %t520 = add nsw i64 %t517, 1, !dbg !168
-  store i64 %t520, ptr %a513, !dbg !168
-  br label %lp.514, !dbg !168
-le.516:
-  call void @lu_ll_free(ptr %t512), !dbg !168
-  ret void, !dbg !168
+  %a473 = alloca %lu_list, align 8
+  store %lu_list zeroinitializer, ptr %a473
+  %a482 = alloca i64, align 8
+  %a494 = alloca [2 x %lu_str], align 8
+  %a497 = alloca %lu_str, align 8
+  %a503 = alloca %lu_str, align 8
+  store %lu_str zeroinitializer, ptr %a503
+  %a504 = alloca %lu_str, align 8
+  %a505 = alloca i64, align 8
+  %a508 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a508
+  %a519 = alloca %lu_str, align 8
+  %a520 = alloca i64, align 8
+  %a523 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a523
+  %a534 = alloca %lu_str, align 8
+  %a535 = alloca i64, align 8
+  %a538 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a538
+  %a549 = alloca %lu_str, align 8
+  %a550 = alloca i64, align 8
+  %a553 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a553
+  %a564 = alloca %lu_str, align 8
+  %a565 = alloca i64, align 8
+  %a568 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a568
+  %a579 = alloca %lu_str, align 8
+  %a580 = alloca i64, align 8
+  %a583 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a583
+  %a594 = alloca %lu_str, align 8
+  %a595 = alloca i64, align 8
+  %a598 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a598
+  %a609 = alloca %lu_str, align 8
+  %a610 = alloca i64, align 8
+  %a613 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a613
+  %a624 = alloca %lu_str, align 8
+  %a625 = alloca i64, align 8
+  %a628 = alloca { i8, i64, %lu_error }, align 8
+  store { i8, i64, %lu_error } zeroinitializer, ptr %a628
+  %t474 = call ptr @lu_ll_alloc(i64 2), !dbg !175
+  %t475 = getelementptr inbounds i8, ptr %t474, i64 0, !dbg !176
+  %t476 = zext i1 false to i8, !dbg !176
+  store i8 %t476, ptr %t475, !dbg !176
+  %t477 = getelementptr inbounds i8, ptr %t474, i64 1, !dbg !177
+  %t478 = zext i1 true to i8, !dbg !177
+  store i8 %t478, ptr %t477, !dbg !177
+  %t479 = getelementptr inbounds %lu_list, ptr %a473, i32 0, i32 0, !dbg !175
+  store ptr %t474, ptr %t479, !dbg !175
+  %t480 = getelementptr inbounds %lu_list, ptr %a473, i32 0, i32 1, !dbg !175
+  store i64 2, ptr %t480, !dbg !175
+  %t481 = getelementptr inbounds %lu_list, ptr %a473, i32 0, i32 2, !dbg !175
+  store i64 2, ptr %t481, !dbg !175
+  store i64 0, ptr %a482, !dbg !178
+  br label %each.483, !dbg !178
+each.483:
+  %t487 = load i64, ptr %a482, !dbg !178
+  %t488 = getelementptr inbounds %lu_list, ptr %a473, i32 0, i32 1, !dbg !178
+  %t489 = load i64, ptr %t488, !dbg !178
+  %t490 = icmp slt i64 %t487, %t489, !dbg !178
+  br i1 %t490, label %do.484, label %endeach.486, !dbg !178
+do.484:
+  %t491 = getelementptr inbounds %lu_list, ptr %a473, i32 0, i32 0, !dbg !178
+  %t492 = load ptr, ptr %t491, !dbg !178
+  %t493 = getelementptr inbounds i8, ptr %t492, i64 %t487, !dbg !178
+  %t495 = getelementptr inbounds [2 x %lu_str], ptr %a494, i64 0, i64 0, !dbg !179
+  %t496 = load %lu_str, ptr @.l.22, !dbg !179
+  store %lu_str %t496, ptr %t495, !dbg !179
+  %t499 = load i8, ptr %t493, !dbg !180
+  %t498 = trunc i8 %t499 to i1, !dbg !180
+  %t500 = zext i1 %t498 to i64, !dbg !180
+  call void @lu_ll_bool_to_str(ptr %a497, i64 %t500), !dbg !180
+  %t501 = getelementptr inbounds [2 x %lu_str], ptr %a494, i64 0, i64 1, !dbg !180
+  %t502 = load %lu_str, ptr %a497, !dbg !180
+  store %lu_str %t502, ptr %t501, !dbg !180
+  call void @lu_ll_str_join(ptr %a503, i64 2, ptr %a494), !dbg !179
+  call void @lu_ll_print(ptr %a503), !dbg !181
+  call void @lu_ll_str_release(ptr %a503), !dbg !181
+  store %lu_str zeroinitializer, ptr %a503, !dbg !181
+  %t507 = load i8, ptr %t493, !dbg !182
+  %t506 = trunc i8 %t507 to i1, !dbg !182
+  call void @lu_fn_list_items(ptr %a508, i1 %t506), !dbg !183
+  %t509 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a508, i32 0, i32 0, !dbg !183
+  %t511 = load i8, ptr %t509, !dbg !183
+  %t510 = trunc i8 %t511 to i1, !dbg !183
+  br i1 %t510, label %good.512, label %handler.513, !dbg !183
+good.512:
+  %t515 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a508, i32 0, i32 1, !dbg !183
+  %t516 = load i64, ptr %t515, !dbg !183
+  store i64 %t516, ptr %a505, !dbg !183
+  br label %endor.514, !dbg !183
+handler.513:
+  %t517 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a508, i32 0, i32 2, !dbg !183
+  store i64 0, ptr %a505, !dbg !184
+  call void @lu_ll_str_release(ptr %t517), !dbg !184
+  br label %endor.514, !dbg !184
+endor.514:
+  %t518 = load i64, ptr %a505, !dbg !183
+  call void @lu_ll_int_to_str(ptr %a504, i64 %t518), !dbg !183
+  call void @lu_ll_print(ptr %a504), !dbg !185
+  call void @lu_ll_str_release(ptr %a504), !dbg !185
+  %t522 = load i8, ptr %t493, !dbg !186
+  %t521 = trunc i8 %t522 to i1, !dbg !186
+  call void @lu_fn_nested_lists(ptr %a523, i1 %t521), !dbg !187
+  %t524 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a523, i32 0, i32 0, !dbg !187
+  %t526 = load i8, ptr %t524, !dbg !187
+  %t525 = trunc i8 %t526 to i1, !dbg !187
+  br i1 %t525, label %good.527, label %handler.528, !dbg !187
+good.527:
+  %t530 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a523, i32 0, i32 1, !dbg !187
+  %t531 = load i64, ptr %t530, !dbg !187
+  store i64 %t531, ptr %a520, !dbg !187
+  br label %endor.529, !dbg !187
+handler.528:
+  %t532 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a523, i32 0, i32 2, !dbg !187
+  store i64 0, ptr %a520, !dbg !188
+  call void @lu_ll_str_release(ptr %t532), !dbg !188
+  br label %endor.529, !dbg !188
+endor.529:
+  %t533 = load i64, ptr %a520, !dbg !187
+  call void @lu_ll_int_to_str(ptr %a519, i64 %t533), !dbg !187
+  call void @lu_ll_print(ptr %a519), !dbg !189
+  call void @lu_ll_str_release(ptr %a519), !dbg !189
+  %t537 = load i8, ptr %t493, !dbg !190
+  %t536 = trunc i8 %t537 to i1, !dbg !190
+  call void @lu_fn_nested_guards(ptr %a538, i1 %t536), !dbg !191
+  %t539 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a538, i32 0, i32 0, !dbg !191
+  %t541 = load i8, ptr %t539, !dbg !191
+  %t540 = trunc i8 %t541 to i1, !dbg !191
+  br i1 %t540, label %good.542, label %handler.543, !dbg !191
+good.542:
+  %t545 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a538, i32 0, i32 1, !dbg !191
+  %t546 = load i64, ptr %t545, !dbg !191
+  store i64 %t546, ptr %a535, !dbg !191
+  br label %endor.544, !dbg !191
+handler.543:
+  %t547 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a538, i32 0, i32 2, !dbg !191
+  store i64 0, ptr %a535, !dbg !192
+  call void @lu_ll_str_release(ptr %t547), !dbg !192
+  br label %endor.544, !dbg !192
+endor.544:
+  %t548 = load i64, ptr %a535, !dbg !191
+  call void @lu_ll_int_to_str(ptr %a534, i64 %t548), !dbg !191
+  call void @lu_ll_print(ptr %a534), !dbg !193
+  call void @lu_ll_str_release(ptr %a534), !dbg !193
+  %t552 = load i8, ptr %t493, !dbg !194
+  %t551 = trunc i8 %t552 to i1, !dbg !194
+  call void @lu_fn_map_values(ptr %a553, i1 %t551), !dbg !195
+  %t554 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a553, i32 0, i32 0, !dbg !195
+  %t556 = load i8, ptr %t554, !dbg !195
+  %t555 = trunc i8 %t556 to i1, !dbg !195
+  br i1 %t555, label %good.557, label %handler.558, !dbg !195
+good.557:
+  %t560 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a553, i32 0, i32 1, !dbg !195
+  %t561 = load i64, ptr %t560, !dbg !195
+  store i64 %t561, ptr %a550, !dbg !195
+  br label %endor.559, !dbg !195
+handler.558:
+  %t562 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a553, i32 0, i32 2, !dbg !195
+  store i64 0, ptr %a550, !dbg !196
+  call void @lu_ll_str_release(ptr %t562), !dbg !196
+  br label %endor.559, !dbg !196
+endor.559:
+  %t563 = load i64, ptr %a550, !dbg !195
+  call void @lu_ll_int_to_str(ptr %a549, i64 %t563), !dbg !195
+  call void @lu_ll_print(ptr %a549), !dbg !197
+  call void @lu_ll_str_release(ptr %a549), !dbg !197
+  %t567 = load i8, ptr %t493, !dbg !198
+  %t566 = trunc i8 %t567 to i1, !dbg !198
+  call void @lu_fn_struct_fields(ptr %a568, i1 %t566), !dbg !199
+  %t569 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a568, i32 0, i32 0, !dbg !199
+  %t571 = load i8, ptr %t569, !dbg !199
+  %t570 = trunc i8 %t571 to i1, !dbg !199
+  br i1 %t570, label %good.572, label %handler.573, !dbg !199
+good.572:
+  %t575 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a568, i32 0, i32 1, !dbg !199
+  %t576 = load i64, ptr %t575, !dbg !199
+  store i64 %t576, ptr %a565, !dbg !199
+  br label %endor.574, !dbg !199
+handler.573:
+  %t577 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a568, i32 0, i32 2, !dbg !199
+  store i64 0, ptr %a565, !dbg !200
+  call void @lu_ll_str_release(ptr %t577), !dbg !200
+  br label %endor.574, !dbg !200
+endor.574:
+  %t578 = load i64, ptr %a565, !dbg !199
+  call void @lu_ll_int_to_str(ptr %a564, i64 %t578), !dbg !199
+  call void @lu_ll_print(ptr %a564), !dbg !201
+  call void @lu_ll_str_release(ptr %a564), !dbg !201
+  %t582 = load i8, ptr %t493, !dbg !202
+  %t581 = trunc i8 %t582 to i1, !dbg !202
+  call void @lu_fn_defaults(ptr %a583, i1 %t581), !dbg !203
+  %t584 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a583, i32 0, i32 0, !dbg !203
+  %t586 = load i8, ptr %t584, !dbg !203
+  %t585 = trunc i8 %t586 to i1, !dbg !203
+  br i1 %t585, label %good.587, label %handler.588, !dbg !203
+good.587:
+  %t590 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a583, i32 0, i32 1, !dbg !203
+  %t591 = load i64, ptr %t590, !dbg !203
+  store i64 %t591, ptr %a580, !dbg !203
+  br label %endor.589, !dbg !203
+handler.588:
+  %t592 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a583, i32 0, i32 2, !dbg !203
+  store i64 0, ptr %a580, !dbg !204
+  call void @lu_ll_str_release(ptr %t592), !dbg !204
+  br label %endor.589, !dbg !204
+endor.589:
+  %t593 = load i64, ptr %a580, !dbg !203
+  call void @lu_ll_int_to_str(ptr %a579, i64 %t593), !dbg !203
+  call void @lu_ll_print(ptr %a579), !dbg !205
+  call void @lu_ll_str_release(ptr %a579), !dbg !205
+  %t597 = load i8, ptr %t493, !dbg !206
+  %t596 = trunc i8 %t597 to i1, !dbg !206
+  call void @lu_fn_nested_defaults(ptr %a598, i1 %t596), !dbg !207
+  %t599 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a598, i32 0, i32 0, !dbg !207
+  %t601 = load i8, ptr %t599, !dbg !207
+  %t600 = trunc i8 %t601 to i1, !dbg !207
+  br i1 %t600, label %good.602, label %handler.603, !dbg !207
+good.602:
+  %t605 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a598, i32 0, i32 1, !dbg !207
+  %t606 = load i64, ptr %t605, !dbg !207
+  store i64 %t606, ptr %a595, !dbg !207
+  br label %endor.604, !dbg !207
+handler.603:
+  %t607 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a598, i32 0, i32 2, !dbg !207
+  store i64 0, ptr %a595, !dbg !208
+  call void @lu_ll_str_release(ptr %t607), !dbg !208
+  br label %endor.604, !dbg !208
+endor.604:
+  %t608 = load i64, ptr %a595, !dbg !207
+  call void @lu_ll_int_to_str(ptr %a594, i64 %t608), !dbg !207
+  call void @lu_ll_print(ptr %a594), !dbg !209
+  call void @lu_ll_str_release(ptr %a594), !dbg !209
+  %t612 = load i8, ptr %t493, !dbg !210
+  %t611 = trunc i8 %t612 to i1, !dbg !210
+  call void @lu_fn_inner_defaults(ptr %a613, i1 %t611), !dbg !211
+  %t614 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a613, i32 0, i32 0, !dbg !211
+  %t616 = load i8, ptr %t614, !dbg !211
+  %t615 = trunc i8 %t616 to i1, !dbg !211
+  br i1 %t615, label %good.617, label %handler.618, !dbg !211
+good.617:
+  %t620 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a613, i32 0, i32 1, !dbg !211
+  %t621 = load i64, ptr %t620, !dbg !211
+  store i64 %t621, ptr %a610, !dbg !211
+  br label %endor.619, !dbg !211
+handler.618:
+  %t622 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a613, i32 0, i32 2, !dbg !211
+  store i64 0, ptr %a610, !dbg !212
+  call void @lu_ll_str_release(ptr %t622), !dbg !212
+  br label %endor.619, !dbg !212
+endor.619:
+  %t623 = load i64, ptr %a610, !dbg !211
+  call void @lu_ll_int_to_str(ptr %a609, i64 %t623), !dbg !211
+  call void @lu_ll_print(ptr %a609), !dbg !213
+  call void @lu_ll_str_release(ptr %a609), !dbg !213
+  %t627 = load i8, ptr %t493, !dbg !214
+  %t626 = trunc i8 %t627 to i1, !dbg !214
+  call void @lu_fn_call_args(ptr %a628, i1 %t626), !dbg !215
+  %t629 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a628, i32 0, i32 0, !dbg !215
+  %t631 = load i8, ptr %t629, !dbg !215
+  %t630 = trunc i8 %t631 to i1, !dbg !215
+  br i1 %t630, label %good.632, label %handler.633, !dbg !215
+good.632:
+  %t635 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a628, i32 0, i32 1, !dbg !215
+  %t636 = load i64, ptr %t635, !dbg !215
+  store i64 %t636, ptr %a625, !dbg !215
+  br label %endor.634, !dbg !215
+handler.633:
+  %t637 = getelementptr inbounds { i8, i64, %lu_error }, ptr %a628, i32 0, i32 2, !dbg !215
+  store i64 0, ptr %a625, !dbg !216
+  call void @lu_ll_str_release(ptr %t637), !dbg !216
+  br label %endor.634, !dbg !216
+endor.634:
+  %t638 = load i64, ptr %a625, !dbg !215
+  call void @lu_ll_int_to_str(ptr %a624, i64 %t638), !dbg !215
+  call void @lu_ll_print(ptr %a624), !dbg !217
+  call void @lu_ll_str_release(ptr %a624), !dbg !217
+  br label %step.485, !dbg !217
+step.485:
+  %t639 = load i64, ptr %a482, !dbg !178
+  %t640 = add nsw i64 %t639, 1, !dbg !178
+  store i64 %t640, ptr %a482, !dbg !178
+  br label %each.483, !dbg !178
+endeach.486:
+  call void @lu_drop_Lb(ptr %a473), !dbg !178
+  store %lu_list zeroinitializer, ptr %a473, !dbg !178
+  ret void, !dbg !218
 }
 
-define internal void @lu_drop_Li(ptr %p) #1 !dbg !169 {
+define internal void @lu_drop_T5Guard(ptr %p) #1 !dbg !219 {
 entry:
-  %t521 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !170
-  %t522 = load i64, ptr %t521, !dbg !170
-  %t523 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !170
-  %t524 = load ptr, ptr %t523, !dbg !170
-  call void @lu_ll_free(ptr %t524), !dbg !170
-  ret void, !dbg !170
+  %t642 = getelementptr inbounds %Lu_Guard, ptr %p, i32 0, i32 1, !dbg !220
+  %t643 = load i8, ptr %t642, !dbg !220
+  %t644 = icmp ne i8 %t643, 0, !dbg !220
+  br i1 %t644, label %alive.645, label %dead.641, !dbg !220
+alive.645:
+  call void @lu_m_5Guard_drop(ptr %p), !dbg !220
+  %t646 = getelementptr inbounds %Lu_Guard, ptr %p, i32 0, i32 0, !dbg !220
+  call void @lu_ll_str_release(ptr %t646), !dbg !220
+  br label %dead.641, !dbg !220
+dead.641:
+  ret void, !dbg !220
 }
 
-define internal void @lu_drop_LLi(ptr %p) #1 !dbg !171 {
+define internal void @lu_drop_LT5Guard(ptr %p) #1 !dbg !221 {
 entry:
-  %a529 = alloca i64, align 8
-  %t525 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !172
-  %t526 = load i64, ptr %t525, !dbg !172
-  %t527 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !172
-  %t528 = load ptr, ptr %t527, !dbg !172
-  store i64 0, ptr %a529, !dbg !172
-  br label %lp.530, !dbg !172
-lp.530:
-  %t533 = load i64, ptr %a529, !dbg !172
-  %t534 = icmp slt i64 %t533, %t526, !dbg !172
-  br i1 %t534, label %lb.531, label %le.532, !dbg !172
-lb.531:
-  %t535 = getelementptr inbounds %lu_list, ptr %t528, i64 %t533, !dbg !172
-  call void @lu_drop_Li(ptr %t535), !dbg !172
-  %t536 = add nsw i64 %t533, 1, !dbg !172
-  store i64 %t536, ptr %a529, !dbg !172
-  br label %lp.530, !dbg !172
-le.532:
-  call void @lu_ll_free(ptr %t528), !dbg !172
-  ret void, !dbg !172
+  %a651 = alloca i64, align 8
+  %t647 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !222
+  %t648 = load i64, ptr %t647, !dbg !222
+  %t649 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !222
+  %t650 = load ptr, ptr %t649, !dbg !222
+  store i64 0, ptr %a651, !dbg !222
+  br label %lp.652, !dbg !222
+lp.652:
+  %t655 = load i64, ptr %a651, !dbg !222
+  %t656 = icmp slt i64 %t655, %t648, !dbg !222
+  br i1 %t656, label %lb.653, label %le.654, !dbg !222
+lb.653:
+  %t657 = getelementptr inbounds %Lu_Guard, ptr %t650, i64 %t655, !dbg !222
+  call void @lu_drop_T5Guard(ptr %t657), !dbg !222
+  %t658 = add nsw i64 %t655, 1, !dbg !222
+  store i64 %t658, ptr %a651, !dbg !222
+  br label %lp.652, !dbg !222
+le.654:
+  call void @lu_ll_free(ptr %t650), !dbg !222
+  ret void, !dbg !222
 }
 
-define internal void @lu_drop_LLT5Guard(ptr %p) #1 !dbg !173 {
+define internal void @lu_drop_Li(ptr %p) #1 !dbg !223 {
 entry:
-  %a541 = alloca i64, align 8
-  %t537 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !174
-  %t538 = load i64, ptr %t537, !dbg !174
-  %t539 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !174
-  %t540 = load ptr, ptr %t539, !dbg !174
-  store i64 0, ptr %a541, !dbg !174
-  br label %lp.542, !dbg !174
-lp.542:
-  %t545 = load i64, ptr %a541, !dbg !174
-  %t546 = icmp slt i64 %t545, %t538, !dbg !174
-  br i1 %t546, label %lb.543, label %le.544, !dbg !174
-lb.543:
-  %t547 = getelementptr inbounds %lu_list, ptr %t540, i64 %t545, !dbg !174
-  call void @lu_drop_LT5Guard(ptr %t547), !dbg !174
-  %t548 = add nsw i64 %t545, 1, !dbg !174
-  store i64 %t548, ptr %a541, !dbg !174
-  br label %lp.542, !dbg !174
-le.544:
-  call void @lu_ll_free(ptr %t540), !dbg !174
-  ret void, !dbg !174
+  %t659 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !224
+  %t660 = load i64, ptr %t659, !dbg !224
+  %t661 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !224
+  %t662 = load ptr, ptr %t661, !dbg !224
+  call void @lu_ll_free(ptr %t662), !dbg !224
+  ret void, !dbg !224
 }
 
-define internal void @lu_mapset_MiT5Guard(ptr %m, ptr %k, ptr %v) #1 !dbg !175 {
+define internal void @lu_drop_LLi(ptr %p) #1 !dbg !225 {
 entry:
-  %t549 = call i64 @lu_ll_map_find(ptr %m, ptr %k, i64 0, i64 8), !dbg !176
-  %t550 = icmp sge i64 %t549, 0, !dbg !176
-  br i1 %t550, label %update.551, label %add.552, !dbg !176
-update.551:
-  %t553 = getelementptr inbounds %lu_map, ptr %m, i32 0, i32 1, !dbg !176
-  %t554 = load ptr, ptr %t553, !dbg !176
-  %t555 = getelementptr inbounds %Lu_Guard, ptr %t554, i64 %t549, !dbg !176
-  call void @lu_drop_T5Guard(ptr %t555), !dbg !176
-  %t556 = load %Lu_Guard, ptr %v, !dbg !176
-  store %Lu_Guard %t556, ptr %t555, !dbg !176
-  ret void, !dbg !176
-add.552:
-  call void @lu_ll_map_insert(ptr %m, ptr %k, ptr %v, i64 0, i64 8, i64 32), !dbg !176
-  ret void, !dbg !176
+  %a667 = alloca i64, align 8
+  %t663 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !226
+  %t664 = load i64, ptr %t663, !dbg !226
+  %t665 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !226
+  %t666 = load ptr, ptr %t665, !dbg !226
+  store i64 0, ptr %a667, !dbg !226
+  br label %lp.668, !dbg !226
+lp.668:
+  %t671 = load i64, ptr %a667, !dbg !226
+  %t672 = icmp slt i64 %t671, %t664, !dbg !226
+  br i1 %t672, label %lb.669, label %le.670, !dbg !226
+lb.669:
+  %t673 = getelementptr inbounds %lu_list, ptr %t666, i64 %t671, !dbg !226
+  call void @lu_drop_Li(ptr %t673), !dbg !226
+  %t674 = add nsw i64 %t671, 1, !dbg !226
+  store i64 %t674, ptr %a667, !dbg !226
+  br label %lp.668, !dbg !226
+le.670:
+  call void @lu_ll_free(ptr %t666), !dbg !226
+  ret void, !dbg !226
 }
 
-define internal void @lu_drop_MiT5Guard(ptr %p) #1 !dbg !177 {
+define internal void @lu_drop_LLT5Guard(ptr %p) #1 !dbg !227 {
 entry:
-  %a567 = alloca i64, align 8
-  %t557 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 3, !dbg !178
-  %t558 = load i64, ptr %t557, !dbg !178
-  %t559 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 0, !dbg !178
-  %t560 = load ptr, ptr %t559, !dbg !178
-  %t561 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 1, !dbg !178
-  %t562 = load ptr, ptr %t561, !dbg !178
-  %t563 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 2, !dbg !178
-  %t564 = load ptr, ptr %t563, !dbg !178
-  %t565 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 6, !dbg !178
-  %t566 = load ptr, ptr %t565, !dbg !178
-  store i64 0, ptr %a567, !dbg !178
-  br label %lp.568, !dbg !178
-lp.568:
-  %t571 = load i64, ptr %a567, !dbg !178
-  %t572 = icmp slt i64 %t571, %t558, !dbg !178
-  br i1 %t572, label %lb.569, label %le.570, !dbg !178
-lb.569:
-  %t573 = getelementptr inbounds i8, ptr %t564, i64 %t571, !dbg !178
-  %t574 = load i8, ptr %t573, !dbg !178
-  %t575 = icmp ne i8 %t574, 0, !dbg !178
-  br i1 %t575, label %entry.576, label %next.577, !dbg !178
-entry.576:
-  %t578 = getelementptr inbounds i64, ptr %t560, i64 %t571, !dbg !178
-  %t579 = getelementptr inbounds %Lu_Guard, ptr %t562, i64 %t571, !dbg !178
-  call void @lu_drop_T5Guard(ptr %t579), !dbg !178
-  br label %next.577, !dbg !178
-next.577:
-  %t580 = add nsw i64 %t571, 1, !dbg !178
-  store i64 %t580, ptr %a567, !dbg !178
-  br label %lp.568, !dbg !178
-le.570:
-  call void @lu_ll_free(ptr %t560), !dbg !178
-  call void @lu_ll_free(ptr %t562), !dbg !178
-  call void @lu_ll_free(ptr %t564), !dbg !178
-  call void @lu_ll_free(ptr %t566), !dbg !178
-  ret void, !dbg !178
+  %a679 = alloca i64, align 8
+  %t675 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !228
+  %t676 = load i64, ptr %t675, !dbg !228
+  %t677 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !228
+  %t678 = load ptr, ptr %t677, !dbg !228
+  store i64 0, ptr %a679, !dbg !228
+  br label %lp.680, !dbg !228
+lp.680:
+  %t683 = load i64, ptr %a679, !dbg !228
+  %t684 = icmp slt i64 %t683, %t676, !dbg !228
+  br i1 %t684, label %lb.681, label %le.682, !dbg !228
+lb.681:
+  %t685 = getelementptr inbounds %lu_list, ptr %t678, i64 %t683, !dbg !228
+  call void @lu_drop_LT5Guard(ptr %t685), !dbg !228
+  %t686 = add nsw i64 %t683, 1, !dbg !228
+  store i64 %t686, ptr %a679, !dbg !228
+  br label %lp.680, !dbg !228
+le.682:
+  call void @lu_ll_free(ptr %t678), !dbg !228
+  ret void, !dbg !228
 }
 
-define internal void @lu_drop_T4Pair(ptr %p) #1 !dbg !179 {
+define internal void @lu_mapset_MiT5Guard(ptr %m, ptr %k, ptr %v) #1 !dbg !229 {
 entry:
-  %t582 = getelementptr inbounds %Lu_Pair, ptr %p, i32 0, i32 0, !dbg !180
-  call void @lu_drop_T5Guard(ptr %t582), !dbg !180
-  %t583 = getelementptr inbounds %Lu_Pair, ptr %p, i32 0, i32 1, !dbg !180
-  call void @lu_drop_T5Guard(ptr %t583), !dbg !180
-  ret void, !dbg !180
+  %t687 = call i64 @lu_ll_map_find(ptr %m, ptr %k, i64 0, i64 8), !dbg !230
+  %t688 = icmp sge i64 %t687, 0, !dbg !230
+  br i1 %t688, label %update.689, label %add.690, !dbg !230
+update.689:
+  %t691 = getelementptr inbounds %lu_map, ptr %m, i32 0, i32 1, !dbg !230
+  %t692 = load ptr, ptr %t691, !dbg !230
+  %t693 = getelementptr inbounds %Lu_Guard, ptr %t692, i64 %t687, !dbg !230
+  call void @lu_drop_T5Guard(ptr %t693), !dbg !230
+  %t694 = load %Lu_Guard, ptr %v, !dbg !230
+  store %Lu_Guard %t694, ptr %t693, !dbg !230
+  ret void, !dbg !230
+add.690:
+  call void @lu_ll_map_insert(ptr %m, ptr %k, ptr %v, i64 0, i64 8, i64 32), !dbg !230
+  ret void, !dbg !230
 }
 
-define internal void @lu_drop_T5Spare(ptr %p) #1 !dbg !181 {
+define internal void @lu_drop_MiT5Guard(ptr %p) #1 !dbg !231 {
 entry:
-  %t585 = getelementptr inbounds %Lu_Spare, ptr %p, i32 0, i32 1, !dbg !182
-  %t586 = load i8, ptr %t585, !dbg !182
-  %t587 = icmp ne i8 %t586, 0, !dbg !182
-  br i1 %t587, label %alive.588, label %dead.584, !dbg !182
-alive.588:
-  call void @lu_m_5Spare_drop(ptr %p), !dbg !182
-  %t589 = getelementptr inbounds %Lu_Spare, ptr %p, i32 0, i32 0, !dbg !182
-  call void @lu_ll_str_release(ptr %t589), !dbg !182
-  br label %dead.584, !dbg !182
-dead.584:
-  ret void, !dbg !182
+  %a705 = alloca i64, align 8
+  %t695 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 3, !dbg !232
+  %t696 = load i64, ptr %t695, !dbg !232
+  %t697 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 0, !dbg !232
+  %t698 = load ptr, ptr %t697, !dbg !232
+  %t699 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 1, !dbg !232
+  %t700 = load ptr, ptr %t699, !dbg !232
+  %t701 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 2, !dbg !232
+  %t702 = load ptr, ptr %t701, !dbg !232
+  %t703 = getelementptr inbounds %lu_map, ptr %p, i32 0, i32 6, !dbg !232
+  %t704 = load ptr, ptr %t703, !dbg !232
+  store i64 0, ptr %a705, !dbg !232
+  br label %lp.706, !dbg !232
+lp.706:
+  %t709 = load i64, ptr %a705, !dbg !232
+  %t710 = icmp slt i64 %t709, %t696, !dbg !232
+  br i1 %t710, label %lb.707, label %le.708, !dbg !232
+lb.707:
+  %t711 = getelementptr inbounds i8, ptr %t702, i64 %t709, !dbg !232
+  %t712 = load i8, ptr %t711, !dbg !232
+  %t713 = icmp ne i8 %t712, 0, !dbg !232
+  br i1 %t713, label %entry.714, label %next.715, !dbg !232
+entry.714:
+  %t716 = getelementptr inbounds i64, ptr %t698, i64 %t709, !dbg !232
+  %t717 = getelementptr inbounds %Lu_Guard, ptr %t700, i64 %t709, !dbg !232
+  call void @lu_drop_T5Guard(ptr %t717), !dbg !232
+  br label %next.715, !dbg !232
+next.715:
+  %t718 = add nsw i64 %t709, 1, !dbg !232
+  store i64 %t718, ptr %a705, !dbg !232
+  br label %lp.706, !dbg !232
+le.708:
+  call void @lu_ll_free(ptr %t698), !dbg !232
+  call void @lu_ll_free(ptr %t700), !dbg !232
+  call void @lu_ll_free(ptr %t702), !dbg !232
+  call void @lu_ll_free(ptr %t704), !dbg !232
+  ret void, !dbg !232
 }
 
-define internal void @lu_drop_T9Defaulted(ptr %p) #1 !dbg !183 {
+define internal void @lu_drop_T4Pair(ptr %p) #1 !dbg !233 {
 entry:
-  %t591 = getelementptr inbounds %Lu_Defaulted, ptr %p, i32 0, i32 0, !dbg !184
-  call void @lu_drop_T5Guard(ptr %t591), !dbg !184
-  %t592 = getelementptr inbounds %Lu_Defaulted, ptr %p, i32 0, i32 1, !dbg !184
-  call void @lu_drop_T5Spare(ptr %t592), !dbg !184
-  %t593 = getelementptr inbounds %Lu_Defaulted, ptr %p, i32 0, i32 2, !dbg !184
-  call void @lu_drop_T5Guard(ptr %t593), !dbg !184
-  ret void, !dbg !184
+  %t720 = getelementptr inbounds %Lu_Pair, ptr %p, i32 0, i32 0, !dbg !234
+  call void @lu_drop_T5Guard(ptr %t720), !dbg !234
+  %t721 = getelementptr inbounds %Lu_Pair, ptr %p, i32 0, i32 1, !dbg !234
+  call void @lu_drop_T5Guard(ptr %t721), !dbg !234
+  ret void, !dbg !234
 }
 
-define internal void @lu_drop_Lb(ptr %p) #1 !dbg !185 {
+define internal void @lu_drop_T5Spare(ptr %p) #1 !dbg !235 {
 entry:
-  %t594 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !186
-  %t595 = load i64, ptr %t594, !dbg !186
-  %t596 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !186
-  %t597 = load ptr, ptr %t596, !dbg !186
-  call void @lu_ll_free(ptr %t597), !dbg !186
-  ret void, !dbg !186
+  %t723 = getelementptr inbounds %Lu_Spare, ptr %p, i32 0, i32 1, !dbg !236
+  %t724 = load i8, ptr %t723, !dbg !236
+  %t725 = icmp ne i8 %t724, 0, !dbg !236
+  br i1 %t725, label %alive.726, label %dead.722, !dbg !236
+alive.726:
+  call void @lu_m_5Spare_drop(ptr %p), !dbg !236
+  %t727 = getelementptr inbounds %Lu_Spare, ptr %p, i32 0, i32 0, !dbg !236
+  call void @lu_ll_str_release(ptr %t727), !dbg !236
+  br label %dead.722, !dbg !236
+dead.722:
+  ret void, !dbg !236
 }
 
-define i32 @lu_ll_main() #1 !dbg !187 {
-  call void @lu_fn_main(), !dbg !188
-  ret i32 0, !dbg !188
+define internal void @lu_drop_T9Defaulted(ptr %p) #1 !dbg !237 {
+entry:
+  %t729 = getelementptr inbounds %Lu_Defaulted, ptr %p, i32 0, i32 0, !dbg !238
+  call void @lu_drop_T5Guard(ptr %t729), !dbg !238
+  %t730 = getelementptr inbounds %Lu_Defaulted, ptr %p, i32 0, i32 1, !dbg !238
+  call void @lu_drop_T5Spare(ptr %t730), !dbg !238
+  %t731 = getelementptr inbounds %Lu_Defaulted, ptr %p, i32 0, i32 2, !dbg !238
+  call void @lu_drop_T5Guard(ptr %t731), !dbg !238
+  ret void, !dbg !238
+}
+
+define internal void @lu_drop_T5Inner(ptr %p) #1 !dbg !239 {
+entry:
+  %t733 = getelementptr inbounds %Lu_Inner, ptr %p, i32 0, i32 0, !dbg !240
+  call void @lu_drop_T3Zed(ptr %t733), !dbg !240
+  %t734 = getelementptr inbounds %Lu_Inner, ptr %p, i32 0, i32 1, !dbg !240
+  call void @lu_drop_T3Zed(ptr %t734), !dbg !240
+  ret void, !dbg !240
+}
+
+define internal void @lu_drop_T3Zed(ptr %p) #1 !dbg !241 {
+entry:
+  %t736 = getelementptr inbounds %Lu_Zed, ptr %p, i32 0, i32 1, !dbg !242
+  %t737 = load i8, ptr %t736, !dbg !242
+  %t738 = icmp ne i8 %t737, 0, !dbg !242
+  br i1 %t738, label %alive.739, label %dead.735, !dbg !242
+alive.739:
+  call void @lu_m_3Zed_drop(ptr %p), !dbg !242
+  br label %dead.735, !dbg !242
+dead.735:
+  ret void, !dbg !242
+}
+
+define internal void @lu_drop_T5Outer(ptr %p) #1 !dbg !243 {
+entry:
+  %t741 = getelementptr inbounds %Lu_Outer, ptr %p, i32 0, i32 0, !dbg !244
+  call void @lu_drop_T5Inner(ptr %t741), !dbg !244
+  %t742 = getelementptr inbounds %Lu_Outer, ptr %p, i32 0, i32 1, !dbg !244
+  call void @lu_drop_T3Zed(ptr %t742), !dbg !244
+  %t743 = getelementptr inbounds %Lu_Outer, ptr %p, i32 0, i32 2, !dbg !244
+  call void @lu_drop_T3Zed(ptr %t743), !dbg !244
+  ret void, !dbg !244
+}
+
+define internal void @lu_drop_Lb(ptr %p) #1 !dbg !245 {
+entry:
+  %t744 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 1, !dbg !246
+  %t745 = load i64, ptr %t744, !dbg !246
+  %t746 = getelementptr inbounds %lu_list, ptr %p, i32 0, i32 0, !dbg !246
+  %t747 = load ptr, ptr %t746, !dbg !246
+  call void @lu_ll_free(ptr %t747), !dbg !246
+  ret void, !dbg !246
+}
+
+define i32 @lu_ll_main() #1 !dbg !247 {
+  call void @lu_fn_main(), !dbg !248
+  ret i32 0, !dbg !248
 }
 
 !llvm.dbg.cu = !{!1}
@@ -6618,76 +6931,136 @@ define i32 @lu_ll_main() #1 !dbg !187 {
 !116 = !DILocation(line: 80, column: 9, scope: !106)
 !117 = !DILocation(line: 81, column: 12, scope: !106)
 !118 = !DILocation(line: 81, column: 5, scope: !106)
-!119 = distinct !DISubprogram(name: "call_args", linkageName: "lu_fn_call_args", scope: !0, file: !0, line: 84, type: !3, scopeLine: 84, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!120 = !DILocation(line: 84, column: 4, scope: !119)
-!121 = !DILocation(line: 85, column: 23, scope: !119)
-!122 = !DILocation(line: 85, column: 28, scope: !119)
-!123 = !DILocation(line: 85, column: 17, scope: !119)
-!124 = !DILocation(line: 85, column: 39, scope: !119)
-!125 = !DILocation(line: 85, column: 35, scope: !119)
-!126 = !DILocation(line: 85, column: 12, scope: !119)
-!127 = !DILocation(line: 85, column: 5, scope: !119)
-!128 = distinct !DISubprogram(name: "main", linkageName: "lu_fn_main", scope: !0, file: !0, line: 88, type: !3, scopeLine: 88, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!129 = !DILocation(line: 89, column: 15, scope: !128)
-!130 = !DILocation(line: 89, column: 16, scope: !128)
-!131 = !DILocation(line: 89, column: 23, scope: !128)
-!132 = !DILocation(line: 89, column: 9, scope: !128)
-!133 = !DILocation(line: 90, column: 15, scope: !128)
-!134 = !DILocation(line: 90, column: 20, scope: !128)
-!135 = !DILocation(line: 90, column: 9, scope: !128)
-!136 = !DILocation(line: 91, column: 26, scope: !128)
-!137 = !DILocation(line: 91, column: 15, scope: !128)
-!138 = !DILocation(line: 91, column: 33, scope: !128)
-!139 = !DILocation(line: 91, column: 9, scope: !128)
-!140 = !DILocation(line: 92, column: 28, scope: !128)
-!141 = !DILocation(line: 92, column: 15, scope: !128)
-!142 = !DILocation(line: 92, column: 35, scope: !128)
-!143 = !DILocation(line: 92, column: 9, scope: !128)
-!144 = !DILocation(line: 93, column: 29, scope: !128)
-!145 = !DILocation(line: 93, column: 15, scope: !128)
-!146 = !DILocation(line: 93, column: 36, scope: !128)
-!147 = !DILocation(line: 93, column: 9, scope: !128)
-!148 = !DILocation(line: 94, column: 26, scope: !128)
-!149 = !DILocation(line: 94, column: 15, scope: !128)
-!150 = !DILocation(line: 94, column: 33, scope: !128)
-!151 = !DILocation(line: 94, column: 9, scope: !128)
-!152 = !DILocation(line: 95, column: 29, scope: !128)
-!153 = !DILocation(line: 95, column: 15, scope: !128)
-!154 = !DILocation(line: 95, column: 36, scope: !128)
-!155 = !DILocation(line: 95, column: 9, scope: !128)
-!156 = !DILocation(line: 96, column: 24, scope: !128)
-!157 = !DILocation(line: 96, column: 15, scope: !128)
-!158 = !DILocation(line: 96, column: 31, scope: !128)
-!159 = !DILocation(line: 96, column: 9, scope: !128)
-!160 = !DILocation(line: 97, column: 25, scope: !128)
-!161 = !DILocation(line: 97, column: 15, scope: !128)
-!162 = !DILocation(line: 97, column: 32, scope: !128)
-!163 = !DILocation(line: 97, column: 9, scope: !128)
-!164 = !DILocation(line: 99, column: 1, scope: !128)
-!165 = distinct !DISubprogram(name: "drop Guard", linkageName: "lu_drop_T5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!166 = !DILocation(line: 0, column: 0, scope: !165)
-!167 = distinct !DISubprogram(name: "drop []Guard", linkageName: "lu_drop_LT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!168 = !DILocation(line: 0, column: 0, scope: !167)
-!169 = distinct !DISubprogram(name: "drop []int", linkageName: "lu_drop_Li", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!170 = !DILocation(line: 0, column: 0, scope: !169)
-!171 = distinct !DISubprogram(name: "drop [][]int", linkageName: "lu_drop_LLi", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!172 = !DILocation(line: 0, column: 0, scope: !171)
-!173 = distinct !DISubprogram(name: "drop [][]Guard", linkageName: "lu_drop_LLT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!174 = !DILocation(line: 0, column: 0, scope: !173)
-!175 = distinct !DISubprogram(name: "mapset map[int]Guard", linkageName: "lu_mapset_MiT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!176 = !DILocation(line: 0, column: 0, scope: !175)
-!177 = distinct !DISubprogram(name: "drop map[int]Guard", linkageName: "lu_drop_MiT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!178 = !DILocation(line: 0, column: 0, scope: !177)
-!179 = distinct !DISubprogram(name: "drop Pair", linkageName: "lu_drop_T4Pair", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!180 = !DILocation(line: 0, column: 0, scope: !179)
-!181 = distinct !DISubprogram(name: "drop Spare", linkageName: "lu_drop_T5Spare", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!182 = !DILocation(line: 0, column: 0, scope: !181)
-!183 = distinct !DISubprogram(name: "drop Defaulted", linkageName: "lu_drop_T9Defaulted", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!184 = !DILocation(line: 0, column: 0, scope: !183)
-!185 = distinct !DISubprogram(name: "drop []bool", linkageName: "lu_drop_Lb", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!186 = !DILocation(line: 0, column: 0, scope: !185)
-!187 = distinct !DISubprogram(name: "lu_ll_main", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
-!188 = !DILocation(line: 0, scope: !187)
+!119 = distinct !DISubprogram(name: "Zed.drop", linkageName: "lu_m_3Zed_drop", scope: !0, file: !0, line: 88, type: !3, scopeLine: 88, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!120 = !DILocation(line: 89, column: 11, scope: !119)
+!121 = !DILocation(line: 89, column: 22, scope: !119)
+!122 = !DILocation(line: 89, column: 5, scope: !119)
+!123 = !DILocation(line: 90, column: 1, scope: !119)
+!124 = distinct !DISubprogram(name: "zed", linkageName: "lu_fn_zed", scope: !0, file: !0, line: 92, type: !3, scopeLine: 92, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!125 = !DILocation(line: 92, column: 4, scope: !124)
+!126 = !DILocation(line: 93, column: 21, scope: !124)
+!127 = !DILocation(line: 93, column: 17, scope: !124)
+!128 = !DILocation(line: 93, column: 12, scope: !124)
+!129 = !DILocation(line: 93, column: 5, scope: !124)
+!130 = distinct !DISubprogram(name: "zed_res", linkageName: "lu_fn_zed_res", scope: !0, file: !0, line: 96, type: !3, scopeLine: 96, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!131 = !DILocation(line: 96, column: 4, scope: !130)
+!132 = !DILocation(line: 97, column: 8, scope: !130)
+!133 = !DILocation(line: 97, column: 5, scope: !130)
+!134 = !DILocation(line: 98, column: 20, scope: !130)
+!135 = !DILocation(line: 98, column: 16, scope: !130)
+!136 = !DILocation(line: 98, column: 9, scope: !130)
+!137 = !DILocation(line: 100, column: 18, scope: !130)
+!138 = !DILocation(line: 100, column: 12, scope: !130)
+!139 = !DILocation(line: 100, column: 5, scope: !130)
+!140 = distinct !DISubprogram(name: "nested_defaults", linkageName: "lu_fn_nested_defaults", scope: !0, file: !0, line: 114, type: !3, scopeLine: 114, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!141 = !DILocation(line: 114, column: 4, scope: !140)
+!142 = !DILocation(line: 115, column: 13, scope: !140)
+!143 = !DILocation(line: 115, column: 23, scope: !140)
+!144 = !DILocation(line: 115, column: 33, scope: !140)
+!145 = !DILocation(line: 115, column: 30, scope: !140)
+!146 = !DILocation(line: 115, column: 20, scope: !140)
+!147 = !DILocation(line: 115, column: 54, scope: !140)
+!148 = !DILocation(line: 115, column: 46, scope: !140)
+!149 = !DILocation(line: 115, column: 43, scope: !140)
+!150 = !DILocation(line: 116, column: 12, scope: !140)
+!151 = !DILocation(line: 116, column: 5, scope: !140)
+!152 = distinct !DISubprogram(name: "inner_defaults", linkageName: "lu_fn_inner_defaults", scope: !0, file: !0, line: 119, type: !3, scopeLine: 119, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!153 = !DILocation(line: 119, column: 4, scope: !152)
+!154 = !DILocation(line: 120, column: 13, scope: !152)
+!155 = !DILocation(line: 120, column: 33, scope: !152)
+!156 = !DILocation(line: 120, column: 30, scope: !152)
+!157 = !DILocation(line: 120, column: 52, scope: !152)
+!158 = !DILocation(line: 120, column: 44, scope: !152)
+!159 = !DILocation(line: 120, column: 41, scope: !152)
+!160 = !DILocation(line: 120, column: 20, scope: !152)
+!161 = !DILocation(line: 120, column: 66, scope: !152)
+!162 = !DILocation(line: 120, column: 63, scope: !152)
+!163 = !DILocation(line: 121, column: 12, scope: !152)
+!164 = !DILocation(line: 121, column: 5, scope: !152)
+!165 = distinct !DISubprogram(name: "call_args", linkageName: "lu_fn_call_args", scope: !0, file: !0, line: 124, type: !3, scopeLine: 124, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!166 = !DILocation(line: 124, column: 4, scope: !165)
+!167 = !DILocation(line: 125, column: 23, scope: !165)
+!168 = !DILocation(line: 125, column: 28, scope: !165)
+!169 = !DILocation(line: 125, column: 17, scope: !165)
+!170 = !DILocation(line: 125, column: 39, scope: !165)
+!171 = !DILocation(line: 125, column: 35, scope: !165)
+!172 = !DILocation(line: 125, column: 12, scope: !165)
+!173 = !DILocation(line: 125, column: 5, scope: !165)
+!174 = distinct !DISubprogram(name: "main", linkageName: "lu_fn_main", scope: !0, file: !0, line: 128, type: !3, scopeLine: 128, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!175 = !DILocation(line: 129, column: 15, scope: !174)
+!176 = !DILocation(line: 129, column: 16, scope: !174)
+!177 = !DILocation(line: 129, column: 23, scope: !174)
+!178 = !DILocation(line: 129, column: 9, scope: !174)
+!179 = !DILocation(line: 130, column: 15, scope: !174)
+!180 = !DILocation(line: 130, column: 20, scope: !174)
+!181 = !DILocation(line: 130, column: 9, scope: !174)
+!182 = !DILocation(line: 131, column: 26, scope: !174)
+!183 = !DILocation(line: 131, column: 15, scope: !174)
+!184 = !DILocation(line: 131, column: 33, scope: !174)
+!185 = !DILocation(line: 131, column: 9, scope: !174)
+!186 = !DILocation(line: 132, column: 28, scope: !174)
+!187 = !DILocation(line: 132, column: 15, scope: !174)
+!188 = !DILocation(line: 132, column: 35, scope: !174)
+!189 = !DILocation(line: 132, column: 9, scope: !174)
+!190 = !DILocation(line: 133, column: 29, scope: !174)
+!191 = !DILocation(line: 133, column: 15, scope: !174)
+!192 = !DILocation(line: 133, column: 36, scope: !174)
+!193 = !DILocation(line: 133, column: 9, scope: !174)
+!194 = !DILocation(line: 134, column: 26, scope: !174)
+!195 = !DILocation(line: 134, column: 15, scope: !174)
+!196 = !DILocation(line: 134, column: 33, scope: !174)
+!197 = !DILocation(line: 134, column: 9, scope: !174)
+!198 = !DILocation(line: 135, column: 29, scope: !174)
+!199 = !DILocation(line: 135, column: 15, scope: !174)
+!200 = !DILocation(line: 135, column: 36, scope: !174)
+!201 = !DILocation(line: 135, column: 9, scope: !174)
+!202 = !DILocation(line: 136, column: 24, scope: !174)
+!203 = !DILocation(line: 136, column: 15, scope: !174)
+!204 = !DILocation(line: 136, column: 31, scope: !174)
+!205 = !DILocation(line: 136, column: 9, scope: !174)
+!206 = !DILocation(line: 137, column: 31, scope: !174)
+!207 = !DILocation(line: 137, column: 15, scope: !174)
+!208 = !DILocation(line: 137, column: 38, scope: !174)
+!209 = !DILocation(line: 137, column: 9, scope: !174)
+!210 = !DILocation(line: 138, column: 30, scope: !174)
+!211 = !DILocation(line: 138, column: 15, scope: !174)
+!212 = !DILocation(line: 138, column: 37, scope: !174)
+!213 = !DILocation(line: 138, column: 9, scope: !174)
+!214 = !DILocation(line: 139, column: 25, scope: !174)
+!215 = !DILocation(line: 139, column: 15, scope: !174)
+!216 = !DILocation(line: 139, column: 32, scope: !174)
+!217 = !DILocation(line: 139, column: 9, scope: !174)
+!218 = !DILocation(line: 141, column: 1, scope: !174)
+!219 = distinct !DISubprogram(name: "drop Guard", linkageName: "lu_drop_T5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!220 = !DILocation(line: 0, column: 0, scope: !219)
+!221 = distinct !DISubprogram(name: "drop []Guard", linkageName: "lu_drop_LT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!222 = !DILocation(line: 0, column: 0, scope: !221)
+!223 = distinct !DISubprogram(name: "drop []int", linkageName: "lu_drop_Li", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!224 = !DILocation(line: 0, column: 0, scope: !223)
+!225 = distinct !DISubprogram(name: "drop [][]int", linkageName: "lu_drop_LLi", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!226 = !DILocation(line: 0, column: 0, scope: !225)
+!227 = distinct !DISubprogram(name: "drop [][]Guard", linkageName: "lu_drop_LLT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!228 = !DILocation(line: 0, column: 0, scope: !227)
+!229 = distinct !DISubprogram(name: "mapset map[int]Guard", linkageName: "lu_mapset_MiT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!230 = !DILocation(line: 0, column: 0, scope: !229)
+!231 = distinct !DISubprogram(name: "drop map[int]Guard", linkageName: "lu_drop_MiT5Guard", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!232 = !DILocation(line: 0, column: 0, scope: !231)
+!233 = distinct !DISubprogram(name: "drop Pair", linkageName: "lu_drop_T4Pair", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!234 = !DILocation(line: 0, column: 0, scope: !233)
+!235 = distinct !DISubprogram(name: "drop Spare", linkageName: "lu_drop_T5Spare", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!236 = !DILocation(line: 0, column: 0, scope: !235)
+!237 = distinct !DISubprogram(name: "drop Defaulted", linkageName: "lu_drop_T9Defaulted", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!238 = !DILocation(line: 0, column: 0, scope: !237)
+!239 = distinct !DISubprogram(name: "drop Inner", linkageName: "lu_drop_T5Inner", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!240 = !DILocation(line: 0, column: 0, scope: !239)
+!241 = distinct !DISubprogram(name: "drop Zed", linkageName: "lu_drop_T3Zed", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!242 = !DILocation(line: 0, column: 0, scope: !241)
+!243 = distinct !DISubprogram(name: "drop Outer", linkageName: "lu_drop_T5Outer", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!244 = !DILocation(line: 0, column: 0, scope: !243)
+!245 = distinct !DISubprogram(name: "drop []bool", linkageName: "lu_drop_Lb", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!246 = !DILocation(line: 0, column: 0, scope: !245)
+!247 = distinct !DISubprogram(name: "lu_ll_main", scope: !0, file: !0, line: 0, type: !3, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !1)
+!248 = !DILocation(line: 0, scope: !247)
 === tests/drops/loops.lu (exit 0)
 ; Generated by lu --llvm. Do not edit.
 %lu_str = type { ptr, i64, ptr }

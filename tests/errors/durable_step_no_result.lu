@@ -1,0 +1,7 @@
+// error: the function given to `step_once` must be able to fail: write `fn() -> !`
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    run.step_once("n", fn() { print("x") })?
+}

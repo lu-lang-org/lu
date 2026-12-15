@@ -1,0 +1,34 @@
+// run:
+// run:
+// crash: 1 after step count
+// A step is journaled: process 1 stops right after the record of `count` is
+// on the disk, and process 2 finds it, so `count` is not computed again.
+// `words` has no record yet, so it runs. The journal shows the format.
+import "std/durable"
+import "std/fs"
+
+fn show(path: str) -> ! {
+    let text = fs.read_file(path)?
+    for line in text.split("\n") {
+        if line != "" {
+            print(line)
+        }
+    }
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "steps", "1")?
+    let count = run.step("count", fn() -> int! {
+        print("computing count")
+        return 5
+    })?
+    print("count = {count}")
+    let words = run.step("words", fn() -> []str! {
+        print("computing words")
+        return ["a", "b \"c\""]
+    })?
+    print("words = {words.len()}, the last is {words[1]}")
+    show("runs/steps.jsonl")?
+    run.finish()?
+    print("finished")
+}

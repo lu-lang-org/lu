@@ -1,0 +1,42 @@
+// run: hold
+// run: contend
+// run: after
+// hold: 1 open
+// wasm: no, WebAssembly has one process and takes no file lock
+// A run is open in one process at a time. Process 1 holds it (and is killed
+// with it open, which never leaves it locked); process 2 is refused; process 3
+// opens it and finds the step process 1 recorded. In one process, a second
+// open is refused too.
+import "std/durable"
+import "std/os"
+import "std/time"
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let store = durable.files("runs")
+    if mode == "hold" {
+        let run = durable.run(store, "lock", "1")?
+        let n = run.step("held", fn() -> int! { return 1 })?
+        print("open")
+        time.sleep(60s)
+        return
+    }
+    if mode == "contend" {
+        durable.run(store, "lock", "1") or err {
+            print("refused: {err.message()}")
+            return
+        }
+        print("never printed")
+        return
+    }
+    let run = durable.run(store, "lock", "2")?
+    let n = run.step("held", fn() -> int! {
+        print("never printed")
+        return 0
+    })?
+    print("held = {n}")
+    durable.run(store, "lock", "2") or err {
+        print("again: {err.message()}")
+        return
+    }
+}

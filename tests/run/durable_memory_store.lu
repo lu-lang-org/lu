@@ -1,0 +1,91 @@
+// A durable run over a store of the program's own (here in memory): `std/durable`
+// has no file store in the browser, so a program gives its own `RunStore`. The
+// steps are journaled as JSON and replayed by name when the run is opened
+// again, in every backend.
+import "std/durable"
+
+struct Memory {
+    runs: Mutex[map[str][]str]
+    log: Mutex[[]str]
+}
+
+fn (m: Memory) note(line: str) {
+    m.log.with(fn(l: mut []str) { l.push(line) })
+}
+
+fn (m: Memory) open(id: str) -> []str! {
+    m.note("open {id}")
+    return m.runs.with(fn(runs: mut map[str][]str) -> []str {
+        return runs.get(id) ?? []
+    })
+}
+
+fn (m: Memory) append(id: str, record: str) -> ! {
+    m.note("append {record}")
+    m.runs.with(fn(runs: mut map[str][]str) {
+        var records = runs.get(id) ?? []
+        records.push(record)
+        runs.set(id, records)
+    })
+}
+
+fn (m: Memory) post(id: str, record: str) -> ! {
+    m.append(id, record)?
+}
+
+fn (m: Memory) close(id: str) {
+    m.note("close {id}")
+}
+
+fn (m: Memory) list() -> []str! {
+    return m.runs.with(fn(runs: mut map[str][]str) -> []str { return runs.keys() })
+}
+
+fn (m: Memory) remove(id: str) -> ! {
+    m.note("remove {id}")
+    m.runs.with(fn(runs: mut map[str][]str) {
+        runs.remove(id)
+    })
+}
+
+struct Receipt {
+    number: int
+    lines: []str
+    note: ?str
+}
+
+fn work(run: Run) -> ! {
+    let n = run.step("count", fn() -> int! {
+        print("computing count")
+        return 41
+    })?
+    let receipt = run.step("receipt", fn() -> Receipt! {
+        print("making the receipt")
+        return Receipt{ number: n + 1, lines: ["tea", "a \"quoted\" cake"], note: none }
+    })?
+    run.step("print", fn() -> ! {
+        print("printing")
+    })?
+    let sent = run.step_once("send", fn() -> bool! {
+        print("sending")
+        return true
+    })?
+    print("receipt {receipt.number} with {receipt.lines.len()} lines, sent {sent}, key {run.key("send")}")
+}
+
+fn main() -> ! {
+    let runs: map[str][]str = {}
+    let log: []str = []
+    let memory = Memory{ runs: Mutex(runs), log: Mutex(log) }
+    let first = durable.run(memory, "shop", "1")?
+    work(first)?
+    memory.close("shop")
+    let second = durable.run(memory, "shop", "2")?
+    print("replaying, version {second.version()}")
+    work(second)?
+    second.finish()?
+    print("runs left: {memory.list()?.len()}")
+    for line in memory.log.get() {
+        print(line)
+    }
+}

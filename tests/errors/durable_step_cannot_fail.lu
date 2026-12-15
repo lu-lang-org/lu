@@ -1,0 +1,8 @@
+// error: the function given to `step` must be able to fail: write `fn() -> int!`
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let n = run.step("n", fn() -> int { return 1 })?
+    print("{n}")
+}

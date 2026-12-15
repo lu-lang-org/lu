@@ -1,0 +1,27 @@
+// run:
+// run:
+// run:
+// crash: 1 before step pay
+// `step_once` is at most once: it records that the step starts before it runs.
+// Process 1 stops after the payment ran and before its result was recorded, so
+// the payment may or may not have happened. Process 2 does not run it again:
+// the step fails, and the program decides. `refund` was never started, so
+// process 2 runs it, and process 3 finds its result and the same doubt.
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "once", "1")?
+    let paid = run.step_once("pay", fn() -> str! {
+        print("paying")
+        return "paid"
+    }) or err {
+        print("in doubt: {err.message()}")
+        "unknown"
+    }
+    print("pay: {paid}")
+    let refunded = run.step_once("refund", fn() -> int! {
+        print("refunding")
+        return 7
+    })?
+    print("refund: {refunded}")
+}

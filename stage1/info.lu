@@ -279,6 +279,12 @@ enum JsonOp {
     /// `ai__untrusted[T]() -> bool`: whether `T` is `Untrusted[...]`. The agent
     /// loop asks it of the answer type once the conversation is labelled.
     IsUntrusted
+    /// `ai__type_name[T]() -> str`: the type as the program writes it, for the
+    /// errors of values that were stored (`std/durable`).
+    TypeName
+    /// `ai__tainted[T]() -> bool`: whether an `Untrusted` is anywhere in `T`,
+    /// also in the fields of its structs (a journal records it with the value).
+    Tainted
 }
 
 /// The JSON built-in a name stands for. The `ai__` names are the same, for
@@ -297,6 +303,8 @@ fn json_op_from_name(name: str) -> ?JsonOp {
         "ai__output" => JsonOp.Output
         "ai__check_schema" => JsonOp.CheckSchema
         "ai__untrusted" => JsonOp.IsUntrusted
+        "ai__type_name" => JsonOp.TypeName
+        "ai__tainted" => JsonOp.Tainted
         _ => none
     }
 }
@@ -505,6 +513,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.durable_append" => FnSig{ params: [param("path", Ty.Str), param("record", make_untrusted(Ty.Str))], ret: fallible(Ty.Unit) }
         "sys.durable_post" => FnSig{ params: [param("path", Ty.Str), param("record", make_untrusted(Ty.Str))], ret: fallible(Ty.Unit) }
         "sys.durable_close" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Unit }
+        "sys.durable_remove" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.durable_crash_point" => FnSig{ params: [param("when", Ty.Str), param("kind", Ty.Str), param("id", Ty.Str)], ret: Ty.Unit }
         _ => none
     }

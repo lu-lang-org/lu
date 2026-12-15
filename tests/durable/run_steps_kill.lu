@@ -1,0 +1,26 @@
+// run:
+// run: resume
+// kill: 1 sent 3
+// A run stops for real: the harness kills process 1 (SIGKILL) once it prints
+// `sent 3`, in the middle of a step that never finishes. Process 2 finds `send`
+// recorded and `wait` not, and does only what is left.
+import "std/durable"
+import "std/os"
+import "std/time"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "kill", "1")?
+    let sent = run.step("send", fn() -> int! {
+        print("sending")
+        return 3
+    })?
+    print("sent {sent}")
+    let reply = run.step("wait", fn() -> str! {
+        if os.args().len() == 0 {
+            time.sleep(60s)
+        }
+        return "reply"
+    })?
+    print("got {reply}")
+    run.finish()?
+}

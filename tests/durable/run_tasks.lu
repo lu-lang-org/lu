@@ -1,0 +1,36 @@
+// run:
+// run: again
+// A `Run` is a copy type: copies, into tasks too, are the same run. Four tasks
+// run their own steps at the same time, and the journal gets one whole record
+// from each (appends are serialized). Process 2 replays all four: none of the
+// functions runs, and the results are the same.
+import "std/durable"
+import "std/fs"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "tasks", "1")?
+    let ran = Atomic(0)
+    var tasks: []Task[int] = []
+    for i in 0..4 {
+        tasks.push(spawn {
+            return run.step("square-{i}", fn() -> int! {
+                ran.add(1)
+                return i * i
+            }) or err { -1 }
+        })
+    }
+    var total = 0
+    for t in own tasks {
+        total += t.wait()
+    }
+    print("total {total}, functions run: {ran.get()}")
+    let lines = fs.read_file("runs/tasks.jsonl")?.split("\n")
+    print("records: {lines.len() - 1}")
+    var valid = 0
+    for line in lines {
+        if line != "" && line.starts_with("\{\"kind\":\"step\",\"name\":\"square-") && line.ends_with("\}") {
+            valid += 1
+        }
+    }
+    print("whole step records: {valid}")
+}

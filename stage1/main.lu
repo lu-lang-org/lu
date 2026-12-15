@@ -298,12 +298,24 @@ fn compile(f: own Front) -> Checked {
         // was fine with its type parameters abstract: the error is the body's,
         // with a note at the instantiation.
         var found: []Diagnostic = []
+        var reported = 0
         for d in again.diags {
             if let at = instantiation_of(expanded.origins, d) {
-                found.push(Diagnostic{ message: d.message, help: d.help, start: d.start, end: d.end, note: "in `{at.label}`, instantiated here", note_at: at.at })
+                reported += 1
+                // The same problem reported twice for one instantiation (a step
+                // both encodes and decodes its value) is said once.
+                var repeated = false
+                for f in found {
+                    if f.message == d.message && f.note_at == at.at {
+                        repeated = true
+                    }
+                }
+                if !repeated {
+                    found.push(Diagnostic{ message: d.message, help: d.help, start: d.start, end: d.end, note: "in `{at.label}`, instantiated here", note_at: at.at })
+                }
             }
         }
-        if found.len() == again.diags.len() {
+        if reported == again.diags.len() {
             report(map, found, true)
             os.exit(1)
         }
@@ -325,9 +337,10 @@ fn compile(f: own Front) -> Checked {
 }
 
 /// The instantiation whose code an error of the expansion is in, when the
-/// error is about untrusted data (the only error an instantiation can add).
+/// error is about untrusted data, or about a type that has no JSON form (the
+/// errors an instantiation can add: `Run.step[T]` keeps `T` in a journal).
 fn instantiation_of(origins: map[str]Origin, d: Diagnostic) -> ?Origin {
-    if !d.message.contains("ntrusted") {
+    if !d.message.contains("ntrusted") && !d.message.contains("must have a JSON form") {
         return none
     }
     // The checker says which function (instance) the error is in.

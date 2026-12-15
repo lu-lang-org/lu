@@ -1,0 +1,11 @@
+// error: the function given to `step` changes `total`, which would not happen when the step is replayed
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "billing", "1")?
+    var total = 0
+    run.step("total", fn() -> ! {
+        total += 100
+    })?
+    print("{total}")
+}

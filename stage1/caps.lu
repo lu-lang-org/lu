@@ -455,7 +455,10 @@ fn (w: mut Walker) expr(e: Expr) {
                     }
                     _ => {}
                 }
-                w.call(lu_name, "{module}.{method}", e.span)
+                // A method of `Run` (`run.step`) is shown by its type.
+                let on_run = (type_name(w.info.ty(receiver)) ?? "") == "Run"
+                let shown = if module == "" && on_run { "Run.{method}" } else { "{module}.{method}" }
+                w.call(lu_name, shown, e.span)
             } else if w.info.module_calls.has(e.id) {
                 match receiver.kind {
                     Ident(module) => {

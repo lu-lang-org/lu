@@ -2089,6 +2089,10 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.percent_decode" {
         return "$percent_decode({v[0]})"
     }
+    // The crash point is a test hook of the native side: it does nothing here.
+    if key == "sys.durable_crash_point" {
+        return "undefined"
+    }
     if key == "sys.ws_send" {
         return "$ws_send({v[0]}, {v[1]})"
     }
@@ -2535,6 +2539,12 @@ fn (g: mut JsGen) json_call(e: Expr, args: []Arg) -> str {
     let op = call.op
     let ty = call.ty.clone()
     if op == JsonOp.IsUntrusted {
+        return if is_untrusted(ty) { "true" } else { "false" }
+    }
+    if op == JsonOp.TypeName {
+        return js_string(show(ty))
+    }
+    if op == JsonOp.Tainted {
         return if is_untrusted(ty) { "true" } else { "false" }
     }
     var arg = ""

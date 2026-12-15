@@ -1,0 +1,40 @@
+// run:
+// run:
+// crash: 1 before finish finish
+// `finish` removes the run: its journal and what was left for it. The next
+// `durable.run` with the id starts a new run, with no records. Process 1 stops
+// right before the removal, so process 2 still finds the run, whose steps do not
+// run again, and finishes it. A run that is finished takes no more steps.
+import "std/durable"
+import "std/fs"
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    let run = durable.run(store, "finish", "1")?
+    let n = run.step("count", fn() -> int! {
+        print("counting")
+        return 4
+    })?
+    print("n = {n}")
+    store.post("finish", "\{\"kind\":\"decision\"\}")?
+    print("files: {fs.exists("runs/finish.jsonl")} {fs.exists("runs/finish.inbox.jsonl")}")
+    run.finish()?
+    print("files: {fs.exists("runs/finish.jsonl")} {fs.exists("runs/finish.inbox.jsonl")}")
+    run.finish() or err {
+        print(err.message())
+    }
+    let more = run.step("more", fn() -> int! { return 1 }) or err {
+        print(err.message())
+        0
+    }
+    let fresh = durable.run(store, "finish", "2")?
+    print("a new run starts: version {fresh.version()}")
+    let again = fresh.step("count", fn() -> int! {
+        print("counting again")
+        return 5
+    })?
+    print("n = {again}")
+    print("ids: {store.list()?.join(",")}")
+    fresh.finish()?
+    print("ids: {store.list()?.len()}")
+}

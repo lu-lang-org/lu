@@ -1,0 +1,31 @@
+// run:
+// run:
+// run:
+// crash: 1 before once pay
+// A crash before the start record is not a doubt: the step's function never
+// ran, so process 2 runs it. A step that returns nothing (`fn() -> !`) records
+// only that it finished, and one that fails stays in doubt for the next process.
+import "std/durable"
+import "std/fs"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "onceb", "1")?
+    let paid = run.step_once("pay", fn() -> str! {
+        print("paying")
+        return "paid"
+    })?
+    print("pay: {paid}")
+    run.step_once("note", fn() -> ! {
+        print("noting")
+    })?
+    print("noted")
+    let broken = run.step_once("broken", fn() -> int! {
+        print("trying broken")
+        return error("the service said no")
+    }) or err {
+        print("broken: {err.message()}")
+        0
+    }
+    print("broken = {broken}")
+    print(fs.read_file("runs/onceb.jsonl")?)
+}

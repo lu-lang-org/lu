@@ -1,0 +1,50 @@
+// run:
+// run: changed
+// crash: 1 after step a
+// Steps are found by name, not by position. Process 1 records `a`. Process 2
+// runs changed code: a step was added before `a`, `a` was renamed to `b`
+// (it runs again: at least once allows that), and a name that already ran in
+// this process cannot be used twice. The record of `a`, which no longer
+// exists, is ignored.
+import "std/durable"
+import "std/os"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "names", "1")?
+    if os.args().len() == 0 {
+        let a = run.step("a", fn() -> int! {
+            print("running a")
+            return 1
+        })?
+        print("a = {a}")
+        return
+    }
+    let fresh = run.step("fresh", fn() -> int! {
+        print("running fresh")
+        return 2
+    })?
+    let b = run.step("b", fn() -> int! {
+        print("running b")
+        return 3
+    })?
+    print("fresh = {fresh}, b = {b}")
+    let again = run.step("b", fn() -> int! {
+        print("never printed")
+        return 4
+    }) or err {
+        print(err.message())
+        0
+    }
+    run.step_once("fresh", fn() -> ! {
+        print("never printed")
+    }) or err {
+        print(err.message())
+    }
+    for i in 0..3 {
+        let n = run.step("loop-{i}", fn() -> int! {
+            return i * 10
+        })?
+        print("loop-{i} = {n}")
+    }
+    print("{run.key("send")} {run.version()} {again}")
+}

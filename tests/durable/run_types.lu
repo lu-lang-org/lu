@@ -1,0 +1,53 @@
+// run:
+// run: changed
+// run: same
+// A step is recorded with its type. When the code changes, a step that asks for
+// another type is refused, and so is one that asks for a trusted `str` where
+// untrusted text was recorded: a change of code is not a vouch for the data.
+// The step that asks for the same type gets its value back, still untrusted.
+import "std/durable"
+import "std/os"
+
+struct Reply {
+    text: Untrusted[str]
+}
+
+struct Plain {
+    text: str
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "types", "1")?
+    if os.args().len() == 0 {
+        let s = run.step("s", fn() -> Untrusted[str]! {
+            let t: Untrusted[str] = "from a stranger\nsecond line"
+            return t
+        })?
+        let n = run.step("n", fn() -> int! { return 5 })?
+        let r = run.step("r", fn() -> Reply! {
+            let t: Untrusted[str] = "nested"
+            return Reply{ text: t }
+        })?
+        print("recorded {n}")
+        return
+    }
+    if os.args()[0] == "same" {
+        let s = run.step("s", fn() -> Untrusted[str]! { return "never" })?
+        let n = run.step("n", fn() -> int! { return 0 })?
+        let r = run.step("r", fn() -> Reply! { return Reply{ text: "never" } })?
+        print("same types: n = {n}")
+        return
+    }
+    let s = run.step("s", fn() -> str! { return "never" }) or err {
+        print(err.message())
+        ""
+    }
+    let n = run.step("n", fn() -> str! { return "never" }) or err {
+        print(err.message())
+        ""
+    }
+    let r = run.step("r", fn() -> Plain! { return Plain{ text: "never" } }) or err {
+        print(err.message())
+        Plain{ text: "" }
+    }
+}

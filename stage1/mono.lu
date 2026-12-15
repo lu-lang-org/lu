@@ -975,9 +975,19 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
                 if m.generic_fns.has(lu_name) {
                     let targs = m.args_of(e.id, env)
                     callee_name = m.request(lu_name, targs, true)
-                    m.note_origin(callee_name, instance_label(lu_name, targs), e.span)
+                    let shown = if lu_name.starts_with("Durable__") { "Run.{method}" } else { lu_name }
+                    m.note_origin(callee_name, instance_label(shown, targs), e.span)
                 }
-                ExprKind.Call(callee_name, e.span, [], m.args(args, env))
+                // A method of `Run` that has a type to solve (`run.step(...)`, see
+                // `check_run_method`) is a call of `Durable__step[T]` with the run first.
+                var call_args: []Arg = []
+                if lu_name.starts_with("Durable__") {
+                    call_args.push(Arg{ mut_mark: false, e: m.expr(receiver, env) })
+                }
+                for a in m.args(args, env) {
+                    call_args.push(a.clone())
+                }
+                ExprKind.Call(callee_name, e.span, [], call_args)
             } else if (method == "one_of" || method == "validate") && m.info.is_trusted_receiver(receiver) && args.len() == 1 {
                 m.vouch_call(e, receiver, method, args[0].e, env)
             } else {

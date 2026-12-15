@@ -1,0 +1,70 @@
+// run:
+// A journal the run cannot trust is refused and left as it is: two results for
+// one step, a step started twice, a second header, a header of another run.
+// A record of a kind this version does not know is ignored, whatever it holds.
+// A step that `step_once` started and has no result for is in doubt, and `step`
+// does not run it again either. `list` gives only the ids `durable.run` takes.
+import "std/durable"
+import "std/fs"
+
+fn open(id: str) -> Run! {
+    return durable.run(durable.files("runs"), id, "1")
+}
+
+fn refused(id: str) {
+    durable.run(durable.files("runs"), id, "1") or err {
+        print("{id}: {err.message()}")
+        return
+    }
+    print("{id}: opened")
+}
+
+fn header(id: str) -> str {
+    return "\{\"v\":1,\"kind\":\"run\",\"id\":\"{id}\",\"version\":\"1\"\}\n"
+}
+
+fn main() -> ! {
+    // The directory of the journals.
+    durable.journal_open("runs/seed.jsonl", "seed")?
+    durable.journal_close("runs/seed.jsonl")
+    let step = "\{\"kind\":\"step\",\"name\":\"a\",\"value\":1\}\n"
+    let once = "\{\"kind\":\"once\",\"name\":\"a\"\}\n"
+    fs.write_file("runs/dupstep.jsonl", header("dupstep") + step + step)?
+    fs.write_file("runs/dupone.jsonl", header("dupone") + once + once)?
+    fs.write_file("runs/twoheaders.jsonl", header("twoheaders") + header("twoheaders"))?
+    fs.write_file("runs/wrongid.jsonl", header("other"))?
+    fs.write_file("runs/future.jsonl", header("future") + "\{\"kind\":\"later\",\"name\":5,\"value\":[true],\"v\":\"x\"\}\n" + step)?
+    fs.write_file("runs/doubt.jsonl", header("doubt") + once)?
+    fs.write_file("runs/bad name.jsonl", header("bad name"))?
+    fs.write_file("runs/.inbox.jsonl", "")?
+    fs.write_file("runs/stray.inbox.jsonl", "")?
+
+    for id in ["dupstep", "dupone", "twoheaders", "wrongid"] {
+        refused(id)
+    }
+    let future = open("future")?
+    let a = future.step("a", fn() -> int! { return 99 })?
+    print("future: a = {a}")
+    future.close()
+
+    let doubt = open("doubt")?
+    let first = doubt.step("a", fn() -> int! {
+        print("never printed")
+        return 1
+    }) or err {
+        print("step: {err.message()}")
+        0
+    }
+    doubt.close()
+    let again = open("doubt")?
+    let second = again.step_once("a", fn() -> int! {
+        print("never printed")
+        return 1
+    }) or err {
+        print("step_once: {err.message()}")
+        0
+    }
+    again.close()
+
+    print("ids: {durable.files("runs").list()?.join(",")}")
+}

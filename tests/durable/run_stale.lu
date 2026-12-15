@@ -1,0 +1,48 @@
+// run:
+// A copy of a run that outlives it writes nothing. A task is in the middle of
+// a step when the run is finished; another run with the same id begins; the
+// task's step then ends, and its result is not written into the new run's
+// journal. `close` gives a run back without removing it: it can be opened again
+// in this process, finds its steps, and the closed copy takes no more steps.
+import "std/durable"
+import "std/fs"
+import "std/time"
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    let old = durable.run(store, "stale", "old")?
+    let task = spawn {
+        return old.step("slow", fn() -> int! {
+            time.sleep(300ms)
+            return 1
+        }) or err {
+            print("old step: {err.message()}")
+            -1
+        }
+    }
+    time.sleep(50ms)
+    old.finish()?
+    let fresh = durable.run(store, "stale", "new")?
+    print("old step result: {task.wait()}")
+    print("the new run's journal: {fs.read_file("runs/stale.jsonl")?.split("\n").len() - 1} record")
+    fresh.close()
+
+    let again = durable.run(store, "stale", "ignored")?
+    print("reopened, version {again.version()}")
+    let a = again.step("a", fn() -> int! { return 7 })?
+    again.close()
+    again.close()
+    let late = again.step("b", fn() -> int! {
+        print("never printed")
+        return 0
+    }) or err {
+        print("after close: {err.message()}")
+        0
+    }
+    let third = durable.run(store, "stale", "ignored")?
+    let b = third.step("a", fn() -> int! {
+        print("never printed")
+        return 0
+    })?
+    print("a = {b}")
+}

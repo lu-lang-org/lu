@@ -1174,6 +1174,7 @@ static bool lu_fs_exists(lu_str path) {
  *   the drive's cache.
  * - lu_durable_post leaves a record in a journal that this process does not
  *   hold (a person's decision, for a run another process will open).
+ * - lu_durable_remove deletes a journal file (a run that is done).
  * - lu_durable_crash_point stops the process where a test asks (`LU_DURABLE_CRASH`).
  */
 #ifndef LU_WASM
@@ -1441,9 +1442,8 @@ static bool lu_durable_post(lu_str path, lu_str record, lu_error *err) {
     return ok;
 }
 
-/* Gives the journal back. */
-static void lu_durable_close(lu_str path) {
-    pthread_mutex_lock(&lu_journals_mu);
+/* Gives the journal back (the caller holds `lu_journals_mu`). */
+static void lu_durable_release(lu_str path) {
     for (lu_journal **p = &lu_journals; *p; p = &(*p)->next) {
         lu_journal *j = *p;
         if ((int64_t)strlen(j->path) == path.len && memcmp(j->path, path.ptr, (size_t)path.len) == 0) {
@@ -1457,7 +1457,64 @@ static void lu_durable_close(lu_str path) {
             break;
         }
     }
+}
+
+/* Gives the journal back. */
+static void lu_durable_close(lu_str path) {
+    pthread_mutex_lock(&lu_journals_mu);
+    lu_durable_release(path);
     pthread_mutex_unlock(&lu_journals_mu);
+}
+
+/* Deletes the journal file (a run that is done). A journal this process holds
+ * is deleted while it is still locked, and given back after, so no other
+ * process can take the old file in between. A file that is not there is not
+ * an error. */
+static bool lu_durable_remove(lu_str path, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (memchr(path.ptr, 0, (size_t)path.len)) {
+        *err = lu_durable_note("cannot remove ", path, ": the path contains a NUL byte");
+        return false;
+    }
+    char *cpath = lu_cstr(path);
+    pthread_mutex_lock(&lu_journals_mu);
+    bool ok = true;
+    int guard = -1;
+#ifndef LU_WASM
+    /* A journal this process does not hold is taken first: if another process
+     * has it, deleting it would leave that process writing to a file nobody
+     * can find, and a new run with the same id could start beside it. */
+    if (!lu_journal_find(path)) {
+        guard = open(cpath, O_RDWR | O_CLOEXEC);
+        if (guard >= 0 && flock(guard, LOCK_EX | LOCK_NB) != 0) {
+            int saved = errno;
+            close(guard);
+            guard = -1;
+            if (saved == EWOULDBLOCK) {
+                *err = lu_durable_note("cannot remove ", path, ": the run is open in another process");
+            } else {
+                errno = saved;
+                *err = lu_error_from_errno("cannot lock", path);
+            }
+            ok = false;
+        }
+    }
+#endif
+    if (ok) {
+        if (unlink(cpath) != 0 && errno != ENOENT) {
+            *err = lu_error_from_errno("cannot remove", path);
+            ok = false;
+        } else {
+            char *dir = lu_durable_parent(cpath);
+            lu_durable_sync_dir(dir);
+            lu_free(dir);
+            lu_durable_release(path);
+        }
+    }
+    if (guard >= 0) close(guard);
+    pthread_mutex_unlock(&lu_journals_mu);
+    lu_free(cpath);
+    return ok;
 }
 
 /* A test says where the process must stop: `LU_DURABLE_CRASH="<after|before> <kind> <id>"`.

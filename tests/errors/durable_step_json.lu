@@ -1,0 +1,10 @@
+// error: `step` keeps its result in the journal, so `chan[int]` must be a JSON type
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let events = run.step("events", fn() -> chan[int]! {
+        return chan[int](4)
+    })?
+    print("done")
+}

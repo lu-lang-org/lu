@@ -1,0 +1,16 @@
+// A type of the program that is called `Run` and has a `step` method is just
+// that: `run.step` is only special for the `Run` of `std/durable`.
+struct Run {
+    n: int
+}
+
+fn (r: mut Run) step(name: str, f: fn() -> int) -> int {
+    r.n += 1
+    return f() + r.n
+}
+
+fn main() {
+    var r = Run{ n: 0 }
+    let v = r.step("a", fn() -> int { return 10 })
+    print("{v}")
+}

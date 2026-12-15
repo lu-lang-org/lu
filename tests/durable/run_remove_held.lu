@@ -1,0 +1,34 @@
+// run: hold
+// run: remove
+// run: after
+// hold: 1 open
+// wasm: no, WebAssembly has one process and takes no file lock
+// A run another process has open cannot be removed: that process would go on
+// writing to a file nobody can find, and a new run with the same id could start
+// beside it. Process 1 holds the run (and is killed with it open); process 2
+// is refused and the journal is still there; process 3 removes it.
+import "std/durable"
+import "std/fs"
+import "std/os"
+import "std/time"
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let store = durable.files("runs")
+    if mode == "hold" {
+        let run = durable.run(store, "held", "1")?
+        let n = run.step("one", fn() -> int! { return 1 })?
+        print("open")
+        time.sleep(60s)
+        return
+    }
+    if mode == "remove" {
+        store.remove("held") or err {
+            print("refused: {err.message()}")
+        }
+        print("journal exists: {fs.exists("runs/held.jsonl")}")
+        return
+    }
+    store.remove("held")?
+    print("journal exists: {fs.exists("runs/held.jsonl")}")
+}

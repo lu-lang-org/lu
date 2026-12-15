@@ -1,0 +1,13 @@
+// error: cannot branch on an untrusted value
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "mail", "1")?
+    let subject = run.step("subject", fn() -> Untrusted[str]! {
+        let text: Untrusted[str] = "from the inbox"
+        return text
+    })?
+    if subject == "ok" {
+        print("yes")
+    }
+}

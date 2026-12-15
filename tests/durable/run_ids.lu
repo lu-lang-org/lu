@@ -1,0 +1,30 @@
+// run:
+// A run id is 1 to 128 letters, digits, `.`, `_` or `-`, and does not end with
+// `.inbox` (that file is where decisions wait for the run `<id>`). It cannot
+// name a place outside the store's directory.
+import "std/durable"
+import "std/fs"
+
+fn attempt(id: str) {
+    let store = durable.files("runs")
+    let run = durable.run(store, id, "1") or err {
+        print("refused: {err.message().len()} {err.message().ends_with("`.inbox`")} {err.message().starts_with("`{id}` is not a valid run id")}")
+        return
+    }
+    print("ok {id.len()}")
+    run.finish() or err {}
+}
+
+fn main() {
+    attempt("invoices-2026.q1_a")
+    attempt("")
+    attempt("../escape")
+    attempt("a/b")
+    attempt("with space")
+    attempt("naïve")
+    attempt("a.inbox")
+    attempt("a.inbox.x")
+    attempt("x".repeat(128))
+    attempt("x".repeat(129))
+    print("outside: {fs.exists("escape.jsonl")}")
+}

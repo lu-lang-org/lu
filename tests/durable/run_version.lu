@@ -1,0 +1,23 @@
+// run:
+// run: new
+// crash: 1 after step first
+// The version is the program's, recorded when the run starts. Process 2 is the
+// next release of the code: it passes version "2", and the run keeps saying "1"
+// (the code that started it), so the program can branch on it. A run that was
+// finished and is started again records the new version.
+import "std/durable"
+import "std/os"
+
+fn main() -> ! {
+    let release = if os.args().len() == 0 { "1" } else { "2" }
+    let run = durable.run(durable.files("runs"), "version", release)?
+    let first = run.step("first", fn() -> int! { return 1 })?
+    print("release {release}, the run began with version {run.version()}")
+    if run.version() == "1" {
+        print("old behavior: {first}")
+    }
+    run.finish()?
+    let again = durable.run(durable.files("runs"), "version", release)?
+    print("a new run: version {again.version()}")
+    again.finish()?
+}

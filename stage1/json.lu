@@ -183,6 +183,12 @@ fn (g: mut Gen) json_call(e: Expr, args: []Arg) -> str {
     if op == JsonOp.IsUntrusted {
         return if is_untrusted(ty) { "true" } else { "false" }
     }
+    if op == JsonOp.TypeName {
+        return str_literal(show(ty))
+    }
+    if op == JsonOp.Tainted {
+        return if is_untrusted(ty) { "true" } else { "false" }
+    }
     var arg = ""
     if args.len() > 0 {
         // The built-ins only read their argument: a temporary dies with the statement.

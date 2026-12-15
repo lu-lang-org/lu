@@ -2,15 +2,21 @@
 // journal primitives of `std/sys`.
 //
 // The compiler adds this file to programs that import `std/durable`. A
-// function `durable__journal_open` is `durable.journal_open`. What is here
-// today is the file layer that the rest of the module (runs, steps, stores)
-// is built on: a journal is a file of lines, one record each, that survives
-// a crash.
+// function `durable__run` is `durable.run`; `Durable__` names are internal. The
+// methods of `Run` that solve a type (`step`, `step_once`) are the generic
+// functions `Durable__step` and `Durable__step_once`: a method cannot declare
+// type parameters, so the checker (`check_run_method`) and the generic
+// expansion turn `run.step(name, f)` into `Durable__step(run, name, f)`.
 //
-// A journal is written to `fs.write(<path>)`: a limited function that uses
-// one needs that capability, and no other.
+// The file starts with the file layer (a journal is a file of lines, one record
+// each, that survives a crash), then the stores, then runs and steps. A journal
+// is written to `fs.write(<path>)`: a limited function that uses one needs that
+// capability, and no other.
 
 import "std/sys"
+import "std/fs"
+
+// ------------------------------------------------------------ the file layer
 
 /// Takes the journal at `path` for this process and gives its records, in
 /// order. The file (and its directory, one level) is made when it is new. A
@@ -51,6 +57,13 @@ fn durable__journal_close(path: str) {
     sys.durable_close(path)
 }
 
+/// Deletes the journal file (a run that is done). A journal this process holds
+/// is deleted while it is locked and given back after. A file that is not
+/// there is not an error.
+fn durable__journal_remove(path: str) -> ! {
+    sys.durable_remove(path)?
+}
+
 /// A place where a test can stop the process: the harness of
 /// `tests/durable.rs` sets `LU_DURABLE_CRASH` to `<after|before> <kind> <id>`,
 /// and the call with those three values flushes the output and exits with
@@ -58,4 +71,483 @@ fn durable__journal_close(path: str) {
 /// after it writes the record `kind` with the id `id`.
 fn durable__crash_point(when: str, kind: str, id: str) {
     sys.durable_crash_point(when, kind, id)
+}
+
+// ------------------------------------------------------------------- stores
+
+/// Where the journals of runs are kept. A run is a list of records (one JSON
+/// object each, as text) that only grows.
+interface RunStore {
+    /// Takes the run for this process and gives its records, followed by the
+    /// ones `post` left for it ([] for a new run). Fails if another process has it.
+    fn open(id: str) -> []str!
+    /// Adds a record. When it returns, the record survives a crash.
+    fn append(id: str, record: str) -> !
+    /// Leaves a record (a decision) for a run that this process does not have.
+    fn post(id: str, record: str) -> !
+    /// Gives the run back. The end of the process does too.
+    fn close(id: str)
+    /// The ids of the runs in the store.
+    fn list() -> []str!
+    /// Deletes the run, and what `post` left for it.
+    fn remove(id: str) -> !
+}
+
+/// The store of `durable.files`: a run is `<dir>/<id>.jsonl`, one JSON record
+/// per line, and what `post` leaves for it is `<dir>/<id>.inbox.jsonl`.
+struct Durable__Files {
+    dir: str
+}
+
+/// A store that keeps each run in a file of `dir`. The files are made when a
+/// run first opens (`dir` too, one level), and an append returns when the disk
+/// has the record. A run is taken with an exclusive `flock`, which the system
+/// releases when the process dies, so a crash never leaves a run locked.
+fn durable__files(dir: str) -> RunStore {
+    return Durable__Files{ dir: dir }
+}
+
+fn (s: Durable__Files) path(id: str, ext: str) -> str {
+    var dir = s.dir
+    if dir == "" {
+        dir = "."
+    }
+    if dir.len() > 1 && dir.ends_with("/") {
+        dir = dir.slice(0, dir.len() - 1)
+    }
+    if dir == "/" {
+        return "/{id}{ext}"
+    }
+    return "{dir}/{id}{ext}"
+}
+
+fn (s: Durable__Files) open(id: str) -> []str! {
+    let path = s.path(id, ".jsonl")
+    var records = durable__journal_open(path, id)?
+    let inbox = s.path(id, ".inbox.jsonl")
+    if records.is_empty() {
+        // A run that starts here has no use for what was left for a run that
+        // does not exist (or that was finished): the new run would find a
+        // decision before its own header.
+        if fs.exists(inbox) {
+            durable__journal_remove(inbox) or err {
+                durable__journal_close(path)
+                return error(err.message())
+            }
+        }
+        return records
+    }
+    if fs.exists(inbox) {
+        let text = fs.read_file(inbox) or err {
+            durable__journal_close(path)
+            return error(err.message())
+        }
+        // A last line without its newline was cut short, and a line that is not
+        // JSON is what a crash left in the middle: neither is a record.
+        let lines = text.split("\n")
+        for i in 0..lines.len() - 1 {
+            let valid = ai__json(lines[i]) or err {
+                continue
+            }
+            records.push(lines[i])
+        }
+    }
+    return records
+}
+
+fn (s: Durable__Files) append(id: str, record: str) -> ! {
+    durable__journal_append(s.path(id, ".jsonl"), record)?
+}
+
+fn (s: Durable__Files) post(id: str, record: str) -> ! {
+    durable__journal_post(s.path(id, ".inbox.jsonl"), record)?
+}
+
+fn (s: Durable__Files) close(id: str) {
+    durable__journal_close(s.path(id, ".jsonl"))
+}
+
+fn (s: Durable__Files) list() -> []str! {
+    var ids: []str = []
+    if !fs.exists(s.dir) {
+        return ids
+    }
+    let names = fs.list_dir(s.dir)?
+    for name in names {
+        if name.ends_with(".jsonl") && !name.ends_with(".inbox.jsonl") {
+            // Only the ids that `durable.run` accepts: a file of another kind is not a run.
+            let id = name.slice(0, name.len() - 6)
+            if Durable__valid_id(id) {
+                ids.push(id)
+            }
+        }
+    }
+    return ids
+}
+
+fn (s: Durable__Files) remove(id: str) -> ! {
+    // What was left for the run first, then the run (while it is locked): if the
+    // process stops in between, the run is still there and removes the rest again.
+    durable__journal_remove(s.path(id, ".inbox.jsonl"))?
+    durable__journal_remove(s.path(id, ".jsonl"))?
+}
+
+// --------------------------------------------------------------------- runs
+
+/// The journal format this program writes, and the newest one it reads.
+const DURABLE__FORMAT = 1
+
+/// The first record, as far as every format reads it: a journal in a newer
+/// format is refused by its `v` before anything else of it is decoded.
+struct Durable__Peek {
+    v: ?int
+    kind: ?str
+}
+
+/// The header (the first record): the program's `version`, and the run it is for.
+struct Durable__Header {
+    id: ?str
+    version: ?str
+}
+
+/// Every other record has a `kind`. The kinds this version does not know are
+/// ignored, whatever else they hold.
+struct Durable__Kind {
+    kind: str
+}
+
+/// A `step` record: the result of a step, with the type it had.
+struct Durable__StepRecord {
+    name: str
+    /// The type the step returned, as the program wrote it.
+    type_: ?str
+    /// The value had untrusted data in it.
+    untrusted: ?bool
+    /// The result as JSON; none for a step that returns nothing.
+    value: ?Json
+}
+
+/// A `once` record: `step_once` is about to run `name`.
+struct Durable__OnceRecord {
+    name: str
+}
+
+/// A step with a result in the journal.
+struct Durable__Done {
+    /// The result as JSON (`null` when the record has none).
+    text: str
+    /// The type it had when it was recorded; "" if the record says none.
+    type_name: str
+    untrusted: bool
+}
+
+/// What a run knows from its journal, and has done since.
+struct Durable__State {
+    store: RunStore
+    id: str
+    version: str
+    /// The steps with a result.
+    done: map[str]Durable__Done
+    /// The steps `step_once` started, in the journal.
+    started: map[str]bool
+    /// The names of the steps that ran in this process.
+    ran: map[str]bool
+    /// "" while the run is open, then "finished" or "closed": a copy of the run
+    /// that outlives it (a task's) writes nothing more, also when another run
+    /// with the same id has begun.
+    ended: str
+}
+
+/// A run: a program that can stop at any point and, when it is opened again,
+/// go on where it stopped. A copy of a `Run` (into a task, too) is the same run.
+copy struct Run {
+    id: str
+    state: Mutex[Durable__State]
+}
+
+fn Durable__valid_id(id: str) -> bool {
+    if id.len() < 1 || id.len() > 128 || id.ends_with(".inbox") {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+        let digit = b >= 48 && b <= 57
+        // `-` `.` `_`
+        if !letter && !digit && b != 45 && b != 46 && b != 95 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Takes the run `id` of the store for this process, and reads its journal. A
+/// new run records `version` (any text that says which code started it); an
+/// old one keeps the version it began with, which `run.version()` gives back.
+/// An id is 1 to 128 letters, digits, `.`, `_` or `-`, and does not end with
+/// `.inbox`. A run is open in one process at a time.
+fn durable__run(store: RunStore, id: str, version: str) -> Run! {
+    if !Durable__valid_id(id) {
+        return error("`{id}` is not a valid run id: use 1 to 128 letters, digits, `.`, `_` or `-`, and do not end it with `.inbox`")
+    }
+    let mine = store.clone()
+    let lines = mine.open(id)?
+    let state = Durable__load(mine, id, version, lines) or err {
+        // The journal stays as it is, and another process can take it.
+        mine.close(id)
+        return error(err.message())
+    }
+    return Run{ id: id, state: Mutex(state) }
+}
+
+/// The state of a run from the records of its journal. A new run writes its
+/// header.
+fn Durable__load(store: RunStore, id: str, version: str, lines: []str) -> Durable__State! {
+    var state = Durable__State{ store: store.clone(), id: id, version: version, done: {}, started: {}, ran: {}, ended: "" }
+    if lines.is_empty() {
+        let header = "\{\"v\":{DURABLE__FORMAT},\"kind\":\"run\",\"id\":{ai__to_json(id)},\"version\":{ai__to_json(version)}\}"
+        durable__crash_point("before", "run", id)
+        state.store.append(id, header)?
+        durable__crash_point("after", "run", id)
+        return state
+    }
+    // The format first, from the first record alone: a newer one may spell the rest differently.
+    let peek = ai__from_json[Durable__Peek](lines[0]) or err {
+        return error("the journal of run `{id}` has a record that is not valid: {err.message()}")
+    }
+    if (peek.kind ?? "") != "run" {
+        return error("the journal of run `{id}` does not start with its header")
+    }
+    let v = peek.v ?? 0
+    if v > DURABLE__FORMAT {
+        return error("run `{id}` has journal format v{v}, and this program reads up to v{DURABLE__FORMAT}")
+    }
+    if v < 1 {
+        return error("the journal of run `{id}` has no format in its header")
+    }
+    let header = ai__from_json[Durable__Header](lines[0]) or err {
+        return error("the journal of run `{id}` has a header that is not valid: {err.message()}")
+    }
+    let owner = header.id ?? ""
+    if owner != id {
+        return error("the journal of run `{id}` is the journal of run `{owner}`")
+    }
+    state.version = header.version ?? ""
+    for i in 1..lines.len() {
+        let head = ai__from_json[Durable__Kind](lines[i]) or err {
+            return error("the journal of run `{id}` has a record that is not valid: {err.message()}")
+        }
+        if head.kind == "run" {
+            return error("the journal of run `{id}` has a second header")
+        }
+        if head.kind == "step" {
+            let record = ai__from_json[Durable__StepRecord](lines[i]) or err {
+                return error("the journal of run `{id}` has a step record that is not valid: {err.message()}")
+            }
+            if state.done.has(record.name) {
+                return error("the journal of run `{id}` is corrupt: step `{record.name}` has two results")
+            }
+            let text = if let value = record.value { value.text() } else { "null" }
+            state.done.set(record.name, Durable__Done{ text: text, type_name: record.type_ ?? "", untrusted: record.untrusted ?? false })
+        } else if head.kind == "once" {
+            let record = ai__from_json[Durable__OnceRecord](lines[i]) or err {
+                return error("the journal of run `{id}` has a record of `step_once` that is not valid: {err.message()}")
+            }
+            if state.started.has(record.name) {
+                return error("the journal of run `{id}` is corrupt: step `{record.name}` was started twice")
+            }
+            state.started.set(record.name, true)
+        }
+    }
+    return state
+}
+
+/// The text the program gave when the run started.
+fn (r: Run) version() -> str {
+    return r.state.with(fn(s: mut Durable__State) -> str {
+        return s.version
+    })
+}
+
+/// `"<run>:<name>"`: the same every time the step `name` runs, for a service
+/// that drops repeated requests.
+fn (r: Run) key(name: str) -> str {
+    return "{r.id}:{name}"
+}
+
+/// The run is done: it is removed from the store, so the next `durable.run`
+/// with its id starts a new one.
+fn (r: Run) finish() -> ! {
+    let id = r.id
+    durable__crash_point("before", "finish", id)
+    r.state.with(fn(s: mut Durable__State) -> ! {
+        if s.ended != "" {
+            return error("run `{id}` is already {s.ended}")
+        }
+        s.store.remove(id)?
+        s.ended = "finished"
+    })?
+    durable__crash_point("after", "finish", id)
+}
+
+/// Gives the run back without removing it: another process (or this one, with
+/// `durable.run`) can take it again, and its steps are found where they were.
+/// The run takes no more steps. A step that is still running in a task cannot
+/// record its result, and fails.
+fn (r: Run) close() {
+    let id = r.id
+    r.state.with(fn(s: mut Durable__State) {
+        if s.ended == "" {
+            s.store.close(id)
+            s.ended = "closed"
+        }
+    })
+}
+
+/// Adds a record to the journal. The crash points are where `tests/durable.rs`
+/// stops the process: before the record is written, and after. A run that is
+/// finished or closed writes nothing: this copy of it may outlive it (a task's),
+/// and the store may have another run with the same id by now.
+fn Durable__write(run: Run, kind: str, id: str, record: str) -> ! {
+    durable__crash_point("before", kind, id)
+    run.state.with(fn(s: mut Durable__State) -> ! {
+        if s.ended != "" {
+            return error("run `{s.id}` is {s.ended}, so nothing more is recorded")
+        }
+        s.store.append(s.id, record)?
+    })?
+    durable__crash_point("after", kind, id)
+}
+
+/// What a step finds in the journal.
+struct Durable__Begin {
+    /// The step has a result: `text` is its JSON.
+    replay: bool
+    text: str
+    /// The type and the untrustedness it was recorded with.
+    type_name: str
+    untrusted: bool
+}
+
+/// Claims the step `name` for this process and says whether it has a result.
+/// A step that `step_once` started and has no result for is in doubt.
+fn Durable__begin(run: Run, name: str, once: bool) -> Durable__Begin! {
+    let id = run.id
+    return run.state.with(fn(s: mut Durable__State) -> Durable__Begin! {
+        if s.ended != "" {
+            return error("run `{id}` is {s.ended}, so it has no more steps")
+        }
+        if s.ran.has(name) {
+            return error("step `{name}` already ran in this run")
+        }
+        s.ran.set(name, true)
+        if let done = s.done.get(name) {
+            return Durable__Begin{ replay: true, text: done.text, type_name: done.type_name, untrusted: done.untrusted }
+        }
+        if s.started.has(name) {
+            if once {
+                return error("step `{name}` may have run before the program stopped, so it is not run again")
+            }
+            return error("step `{name}` was started by `step_once` and may have run before the program stopped, so `step` does not run it again")
+        }
+        return Durable__Begin{ replay: false, text: "", type_name: "", untrusted: false }
+    })
+}
+
+/// What a step says when its recorded value is not the type it asks for now.
+fn Durable__not_a(run: Run, name: str, type_name: str, why: str) -> str {
+    return "the journal of run `{run.id}` has a value for step `{name}` that is not a `{type_name}`: {why}"
+}
+
+/// Whether the value the journal has for a step may be given to a step of this
+/// type: the type must be the one it was recorded with, and untrusted data may
+/// not come back as trusted (a change of code is not a vouch for it).
+fn Durable__check_replay(run: Run, name: str, begun: Durable__Begin, type_name: str, tainted: bool) -> ! {
+    if begun.untrusted && !tainted {
+        return error("the journal of run `{run.id}` has an untrusted value for step `{name}`, and the step asks for a `{type_name}`, which is not untrusted")
+    }
+    if begun.type_name != "" && begun.type_name != type_name {
+        return error("the journal of run `{run.id}` has a value for step `{name}` that is a `{begun.type_name}`, not a `{type_name}`")
+    }
+}
+
+/// Records that `step_once` is about to run `name`.
+fn Durable__start(run: Run, name: str) -> ! {
+    Durable__write(run, "once", name, "\{\"kind\":\"once\",\"name\":{ai__to_json(name)}\}")?
+}
+
+/// Records the result of a step, with its type. The journal is the run's own
+/// history, so what a step returns is written as it is, `Untrusted` parts
+/// included; the record says so, and the step gets it back untrusted. A record
+/// is a line: the spaces of a `Json` value (its line breaks) are outside its
+/// strings, which JSON escapes, so they are written as plain spaces.
+fn Durable__save(run: Run, name: str, value: Untrusted[str], has_value: bool, type_name: str, tainted: bool) -> ! {
+    var record = "\{\"kind\":\"step\",\"name\":{ai__to_json(name)}"
+    if has_value {
+        let text = value.trust("a step's result is written to the run's own journal")
+        let line = text.split("\n").join(" ").split("\r").join(" ")
+        record = "{record},\"type\":{ai__to_json(type_name)}"
+        if tainted {
+            record = "{record},\"untrusted\":true"
+        }
+        record = "{record},\"value\":{line}"
+    }
+    record = "{record}\}"
+    Durable__write(run, "step", name, record)?
+}
+
+/// `run.step(name, f)`: runs `f` and records its result, or, when the run is
+/// opened again and has the result, gives it without running `f`. At least
+/// once: if the process stops after `f` acted and before its result was
+/// recorded, `f` runs again. A failure is not recorded.
+fn Durable__step[T](run: Run, name: str, f: fn() -> T!) -> T! {
+    let begun = Durable__begin(run, name, false)?
+    if begun.replay {
+        Durable__check_replay(run, name, begun, ai__type_name[T](), ai__tainted[T]())?
+        // The value was recorded with its type: it decodes with it, `Untrusted` parts included.
+        return ai__from_json[T](begun.text) or err {
+            return error(Durable__not_a(run, name, ai__type_name[T](), err.message()))
+        }
+    }
+    let value = f()?
+    Durable__save(run, name, ai__to_json(value), true, ai__type_name[T](), ai__tainted[T]())?
+    return value
+}
+
+/// `run.step` for a function that returns nothing: the record says it finished.
+fn Durable__step_done(run: Run, name: str, f: fn() -> !) -> ! {
+    let begun = Durable__begin(run, name, false)?
+    if begun.replay {
+        return
+    }
+    f()?
+    Durable__save(run, name, "", false, "", false)?
+}
+
+/// `run.step_once(name, f)`: the same, at most once. It records that `f`
+/// starts before running it, so a start with no result is in doubt: it is not
+/// run again, and the step fails.
+fn Durable__step_once[T](run: Run, name: str, f: fn() -> T!) -> T! {
+    let begun = Durable__begin(run, name, true)?
+    if begun.replay {
+        Durable__check_replay(run, name, begun, ai__type_name[T](), ai__tainted[T]())?
+        return ai__from_json[T](begun.text) or err {
+            return error(Durable__not_a(run, name, ai__type_name[T](), err.message()))
+        }
+    }
+    Durable__start(run, name)?
+    let value = f()?
+    Durable__save(run, name, ai__to_json(value), true, ai__type_name[T](), ai__tainted[T]())?
+    return value
+}
+
+/// `run.step_once` for a function that returns nothing.
+fn Durable__step_once_done(run: Run, name: str, f: fn() -> !) -> ! {
+    let begun = Durable__begin(run, name, true)?
+    if begun.replay {
+        return
+    }
+    Durable__start(run, name)?
+    f()?
+    Durable__save(run, name, "", false, "", false)?
 }

@@ -1,0 +1,29 @@
+// run:
+// run: again
+// A `Json` result is written on one line, whatever spaces and line breaks it
+// had (the journal has one record per line), and reads back as the same value.
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+struct Wrap {
+    doc: Json
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "json", "1")?
+    let replay = os.args().len() > 0
+    let j = run.step("j", fn() -> Json! {
+        print("running j")
+        return ai__json("\{\n  \"a\": [1,\n 2],\n \"b\": \"x\\ny\"\n\}")?
+    })?
+    let w = run.step("w", fn() -> Wrap! {
+        print("running w")
+        return Wrap{ doc: ai__json("[\n1,\n2\n]")? }
+    })?
+    print("j = {j.text()}")
+    print("w = {w.doc.text()}")
+    if !replay {
+        print("lines: {fs.read_file("runs/json.jsonl")?.split("\n").len()}")
+    }
+}

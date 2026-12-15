@@ -1,0 +1,8 @@
+// error: `step` takes 2 arguments (the name of the step and its function), but 1 were given
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let n = run.step(fn() -> int! { return 1 })?
+    print("{n}")
+}

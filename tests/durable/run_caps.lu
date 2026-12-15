@@ -1,0 +1,26 @@
+// run:
+// A run is written with `fs.write(<dir>)`: a function whose `uses` clause
+// allows `./runs` can open runs in that directory and record steps, and one
+// that allows another directory is refused where the first file is touched.
+// The store is an interface, so this is checked when the run opens, not by the
+// compiler.
+import "std/durable"
+
+fn pay(id: str) -> int! uses fs.write("./runs") {
+    let run = durable.run(durable.files("runs"), id, "1")?
+    return run.step("pay", fn() -> int! { return 42 })
+}
+
+fn elsewhere() -> int! uses fs.write("./other") {
+    let run = durable.run(durable.files("runs"), "caps-other", "1")?
+    return run.step("pay", fn() -> int! { return 1 })
+}
+
+fn main() -> ! {
+    print("paid {pay("caps")?}")
+    let n = elsewhere() or err {
+        print(err.message())
+        0
+    }
+    print("n = {n}")
+}

@@ -1,0 +1,74 @@
+// run:
+// A store is any type with the `RunStore` methods: this one keeps its runs in
+// memory. The run gives its records to `append` as they happen, and a second
+// `durable.run` over the same store (as another process would, from a file)
+// replays them. `post` leaves a record for the run to find when it opens.
+import "std/durable"
+
+struct Memory {
+    runs: Mutex[map[str][]str]
+    log: Mutex[[]str]
+}
+
+fn (m: Memory) note(line: str) {
+    m.log.with(fn(l: mut []str) { l.push(line) })
+}
+
+fn (m: Memory) open(id: str) -> []str! {
+    m.note("open {id}")
+    return m.runs.with(fn(runs: mut map[str][]str) -> []str {
+        return runs.get(id) ?? []
+    })
+}
+
+fn (m: Memory) append(id: str, record: str) -> ! {
+    m.note("append {id}")
+    m.runs.with(fn(runs: mut map[str][]str) {
+        var records = runs.get(id) ?? []
+        records.push(record)
+        runs.set(id, records)
+    })
+}
+
+fn (m: Memory) post(id: str, record: str) -> ! {
+    m.append(id, record)?
+}
+
+fn (m: Memory) close(id: str) {
+    m.note("close {id}")
+}
+
+fn (m: Memory) list() -> []str! {
+    return m.runs.with(fn(runs: mut map[str][]str) -> []str { return runs.keys() })
+}
+
+fn (m: Memory) remove(id: str) -> ! {
+    m.note("remove {id}")
+    m.runs.with(fn(runs: mut map[str][]str) {
+        runs.remove(id)
+    })
+}
+
+fn main() -> ! {
+    let runs: map[str][]str = {}
+    let log: []str = []
+    let memory = Memory{ runs: Mutex(runs), log: Mutex(log) }
+    let run = durable.run(memory, "memory", "1")?
+    let n = run.step("n", fn() -> int! {
+        print("computing n")
+        return 41
+    })?
+    print("n = {n}")
+    memory.close("memory")
+    let again = durable.run(memory, "memory", "2")?
+    let m = again.step("n", fn() -> int! {
+        print("computing n again")
+        return 0
+    })?
+    print("n = {m}, version {again.version()}")
+    again.finish()?
+    print("runs left: {memory.list()?.len()}")
+    for line in memory.log.get() {
+        print(line)
+    }
+}

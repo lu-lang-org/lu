@@ -1,0 +1,34 @@
+// run:
+// run: changed
+// A recorded value that no longer decodes as the step's type stops the run
+// and leaves the journal as it is. Process 1 records `n` as text; process 2 asks
+// for an `int` (code that changed), is refused, and the file is byte for byte
+// what it was. A step whose record has the right type still replays.
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+struct Point {
+    x: int
+    y: int
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "decode", "1")?
+    if os.args().len() == 0 {
+        let n = run.step("n", fn() -> str! { return "seven" })?
+        let p = run.step("p", fn() -> Point! { return Point{ x: 1, y: 2 } })?
+        print("recorded {n} and {p.x},{p.y}")
+        return
+    }
+    let before = fs.read_file("runs/decode.jsonl")?
+    let n = run.step("n", fn() -> int! { return 7 }) or err {
+        print(err.message())
+        -1
+    }
+    let q = run.step("p", fn() -> Point! { return Point{ x: 9, y: 9 } })?
+    print("n = {n}, p = {q.x},{q.y}")
+    let wrong = run.step("missing", fn() -> Point! { return Point{ x: 3, y: 4 } })?
+    print("a new step runs: {wrong.x}")
+    print("the journal kept its records: {fs.read_file("runs/decode.jsonl")?.starts_with(before)}")
+}

@@ -1,0 +1,25 @@
+// run:
+// What `post` leaves for a run that has no journal is not kept: a new run starts
+// with its header first, and discards the inbox it finds. The run is opened
+// fine and has the version it was given. `finish` removes the inbox before the
+// journal; a run that is finished leaves nothing behind.
+import "std/durable"
+import "std/fs"
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    durable.journal_open("runs/seed.jsonl", "seed")?
+    durable.journal_close("runs/seed.jsonl")
+    store.post("early", "\{\"kind\":\"decision\",\"call\":\"c1\"\}")?
+    print("inbox before: {fs.exists("runs/early.inbox.jsonl")}")
+    let run = durable.run(store, "early", "1")?
+    print("opened, version {run.version()}")
+    print("inbox after: {fs.exists("runs/early.inbox.jsonl")}")
+    let a = run.step("a", fn() -> int! { return 1 })?
+    store.post("early", "\{\"kind\":\"decision\",\"call\":\"c2\"\}")?
+    run.close()
+    let again = durable.run(store, "early", "2")?
+    print("reopened, version {again.version()}")
+    again.finish()?
+    print("files: {fs.exists("runs/early.jsonl")} {fs.exists("runs/early.inbox.jsonl")}")
+}

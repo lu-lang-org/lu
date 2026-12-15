@@ -3752,10 +3752,15 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let r = c_type(fallible(Ty.Str))
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_durable_open({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
-    if name == "durable_append" || name == "durable_post" {
+    if name == "durable_append" || name == "durable_post" || name == "durable_remove" {
         let r = c_type(fallible(Ty.Unit))
-        let f = if name == "durable_append" { "lu_durable_append" } else { "lu_durable_post" }
-        return "(\{ lu_error {err} = \{0\}; bool {ok} = {f}({cs[0]}, {cs[1]}, &{err}); ({r})\{{ok}, {err}\}; \})"
+        var call = "lu_durable_remove({cs[0]}, &{err})"
+        if name == "durable_append" {
+            call = "lu_durable_append({cs[0]}, {cs[1]}, &{err})"
+        } else if name == "durable_post" {
+            call = "lu_durable_post({cs[0]}, {cs[1]}, &{err})"
+        }
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
     }
     return match name {
         "durable_close" => "lu_durable_close({cs[0]})"

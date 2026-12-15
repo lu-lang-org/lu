@@ -1,0 +1,42 @@
+// run: write
+// run: open
+// A journal in a newer format than this program reads is refused, and left
+// exactly as it is (and not locked: the run is given back). A damaged header
+// and a journal that starts with something else are refused too.
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+fn open(id: str) {
+    let store = durable.files("runs")
+    durable.run(store, id, "1") or err {
+        print("refused: {err.message()}")
+        return
+    }
+    print("{id}: opened")
+}
+
+fn main() -> ! {
+    if os.args()[0] == "write" {
+        // The directory of the journals.
+        durable.journal_open("runs/seed.jsonl", "seed")?
+        durable.journal_close("runs/seed.jsonl")
+        fs.write_file("runs/newer.jsonl", "\{\"v\":2,\"kind\":\"run\",\"id\":\"newer\",\"version\":\"9\"\}\n\{\"kind\":\"step\",\"name\":\"a\",\"value\":[\{\"future\":true\}]\}\n")?
+        // A newer format may spell the header with other types: its `v` is read first.
+        fs.write_file("runs/future.jsonl", "\{\"v\":3,\"kind\":\"run\",\"id\":[\"future\"],\"version\":\{\"n\":9\}\}\n")?
+        fs.write_file("runs/headless.jsonl", "\{\"kind\":\"step\",\"name\":\"a\",\"value\":1\}\n")?
+        fs.write_file("runs/damaged.jsonl", "this is not json\n")?
+        fs.write_file("runs/noformat.jsonl", "\{\"kind\":\"run\",\"id\":\"noformat\"\}\n")?
+        fs.write_file("runs/old.jsonl", "\{\"v\":1,\"kind\":\"run\",\"id\":\"old\",\"version\":\"1\"\}\n\{\"kind\":\"step\",\"name\":\"a\",\"value\":5\}\n")?
+        return
+    }
+    let before = fs.read_file("runs/newer.jsonl")?
+    open("newer")
+    open("newer")
+    print("newer is untouched: {fs.read_file("runs/newer.jsonl")? == before}")
+    open("future")
+    open("headless")
+    open("damaged")
+    open("noformat")
+    open("old")
+}

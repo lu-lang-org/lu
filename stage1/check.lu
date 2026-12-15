@@ -3611,15 +3611,23 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             c.error("`{callee}` does not take `mut` arguments", a.e.span)
         }
     }
-    if op == JsonOp.IsUntrusted {
+    if op == JsonOp.IsUntrusted || op == JsonOp.TypeName || op == JsonOp.Tainted {
         // The type as written, with its `Untrusted` (the other built-ins erase it).
+        let answer = if op == JsonOp.TypeName { Ty.Str } else { Ty.Bool }
         if type_args.len() != 1 {
             c.error("write the type: `{callee}[T]()`", span)
-            return Ty.Bool
+            return answer
         }
         let asked = c.resolve_type(type_args[0])
+        if op == JsonOp.Tainted {
+            // The answer is kept as the type of the call: `Untrusted[str]` for yes.
+            var seen: []str = []
+            let deep = c.deep_untrusted(asked, mut seen)
+            c.info.json_calls.set(e.id, JsonCall{ op: op, ty: if deep { make_untrusted(Ty.Str) } else { Ty.Str } })
+            return answer
+        }
         c.info.json_calls.set(e.id, JsonCall{ op: op, ty: asked })
-        return Ty.Bool
+        return answer
     }
     var ty = Ty.Bad
     // JSON of untrusted data, and of untrusted text, is untrusted.
@@ -3689,6 +3697,8 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
         OutputSchema => Ty.Optional(Ty.Json)
         CheckSchema => Ty.Unit
         IsUntrusted => Ty.Bool
+        TypeName => Ty.Str
+        Tainted => Ty.Bool
     }
 }
 
@@ -4308,6 +4318,147 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
     return Ty.Bad
 }
 
+/// Whether `method` of a `Run` (`std/durable`) is one that has a type of its own
+/// to solve: `run.step(name, f)` is a call of the generic function
+/// `Durable__step[T](run, name, f)`, since a method cannot declare type parameters.
+fn (c: Checker) is_run_method(recv_ty: Ty, method: str) -> bool {
+    if method != "step" && method != "step_once" {
+        return false
+    }
+    // Only the `Run` of `std/durable`: a program's own type of that name is not it.
+    if !c.info.fns.has("Durable__step") {
+        return false
+    }
+    return match recv_ty {
+        Struct(name, targs) => name == "Run" && targs.len() == 0
+        _ => false
+    }
+}
+
+/// Whether `f`, the function given to a step, returns nothing (`fn() -> !`),
+/// as far as it can be told before it is checked: a function literal that says
+/// so, or a name whose type does.
+fn (c: Checker) returns_nothing(f: Expr) -> bool {
+    return match f.kind {
+        Closure(closure) => {
+            var nothing = false
+            if let t = closure.ret {
+                match t.kind {
+                    Result(value, err) => {
+                        nothing = value.is_none()
+                    }
+                    _ => {}
+                }
+            }
+            nothing
+        }
+        Ident(name) => {
+            var nothing = false
+            if let local = c.lookup(name) {
+                match local.ty {
+                    Fn(params, ret) => {
+                        nothing = is_unit_result(ret)
+                    }
+                    _ => {}
+                }
+            } else if let sig = c.info.fns.get(name) {
+                nothing = is_unit_result(sig.ret)
+            }
+            nothing
+        }
+        _ => false
+    }
+}
+
+/// `run.step(name, f)` and `run.step_once(name, f)` (§10, "Durable runs"). The
+/// result of the function is kept in the journal, so it must be a JSON type,
+/// and the function runs again only when the step has no record, so it cannot
+/// change what lies outside it.
+fn (c: mut Checker) check_run_method(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
+    if args.len() != 2 {
+        let s = if args.len() == 1 { "" } else { "s" }
+        c.error("`{method}` takes 2 arguments (the name of the step and its function), but {args.len()} were given", span)
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
+    // A function literal that cannot fail: say what to write, not what the std function wants.
+    match args[1].e.kind {
+        Closure(closure) => {
+            var wrote = ""
+            var cannot_fail = false
+            if let t = closure.ret {
+                match t.kind {
+                    Result(value, err) => {}
+                    Named(n) => {
+                        cannot_fail = true
+                        wrote = "fn() -> {n}!"
+                    }
+                    _ => {
+                        cannot_fail = true
+                        wrote = "fn() -> T!"
+                    }
+                }
+            } else {
+                cannot_fail = true
+                wrote = "fn() -> !"
+            }
+            if cannot_fail {
+                c.error_help("the function given to `{method}` must be able to fail: write `{wrote}`", args[1].e.span, "a step's function returns `T!` (or `!` for nothing) so that it can fail: a failure is not recorded, and the step runs again: `run.{method}(\"name\", fn() -> int! \{ ... \})`")
+                c.check_value(args[0].e, none)
+                return Ty.Bad
+            }
+        }
+        _ => {}
+    }
+    var callee = "Durable__{method}"
+    let nothing = c.returns_nothing(args[1].e)
+    if nothing {
+        callee = "{callee}_done"
+    }
+    if !c.info.fns.has(callee) {
+        c.error("`{method}` is not available here", span)
+        return Ty.Bad
+    }
+    c.info.lu_module_calls.set(e.id, callee)
+    var all: []Arg = [Arg{ mut_mark: false, e: receiver.clone() }]
+    for a in args {
+        all.push(a.clone())
+    }
+    let before = c.diags.len()
+    let ty = c.check_call(e, callee, span, [], all, none)
+    if c.diags.len() > before {
+        return ty
+    }
+    if !nothing {
+        if let found = c.info.inst_args.get(e.id) {
+            if found.len() == 1 {
+                var visiting: []Ty = []
+                if c.schema_problem(found[0], mut visiting).is_some() {
+                    c.error_help("`{method}` keeps its result in the journal, so `{show(found[0])}` must be a JSON type", span, "return the data the rest of the run needs (`int`, `str`, lists, structs of those), not a handle")
+                }
+            }
+        }
+    }
+    if let info = c.info.closures.get(args[1].e.id) {
+        let names = sort_strs(info.mutated.keys())
+        if names.len() > 0 {
+            let x = names[0]
+            var shown = Ty.Int
+            if let local = c.lookup(x) {
+                shown = local.ty.clone()
+            }
+            let run = match receiver.kind {
+                Ident(name) => name
+                _ => "run"
+            }
+            c.error_help("the function given to `{method}` changes `{x}`, which would not happen when the step is replayed", args[1].e.span, "return the value from the step instead: `let {x} = {run}.{method}(\"{x}\", fn() -> {show(shown)}! \{ ... \})?`")
+        }
+    }
+    return ty
+}
+
 fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
     let given_ty = c.check_value(receiver, none)
     if is_bad(given_ty) {
@@ -4374,6 +4525,9 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     let recv_ty = if untrusted_recv { untrusted_inner(resolved_ty) } else { given_ty.clone() }
     if untrusted_recv && (method == "one_of" || method == "validate") {
         return c.check_vouch(receiver, recv_ty, method, span, args)
+    }
+    if !untrusted_recv && c.is_run_method(recv_ty, method) {
+        return c.check_run_method(e, receiver, method, span, args)
     }
     // The methods of a list that take a function, on untrusted data, go on
     // below as on a list; the function must be pure and the result is untrusted.

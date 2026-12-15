@@ -1,0 +1,12 @@
+// error: the function given to `step_once` changes `sent`, which would not happen when the step is replayed
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "mail", "1")?
+    var sent: []str = []
+    let count = run.step_once("send", fn() -> int! {
+        sent.push("a@example.com")
+        return sent.len()
+    })?
+    print("{count}")
+}

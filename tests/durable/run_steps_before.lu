@@ -1,0 +1,21 @@
+// run:
+// run:
+// crash: 1 before step charge
+// A step is at least once: process 1 stops after the step's function ran and
+// before its result was recorded (`before step`), so process 2 runs it again.
+// `first`, which was recorded, does not run again.
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "before", "1")?
+    let first = run.step("first", fn() -> int! {
+        print("running first")
+        return 1
+    })?
+    let charge = run.step("charge", fn() -> str! {
+        print("running charge")
+        return "charged"
+    })?
+    print("{first} {charge}")
+    run.finish()?
+}

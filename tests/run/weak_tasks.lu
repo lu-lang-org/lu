@@ -1,0 +1,23 @@
+// A `Weak` is a handle: tasks get copies of it, and `upgrade()` is safe to call
+// from many threads while the `Shared` is alive in `main`.
+struct Config {
+    name: str
+}
+
+fn main() {
+    let s = Shared(Config{ name: "prod" })
+    let w = Weak(s)
+    let hits = Atomic(0)
+    scope {
+        for i in 0..8 {
+            spawn {
+                if let strong = w.upgrade() {
+                    if strong.get().name == "prod" {
+                        hits.add(1)
+                    }
+                }
+            }
+        }
+    }
+    print(hits.get())
+}

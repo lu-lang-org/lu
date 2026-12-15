@@ -241,7 +241,7 @@ fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
         c.error("`{name}` is a built-in function and cannot be redefined", span)
     } else if !c.allow_reserved && name.contains("__") && span.start < c.std_from {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
-    } else if name == "Error" || name == "Json" || name == "Duration" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Atomic" {
+    } else if name == "Error" || name == "Json" || name == "Duration" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Weak" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
     } else if span.start < c.std_from && is_budget_name(name) {
         c.error_help("`{name}` is a reserved type name", span, "rename it: budgets use this name (§10, \"Budgets\")")
@@ -563,7 +563,7 @@ fn (c: mut Checker) fn_sig(f: FnDecl) -> FnSig {
 }
 
 fn is_builtin_type(name: str) -> bool {
-    for n in ["int", "bool", "str", "Error", "Json", "Duration", "map", "chan", "Task", "Mutex", "Shared", "Atomic"] {
+    for n in ["int", "bool", "str", "Error", "Json", "Duration", "map", "chan", "Task", "Mutex", "Shared", "Weak", "Atomic"] {
         if n == name {
             return true
         }
@@ -1240,7 +1240,7 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 c.error("`Untrusted` needs a type argument: `Untrusted[T]`", t.span)
                 return Ty.Bad
             }
-            if name == "Mutex" || name == "Shared" || name == "Atomic" || name == "chan" {
+            if name == "Mutex" || name == "Shared" || name == "Weak" || name == "Atomic" || name == "chan" {
                 c.error("`{name}` needs a type argument: `{name}[T]`", t.span)
                 return Ty.Bad
             }
@@ -3818,6 +3818,9 @@ fn (c: mut Checker) check_handle_new(kind: HandleKind, span: Span, type_args: []
     if arg.mut_mark {
         c.error("`{name}` does not take `mut` arguments", arg.e.span)
     }
+    if kind == HandleKind.Weak {
+        return c.check_weak_new(span, type_args, arg, expected)
+    }
     // The value moves into the handle.
     c.info.arg_modes.set(arg.e.id, Mode.Own)
     var wanted: ?Ty = none
@@ -3853,6 +3856,58 @@ fn (c: mut Checker) check_handle_new(kind: HandleKind, span: Span, type_args: []
         return Ty.Bad
     }
     return Ty.Handle(kind, value)
+}
+
+/// The `T` of an expected `Weak[T]` or `?Weak[T]` (a struct field that may be left out).
+fn weak_target(expected: Ty) -> ?Ty {
+    match expected {
+        Handle(k, inner) => {
+            if k == HandleKind.Weak {
+                return inner.clone()
+            }
+        }
+        Optional(inner) => {
+            return weak_target(inner.clone())
+        }
+        _ => {}
+    }
+    return none
+}
+
+/// `Weak(shared)`: the `Shared` is read, not moved, and the result points to
+/// the same value without keeping it alive.
+fn (c: mut Checker) check_weak_new(span: Span, type_args: []TypeExpr, arg: Arg, expected: ?Ty) -> Ty {
+    c.info.arg_modes.set(arg.e.id, Mode.Read)
+    var wanted: ?Ty = none
+    if type_args.len() == 1 {
+        wanted = c.resolve_type(type_args[0])
+    } else if type_args.len() > 1 {
+        c.error("`Weak` takes one type argument", span)
+    } else if let x = expected {
+        wanted = weak_target(x)
+    }
+    if let t = wanted {
+        c.check_against(arg.e, Ty.Handle(HandleKind.Shared, t.clone()))
+        return Ty.Handle(HandleKind.Weak, t)
+    }
+    let given = c.check_value(arg.e, none)
+    match given {
+        Handle(k, inner) => {
+            if k == HandleKind.Shared {
+                return Ty.Handle(HandleKind.Weak, inner.clone())
+            }
+            if k == HandleKind.Mutex {
+                c.error_help("`Weak` takes a `Shared[T]`, but this is `{show(given)}`", arg.e.span, "share it first: `let s = Shared(Mutex(value))`, then `Weak(s)`")
+                return Ty.Bad
+            }
+        }
+        Bad => {
+            return Ty.Bad
+        }
+        _ => {}
+    }
+    c.error_help("`Weak` takes a `Shared[T]`, but this is `{show(given)}`", arg.e.span, "share the value first: `let s = Shared(value)`, then `Weak(s)`")
+    return Ty.Bad
 }
 
 fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty {
@@ -4227,8 +4282,8 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
         return c.check_builtin(callee, callee_span, args)
     }
-    // `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
-    if callee == "Mutex" || callee == "Shared" || callee == "Atomic" {
+    // `Mutex(value)`, `Shared(value)`, `Weak(shared)`, `Atomic(n)`.
+    if callee == "Mutex" || callee == "Shared" || callee == "Weak" || callee == "Atomic" {
         if !c.info.fns.has(callee) && c.lookup(callee).is_none() {
             let kind = handle_from_name(callee) ?? HandleKind.Mutex
             return c.check_handle_new(kind, callee_span, type_args, args, expected)
@@ -4849,10 +4904,25 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "`{method}` is a field; read it with `.{method}` without parentheses")
     } else if param != "" {
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "the bounds of `{param}` do not declare `{method}`; add an interface that has it: `{param}: SomeInterface`")
+    } else if let help = weak_method_help(recv_ty) {
+        c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, help)
     } else {
         c.error("type `{show(recv_ty)}` has no method `{method}`", span)
     }
     return Ty.Bad
+}
+
+/// What to say when a method is called on a `Weak[T]` that does not exist.
+fn weak_method_help(recv_ty: Ty) -> ?str {
+    match recv_ty {
+        Handle(k, inner) => {
+            if k == HandleKind.Weak {
+                return "`Weak` only has `upgrade()`, which gives a `?Shared[{show(inner)}]`"
+            }
+        }
+        _ => {}
+    }
+    return none
 }
 
 /// A method called on untrusted data (`recv_ty` is the `T` of the

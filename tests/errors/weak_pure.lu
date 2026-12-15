@@ -1,0 +1,11 @@
+// error: `peek` is called with untrusted data, so it must be pure, but it takes a handle (`w`)
+fn peek(w: Weak[int], x: int) -> int {
+    return x
+}
+
+fn main() {
+    let s = Shared(1)
+    let w = Weak(s)
+    let x: Untrusted[int] = 3
+    print(peek(w, x))
+}

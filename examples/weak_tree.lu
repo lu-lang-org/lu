@@ -1,0 +1,63 @@
+// js: no, the nodes have a `drop` method, which the browser cannot run
+// A tree with parent pointers (SPEC §6, "Shared ownership"). The parent owns its
+// children with `Shared`; each child points back with a `Weak`, so there is no
+// cycle of strong counts and every node is freed when the root goes.
+struct Node {
+    name: str
+    reports: int
+    parent: ?Weak[Mutex[Node]]
+    children: []Shared[Mutex[Node]]
+}
+
+fn (n: mut Node) drop() {
+    print("drop {n.name}")
+}
+
+/// A new child of `parent`: the parent owns it, the child only points back.
+fn add_child(parent: Shared[Mutex[Node]], name: str) -> Shared[Mutex[Node]] {
+    let child = Shared(Mutex(Node{ name: name, parent: Weak(parent) }))
+    parent.get().with(fn(p: mut Node) { p.children.push(child) })
+    return child
+}
+
+fn parent_of(node: Shared[Mutex[Node]]) -> ?Shared[Mutex[Node]] {
+    let up = node.get().with(fn(n: mut Node) -> ?Weak[Mutex[Node]] { return n.parent })
+    if let w = up {
+        return w.upgrade()
+    }
+    return none
+}
+
+fn parent_name(node: Shared[Mutex[Node]]) -> ?str {
+    if let p = parent_of(node) {
+        return p.get().with(fn(n: mut Node) -> str { return n.name })
+    }
+    return none
+}
+
+/// A report from `node` goes up to every ancestor, which counts it.
+fn report(node: Shared[Mutex[Node]]) {
+    if let p = parent_of(node) {
+        p.get().with(fn(n: mut Node) { n.reports += 1 })
+        report(p)
+    }
+}
+
+fn reports(node: Shared[Mutex[Node]]) -> int {
+    return node.get().with(fn(n: mut Node) -> int { return n.reports })
+}
+
+fn main() {
+    let root = Shared(Mutex(Node{ name: "root" }))
+    let a = add_child(root, "a")
+    let b = add_child(root, "b")
+    let leaf = add_child(a, "leaf")
+    print(parent_name(leaf) ?? "-")
+    print(parent_name(a) ?? "-")
+    print(parent_name(root) ?? "-")
+    report(leaf)
+    report(leaf)
+    report(b)
+    print("reports: root {reports(root)}, a {reports(a)}, b {reports(b)}, leaf {reports(leaf)}")
+    print("end of tree")
+}

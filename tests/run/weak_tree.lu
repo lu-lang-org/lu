@@ -1,0 +1,54 @@
+// A tree whose children point back to their parent with a `Weak`: the parent
+// owns the children (`Shared`), and each child can walk up and change what it
+// finds there through the `Mutex`.
+struct Node {
+    name: str
+    visits: int
+    parent: ?Weak[Mutex[Node]]
+    children: []Shared[Mutex[Node]]
+}
+
+/// A new child of `parent`: the parent owns it, the child only points back.
+fn add_child(parent: Shared[Mutex[Node]], name: str) -> Shared[Mutex[Node]] {
+    let child = Shared(Mutex(Node{ name: name, parent: Weak(parent) }))
+    parent.get().with(fn(p: mut Node) { p.children.push(child) })
+    return child
+}
+
+fn parent_of(node: Shared[Mutex[Node]]) -> ?Shared[Mutex[Node]] {
+    let up = node.get().with(fn(n: mut Node) -> ?Weak[Mutex[Node]] { return n.parent })
+    if let w = up {
+        return w.upgrade()
+    }
+    return none
+}
+
+fn name_of(node: Shared[Mutex[Node]]) -> str {
+    return node.get().with(fn(n: mut Node) -> str { return n.name })
+}
+
+/// The names from `node` up to the root, counting a visit on each node.
+fn path(node: Shared[Mutex[Node]]) -> str {
+    node.get().with(fn(n: mut Node) { n.visits += 1 })
+    let name = name_of(node)
+    if let p = parent_of(node) {
+        return "{name} < {path(p)}"
+    }
+    return name
+}
+
+fn visits(node: Shared[Mutex[Node]]) -> int {
+    return node.get().with(fn(n: mut Node) -> int { return n.visits })
+}
+
+fn main() {
+    let root = Shared(Mutex(Node{ name: "root" }))
+    let a = add_child(root, "a")
+    let b = add_child(root, "b")
+    let leaf = add_child(a, "leaf")
+    print(path(leaf))
+    print(path(b))
+    print(path(root))
+    print("visits root {visits(root)} a {visits(a)} b {visits(b)} leaf {visits(leaf)}")
+    print("children of root {root.get().with(fn(n: mut Node) -> int { return n.children.len() })}")
+}

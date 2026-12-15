@@ -398,6 +398,10 @@ fn add_composite(t: Ty, set: mut map[str]Ty) {
                 } else if kind == HandleKind.Task {
                     // The task's body.
                     add_composite(Ty.Fn([], inner.clone()), mut set)
+                } else if kind == HandleKind.Weak {
+                    // The block it points to, and what `upgrade()` gives.
+                    add_composite(Ty.Handle(HandleKind.Shared, inner.clone()), mut set)
+                    add_composite(Ty.Optional(Ty.Handle(HandleKind.Shared, inner.clone())), mut set)
                 }
             }
         }
@@ -688,6 +692,9 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
                     g.line("typedef lu_chan *{c};")
                 } else if kind == HandleKind.Atomic {
                     g.line("typedef lu_atomic *{c};")
+                } else if kind == HandleKind.Weak {
+                    // The block of the `Shared` it points to.
+                    g.line("typedef struct {c_type(Ty.Handle(HandleKind.Shared, inner.clone()))}_s *{c};")
                 } else {
                     g.line("typedef struct {c}_s *{c};")
                 }
@@ -884,7 +891,8 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                 } else if kind == HandleKind.Mutex {
                     g.line("struct {c}_s \{ {rc}lu_lock_t mu; {value} value; \};")
                 } else if kind == HandleKind.Shared {
-                    g.line("struct {c}_s \{ {rc}{value} value; \};")
+                    // `weak`: one count for all the strong handles together, then one per `Weak`.
+                    g.line("struct {c}_s \{ {rc}int64_t weak; {value} value; \};")
                 }
             }
             _ => {}
@@ -2282,7 +2290,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             if callee == "ai__caps_pop" {
                 return "lu_caps_pop_free()"
             }
-            if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !g.info.fns.has(callee) {
+            if (callee == "Mutex" || callee == "Shared" || callee == "Weak" || callee == "Atomic") && !g.info.fns.has(callee) {
                 return g.handle_new(e, args)
             }
             return g.call(callee, args, line)
@@ -2352,7 +2360,8 @@ fn (g: mut Gen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg, l
     if method == "with" && (is_handle(g.info.ty(receiver), HandleKind.Mutex) || is_handle(g.info.ty(receiver), HandleKind.Shared)) {
         let recv_ty = g.info.ty(receiver)
         let result = g.info.ty(e)
-        let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone() }, Operand{ is_mut: false, e: args[0].e.clone() }])
+        // The receiver is only read: a temporary one (`shared.get().with(f)`) dies with the statement.
+        let seq = g.call_operands([Operand{ is_mut: false, e: receiver.clone(), held: true }, Operand{ is_mut: false, e: args[0].e.clone() }])
         let body = g.handle_with(recv_ty, result, seq.cs, line)
         return wrap(seq.prelude, body)
     }
@@ -2972,9 +2981,21 @@ fn (g: mut Gen) arm_body(body: ArmBody) {
     }
 }
 
-/// `Mutex(value)`, `Shared(value)`, `Atomic(n)`.
+/// `Weak(shared)`: one more weak count on the block of `shared`, which is only
+/// read, so a temporary `Shared` dies at the end of the statement as usual.
+fn (g: mut Gen) weak_new(e: Expr, args: []Arg) -> str {
+    let seq = g.call_operands([Operand{ is_mut: false, e: args[0].e.clone(), held: true }])
+    let t = g.fresh("t_handle")
+    let body = "(\{ {c_type(g.info.ty(args[0].e))} {t} = {seq.cs[0]}; lu_weak_retain(&{t}->weak); {t}; \})"
+    return wrap(seq.prelude, body)
+}
+
+/// `Mutex(value)`, `Shared(value)`, `Weak(shared)`, `Atomic(n)`.
 fn (g: mut Gen) handle_new(e: Expr, args: []Arg) -> str {
     let ty = g.info.ty(e)
+    if is_handle(ty, HandleKind.Weak) {
+        return g.weak_new(e, args)
+    }
     let value = g.expr(args[0].e)
     let t = g.fresh("t_handle")
     let c = c_type(ty)
@@ -2985,7 +3006,7 @@ fn (g: mut Gen) handle_new(e: Expr, args: []Arg) -> str {
     if is_handle(ty, HandleKind.Mutex) {
         return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {count}lu_mutex_init(&{t}->mu); {t}->value = {value}; {t}; \})"
     }
-    return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {count}{t}->value = {value}; {t}; \})"
+    return "(\{ {c} {t} = lu_alloc(sizeof *{t}); {count}{t}->weak = 1; {t}->value = {value}; {t}; \})"
 }
 
 /// Methods of handles; `cs[0]` is the handle.
@@ -3017,6 +3038,11 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
             return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {value} t_o = {t}->value; {t}->value = t_v; lu_mutex_unlock(&{t}->mu); {gone} \})"
         }
         return "(\{ {c} {t} = {r}; {value} t_v = {cs[1]}; lu_mutex_lock(&{t}->mu, {line}); {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \})"
+    }
+    if kind == HandleKind.Weak {
+        // The new strong count belongs to the optional, which gives it up in its drop.
+        let opt = c_type(Ty.Optional(Ty.Handle(HandleKind.Shared, inner.clone())))
+        return "(\{ {c} {t} = {r}; {opt} t_u; t_u.some = lu_rc_upgrade(&{t}->rc); t_u.value = t_u.some ? {t} : NULL; t_u; \})"
     }
     if kind == HandleKind.Shared {
         return g.clone_c(inner, "({r})->value")

@@ -1,0 +1,101 @@
+// A `Weak` does not keep the value alive (SPEC §6, "Shared ownership"): the
+// value of a `Shared` dies with its last `Shared` handle, wherever the `Weak`s
+// are, and a tree whose children point back to their parent with a `Weak`
+// frees every node.
+struct Node {
+    name: str
+    parent: ?Weak[Mutex[Node]]
+    children: []Shared[Mutex[Node]]
+}
+
+fn (n: mut Node) drop() {
+    print("drop {n.name}")
+}
+
+/// A new child of `parent`: the parent owns it, the child only points back.
+fn add_child(parent: Shared[Mutex[Node]], name: str) -> Shared[Mutex[Node]] {
+    let child = Shared(Mutex(Node{ name: name, parent: Weak(parent) }))
+    parent.get().with(fn(p: mut Node) { p.children.push(child) })
+    return child
+}
+
+fn parent_name(node: Shared[Mutex[Node]]) -> ?str {
+    let up = node.get().with(fn(n: mut Node) -> ?Weak[Mutex[Node]] { return n.parent })
+    if let w = up {
+        if let p = w.upgrade() {
+            return p.get().with(fn(n: mut Node) -> str { return n.name })
+        }
+    }
+    return none
+}
+
+fn tree() {
+    print("-- tree")
+    let root = Shared(Mutex(Node{ name: "root" }))
+    let a = add_child(root, "a")
+    let b = add_child(root, "b")
+    let leaf = add_child(a, "leaf")
+    print(parent_name(a) ?? "-")
+    print(parent_name(leaf) ?? "-")
+    print(parent_name(root) ?? "-")
+    print("end of tree")
+}
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn value_dies_first() {
+    print("-- value dies first")
+    let s = Shared(Guard{ name: "shared" })
+    let w1 = Weak(s)
+    let w2 = w1
+    let alive = w2.upgrade()
+    print("upgraded: {alive.is_some()}")
+    print("last strong handles go")
+}
+
+fn dead_weak() -> Weak[Guard] {
+    let s = Shared(Guard{ name: "inner" })
+    let w = Weak(s)
+    print("leaving the function")
+    return w
+}
+
+fn weak_outlives() {
+    print("-- weak outlives the value")
+    let w = dead_weak()
+    print("after the call")
+    print("upgrade after death: {w.upgrade().is_some()}")
+}
+
+struct Cell {
+    name: str
+    me: ?Weak[Mutex[Cell]]
+}
+
+fn (c: mut Cell) drop() {
+    print("drop {c.name}")
+    if let w = c.me {
+        print("upgrade inside drop: {w.upgrade().is_some()}")
+    }
+}
+
+fn self_pointer() {
+    print("-- a drop that upgrades its own weak")
+    let cell = Shared(Mutex(Cell{ name: "cell" }))
+    cell.get().with(fn(c: mut Cell) { c.me = Weak(cell) })
+    print("end of self_pointer")
+}
+
+fn main() {
+    tree()
+    value_dies_first()
+    weak_outlives()
+    self_pointer()
+    print("-- end")
+}

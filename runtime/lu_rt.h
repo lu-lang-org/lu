@@ -2794,11 +2794,29 @@ static lu_chan *lu_chan_new2(int64_t cap, size_t size, void (*drop_item)(void *)
 }
 
 /* Reference counts of the handles (channel, Mutex, Shared, Atomic, Task):
- * atomic, since the last handle may die on any thread. */
+ * atomic, since the last handle may die on any thread. A Shared block has a
+ * second, weak count (below) next to its strong one. */
 static void lu_rc_retain(int64_t *rc) { __atomic_add_fetch(rc, 1, __ATOMIC_RELAXED); }
 
 /* True when this was the last count: the caller destroys the block. */
 static bool lu_rc_release(int64_t *rc) { return __atomic_sub_fetch(rc, 1, __ATOMIC_ACQ_REL) == 0; }
+
+/* The weak count of a Shared block. The strong handles hold one weak count
+ * between them, given up after the value dies; the block is freed when the
+ * weak count reaches zero. */
+static void lu_weak_retain(int64_t *weak) { __atomic_add_fetch(weak, 1, __ATOMIC_RELAXED); }
+static bool lu_weak_release(int64_t *weak) { return __atomic_sub_fetch(weak, 1, __ATOMIC_ACQ_REL) == 0; }
+
+/* Weak[T].upgrade(): one more strong count, only while some strong count is
+ * left. A count that reached zero never comes back: the value is being (or
+ * has been) dropped. */
+static bool lu_rc_upgrade(int64_t *rc) {
+    int64_t n = __atomic_load_n(rc, __ATOMIC_RELAXED);
+    while (n > 0) {
+        if (__atomic_compare_exchange_n(rc, &n, n + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    }
+    return false;
+}
 
 static void lu_chan_retain(lu_chan *c) { if (c) lu_rc_retain(&c->rc); }
 

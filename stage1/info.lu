@@ -660,6 +660,11 @@ fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
                 return read_method([], inner.clone())
             }
         }
+        Weak => {
+            if name == "upgrade" {
+                return read_method([], Ty.Optional(Ty.Handle(HandleKind.Shared, inner.clone())))
+            }
+        }
         Atomic => {
             if name == "get" {
                 return read_method([], Ty.Int)

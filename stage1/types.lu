@@ -36,7 +36,7 @@ enum Ty {
     /// A type still to be inferred (what the function passed to `map` returns).
     Var(id: int)
     /// A handle to a value shared between tasks: `chan[T]`, `Task[T]`,
-    /// `Mutex[T]`, `Shared[T]`, `Atomic[int]`.
+    /// `Mutex[T]`, `Shared[T]`, `Weak[T]`, `Atomic[int]`.
     Handle(kind: HandleKind, inner: Ty)
 }
 
@@ -46,9 +46,10 @@ enum HandleKind {
     Mutex
     Shared
     Atomic
+    Weak
 }
 
-/// The handle a type name stands for: `chan`, `Task`, `Mutex`, `Shared`, `Atomic`.
+/// The handle a type name stands for: `chan`, `Task`, `Mutex`, `Shared`, `Atomic`, `Weak`.
 fn handle_from_name(name: str) -> ?HandleKind {
     return match name {
         "chan" => HandleKind.Chan
@@ -56,6 +57,7 @@ fn handle_from_name(name: str) -> ?HandleKind {
         "Mutex" => HandleKind.Mutex
         "Shared" => HandleKind.Shared
         "Atomic" => HandleKind.Atomic
+        "Weak" => HandleKind.Weak
         _ => none
     }
 }
@@ -67,6 +69,7 @@ fn handle_name(kind: HandleKind) -> str {
         Mutex => "Mutex"
         Shared => "Shared"
         Atomic => "Atomic"
+        Weak => "Weak"
     }
 }
 
@@ -78,6 +81,7 @@ fn handle_code(kind: HandleKind) -> str {
         Mutex => "m"
         Shared => "s"
         Atomic => "a"
+        Weak => "w"
     }
 }
 

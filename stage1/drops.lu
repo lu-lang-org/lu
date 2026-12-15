@@ -20,10 +20,14 @@
 // - An interface value owns its box: the method table has a `drop` entry that
 //   destroys the boxed value and frees the box.
 //
-// - A handle (`chan`, `Mutex`, `Shared`, `Atomic`, `Task`) is a block with an
-//   atomic count: a copy retains it and a drop releases it, and the last
-//   release destroys what the block holds (see `drop_function`). A `Task`
+// - A handle (`chan`, `Mutex`, `Shared`, `Weak`, `Atomic`, `Task`) is a block
+//   with an atomic count: a copy retains it and a drop releases it, and the
+//   last release destroys what the block holds (see `drop_function`). A `Task`
 //   is not a copy type, but its block is shared with the thread.
+// - A `Shared` block has a second, weak count: all its strong handles hold one
+//   weak count between them, and each `Weak` holds one. The last strong release
+//   drops the value in place and gives up that weak count; the block is freed
+//   when the weak count reaches zero.
 
 /// Whether the program defines any `drop` method: when it does not, no
 /// value runs user code as it dies.
@@ -366,6 +370,17 @@ fn (g: mut Gen) drop_function(t: Ty) {
                 g.line("    lu_chan_release(*v);")
             } else if kind == HandleKind.Atomic {
                 g.line("    if (*v && lu_rc_release(&(*v)->rc)) lu_free(*v);")
+            } else if kind == HandleKind.Weak {
+                // Gives up a weak count; it never touches the value.
+                g.line("    if (*v && lu_weak_release(&(*v)->weak)) lu_free(*v);")
+            } else if kind == HandleKind.Shared {
+                // The value dies with the last strong handle; the block stays while a
+                // `Weak` points to it.
+                var value = drop_stmt(g.info, inner, "(*v)->value")
+                if value != "" {
+                    value += " "
+                }
+                g.line("    if (*v && lu_rc_release(&(*v)->rc)) \{ {value}if (lu_weak_release(&(*v)->weak)) lu_free(*v); \}")
             } else {
                 var inside = ""
                 if kind == HandleKind.Mutex {
@@ -421,6 +436,8 @@ fn (g: mut Gen) dup_function(t: Ty) {
         Handle(kind, inner) => {
             if kind == HandleKind.Chan {
                 g.line("    lu_chan_retain(v);")
+            } else if kind == HandleKind.Weak {
+                g.line("    if (v) lu_weak_retain(&v->weak);")
             } else {
                 g.line("    if (v) lu_rc_retain(&v->rc);")
             }

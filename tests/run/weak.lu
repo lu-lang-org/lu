@@ -1,0 +1,83 @@
+// `Weak[T]` (SPEC §6, "Shared ownership"): a handle that points to a
+// `Shared[T]` without keeping its value alive. Here every `Shared` outlives its
+// `Weak`s, so the output is the same everywhere.
+struct Config {
+    name: str
+    retries: int
+}
+
+struct Holder {
+    label: str
+    target: ?Weak[Config]
+}
+
+struct Pair[T] {
+    first: T
+    back: ?Weak[T]
+}
+
+fn weak_of[T](s: Shared[T]) -> Weak[T] {
+    return Weak(s)
+}
+
+fn name_of(w: Weak[Config]) -> str {
+    if let s = w.upgrade() {
+        return s.get().name
+    }
+    return "gone"
+}
+
+fn make(s: Shared[Config]) -> Weak[Config] {
+    return Weak(s)
+}
+
+fn main() {
+    let s: Shared[Config] = Shared(Config{ name: "prod", retries: 3 })
+
+    // `Weak(s)` reads `s`: it is still usable, and `upgrade()` gives a `Shared`.
+    let w: Weak[Config] = Weak(s)
+    print(s.get().name)
+    if let strong = w.upgrade() {
+        print("upgraded {strong.get().name} {strong.get().retries}")
+    }
+
+    // An explicit type argument.
+    let e = Weak[Config](s)
+    print(name_of(e))
+
+    // Copies of a `Weak`, passed and returned.
+    let second = w
+    let back = make(s)
+    print(name_of(second))
+    print(name_of(back))
+    print(name_of(w.clone()))
+
+    // The expected type is an optional `Weak`: a variable and struct fields.
+    let opt: ?Weak[Config] = Weak(s)
+    if let o = opt {
+        print("optional {name_of(o)}")
+    }
+    let h = Holder{ label: "with", target: Weak(s) }
+    let none_yet = Holder{ label: "without" }
+    if let t = h.target {
+        print("{h.label} {name_of(t)}")
+    }
+    print("{none_yet.label} {none_yet.target.is_none()}")
+
+    // A generic function and a generic struct.
+    let n = Shared(5)
+    let wn = weak_of(n)
+    if let up = wn.upgrade() {
+        print("generic {up.get()}")
+    }
+    let p = Pair{ first: 1, back: Weak(n) }
+    if let b = p.back {
+        if let up = b.upgrade() {
+            print("pair {p.first} {up.get()}")
+        }
+    }
+
+    // Upgrading keeps the value alive while the `Shared` it gave lives.
+    let up = w.upgrade()
+    print(up.is_some())
+}

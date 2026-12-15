@@ -1,0 +1,39 @@
+// js: no, JavaScript keeps the value of a Weak alive
+// A `Weak` gives the value back only while some `Shared` of it lives (SPEC §6,
+// "Shared ownership"); once the last one is gone `upgrade()` gives `none` for good.
+fn dangling() -> Weak[int] {
+    let s = Shared(41)
+    return Weak(s)
+}
+
+fn show(w: Weak[int]) {
+    if let s = w.upgrade() {
+        print("alive {s.get()}")
+    } else {
+        print("dead")
+    }
+}
+
+fn main() {
+    show(dangling())
+
+    var s = Shared(1)
+    let w = Weak(s)
+    show(w)
+    let another = s
+    s = Shared(2)
+    print("a copy of the old one is still around")
+    show(w)
+    show(Weak(s))
+
+    // The last handle of a block is overwritten.
+    var t = Shared(3)
+    let v = Weak(t)
+    t = Shared(4)
+    show(v)
+    show(Weak(t))
+
+    // A temporary `Shared` dies at the end of the statement.
+    let gone = Weak(Shared(7))
+    show(gone)
+}

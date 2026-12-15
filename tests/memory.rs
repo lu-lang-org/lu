@@ -380,6 +380,25 @@ int main(int argc, char **argv) {
         CHECK(lu_live_count() == 0, 31);
         return 0;
     }
+    if (!strcmp(mode, "weak")) {
+        /* A Shared block { rc, weak, value }: the strong handles hold one weak count together. */
+        struct { int64_t rc; int64_t weak; int64_t value; } *b = lu_alloc(sizeof *b);
+        b->rc = 1;
+        b->weak = 1;
+        lu_weak_retain(&b->weak); /* Weak(s) */
+        CHECK(b->weak == 2 && lu_live_count() == 1, 60);
+        CHECK(lu_rc_upgrade(&b->rc) && b->rc == 2, 61); /* upgrade() while a strong handle lives */
+        CHECK(!lu_rc_release(&b->rc) && b->rc == 1, 62); /* the upgraded handle dies */
+        CHECK(lu_rc_release(&b->rc) && b->rc == 0, 63); /* the last strong handle: the value dies in place... */
+        CHECK(!lu_weak_release(&b->weak) && b->weak == 1, 64); /* ...and its weak count goes, the block stays */
+        CHECK(lu_live_count() == 1, 65);
+        CHECK(!lu_rc_upgrade(&b->rc) && b->rc == 0, 66); /* a dead value never comes back */
+        CHECK(!lu_rc_upgrade(&b->rc) && b->rc == 0, 67);
+        CHECK(lu_weak_release(&b->weak), 68); /* the last Weak frees the block */
+        lu_free(b);
+        CHECK(lu_live_count() == 0, 69);
+        return 0;
+    }
     if (!strcmp(mode, "strings")) {
         /* new, retain, release: one counted block per heap string */
         lu_str a = lu_str_new(5);
@@ -527,6 +546,11 @@ fn runtime_counts_allocations() {
     // the runtime's temporaries are released
     let o = run("runtime", false);
     assert_eq!(o.status.code(), Some(0), "runtime: {}", stderr(&o));
+
+    // the weak count of a Shared block: upgrade is a compare-and-swap that never revives a dead value
+    let o = run("weak", true);
+    assert_eq!(o.status.code(), Some(0), "weak: {}", stderr(&o));
+    assert_eq!(stderr(&o), "", "weak leaks nothing");
 
     // counted strings: new, retain, release, immortals, slices, buffers
     let o = run("strings", false);

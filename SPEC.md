@@ -112,7 +112,7 @@ Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrappin
 | `chan[T]` | Channel handle (see §9) |
 | `Task[T]` | Handle to a spawned task |
 | `Shared[T]` | Atomically reference-counted, immutable shared value |
-| `Weak[T]` | Non-owning handle to a `Shared[T]` (planned, not implemented yet) |
+| `Weak[T]` | Non-owning handle to a `Shared[T]`: `upgrade()` gives the value while a `Shared` lives |
 | `Mutex[T]`, `Atomic[T]` | Synchronized interior mutability |
 
 ### Lists
@@ -187,7 +187,7 @@ The literal `{k: v, ...}` builds a map; `{}` is an empty map and needs a known t
 ### Copy, move and handle types
 
 - **Copy types** are duplicated on assignment: primitives, `str`, `Error` and `Json` (immutable, backed by reference-counted buffers), function values, enums without payloads, arrays/tuples of copy types, structs declared with `copy struct` whose fields are all copy, and optionals and results of copy types. A type parameter is a copy type when its bounds make it one (`Eq`, `Ordered` and `Hash` are only met by copy types).
-- **Handle types** (`chan[T]`, `Task[T]`, `Shared[T]`, and `Weak[T]` once it exists) are duplicated on assignment by bumping an atomic reference count. Cheap, documented, never surprising. A `Task` is the exception: it cannot be cloned (§9).
+- **Handle types** (`chan[T]`, `Task[T]`, `Mutex[T]`, `Shared[T]`, `Weak[T]`, `Atomic[int]`) are duplicated on assignment by bumping an atomic reference count. Cheap, documented, never surprising. A `Task` is the exception: it cannot be cloned (§9).
 - **Everything else moves.** Assignment transfers ownership; the source becomes unusable. Explicit duplication is `.clone()`.
 
 ---
@@ -422,7 +422,25 @@ enum Tree {
 
 ### Shared ownership
 
-When data genuinely needs multiple owners, use `Shared[T]`. Its contents are immutable. To mutate shared state, wrap it: `Shared[Mutex[T]]`. Cycles of `Shared` leak (see "Destruction" below); `Weak[T]` is planned to break them but is not implemented yet. For graphs, the recommended pattern is an arena: `[]Node` addressed by `int` indices.
+When data genuinely needs multiple owners, use `Shared[T]`. Its contents are immutable. To mutate shared state, wrap it: `Shared[Mutex[T]]`. Cycles of `Shared` leak (see "Destruction" below): make the back edges `Weak[T]`. For general graphs, an arena (`[]Node` addressed by `int` indices) is still the simplest pattern.
+
+`Weak(s)` makes a `Weak[T]` from a `Shared[T]` without keeping the value alive. `w.upgrade()` gives a `?Shared[T]`: the value while at least one `Shared` of it is alive, and `none` from then on. A `Weak` is a handle: copies share it, and it can go into tasks.
+
+```lu
+struct Node {
+    name: str
+    parent: ?Weak[Mutex[Node]]
+    children: []Shared[Mutex[Node]]
+}
+
+fn add_child(parent: Shared[Mutex[Node]], name: str) -> Shared[Mutex[Node]] {
+    let child = Shared(Mutex(Node{ name: name, parent: Weak(parent) }))
+    parent.get().with(fn(p: mut Node) { p.children.push(child) })
+    return child
+}
+```
+
+`Weak` only points to a `Shared`. For a mutable node, share a `Mutex`: `Shared(Mutex(node))`, and keep a `Weak[Mutex[Node]]`. A `Weak` has no zero value, so a parent field is `?Weak[T]`. See `examples/weak_tree.lu`.
 
 ### Destruction
 
@@ -450,7 +468,7 @@ fn main() {
 | Copy types with heap data: `str`, `Error`, `Json`, function values whose environment is shared, handles | When their **last copy** dies. Copying is a count bump; the buffer is freed when the count reaches zero. |
 | Copy types without heap data (`int`, `bool`, plain `copy struct`...) | Never: they cost nothing. |
 
-Strings, `Error` and `Json` are copy types backed by an atomically reference-counted buffer. Literals are immortal (never counted or freed). Slices of a string share its buffer. A handle (`chan`, `Shared`, `Mutex`, `Task`) frees what it refers to when its last handle dies.
+Strings, `Error` and `Json` are copy types backed by an atomically reference-counted buffer. Literals are immortal (never counted or freed). Slices of a string share its buffer. A handle (`chan`, `Shared`, `Mutex`, `Task`) frees what it refers to when its last handle dies. A `Weak` does not keep the value alive: the value of a `Shared` is dropped when its last `Shared` dies, and the block itself is freed when its last `Weak` dies too.
 
 A `copy struct` cannot define `drop`: it can be duplicated freely, so there would be no single moment to run it.
 
@@ -515,7 +533,7 @@ fn (x: mut T) drop() { ... }
 
 #### Cycles
 
-Values reachable only from each other are never freed. Cycles of handles (`Shared`, `Mutex`, channels, closures that capture a handle to themselves) leak, and so does their `drop`. This is documented behavior, not a checked error. `Weak[T]`, which will break such cycles, is not implemented yet; until then, use an arena of indices.
+Values reachable only from each other are never freed. Cycles of handles (`Shared`, `Mutex`, channels, closures that capture a handle to themselves) leak, and so does their `drop`. This is documented behavior, not a checked error. Break a cycle by making one direction a `Weak[T]` (a child's pointer to its parent, an observer's pointer to its subject), or use an arena of indices.
 
 #### Tasks and channels
 
@@ -527,6 +545,8 @@ Values reachable only from each other are never freed. Cycles of handles (`Share
 #### The browser
 
 JavaScript has no deterministic destruction. A type with a `drop` method that the browser part reaches is a compile error there. Types without `drop` are fine: the JavaScript engine reclaims them.
+
+In JavaScript a `Weak` keeps its value reachable, and `upgrade()` always gives it: the engine reclaims cycles, so nothing leaks, but `upgrade()` never gives `none`. Code that must see `none` after the last `Shared` dies runs natively (and in WebAssembly) only.
 
 ---
 
@@ -707,7 +727,7 @@ interface Repository[T] {
 }
 ```
 
-Built-in constraints: `Eq`, `Ordered`, `Hash`, `Clone`. Built-in generic types include `Task[T]`, `chan[T]`, `Mutex[T]` and `Shared[T]`; `std/ai` adds `Agent[T]` (§10).
+Built-in constraints: `Eq`, `Ordered`, `Hash`, `Clone`. Built-in generic types include `Task[T]`, `chan[T]`, `Mutex[T]`, `Shared[T]` and `Weak[T]`; `std/ai` adds `Agent[T]` (§10).
 
 ---
 
@@ -951,12 +971,13 @@ let hits = Atomic(0)
 hits.add(1)
 ```
 
-`Mutex[T]`, `Shared[T]` and `Atomic[int]` are handles: copying one (into tasks, too) gives access to the same value.
+`Mutex[T]`, `Shared[T]`, `Weak[T]` and `Atomic[int]` are handles: copying one (into tasks, too) gives access to the same value.
 
 | Type | Created with | Methods |
 |---|---|---|
 | `Mutex[T]` | `Mutex(value)` | `with(f: fn(mut T) -> R) -> R` runs `f` holding the lock; `get()` (a clone), `set(value)` |
 | `Shared[T]` | `Shared(value)` | Immutable: `get()` (a clone), `with(f: fn(T) -> R) -> R` |
+| `Weak[T]` | `Weak(shared)` | `upgrade() -> ?Shared[T]`: the value while a `Shared` of it lives |
 | `Atomic[int]` | `Atomic(n)` | `get()`, `set(n)`, `add(n)` (returns the new value) |
 
 ### Data-race freedom guarantee
@@ -2490,11 +2511,11 @@ Being honest about the cost of "no lifetimes":
 | Pattern | Rust | Lu |
 |---|---|---|
 | Struct holding a reference | `struct Parser<'a> { src: &'a str }` | Not allowed. Own the data, or store an index/offset. |
-| Parent pointers in a tree | `Weak<RefCell<Node>>` | Arena + `int` ids (`Weak[T]` is planned). |
+| Parent pointers in a tree | `Weak<RefCell<Node>>` | `Weak[Mutex[Node]]` to a `Shared[Mutex[Node]]`, or an arena + `int` ids. |
 | Lazy borrowing iterators | `iter().map().filter()` | Open question (§16). v0.1 offers `for` loops and eager `map`/`filter`. |
 | Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. A `str` slice shares its buffer instead. |
 | Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
-| Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; `Weak[T]` is planned. |
+| Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; break them with `Weak[T]`. |
 | Panics | Unwinding runs `drop` | A panic aborts: no drops run. |
 
 ---
@@ -2555,7 +2576,7 @@ fn main() -> ! {
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
 - Cancellation of tasks inside `scope` (cooperative tokens?).
-- **Destruction:** `Weak[T]` to break handle cycles; panics local to a task (catching them at `spawn` / `scope`, which needs unwinding and drops); how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run.
+- **Destruction:** panics local to a task (catching them at `spawn` / `scope`, which needs unwinding and drops); how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run; a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
 
@@ -2631,3 +2652,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M15 | Untrusted data (§10, "Untrusted data"): `Untrusted[T]` with lifting of pure computation and no branching on it; `.one_of`, `.validate` and `.trust`; tools labelled as sources and ways out; a compile-time error for agents that can act on untrusted data (the lethal trifecta); a run-time label in the agent loop that makes every way out wait for a person once the agent has read untrusted data, with `ask_about`, `untrusted_from` and the `blocked` event; `Event.text` as `Untrusted[str]` and `ai.sse` for the browser; `lu caps` lists every place that vouches | Done |
 | M16 | Durable runs (§10, "Durable runs"). `std/durable` with a `RunStore` interface and a file store (synced appends, `flock`). `run.step`, `step_once` and `ask`, journaled and replayed by name. The agent loop journals its turns, results, waits and decisions. Labels, `untrusted_from` and waiting calls survive a restart. A run without `approvals` suspends, and `durable.decide` answers it from another process. A `start` record is synced before each way out: one that was running at a crash is in doubt and runs at most once (a person decides, `in_doubt` on the `ToolCall` and in the events), or again with `durable.key()` when marked `.idempotent()` (listed by `lu caps`); a read-only tool runs again. Versioned journals (the record of the way out and the run's version win over new code); compile-time checks of journaled types and step functions; a test harness that kills and restarts programs; `examples/durable_invoices.lu`. The usage and time of each turn are M17; the remaining limits are in "Limits" | Done |
 | M17 | Budgets (§10, "Budgets"). `Duration` literals. `Budget`, `Limits` and `scope(...)`, carried by tasks like capabilities; a nested budget gets the least of what each level has left, with atomic accounting. `ModelRequest.max_tokens` and `ModelResponse.usage` from every provider and the mock, and `ai.priced`. The agent loop charges every model call (the output held back before the call, the usage settled after), `Agent.limits` gives each ask a budget, and the `usage` event reports each answer. The points that check a budget fail at once when it runs out. On a durable resume, the recorded usage and time of the turns and tools are charged again. `examples/budget_research.lu`. The limits are in "Limits and not yet" | Done |
+| M18 | `Weak[T]` (§6, "Shared ownership"): `Weak(shared)` and `upgrade() -> ?Shared[T]`. A `Shared` block has a weak count next to its strong one: the value dies with the last `Shared`, the block with the last `Weak`, and `upgrade` is a compare-and-swap that never brings a dead value back. Cycles broken with `Weak` free everything (the memory suite checks it). In JavaScript a `Weak` keeps its value. `examples/weak_tree.lu` | Done |

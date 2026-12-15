@@ -1367,8 +1367,12 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
             if callee == "ai__caps_pop" {
                 return "$caps_pop()"
             }
-            if (callee == "Mutex" || callee == "Shared" || callee == "Atomic") && !g.info.fns.has(callee) {
+            if (callee == "Mutex" || callee == "Shared" || callee == "Weak" || callee == "Atomic") && !g.info.fns.has(callee) {
                 let v = g.expr(args[0].e)
+                // A `Weak` is the object of its `Shared`: JavaScript has no drop points.
+                if callee == "Weak" {
+                    return v
+                }
                 if callee == "Mutex" {
                     return "new $Mutex({v})"
                 }
@@ -1880,6 +1884,10 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
         g.line("{m}.v = {value};")
         g.line("$unlock({m});")
         return "undefined"
+    }
+    if kind == HandleKind.Weak {
+        // `upgrade()` always gives the value back (the `Shared` is the same object).
+        return r
     }
     if kind == HandleKind.Shared {
         return g.clone_of(inner, "{r}.v")

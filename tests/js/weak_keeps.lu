@@ -1,0 +1,17 @@
+// In JavaScript a `Weak` is the object of its `Shared`: there are no drop
+// points, so `upgrade()` still gives the value after the last `Shared` is gone
+// (SPEC §6, "Shared ownership"). Natively the same program prints `dead`
+// (see `tests/run/weak_dead.lu`). This pins the difference.
+fn dangling() -> Weak[int] {
+    let s = Shared(41)
+    return Weak(s)
+}
+
+fn main() {
+    let w = dangling()
+    if let s = w.upgrade() {
+        print("still alive {s.get()}")
+    } else {
+        print("dead")
+    }
+}

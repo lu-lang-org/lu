@@ -1,0 +1,50 @@
+// An `if let` that gives a value drops what its condition made on the way to
+// the `else`, as it does on the way to the `then`.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn maybe(on: bool, name: str) -> ?Guard {
+    if on {
+        return guard(name)
+    }
+    return none
+}
+
+fn with_else(on: bool, i: int) -> str {
+    let r = if let q = maybe(on, "q{i}") { q.name + guard("x{i}").name } else { guard("el{i}").name }
+    return r
+}
+
+fn chained(on: bool, i: int) -> str {
+    return if let q = maybe(on, "c{i}") {
+        q.name
+    } else if let r = maybe(!on, "d{i}") {
+        r.name
+    } else {
+        "none"
+    }
+}
+
+fn no_else(on: bool, i: int) {
+    if let q = maybe(on, "n{i}") {
+        print("got {q.name}")
+    }
+    print("end of no_else {i}")
+}
+
+fn main() {
+    for i in 0..2 {
+        print(with_else(i == 0, i))
+        print(chained(i == 0, i))
+        no_else(i == 0, i)
+    }
+}

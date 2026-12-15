@@ -1,0 +1,103 @@
+// A `match` or `if let` on a field of a variable (`match b.s`): an arm that
+// moves a binding out takes the field apart, so the field is not dropped again
+// with the variable; the parts it leaves die with the arm. When no arm moves,
+// the variable drops the field as usual.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+enum Slot {
+    Held(g: Guard)
+    Empty
+    Pair(a: Guard, b: Guard)
+}
+
+struct Holder {
+    s: Slot
+    o: ?Guard
+    n: int
+}
+
+fn eat(g: own Guard) {
+    print("eat {g.name}")
+}
+
+fn holder(tag: str) -> Holder {
+    return Holder{ s: Slot.Pair(guard("{tag}-a"), guard("{tag}-b")), o: guard("{tag}-o"), n: 1 }
+}
+
+fn moves_one() {
+    var b = holder("one")
+    if let g = b.o {
+        eat(g)
+    }
+    print("before the match")
+    match b.s {
+        Pair(x, y) => eat(x)
+        _ => print("other")
+    }
+}
+
+fn moves_none() {
+    var b = holder("none")
+    match b.s {
+        Pair(x, y) => print("looks at {x.name} {y.name}")
+        _ => print("other")
+    }
+    print("end of moves_none")
+}
+
+fn wildcard() {
+    var b = holder("wild")
+    match b.s {
+        Held(g) => eat(g)
+        _ => print("other")
+    }
+    print("end of wildcard")
+}
+
+fn some_paths(flag: bool) {
+    var b = Holder{ s: Slot.Held(guard("some")), o: none, n: 1 }
+    match b.s {
+        Held(g) => {
+            if flag {
+                eat(g)
+            }
+        }
+        _ => {}
+    }
+    b.s = Slot.Empty
+    print("end of some_paths")
+}
+
+fn reassigned() {
+    var b = Holder{ s: Slot.Held(guard("old")), o: none, n: 1 }
+    match b.s {
+        Held(g) => eat(g)
+        _ => {}
+    }
+    b.s = Slot.Held(guard("new"))
+    print("end of reassigned")
+}
+
+fn main() {
+    print("-- moves one part")
+    moves_one()
+    print("-- moves nothing")
+    moves_none()
+    print("-- another arm")
+    wildcard()
+    print("-- some paths")
+    some_paths(true)
+    some_paths(false)
+    print("-- reassigned")
+    reassigned()
+}

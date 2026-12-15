@@ -237,6 +237,35 @@ fn (g: mut LGen) exit_drops(mark: int) {
     g.drop_lines(mark)
 }
 
+/// An operand that is already evaluated and not yet taken by what it is an
+/// operand of (the items of a list, the arguments of a call): if a later
+/// operand leaves (`?`, `return`), the jump drops it. `held` collects them.
+fn (g: mut LGen) hold_operand(v: str, t: Ty, held: mut []str) {
+    if g.owns(t) {
+        g.cleanups.push(LCleanup{ addr: v, ty: t.clone() })
+        held.push(v)
+    }
+}
+
+/// The operands in `held` were taken: they leave the stack of cleanups, which
+/// may have more above them (temporaries of later operands).
+fn (g: mut LGen) release_operands(held: []str) {
+    if held.len() == 0 {
+        return
+    }
+    var kept: []LCleanup = []
+    for c in g.cleanups {
+        var gone = false
+        for a in held {
+            gone = gone || (c.addr == a && !c.temp && c.rest == "")
+        }
+        if !gone {
+            kept.push(c.clone())
+        }
+    }
+    g.cleanups = kept
+}
+
 fn (g: mut LGen) truncate_cleanups(mark: int) {
     for g.cleanups.len() > mark {
         g.cleanups.pop()

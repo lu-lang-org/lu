@@ -636,6 +636,8 @@ fn (g: mut LGen) fail_with(err_p: str, from: Ty) {
         g.ins("call void @{method_name(tn, "message")}(ptr {msg}, ptr {err_p})")
         src = msg
         to = Ty.ErrorT
+        // The typed error it came from dies: its `drop` runs, and what it owns is freed.
+        g.drop_at(err_p, from)
     }
     if g.tries.len() > 0 {
         let t = g.tries[g.tries.len() - 1].clone()
@@ -681,6 +683,12 @@ fn (g: mut LGen) propagate(e: Expr, inner: Expr) -> str {
 /// `value or fallback` and `value or err { ... }`: the value, or what the
 /// handler gives (stored at `slot`; empty when nobody takes it).
 fn (g: mut LGen) or_into(e: Expr, slot: str, t: Ty) {
+    g.or_into_at(e, slot, t, slot, "")
+}
+
+/// `or_into` where the success value goes to `good` instead, and `taken` (a
+/// flag, when not empty) says it was the one taken.
+fn (g: mut LGen) or_into_at(e: Expr, slot: str, t: Ty, good_slot: str, taken: str) {
     match e.kind {
         Or(value, binding, handler) => {
             let rt = g.vty(value)
@@ -698,11 +706,14 @@ fn (g: mut LGen) or_into(e: Expr, slot: str, t: Ty) {
             let end_l = g.label("endor")
             g.term("br i1 {ok}, label %{good}, label %{bad}")
             g.open(good)
+            if taken != "" {
+                g.ins("store i1 true, ptr {taken}")
+            }
             if has_value(inner) {
                 let vp = g.gep_at(rt, r, 1)
                 if slot != "" {
                     let v = g.load_v(vp, inner)
-                    g.store_v(slot, t, v)
+                    g.store_v(good_slot, t, v)
                 } else {
                     // The value is not used: it dies at once.
                     g.drop_at(vp, inner)
@@ -768,6 +779,24 @@ fn (g: mut LGen) assign_value(x: Expr, slot: str, t: Ty) {
     g.at = x.span.start
     g.store_v(slot, t, v)
     g.end_temps()
+}
+
+/// `value or place` that is only read: the value of the result is a temporary
+/// when the result had one, and the place itself otherwise.
+fn (g: mut LGen) or_borrowed(e: Expr) -> str {
+    let t = g.ety(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let slot = g.new_slot(t)
+    let fresh = g.new_slot(t)
+    let held = g.hold(fresh, t)
+    let taken = g.new_flag()
+    g.ins("store i1 false, ptr {taken}")
+    g.or_into_at(e, slot, t, held, taken)
+    g.at = e.span.start
+    let was = g.val("load i1, ptr {taken}")
+    return g.val("select i1 {was}, ptr {held}, ptr {slot}")
 }
 
 fn (g: mut LGen) or_value(e: Expr) -> str {

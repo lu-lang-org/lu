@@ -1,0 +1,75 @@
+// `?` that turns a typed error into the general `Error` keeps its message and
+// drops the typed error it came from: its `drop` runs and what it owns is freed.
+struct Disk {
+    name: str
+}
+
+fn (e: mut Disk) drop() {
+    print("drop Disk {e.name}")
+}
+
+fn (e: Disk) message() -> str {
+    return "disk {e.name}"
+}
+
+enum Parse {
+    Missing(path: str)
+    Bad(line: int, reason: str)
+}
+
+fn (e: Parse) message() -> str {
+    return match e {
+        Missing(path) => "missing {path}",
+        Bad(line, reason) => "line {line}: {reason}",
+    }
+}
+
+fn read(n: int) -> int!Disk {
+    if n == 0 {
+        return Disk{ name: "d{n}" }
+    }
+    return n
+}
+
+fn parse(n: int) -> int!Parse {
+    if n == 0 {
+        return Parse.Missing("p{n}")
+    }
+    if n == 1 {
+        return Parse.Bad(n, "r{n}")
+    }
+    return n
+}
+
+fn load(n: int) -> int! {
+    let a = read(n)?
+    let b = parse(n)?
+    return a + b
+}
+
+fn same(n: int) -> int!Disk {
+    let a = read(n)?
+    return a
+}
+
+fn caught(n: int) -> str {
+    return try {
+        let a = read(n)?
+        "ok {a}"
+    } catch err {
+        "caught {err.message()}"
+    }
+}
+
+fn main() {
+    for n in 0..3 {
+        print("-- {n}")
+        print(load(n) or err { err.message().len() })
+        print(caught(n))
+        let s = same(n) or err {
+            print("same failed: {err.name}")
+            -1
+        }
+        print(s)
+    }
+}

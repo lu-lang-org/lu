@@ -1736,8 +1736,8 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                         g.indent -= 1
                     } else if g.binding_moves(b) {
                         // The branch takes the variable apart.
-                        if let i = g.taken_apart(cond) {
-                            g.line("    {g.cleanups[i].flag} = false;")
+                        if let flag = g.taken_apart(cond) {
+                            g.line("    {flag} = false;")
                             g.indent += 1
                             g.own_local(b.span.start, c_name, inner)
                             g.indent -= 1
@@ -1970,30 +1970,71 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
 /// some operand has effects. `held[i]` says that operand `i` is only read: a
 /// temporary it makes dies with the statement.
 fn (g: mut Gen) sequenced(operands: []Expr, held: []bool) -> Seq {
-    var generated: []str = []
-    for i in 0..operands.len() {
-        if i < held.len() && held[i] {
-            generated.push(g.borrowed(operands[i]))
-        } else {
-            generated.push(g.expr(operands[i]))
-        }
-    }
+    return g.sequence(operands, held, false)
+}
+
+/// `sequenced` for operands that something takes (the items of a list, the
+/// values of a map or a struct): the temporaries made before an operand that
+/// leaves the function (`?`, `return`) are dropped by that exit.
+fn (g: mut Gen) sequenced_owned(operands: []Expr, held: []bool) -> Seq {
+    return g.sequence(operands, held, true)
+}
+
+fn (g: mut Gen) sequence(operands: []Expr, held: []bool, owned: bool) -> Seq {
     var effects = false
     for e in operands {
         effects = effects || has_effects(e)
     }
-    if operands.len() < 2 || !effects {
+    let ordered = operands.len() >= 2 && effects
+    var generated: []str = []
+    var names: []str = []
+    var made: []str = []
+    for i in 0..operands.len() {
+        let is_held = i < held.len() && held[i]
+        if is_held {
+            generated.push(g.borrowed(operands[i]))
+        } else {
+            generated.push(g.expr(operands[i]))
+        }
+        if ordered {
+            let tmp = g.fresh("t")
+            names.push(tmp)
+            let ty = g.info.final_ty(operands[i])
+            if owned && !is_held && i < operands.len() - 1 && needs_drop(g.info, ty) {
+                // Alive from here to the end of the operands.
+                g.cleanups.push(Cleanup{ key: -1, c_name: tmp, ty: ty.clone() })
+                made.push(tmp)
+            }
+        }
+    }
+    if !ordered {
         return Seq{ prelude: "", cs: generated }
     }
+    g.forget_temps(made)
     // Pieces joined once: adding to a string copies it.
     var prelude: []str = []
-    var names: []str = []
     for i in 0..operands.len() {
-        let tmp = g.fresh("t")
-        prelude.push("{c_type(g.info.final_ty(operands[i]))} {tmp} = {generated[i]}; ")
-        names.push(tmp)
+        prelude.push("{c_type(g.info.final_ty(operands[i]))} {names[i]} = {generated[i]}; ")
     }
     return Seq{ prelude: prelude.join(""), cs: names }
+}
+
+/// The operands made so far leave the stack of cleanups: something took them.
+fn (g: mut Gen) forget_temps(names: []str) {
+    if names.len() == 0 {
+        return
+    }
+    var kept: []Cleanup = []
+    for c in g.cleanups {
+        var gone = false
+        for n in names {
+            gone = gone || (c.key == -1 && c.c_name == n)
+        }
+        if !gone {
+            kept.push(c.clone())
+        }
+    }
+    g.cleanups = kept
 }
 
 /// Generates call operands: `mut` ones as addresses of places, the rest in
@@ -2011,7 +2052,9 @@ fn (g: mut Gen) call_operands(operands: []Operand) -> Seq {
     if ordered {
         var prelude: []str = []
         var cs: []str = []
-        for o in operands {
+        var made: []str = []
+        for k in 0..operands.len() {
+            let o = operands[k].clone()
             let tmp = g.fresh("t")
             let ty = c_type(g.info.final_ty(o.e))
             if o.is_mut {
@@ -2020,9 +2063,16 @@ fn (g: mut Gen) call_operands(operands: []Operand) -> Seq {
             } else {
                 let value = if o.held { g.borrowed(o.e) } else { g.expr(o.e) }
                 prelude.push("{ty} {tmp} = {value}; ")
+                let t = g.info.final_ty(o.e)
+                if !o.held && k < operands.len() - 1 && needs_drop(g.info, t) {
+                    // Alive until the call: an operand that leaves drops it.
+                    g.cleanups.push(Cleanup{ key: -1, c_name: tmp, ty: t.clone() })
+                    made.push(tmp)
+                }
             }
             cs.push(tmp)
         }
+        g.forget_temps(made)
         return Seq{ prelude: prelude.join(""), cs: cs }
     }
     var by_value: []Expr = []
@@ -2033,7 +2083,7 @@ fn (g: mut Gen) call_operands(operands: []Operand) -> Seq {
             held.push(o.held)
         }
     }
-    let seq = g.sequenced(by_value, held)
+    let seq = g.sequenced_owned(by_value, held)
     var cs: []str = []
     var next = 0
     for o in operands {
@@ -2138,7 +2188,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 operands.push(entry.key.clone())
                 operands.push(entry.value.clone())
             }
-            let seq = g.sequenced(operands, [])
+            let seq = g.sequenced_owned(operands, [])
             let t = g.fresh("t_map")
             var body = ["(\{ {seq.prelude}{m} {t} = \{0\}; "]
             var i = 0
@@ -2153,6 +2203,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return g.propagate(inner)
         }
         Or(value, binding, handler) => {
+            if hold_qq {
+                return g.or_held(e)
+            }
             return g.or_expr(e)
         }
         TryCatch(body, binding, handler) => {
@@ -2170,7 +2223,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 }
                 _ => {}
             }
-            let seq = g.sequenced(items, [])
+            let seq = g.sequenced_owned(items, [])
             let t = g.fresh("t_items")
             let l = c_type(list_ty)
             return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
@@ -2319,7 +2372,25 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             for f in fields {
                 values.push(f.value.clone())
             }
-            let seq = g.sequenced(values, [])
+            // A field left out has its default, a value that dies if a later
+            // operand leaves before the struct exists.
+            var defaults: []str = []
+            if let s = g.info.structs.get(name) {
+                for sf in s.fields {
+                    var given = false
+                    for f in fields {
+                        given = given || f.name == sf.name
+                    }
+                    let fty = sf.ty.clone()
+                    if !given && !has_vars(fty) && needs_drop(g.info, fty) {
+                        let zero = "(({c_type(fty)})\{0\})"
+                        g.cleanups.push(Cleanup{ key: -1, c_name: zero, ty: fty.clone() })
+                        defaults.push(zero)
+                    }
+                }
+            }
+            let seq = g.sequenced_owned(values, [])
+            g.forget_temps(defaults)
             var inits: []str = []
             for i in 0..fields.len() {
                 inits.push(".f_{fields[i].name} = {seq.cs[i]}")
@@ -3233,6 +3304,8 @@ fn (g: mut Gen) if_value_chain(e: Expr, tmp: str) {
         If(binding, cond, then, otherwise) => {
             let mark = g.cleanups.len()
             let is_let = g.open_if(e)
+            // What the condition made dies on the way to the other branch too.
+            let else_drops = if is_let { g.let_else.clone() } else { [] }
             g.value_block(then, tmp)
             if is_let {
                 g.end_iteration(mark, then.stmts)
@@ -3242,15 +3315,27 @@ fn (g: mut Gen) if_value_chain(e: Expr, tmp: str) {
                 match o {
                     Block(b) => {
                         g.line("\} else \{")
+                        for l in else_drops {
+                            g.line(l)
+                        }
                         g.value_block(b, tmp)
                         g.line("\}")
                     }
                     If(x) => {
                         g.line("\} else \{")
+                        for l in else_drops {
+                            g.line(l)
+                        }
                         g.if_value_chain(x, tmp)
                         g.line("\}")
                     }
                 }
+            } else if else_drops.len() > 0 {
+                g.line("\} else \{")
+                for l in else_drops {
+                    g.line(l)
+                }
+                g.line("\}")
             } else {
                 g.line("\}")
             }
@@ -3325,7 +3410,13 @@ fn (g: mut Gen) fail_with(err: str, from: Ty) -> str {
     }
     var converted = err
     if !same(from, to) {
+        // The message is a new string: the typed error it came from dies.
         converted = "((lu_error)\{{g.error_message(from, err)}\})"
+        let gone = drop_stmt(g.info, from, err)
+        if gone != "" {
+            let made = g.fresh("t_conv")
+            converted = "(\{ lu_error {made} = {converted}; {gone} {made}; \})"
+        }
     }
     if g.try_stack.len() > 0 {
         let t = g.try_stack.len() - 1
@@ -3388,7 +3479,26 @@ fn (g: mut Gen) or_expr(e: Expr) -> str {
     return g.end_flat(saved)
 }
 
+/// `value or place` that is only read: the value of the result is held, and
+/// dies with the statement only if it was the side taken.
+fn (g: mut Gen) or_held(e: Expr) -> str {
+    let ty = g.info.ty(e)
+    let name = g.fresh("t_tmp")
+    let flag = g.fresh("tf")
+    g.hoist("{c_type(ty)} {name}; bool {flag} = false;")
+    g.cleanups.push(Cleanup{ key: -1, c_name: name, ty: ty.clone(), flag: flag })
+    let saved = g.begin_flat()
+    g.or_flagged(e, name, flag)
+    g.line("{name};")
+    return g.end_flat(saved)
+}
+
 fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
+    g.or_flagged(e, tmp, "")
+}
+
+/// `or_lines`, where taking the value sets `flag` (when it is not empty).
+fn (g: mut Gen) or_flagged(e: Expr, tmp: ?str, flag: str) {
     match e.kind {
         Or(value, binding, handler) => {
             let result_ty = g.info.final_ty(value)
@@ -3406,6 +3516,9 @@ fn (g: mut Gen) or_lines(e: Expr, tmp: ?str) {
             g.line("{c_type(result_ty)} {t} = {c};")
             g.line("if ({t}.ok) \{")
             let target = tmp ?? ""
+            if flag != "" {
+                g.line("    {flag} = true;")
+            }
             if target != "" && c_has_value(inner) {
                 g.line("    {target} = {t}.value;")
             } else if c_has_value(inner) {

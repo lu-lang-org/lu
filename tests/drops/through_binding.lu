@@ -1,0 +1,112 @@
+// A part moved out of a binding that is itself a part of a variable takes the
+// variable apart: it is not dropped again at the end of its scope, and what
+// nobody took dies with the arm.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+enum Slot {
+    Held(g: Guard)
+    Pair(a: Guard, b: Guard)
+    Empty
+}
+
+fn eat(g: own Guard) {
+    print("eat {g.name}")
+}
+
+fn held(tag: str) -> ?Slot {
+    return Slot.Held(guard("{tag}-held"))
+}
+
+fn one_level() {
+    let s: ?Slot = held("one")
+    if let t = s {
+        match t {
+            Held(g) => eat(g)
+            _ => print("other")
+        }
+    }
+    print("end of one_level")
+}
+
+fn kept(flag: bool) {
+    let s: ?Slot = held("kept")
+    if let t = s {
+        match t {
+            Held(g) => {
+                if flag {
+                    eat(g)
+                }
+                print("arm done")
+            }
+            _ => print("other")
+        }
+    }
+    print("end of kept")
+}
+
+fn untouched() {
+    let s: ?Slot = held("untouched")
+    if let t = s {
+        match t {
+            Held(g) => print("looks at {g.name}")
+            _ => print("other")
+        }
+    }
+    print("end of untouched")
+}
+
+fn pair() {
+    let s: ?Slot = Slot.Pair(guard("pair-a"), guard("pair-b"))
+    if let t = s {
+        match t {
+            Pair(a, b) => eat(b)
+            _ => print("other")
+        }
+    }
+    print("end of pair")
+}
+
+enum Wrap {
+    Wrapped(inner: Slot)
+    Bare
+}
+
+fn two_levels() {
+    let w: ?Wrap = Wrap.Wrapped(Slot.Held(guard("two-held")))
+    if let t = w {
+        match t {
+            Wrapped(inner) => {
+                match inner {
+                    Held(g) => eat(g)
+                    _ => print("other")
+                }
+            }
+            Bare => print("bare")
+        }
+    }
+    print("end of two_levels")
+}
+
+fn main() {
+    print("-- one level")
+    one_level()
+    print("-- moved on one path")
+    kept(true)
+    kept(false)
+    print("-- nothing moved")
+    untouched()
+    print("-- a part left")
+    pair()
+    print("-- two levels")
+    two_levels()
+}

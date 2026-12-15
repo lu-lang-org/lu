@@ -538,9 +538,11 @@ fn plan_moves(info: Info) -> MovePlan {
                 // that does it takes the variable apart.
                 plan.flagged.set(p.key, true)
                 plan.part_moved.set(p.key, true)
-            } else if movable_path(p.path) {
+            } else if movable_path(part_place(p.path)) {
+                // A field moved on its own, or the field (`match p.kind`) an
+                // arm of a `match` takes apart.
                 var paths = plan.part_paths.get(p.key) ?? []
-                let joined = p.path.join(".")
+                let joined = part_place(p.path).join(".")
                 var known = false
                 for q in paths {
                     known = known || q == joined
@@ -560,6 +562,19 @@ fn plan_moves(info: Info) -> MovePlan {
         }
     }
     return plan
+}
+
+/// The field a path names: the path without the marker at its end, which says
+/// that a match binding moved a part out of that field.
+fn part_place(path: []str) -> []str {
+    if path.len() == 0 || path[path.len() - 1] != PART {
+        return path.clone()
+    }
+    var place: []str = []
+    for i in 0..path.len() - 1 {
+        place.push(path[i])
+    }
+    return place
 }
 
 /// Whether a path is made of fields only: no match binding and no item.
@@ -708,9 +723,43 @@ fn arms_owned(info: Info, arms: []Arm) -> bool {
     return true
 }
 
+/// A field read out of a temporary (`make().name`) is a new value once the
+/// code is generated: a copy type is duplicated, and any other is taken (see
+/// `field_of_temp`, which leaves a chain through a struct with `drop` alone).
+fn taken_field(info: Info, e: Expr) -> bool {
+    let plain_copy = info.is_copy(info.ty(e))
+    var cur = e.clone()
+    for k in 0..16 {
+        match cur.kind {
+            Field(base, field, field_span) => {
+                if info.variant_refs.has(cur.id) {
+                    return false
+                }
+                if !plain_copy {
+                    match info.ty(base) {
+                        Struct(name, args) => {
+                            if info.method(name, "drop").is_some() {
+                                return false
+                            }
+                        }
+                        _ => {
+                            return false
+                        }
+                    }
+                }
+                cur = base.clone()
+            }
+            _ => {
+                return cur.id != e.id && owned_rvalue(info, cur)
+            }
+        }
+    }
+    return false
+}
+
 fn handler_owned(info: Info, handler: OrHandler) -> bool {
     return match handler {
-        Value(x) => owned_or_inert(info, x)
+        Value(x) => owned_or_inert(info, x) || taken_field(info, x)
         Block(b) => block_owned(info, b)
     }
 }
@@ -720,14 +769,16 @@ fn handler_owned(info: Info, handler: OrHandler) -> bool {
 /// moved or copied); the right is owned only if it is new. A right side that
 /// gives no value (`?? panic(...)`) never produces the result.
 fn qq_owned(info: Info, left: Expr, right: Expr) -> bool {
-    return !c_has_value(info.final_ty(right)) || owned_or_inert(info, right)
+    return !c_has_value(info.final_ty(right)) || owned_or_inert(info, right) || taken_field(info, right)
 }
 
 /// Whether `e` is `left ?? right` where the right side is a place: the result
 /// is owned only when the left was taken, which a flag records.
 fn qq_mixed(info: Info, e: Expr) -> bool {
     return match e.kind {
-        Binary(op, left, right) => op == "??" && c_has_value(info.final_ty(right)) && needs_drop(info, info.final_ty(e)) && !owned_or_inert(info, right)
+        Binary(op, left, right) => op == "??" && c_has_value(info.final_ty(right)) && needs_drop(info, info.final_ty(e)) && !owned_or_inert(info, right) && !taken_field(info, right)
+        // `value or place`: the value is new, what the handler gives is not.
+        Or(value, binding, handler) => needs_drop(info, info.final_ty(e)) && !handler_owned(info, handler)
         _ => false
     }
 }
@@ -1370,8 +1421,9 @@ fn (g: mut Gen) own_error(place: str, t: Ty) {
 // Only a whole variable is handled; a field of one (`match p.kind`) and
 // anything under a `drop` method keeps leaking what an arm moves.
 
-/// The cleanup of the variable `scrutinee` names, when some arm takes it apart.
-fn (g: Gen) taken_apart(scrutinee: Expr) -> ?int {
+/// The drop flag that an arm taking apart what `scrutinee` names clears: the
+/// flag of the variable, or of the field (`p.kind`) of a variable.
+fn (g: Gen) taken_apart(scrutinee: Expr) -> ?str {
     match scrutinee.kind {
         Ident(name) => {
             if g.info.fn_refs.has(scrutinee.id) {
@@ -1380,7 +1432,28 @@ fn (g: Gen) taken_apart(scrutinee: Expr) -> ?int {
             if let local = g.lookup(name) {
                 if let i = g.cleanup_of(local.c_name) {
                     if g.cleanups[i].flag != "" && g.part_moved.has(g.cleanups[i].key) {
-                        return i
+                        return g.cleanups[i].flag
+                    }
+                }
+            }
+        }
+        Field(base, field, field_span) => {
+            if g.info.variant_refs.has(scrutinee.id) {
+                return none
+            }
+            let chain = field_chain(scrutinee)
+            if chain.len() < 2 {
+                return none
+            }
+            let local = g.lookup(chain[0]) ?? CLocal{ c_name: "", is_ptr: false }
+            if let i = g.cleanup_of(local.c_name) {
+                var path = chain[1]
+                for k in 2..chain.len() {
+                    path += "." + chain[k]
+                }
+                for p in g.cleanups[i].parts {
+                    if p.path == path {
+                        return p.flag
                     }
                 }
             }
@@ -1410,8 +1483,8 @@ fn (g: mut Gen) bind_taken(scrutinee: Expr, p: Pattern, enum_name: str, s: str) 
             if !moves {
                 return false
             }
-            if let i = g.taken_apart(scrutinee) {
-                g.line("{g.cleanups[i].flag} = false;")
+            if let flag = g.taken_apart(scrutinee) {
+                g.line("{flag} = false;")
                 g.take_apart(name, enum_name, s, bindings)
                 return true
             }

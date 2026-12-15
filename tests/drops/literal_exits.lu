@@ -1,0 +1,99 @@
+// A `?` among the parts of a literal or the arguments of a call leaves before
+// the value is built: the parts made before it are dropped, newest first, and
+// the ones the value takes are not dropped twice when nothing fails.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn res(ok: bool, name: str) -> Guard! {
+    if ok {
+        return guard(name)
+    }
+    return error("bad {name}")
+}
+
+fn num(ok: bool) -> int! {
+    if ok {
+        return 1
+    }
+    return error("bad number")
+}
+
+struct Pair {
+    first: Guard
+    second: Guard
+}
+
+fn take(a: own Guard, b: own Guard) -> int {
+    print("take {a.name} {b.name}")
+    return 2
+}
+
+fn list_items(ok: bool) -> int! {
+    let l = [guard("l1-{ok}"), res(ok, "l2")?, guard("l3")]
+    return l.len()
+}
+
+fn nested_lists(ok: bool) -> int! {
+    let l = [[1], [num(ok)?]]
+    return l.len()
+}
+
+fn nested_guards(ok: bool) -> int! {
+    let l = [[guard("n1-{ok}")], [res(ok, "n2")?]]
+    return l.len()
+}
+
+fn map_values(ok: bool) -> int! {
+    let m = {1: guard("m1-{ok}"), 2: res(ok, "m2")?}
+    return m.len()
+}
+
+fn struct_fields(ok: bool) -> int! {
+    let p = Pair{ first: guard("s1-{ok}"), second: res(ok, "s2")? }
+    return p.first.name.len()
+}
+
+struct Spare {
+    name: str
+}
+
+fn (s: mut Spare) drop() {
+    print("drop spare [{s.name}]")
+}
+
+struct Defaulted {
+    first: Guard
+    left_out: Spare
+    last: Guard
+}
+
+fn defaults(ok: bool) -> int! {
+    let d = Defaulted{ first: guard("d1-{ok}"), last: res(ok, "d2")? }
+    return d.first.name.len()
+}
+
+fn call_args(ok: bool) -> int! {
+    return take(guard("c1-{ok}"), res(ok, "c2")?)
+}
+
+fn main() {
+    for ok in [false, true] {
+        print("-- {ok}")
+        print(list_items(ok) or 0)
+        print(nested_lists(ok) or 0)
+        print(nested_guards(ok) or 0)
+        print(map_values(ok) or 0)
+        print(struct_fields(ok) or 0)
+        print(defaults(ok) or 0)
+        print(call_args(ok) or 0)
+    }
+}

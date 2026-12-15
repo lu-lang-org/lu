@@ -1,0 +1,57 @@
+// `value or place` that is only read (an argument of a borrowed parameter, the
+// right side of `+=`) gives the value, which dies with the statement, or the
+// place, which does not: only the side taken is dropped.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn res(ok: bool, name: str) -> Guard! {
+    if ok {
+        return guard(name)
+    }
+    return error("bad {name}")
+}
+
+fn text(ok: bool, name: str) -> str! {
+    if ok {
+        return "text {name}"
+    }
+    return error("bad {name}")
+}
+
+fn show(g: Guard) {
+    print("show {g.name}")
+}
+
+fn guards(ok: bool) {
+    let spare = guard("spare-{ok}")
+    show(res(ok, "value-{ok}") or spare)
+    show(res(ok, "block-{ok}") or err { spare })
+    print("end of guards {ok}")
+}
+
+fn strings(ok: bool) {
+    let spare = "spare {ok}"
+    var acc = ""
+    acc += text(ok, "a") or spare
+    acc += text(ok, "b") or spare
+    acc += text(ok, "d") or guard("temp {ok}").name
+    print(acc)
+    print((text(ok, "c") or spare).len())
+}
+
+fn main() {
+    for ok in [true, false] {
+        print("-- {ok}")
+        guards(ok)
+        strings(ok)
+    }
+}

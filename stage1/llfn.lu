@@ -606,6 +606,9 @@ fn (g: mut LGen) borrow(e: Expr) -> str {
             Binary(op, left, right) => {
                 return g.qq_borrowed(e, left, right)
             }
+            Or(value, binding, handler) => {
+                return g.or_borrowed(e)
+            }
             _ => {}
         }
     }
@@ -863,6 +866,7 @@ fn (g: mut LGen) struct_lit(e: Expr, name: str, fields: []FieldInit) -> str {
     if let s = g.info.structs.get(name) {
         count = s.fields.len()
     }
+    var held: []str = []
     if fields.len() < count {
         g.at = e.span.start
         g.clear(slot, t)
@@ -879,11 +883,14 @@ fn (g: mut LGen) struct_lit(e: Expr, name: str, fields: []FieldInit) -> str {
                 if !given {
                     let p = g.gep_field(name, slot, i)
                     g.default_into(p, f.ty)
+                    // A field evaluated later may leave: the default dies then.
+                    g.hold_operand(p, erase_untrusted(f.ty), mut held)
                 }
             }
         }
     }
-    for f in fields {
+    for k in 0..fields.len() {
+        let f = fields[k].clone()
         let v = g.ev(f.value)
         g.at = f.span.start
         let idx = g.field_index(name, f.name)
@@ -893,7 +900,11 @@ fn (g: mut LGen) struct_lit(e: Expr, name: str, fields: []FieldInit) -> str {
         }
         let p = g.gep_field(name, slot, idx)
         g.store_v(p, fty, v)
+        if k < fields.len() - 1 {
+            g.hold_operand(v, fty, mut held)
+        }
     }
+    g.release_operands(held)
     if g.has_drop(name) {
         g.at = e.span.start
         let live = g.gep_field(name, slot, g.live_index(name))
@@ -922,9 +933,15 @@ fn (g: mut LGen) list_lit(e: Expr, items: []Expr) -> str {
     }
     // The items come first: a `?` among them leaves before anything is allocated.
     var values: []str = []
+    var held: []str = []
     for i in 0..n {
-        values.push(g.ev(items[i]))
+        let v = g.ev(items[i])
+        values.push(v)
+        if i < n - 1 {
+            g.hold_operand(v, item, mut held)
+        }
     }
+    g.release_operands(held)
     g.at = e.span.start
     let buf = g.call_rt_val("alloc", "ptr", "i64 {n * g.lay(item).size}")
     for i in 0..n {
@@ -961,10 +978,18 @@ fn (g: mut LGen) map_lit(e: Expr, entries: []MapEntry) -> str {
     // The entries come first: a `?` among them leaves before the map has any.
     var keys: []str = []
     var values: []str = []
-    for entry in entries {
-        keys.push(g.ev(entry.key))
-        values.push(g.ev(entry.value))
+    var held: []str = []
+    for i in 0..entries.len() {
+        let k = g.ev(entries[i].key)
+        keys.push(k)
+        g.hold_operand(k, key, mut held)
+        let v = g.ev(entries[i].value)
+        values.push(v)
+        if i < entries.len() - 1 {
+            g.hold_operand(v, value, mut held)
+        }
     }
+    g.release_operands(held)
     for i in 0..entries.len() {
         g.at = entries[i].key.span.start
         let kp = g.spill(keys[i], key)
@@ -1132,6 +1157,7 @@ fn ops_text(ops: []Op) -> str {
 /// types of the parameters.
 fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
     var out: []Op = []
+    var held: []str = []
     for i in 0..exprs.len() {
         let e = exprs[i].clone()
         let t = erase_untrusted(tys[i])
@@ -1146,6 +1172,9 @@ fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
         var v = ""
         if modes[i] == Mode.Own {
             v = g.ev(e)
+            if i < exprs.len() - 1 {
+                g.hold_operand(v, t, mut held)
+            }
         } else {
             v = g.borrow(e)
             // A later operand may change the place: keep what it held now.
@@ -1159,6 +1188,7 @@ fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
             out.push(Op{ ty: "ptr", v: v })
         }
     }
+    g.release_operands(held)
     return out
 }
 

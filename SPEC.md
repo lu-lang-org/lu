@@ -1130,7 +1130,7 @@ A `Conversation` is an ordinary owned value: it can be moved into a task or sent
 
 ```lu
 struct Event {
-    kind: str             // "text", "tool_call", "approval", "blocked", "tool_result", "answer", "error", "done", and "resumed" in a durable run
+    kind: str             // "text", "tool_call", "approval", "blocked", "tool_result", "answer", "error", "done", and "resumed" and "in_doubt" in a durable run
     text: Untrusted[str]  // the model's text, a tool's input or output, the answer (as JSON), the error, or why a call was blocked
     name: str             // the tool, for tool, approval and blocked events
     id: str               // the call, for tool, approval and blocked events
@@ -1329,12 +1329,16 @@ struct Tool {
     bounded: bool
     /// It reads private data: its `uses` clause has `fs.read`, `fs.write` or `env`.
     private: bool
+    /// The program promises that a call can run again after a crash: it passes
+    /// `durable.key()` to a service that drops repeated requests. `.idempotent()`
+    /// sets it (see "Durable runs").
+    idempotent: bool
 }
 ```
 
 At run time a tool is a **source** when it is not `trusted`, and a **way out** when it is neither `contained` nor `bounded`. `trusted` is `false` when the result type has `Untrusted` anywhere in it, also inside the structs and enums it names (the JSON text of such a value is untrusted); a result with no value (`!`) has nothing to label. The text of a tool's result goes to the model. `Tool.run` returns `Untrusted[str]!` for every tool, so user code cannot get trusted text out of a tool; the agent loop (`Ai__run_tool` in `std/ai`) has the one `.trust` that hands the text to the model, because the model's context is not an effect (the loop labels what the model has read). A `Tool` written by hand gives a `run` of that type.
 
-A `Tool` literal that sets `trusted`, `contained` or `bounded` vouches for it, and `lu caps` lists it like a `.trust`.
+A `Tool` literal that sets `trusted`, `contained` or `bounded` vouches for it, and `lu caps` lists it like a `.trust`. So does `.idempotent()` (and a `Tool` literal that sets `idempotent`, or an assignment to `t.idempotent`), as a line of its own (see "Durable runs").
 
 #### Agents
 
@@ -1549,7 +1553,7 @@ vouch at mcp.lu:12:12 in remote_tool: Tool sets trusted
 
 - **Tool lines** end with the labels that apply, after a `;`, separated by commas: `returns untrusted data`, `reads private data`, `a way out` (a source that only reaches the hosts it names, with no parameter that carries text, is not a way out; one that is only because of such a parameter says `a way out (sends model-chosen text to <hosts>)`; see above).
 - **Agent lines** (one per `Agent` literal with a `tools` field, at its start, as `path:line:column`) list the sources, the private tools and the way outs the compiler can see, in that order, each with its tools separated by `;` (a way out that needs approval says `, needs approval`). An agent with only pure tools has no line. When some tools are not known, the line ends with `; other tools not known at compile time, checked when it runs`, or is only that sentence when none is known. An assignment to `X.tools` and a method that changes it in place have a line of their own, with only that sentence.
-- **Check lines** (`one_of`, `validate`, `trust`) come in source order, at the start of the call (its receiver), with the function that has it (`Type.method` for a method) and, for `validate`, the function, and for `trust`, the reason. **`vouch` lines** (a `Tool` literal that sets `trusted`, `contained` or `bounded` to something other than `false`, or an assignment to `t.trusted`, `t.contained` or `t.bounded`) come after them, and say which field it sets.
+- **Check lines** (`one_of`, `validate`, `trust`) come in source order, at the start of the call (its receiver), with the function that has it (`Type.method` for a method) and, for `validate`, the function, and for `trust`, the reason. **`vouch` lines** (a `Tool` literal that sets `trusted`, `contained` or `bounded` to something other than `false`, or an assignment to `t.trusted`, `t.contained` or `t.bounded`) come after them, and say which field it sets. **`idempotent` lines** (an `.idempotent()` call on a `Tool`, at the method's name; a `Tool` literal or an assignment that sets `idempotent`) come in source order, among the `vouch` lines, with the function that has them and the tool's name (`idempotent at billing.lu:12:33 in biller: charge`).
 - The generated code of `ai.tool` and the standard library are not listed. A program with errors (of the checker or about its tools and agents) gets only the tool lines: `lu check` shows the errors.
 
 #### The browser and WebAssembly
@@ -1569,7 +1573,7 @@ vouch at mcp.lu:12:12 in remote_tool: Tool sets trusted
 
 ### Durable runs
 
-**Draft (M16, in progress).** Built so far: the file layer under the store (see "Today: the journal file layer"), the store, runs, steps and the compiler checks of steps (see "Today: runs and steps"), and agents in a run: `ask`, `ask_about`, `stream`, labels, approvals across restarts, suspension, `durable.decide` and `durable.pending` (see "Today: agents in a run"). Not implemented yet: ways out in doubt, `durable.key()` and `.idempotent()` (a call that was running when the process stopped runs again, whatever it is), and the usage and time of each turn that budgets need. §18 tracks it.
+**Implemented (M16).** The file layer under the store ("The journal file layer"), the store, runs, steps and the compiler checks of steps ("Runs and steps, in detail"), agents in a run (`ask`, `ask_about`, `stream`, labels, approvals across restarts, suspension, `durable.decide` and `durable.pending`; "Agents in a run, in detail"), and ways out in doubt, `durable.key()` and `.idempotent()` ("A way out that was running when the process stopped"). What is left is listed in "Limits" and "Not yet" at the end of the section; the usage and time of each turn that budgets need (the `turn` and `result` records have no `usage` or `ms` yet) belong to M17. §18 tracks it.
 
 An agent can wait days for a person, and the process that runs it can stop in the meantime: a deploy, a crash, a reboot. A **durable run** writes what it does to a journal, so that the next process that opens the run goes on where the last one stopped.
 
@@ -1602,7 +1606,7 @@ let run = durable.run(store, "invoices", "1")?   // opens the run, or starts it
 | `step_once(name, f)` | The same, **at most once**: it records that `f` starts before running it. If the run is opened again and finds a start with no result, it does not run `f`, and the step fails with `` step `<name>` may have run before the program stopped, so it is not run again `` |
 | `ask(name, agent, prompt)` | `T!` for an `Agent[T]`: `agent.ask(prompt)`, journaled (below). The name is written like a run id (it is part of the ids of the calls) and is unique among the asks of the run |
 | `ask_about(name, agent, prompt, data)`, `stream(name, agent, prompt)` | the same for `ask_about` and `stream` |
-| `key(name)` | `str`: `"<run>:<name>"`, the same every time the step `name` runs. Give it to services that drop repeated requests. |
+| `key(name)` | `str`: `"<run>:<nonce>:<name>"` (`"<run>:<name>"` for a run from before the nonce), the same every time the step `name` runs, and not the same in a new run that reuses the id of a finished one. Give it to services that drop repeated requests. |
 | `version()` | the version recorded when the run started |
 | `suspended()`, `waiting()` | whether the run stopped to wait for a person, and the calls it waits for (`[]ToolCall`) |
 | `finish()` | `!`: the run is done. It is removed from the store, so the next `durable.run` with its id starts a new one. |
@@ -1645,14 +1649,16 @@ A `start` is written to disk before a way out runs, and its `result` after the c
 
 | Tool | A call in doubt |
 |---|---|
-| Not a way out (`contained` or `bounded`) | Runs again: it only reads. |
+| Not a way out (`contained` or `bounded`) | Runs again: it only reads. It has no `start`, so nothing marks it. |
 | A way out (the default: **at most once**) | Waits for a person, who sees that it is in doubt. Approving runs it again. Denying gives the model `` error: `<tool>` may have run before the program stopped, and a person chose not to run it again ``. Without `approvals`, the run suspends. |
 | A way out marked `.idempotent()` | Runs again, with the same key. |
 
-- **Keys.** Inside a tool that a run's agent calls, `durable.key() -> ?str` gives the call's id. It is the same every time this call runs, and `none` outside a run. `ai.tool(f).idempotent()` promises that `f` passes the key to a service that drops repeated requests (an `Idempotency-Key` header, a `Message-ID`). `lu caps` lists each `.idempotent()`, like a `.trust`: the program vouches for it.
-- **What the person sees.** A call in doubt has `in_doubt: true` (a new field of `ToolCall`), and `stream` sends an `in_doubt` event before its `approval` event.
+- **Keys.** Inside a tool that a run's agent calls, `durable.key() -> ?str` gives the call's key (see "The key"). It is the same every time this call runs, and `none` outside a run. `ai.tool(f).idempotent()` promises that `f` passes the key to a service that drops repeated requests (an `Idempotency-Key` header, a `Message-ID`). `lu caps` lists each `.idempotent()`, like a `.trust`: the program vouches for it.
+- **What the person sees.** A call in doubt has `in_doubt: true` (a field of `ToolCall`), and `stream` sends an `in_doubt` event before its `approval` event.
 - **Why at most once is the default.** An email sent twice or a payment made twice cannot be undone, and a person can always be asked. The cost is some of a person's time after a crash, and only for the calls that were running.
-- A `decision` with no `start` after it is not in doubt: the call never started, so it runs.
+- **A `decision` with no `start` after it is not in doubt:** the call never started, so it runs, without asking again.
+- **An in-doubt call is its own question.** A person's earlier approval of the call is not an answer to "run it again?", and neither is an earlier "yes" to a doubt that has passed: each `start` that has no `result` is a new doubt, and waits for its own answer (see the `n` of the records below). The `approve` function is never asked about a call in doubt: only a person says whether a call that may have happened runs again.
+- **The record of the way out wins.** Whether a call is in doubt, and whether it is a way out, is what its `start` says (`way_out`), not what the code says today: a tool that was a way out when it started is still treated as one when it is opened by code that made it a reader. Whether it is idempotent is what the code says today: the program that has the tool vouches for it.
 
 #### Storage
 
@@ -1688,9 +1694,9 @@ interface RunStore {
   - **No checksums.** A record is a line, and nothing protects it beyond the disk: a line that was damaged but still ends in a newline is not detected by the file layer. Only a last line without its newline is dropped.
   - **Garbage lines.** `post` to a file that ends in half a line starts a new line, so the half line stays a line of its own, which is not valid JSON. A reader of an inbox skips the lines it cannot decode; a run's own journal never has them, and a value that does not decode stops the run (see "Versioning").
 
-#### Today: the journal file layer
+#### The journal file layer
 
-**Implemented (M16 S1 and S2).** What is built so far is the file layer that the store and the runs will stand on, in `std/durable`. A *journal* is a file of lines, one record each:
+This is the file layer that the store and the runs stand on, in `std/durable`. A *journal* is a file of lines, one record each:
 
 | `std/durable` | |
 |---|---|
@@ -1718,9 +1724,9 @@ The journal of the first example below, shortened:
 {"kind":"wait","ask":"pay","id":"invoices:pay:call-2","untrusted_from":["read_invoices (invoices:pay:call-1)"]}
 ```
 
-#### Today: runs and steps
+#### Runs and steps, in detail
 
-**Implemented (M16 S3 and S4).** `RunStore`, `durable.files`, `durable.run`, `Run.step`, `Run.step_once`, `Run.key`, `Run.version`, `Run.finish`, and the compiler checks of steps. The agents are in the next section.
+`RunStore`, `durable.files`, `durable.run`, `Run.step`, `Run.step_once`, `Run.key`, `Run.version`, `Run.finish` and the compiler checks of steps. The agents are in the next section.
 
 - **`step` and `step_once` are generic.** A method cannot declare type parameters, so they are written as the generic functions `Durable__step[T]`, `Durable__step_once[T]` and, for a function that returns nothing (`fn() -> !`; the compiler tells it from a function literal that says so, or from the type of a name), `Durable__step_done` and `Durable__step_once_done`. The checker (`check_run_method`) and the expansion of generics turn `run.step(name, f)` into a call with the run as its first argument, so errors in a generic body show an instantiation note (`in `Run.step[chan[int]]`, instantiated here`).
 - **The store.** `durable.files(dir)` is `<dir>/<id>.jsonl` for a run and `<dir>/<id>.inbox.jsonl` for what `post` leaves for it. `open` takes the lock on the run, reads its records, and adds the lines of the inbox that are JSON (a line without its newline, and a line that is not JSON, are not records). `read` is the same without the lock: it reads the journal (a last line without its newline is not a record, and the file is not cut) and the answers of the inbox. The inbox contributes only its `decide` records. `remove` deletes both files. `list` gives the ids of the `.jsonl` files that are not inboxes. `durable.run` copies the store it is given (`.clone()`), so a store that is a plain struct is not shared with the caller, and one that holds handles is. When the journal does not read (a newer format, a damaged record), `durable.run` gives the run back with `close` before it fails, so the file is left as it is and not locked. The static capability check does not see through the interface: a limited function that opens a run is checked at run time, where the first file it touches needs `fs.write("<dir>")`.
@@ -1729,7 +1735,7 @@ The journal of the first example below, shortened:
 
 | Record | Written | Fields |
 |---|---|---|
-| `{"v":1,"kind":"run","id":"<id>","version":"<version>"}` | when a new run starts | `v` is the format, `version` the program's |
+| `{"v":1,"kind":"run","id":"<id>","version":"<version>","nonce":"<nonce>"}` | when a new run starts | `v` is the format, `version` the program's, `nonce` a text made for this run (a header without it is an older run's, and its keys have none) |
 | `{"kind":"once","name":"<name>"}` | before the function of a `step_once` runs | the step is in doubt until its `step` record |
 | `{"kind":"step","name":"<name>","type":"<T>","untrusted":true,"value":<json>}` | when a step's function returns | `type` is the type as the program writes it (`ai__type_name[T]()`), `untrusted` is there when an `Untrusted` is anywhere in it (also in the fields of its structs), and `value` is the result as one line of JSON (the line breaks of a `Json` value are written as spaces; JSON strings escape theirs). A step that returns nothing has no `type` and no `value` |
 
@@ -1740,9 +1746,9 @@ The journal of the first example below, shortened:
 - **Crash points.** `crash_point` is called right before and right after each record is written, with the kind and the id: `run` and the run id for the header, `once` and the step name, `step` and the step name, and `finish` and the run id around the removal. The step's function runs between the `once` and the `step` records, so `// crash: 1 before step <name>` stops after the function ran and before its result is on the disk.
 - **Decoding.** `` the journal of run `<id>` has a value for step `<name>` that is not a `<T>`: <why> ``, with `<T>` as the program writes the type (`ai__type_name[T]()`, a new JSON built-in used by `std/durable`).
 
-#### Today: agents in a run
+#### Agents in a run, in detail
 
-**Implemented (M16 S5 and S6).** `Run.ask`, `Run.ask_about`, `Run.stream`, `Run.suspended`, `Run.waiting`, `durable.decide` and `durable.pending`, and the `resumed` event. Not yet: `start` records, in-doubt calls, `durable.key` and `.idempotent()` (S7), and the usage and time of each turn (`turn` has no `usage` or `ms`; M17).
+`Run.ask`, `Run.ask_about`, `Run.stream`, `Run.suspended`, `Run.waiting`, `durable.decide`, `durable.pending` and `durable.key`, and the `resumed` and `in_doubt` events. The usage and time of each turn that budgets need (`turn` has no `usage` or `ms`) come with M17.
 
 - **Generic functions, like steps.** `ask`, `ask_about` and `stream` are the generic functions `Durable__ask[T]`, `Durable__ask_about[T]` and `Durable__stream[T]`, which the checker calls with the run first (`run.ask(name, agent, prompt)`; `ask_about` has the data last). `std/durable` imports `std/ai`, so a program that imports one has the other's code (and `ai.` names).
 - **The records.** One line each, with the `kind` and the `ask`:
@@ -1750,23 +1756,25 @@ The journal of the first example below, shortened:
 | Record | Fields besides `kind` and `ask` |
 |---|---|
 | `begin` | `label`: the label the ask started with |
-| `turn` | `n` (the number of the turn: each call of the model, a retry after an invalid answer too), `response` (the `ModelResponse` as JSON: its text and its calls, with the arguments as the model wrote them) |
-| `wait` | `id`, `name`, `input`, `untrusted_from` |
-| `decision` | `id`, `approve`, `by` (`"person"`, or `"fn"` for the agent's `approve` function) |
+| `turn` | `n` (the number of the turn: each call of the model, a retry after an invalid answer too), `response` (the `ModelResponse` as JSON: its text and its calls, with the arguments as the model wrote them: each call has `id`, `name`, `input` and `untrusted_from` only, as format v1 has always had them, so a journal written before `in_doubt` existed still resumes) |
+| `wait` | `id`, `name`, `input`, `untrusted_from`; and, for a call in doubt, `in_doubt: true` and `n` |
+| `decision` | `id`, `approve`, `by` (`"person"`, or `"fn"` for the agent's `approve` function); for the answer to "run it again?" of a call in doubt, `in_doubt: true` and `n` |
+| `start` | `id`, `name`, `way_out` (`true`: the tool was a way out; a record without it counts as one), `idempotent` (the tool was `.idempotent()`; a record without it counts as not). Written, and synced, right before a way out runs, by the loop that is about to run it, and not for a tool that is not a way out |
 | `taint` | `id`, `label`: the entry that replay added to a recorded result because its tool is a source today |
 | `result` | `id`, `output` (the text the model gets, a failed tool's `error: ...` too), `label` (`[]`, or the one entry the call adds when its tool is a source). Every call has one: a call that was denied has the denial, an unknown tool has its error |
 | `answer` | `type`, `untrusted` (when there is untrusted data in it) and `value`, like a step |
 
-  `durable.decide` leaves a record of kind `decide` (`ask`, `id`, `approve`) in the inbox. It is not a journal record: the loop that takes it writes the `decision` (the journal only grows, and the inbox stays until `finish`, so the same `decide` is read again each time the run opens and the first answer to a call stands).
+  `durable.decide` leaves a record of kind `decide` (`ask`, `id`, `approve`, and `in_doubt` and `n` when the call waits because it is in doubt) in the inbox. It is not a journal record: the loop that takes it writes the `decision` (the journal only grows, and the inbox stays until `finish`, so the same `decide` is read again each time the run opens and the first answer to a call stands). `n` is the number of the `start` of the call that the doubt is about (a call that ran again and was stopped again is in doubt a second time, with `n` 2), so an answer to one doubt is never taken for the next.
 - **Ids.** A call is `<run>:<ask>:call-<n>`, `n` counting the calls of the ask in order, so a name of an ask has the characters of a run id and a run's ids have no `:`. An ask outside a run (`agent.ask`) keeps `call-<n>`. Two asks of one run with the same name in one process fail with `` ask `<name>` already ran in this run ``, and a name with other characters with `` `<name>` is not a valid name for an ask: ... ``.
 - **Replay.** `Ai__run` takes the records of its ask. For each turn `n` with a `turn` record it takes the response from there; for each call with a `result` it takes the output and the label entry from there (so the tool is not run and the person is not asked; the label is the recorded entries plus the entry of a tool that is a source today); a `decision` replaces asking a person or the `approve` function. Everything else is the same code, so the events are the same: `tool_call`, `approval` (for a call that needed a person, also when it was decided long ago), `tool_result`. The first input the journal does not have (a model call, a call with no result) sends `resumed` first; an ask that is new, and one that replays to the end, send none. The label starts with what the code gives plus the `begin` label. `run.ask` and `run.ask_about` return a recorded `answer` without going through the loop; `run.stream` goes through it, to send its events again.
 - **A decision.** In a run, a call that needs a person (`needs_approval`, or a way out under the label) has, in this order: a `decision` of a person in the journal; a `decide` in the inbox, for a call that has a `wait` (the loop writes the `decision` and goes on); a `decision` of the `approve` function, only while the agent has read no untrusted data; or no answer. With no answer: with `approvals`, it writes a `wait` (once: a second process finds it), registers the call there under its id (so it is back in `pending()` and `requests` after a restart) and waits; without `approvals`, with an `approve` function and no label, it asks the function and writes the `decision` with `"by":"fn"`; otherwise it writes the `wait` and the call is **parked**. The `approve` function is never asked under the label, and its recorded decision is ignored under it (the label may have grown since: `ask_about` instead of `ask`, a tool that became a source).
 - **Suspension.** A parked call has an `approval` event and no result, and the other calls of its turn run and write their results. Then the ask ends with `` run `<id>` is waiting for a person: <call ids> `` (the ids, separated by `, `), and `run.suspended()` is `true` and `run.waiting()` has the parked calls (with `untrusted_from`) of every ask that stopped, in the order the asks began (a new `ask` with a name clears only that ask's entry). The next process that opens the run replays all that, finds the answer in the inbox, and goes on from that call.
-- **`durable.decide(store, id, approve) -> bool!`.** `id` is `<run>:<ask>:call-<n>`. It is `false` when the run is not in the store, the id does not have that form, or no `wait` of that run has that id without a `decision`, a `decide` or a `result`. It reads the run with `RunStore.read` (no lock), looks for the run once more right before it leaves the `decide`, and fails only when the journal does not read. It never makes a run or a file for a run that is not there. What is left is the time between two listings: an inbox left for a run that finished in it is thrown away when a run with that id starts.
-- **`durable.pending(store) -> []ToolCall!`.** The calls waiting in the runs of the store, run by run, in the order of their `wait`: `id`, `name`, `input` and `untrusted_from` as the person saw them the first time. It reads without the lock, so a run that a process has open is listed too. A run whose journal does not read is left out, and the others are still listed.
+- **`durable.decide(store, id, approve) -> bool!`.** `id` is `<run>:<ask>:call-<n>`. It is `false` when the run is not in the store, the id does not have that form, or no `wait` of that run has that id without a `decision`, a `decide` or a `result`. A call in doubt waits for the answer to its own doubt: an earlier approval of the call, or an answer to an earlier doubt, does not settle it, and the `decide` it leaves says `in_doubt` and `n`. It reads the run with `RunStore.read` (no lock), looks for the run once more right before it leaves the `decide`, and fails only when the journal does not read. It never makes a run or a file for a run that is not there. What is left is the time between two listings: an inbox left for a run that finished in it is thrown away when a run with that id starts.
+- **`durable.pending(store) -> []ToolCall!`.** The calls waiting in the runs of the store, run by run, in the order of their `wait`: `id`, `name`, `input`, `untrusted_from` and `in_doubt` as the person saw them the first time. It reads without the lock, so a run that a process has open is listed too. A run whose journal does not read is left out, and the others are still listed.
 - **Cost.** `std/durable` imports `std/ai`, so a program that uses only steps also gets the agent code (its types and the providers): about 2.4 times the C of a steps-only program before. Splitting the agent part into a module of its own would need a second import for `run.ask`, so it is left for later.
 - **Answers.** An `answer` is given back only as the type it was recorded with, and an untrusted one only to an untrusted type, as for a step: `` the journal of run `<id>` has an answer for ask `<ask>` that is a `<recorded>`, not a `<T>` `` and `` the journal of run `<id>` has an untrusted answer for ask `<ask>`, and the agent answers with a `<T>`, which is not untrusted ``.
-- **Not yet safe.** Until `start` records exist, a tool that was running when the process stopped runs again whatever it does, a way out included, and a call with a `decision` and no `result` runs again without asking. That is what S7 changes.
+- **Calls in doubt.** A call that has no `result` is run in this order. (1) Its decision, as above: a no gives the denial and a `result`; a call that needs no decision, or has a yes, goes on. (2) If the journal has a `start` for it: when the last `start` says `way_out` and it does not say `idempotent` or the tool is not `.idempotent()` now (it must be both), the call is in doubt about its `n`th `start` (`n` counts them). This holds when the tool is gone, since it may have run: the name is the one the model used. It sends `in_doubt`, then waits for the answer to that doubt, with the same order as for an approval but with a person only: a `decision` with `in_doubt` and this `n` in the journal; a `decide` with them in the inbox, for a call that has a `wait` of that doubt (the loop writes the `decision`); or no answer. With no answer it writes a `wait` with `in_doubt` and `n`, once, and with `approvals` it registers the call there under its id (`in_doubt: true`) and waits; without it the call is parked, as above, and `durable.pending` and `run.waiting()` list it with `in_doubt: true`. A yes goes on to (3), unless the tool is gone: a person's yes cannot run it, and the model gets `` error: `<tool>` may have run before the program stopped and no longer exists; a person must check before anything is retried `` as the call's `result`. A call without a `start` whose tool is gone gets `` error: there is no tool `<name>` ``. A no gives the model `` error: `<tool>` may have run before the program stopped, and a person chose not to run it again `` as the call's `result`, and the tool is not run. (3) If the tool is a way out (or its `start` was), it writes a `start` (synced) and runs the tool, in a task whose `durable.key()` is the id of the call. A tool that is not a way out and has no `start` just runs.
+- **The key.** The task that runs a tool call has as its key `<run>:<nonce>:<ask>:call-<n>`: the call's id with the run's nonce after the run's name, so that a new run that reuses the id of a finished one does not repeat its keys (a run with no nonce, an older one, has the call's id). The nonce is made once, when the run is created, and kept in the header, so the key is the same across resumes (`""`, which `durable.key()` reports as `none`, for the tool of an agent that is not in a run). A key belongs to a task, as the capabilities do: a task a tool spawns starts with its spawner's key, and the WebAssembly scheduler and the JavaScript scheduler keep one per task. `sys.task_key_set` and `sys.task_key` are the primitives under it.
 
 #### Versioning
 
@@ -1775,7 +1783,12 @@ Code changes between a pause and a resume: that is the usual reason for a restar
 - **The format.** The first record gives the journal format (`"v":1`). A `lu` reads every format up to its own. A journal in a newer format is refused and left as it is: `` run `<id>` has journal format v2, and this program reads up to v1 ``.
 - **The program's version.** `durable.run` records the version the program gives when the run starts, and `run.version()` gives it back later, also to newer code, which can branch on it: `if run.version() == "1" { ... }`.
 - **Steps** are found by name. A renamed step runs again (at least once allows it). The record of a step that no longer exists is ignored. A recorded result that no longer decodes as the step's type stops the run and leaves it as it is: `` the journal of run `<id>` has a value for step `<name>` that is not a `<T>`: <why> ``.
-- **Agents.** The recorded turns stand. The turns after the resume use the agent as the new code builds it: its instructions, model and tools. A waiting or in-doubt call to a tool that no longer exists gives the model `` error: there is no tool `<name>` ``. The label never shrinks (above), and a call that its `start` recorded as a way out stays one.
+- **Agents.** The recorded turns stand: a resume never refuses code because it differs from what wrote the journal, and never warns about it either. The turns after the resume use the agent as the new code builds it: its instructions, model and tools. What changed is handled call by call:
+  - **A different version string** changes nothing: the run keeps the version it began with (`run.version()`), and the code branches on it if it must.
+  - **New instructions or a new prompt** apply to the turns that are asked live. The turns, results and decisions already in the journal are not asked again, so they were made with the old ones.
+  - **A tool that was removed or renamed.** A call without a `result` to a tool that the agent no longer has (a call that waits, one that was decided, or one in doubt) gives the model `` error: there is no tool `<name>` ``; it is not run, and nobody is asked again (the earlier `wait` stays in the journal until the call has its `result`, and `durable.pending` lists it until then). The calls that already have a `result` keep it. The model may call the tool by its new name from then on.
+  - **A tool whose kind changed.** The label never shrinks (above), and a call that its `start` recorded as a way out stays one: it is in doubt even if the tool is only a reader now. A tool that became `.idempotent()` runs again at once; one that stopped being it waits for a person. A tool that needs approval now and did not has no decision: the call waits for one; one that no longer needs it runs, since nothing is being asked.
+  - **A recorded value that no longer decodes** (an answer of another type, an untrusted value for a trusted type) stops the run and leaves the journal as it is, as for a step.
 
 #### What the compiler checks
 
@@ -1784,7 +1797,7 @@ Code changes between a pause and a resume: that is the usual reason for a restar
 | A `step`, `step_once` or `ask` of a run whose result is not a JSON type (or nothing) | `` `<method>` keeps its result in the journal, so `<T>` must be a JSON type `` / `` return the data the rest of the run needs (`int`, `str`, lists, structs of those), not a handle `` |
 | A function given to `step` or `step_once` that changes a variable outside it | `` the function given to `<method>` changes `<x>`, which would not happen when the step is replayed `` / `` return the value from the step instead: `let <x> = run.<method>("<name>", fn() -> <T>! { ... })?` `` |
 
-Today (M16 S4 and S5) this is checked for `step` and `step_once`, and the first row for `ask`, `ask_about` and `stream` too, with `answer` in place of `result` in the message (`` `ask` keeps its answer in the journal, so `<T>` must be a JSON type ``): `T` is the answer type of the agent, which `Agent[T]` already requires to have a JSON form, so this error comes after that one. `run.ask_about` also needs an `Untrusted` answer type, like the method of the agent. The result type is checked where it is known; inside a generic function, where `T` is still a parameter, the check is made for each instantiation, and the message is the plain JSON error of the code of `std/durable` (`this value must have a JSON form, but `chan[int]` does not`) with a note, `` in `Run.step[chan[int]]`, instantiated here ``. In the second table row, `<x>` is the first, in alphabetical order, of the variables the function changes, `<T>` is its type, and `<name>` is `<x>` too (a suggestion for the new step). The function must be written where it is given (a name of a function is not looked into). The check of outer writes is a lint, not a guarantee: it finds the plain locals, fields and `mut` receivers a function literal changes. It does not look into handles (`Atomic`, `Mutex`, channels), into named functions, or into effects such as `print` and files, which are what steps are for. A function literal that cannot fail (`fn() -> int`, `fn() { ... }`) is refused with `` the function given to `<method>` must be able to fail: write `fn() -> int!` ``. `run.step` and `run.step_once` are only special for the `Run` of `std/durable`: a program's own type of that name keeps its own methods. A call with more or fewer than two arguments says `` `step` takes 2 arguments (the name of the step and its function), but <n> were given ``. A step's result that is `Untrusted` stays untrusted: the code that branches on it is refused as ever.
+This is checked for `step` and `step_once`, and the first row for `ask`, `ask_about` and `stream` too, with `answer` in place of `result` in the message (`` `ask` keeps its answer in the journal, so `<T>` must be a JSON type ``): `T` is the answer type of the agent, which `Agent[T]` already requires to have a JSON form, so this error comes after that one. `run.ask_about` also needs an `Untrusted` answer type, like the method of the agent. The result type is checked where it is known; inside a generic function, where `T` is still a parameter, the check is made for each instantiation, and the message is the plain JSON error of the code of `std/durable` (`this value must have a JSON form, but `chan[int]` does not`) with a note, `` in `Run.step[chan[int]]`, instantiated here ``. In the second table row, `<x>` is the first, in alphabetical order, of the variables the function changes, `<T>` is its type, and `<name>` is `<x>` too (a suggestion for the new step). The function must be written where it is given (a name of a function is not looked into). The check of outer writes is a lint, not a guarantee: it finds the plain locals, fields and `mut` receivers a function literal changes. It does not look into handles (`Atomic`, `Mutex`, channels), into named functions, or into effects such as `print` and files, which are what steps are for. A function literal that cannot fail (`fn() -> int`, `fn() { ... }`) is refused with `` the function given to `<method>` must be able to fail: write `fn() -> int!` ``. `run.step` and `run.step_once` are only special for the `Run` of `std/durable`: a program's own type of that name keeps its own methods. A call with more or fewer than two arguments says `` `step` takes 2 arguments (the name of the step and its function), but <n> were given ``. A step's result that is `Untrusted` stays untrusted: the code that branches on it is refused as ever.
 
 For example:
 
@@ -1796,11 +1809,13 @@ error: the function given to `step` changes `total`, which would not happen when
 
 Everything that "Untrusted data" checks applies as before; for example, `run.ask_about` needs an `Untrusted` answer type, like `ask_about`. The compiler does not check that the code between steps is deterministic: `durable fn` would add that.
 
-`lu caps` adds a line for each `.idempotent()`, after the check lines:
+`lu caps` adds a line for each `.idempotent()`, after the check lines and the `vouch` lines. The place is the name of the method, the function is the one that has it, and the detail is the tool:
 
 ```
 idempotent at billing.lu:12:33 in biller: charge
 ```
+
+A `Tool` literal that sets `idempotent`, and an assignment to `t.idempotent`, have a line too, with `Tool sets idempotent` as the detail.
 
 #### Example: an approval that waits for days
 
@@ -1931,6 +1946,26 @@ approval send_receipt order-77:bill:call-2 {"to":"ana@example.org","text":"Order
 ```
 
 The person checks the mail log, sees that the receipt went out, and denies. The model gets `` error: `send_receipt` may have run before the program stopped, and a person chose not to run it again ``, and it answers. Ana gets one receipt.
+
+`tests/durable/bill_*.lu` run these cases for real, as processes that are killed and started again (see `tests/durable.rs`), and `examples/durable_invoices.lu` plays a run through a wait of days, a payment that is lost to a power failure and runs again with its key, and a receipt that is in doubt, in one process with a journal in memory.
+
+#### Limits
+
+What a durable run does not do, so that nobody counts on it:
+
+- **The code between steps runs again, and is not checked.** On each open, everything between the steps and asks that have records runs again, with the recorded results. Nothing checks that it is deterministic (the clock, a random number, a request outside a step) and `durable fn` is the way that would be checked. An ask is found by its name, so an ask that is renamed starts again (and a way out it ran before may run again).
+- **At most once is for the agent loop's calls and `step_once`.** A way out that plain code between steps calls is as safe as the step that holds it: `step` is at least once.
+- **The doubt is about calls, not about what they did.** A call is in doubt when its `start` has no `result`, and nothing says how far it got. A turn that has several calls runs them at the same time and records their results in order, after each one has finished: a call that finished while an earlier one was still running has no `result` when the process stops, so it is in doubt too.
+- **`.idempotent()` is a promise.** Nothing checks that the tool passes `durable.key()` on, or that the service drops repeats; `lu caps` only lists it. A call runs again without a person only if its `start` says the tool was idempotent and the code says so now: a deploy that adds `.idempotent()` does not take back a doubt that was already there.
+- **`bounded` is the author's vouch, and a wrong one is not seen.** A tool that is `bounded` (or `contained`) has no `start`. If it was marked `bounded` and does send data out, it runs again after a crash with nobody asked, and may happen twice. `lu caps` lists the vouch, nothing more.
+- **A tool is its name.** The journal knows a tool by its name and nothing else: a tool that is renamed is another tool, and one whose code changes under the same name is the same tool, whatever it does now. A call in doubt whose tool is gone waits for a person all the same, and a yes gets the model an error that says the call may have run (see "Calls in doubt").
+- **The key follows the task.** A task a tool spawns has its tool's key; a tool that runs an agent of its own outside the run gives that agent's tools no key. A call made by code outside an agent loop (a `step`) has none: use `run.key(name)`.
+- **Only a person answers a doubt.** The `approve` function is never asked, and a doubt does not time out. A run with no `approvals` suspends until `durable.decide`.
+- **A model call that was in flight is made again** (and paid again). A model call that was answered but whose `turn` was not written is lost with the process.
+- **Replay costs the length of the journal.** Opening a run reads the whole journal and replays the ask: there is no snapshot and no compaction.
+- **The inbox is an approval channel** and stays until `finish` (see "Trust" and the limits of the file store above).
+- **A removed tool's `wait` stays listed** by `durable.pending` until the ask runs again and gives the call its `result`.
+- **No usage or time in the journal yet.** The records have no `usage` or `ms`, so a budget (M17) does not see what a run spent before a restart.
 
 #### Not yet
 
@@ -2151,13 +2186,13 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 - `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu
-struct ToolCall { id: str, name: str, input: Untrusted[Json], untrusted_from: []str }
+struct ToolCall { id: str, name: str, input: Untrusted[Json], untrusted_from: []str, in_doubt: bool }
 struct Message { role: str, content: str, tool_calls: []ToolCall, tool_call_id: str }   // "user", "assistant", "tool"
 struct ToolSpec { name: str, description: str, schema: Json }
 struct ModelRequest { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json }
 struct ModelResponse { text: str, tool_calls: []ToolCall }
 interface Model { fn complete(request: ModelRequest) -> ModelResponse! }
-struct Tool { spec: ToolSpec, run: fn(Json) -> Untrusted[str]!, approval: bool, trusted: bool, contained: bool, bounded: bool, private: bool }
+struct Tool { spec: ToolSpec, run: fn(Json) -> Untrusted[str]!, approval: bool, trusted: bool, contained: bool, bounded: bool, private: bool, idempotent: bool }
 struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int, approvals: ?Approvals, approve: ?fn(ToolCall) -> bool }
 ```
 
@@ -2483,7 +2518,7 @@ fn main() -> ! {
 ## 16. Open questions
 
 - **Agents:** multi-agent handoff (an agent used as another agent's tool?) and the tracing format. Token, money and time budgets are drafted in §10, "Budgets".
-- **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is drafted in §10, "Durable runs".
+- **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
@@ -2563,5 +2598,5 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M14 | A WebAssembly target in the self-hosted compiler (§13). It goes through the generated C and clang for wasm32-wasip1: `lu build --wasm` and `lu run --wasm`, tasks on a cooperative scheduler (binaryen's Asyncify), compile-time errors for what WASI cannot do (processes, sockets), and the compiler itself as a WebAssembly module that emits the seed byte for byte | Done |
 | M14b | Optional: a backend that emits LLVM IR directly, behind a flag, next to the C backend. The C backend already reaches LLVM through clang, so this is only worth doing for debug information or optimisations that C cannot express | Not started |
 | M15 | Untrusted data (§10, "Untrusted data"): `Untrusted[T]` with lifting of pure computation and no branching on it; `.one_of`, `.validate` and `.trust`; tools labelled as sources and ways out; a compile-time error for agents that can act on untrusted data (the lethal trifecta); a run-time label in the agent loop that makes every way out wait for a person once the agent has read untrusted data, with `ask_about`, `untrusted_from` and the `blocked` event; `Event.text` as `Untrusted[str]` and `ai.sse` for the browser; `lu caps` lists every place that vouches | Done |
-| M16 | Durable runs (§10, "Durable runs", a draft). `std/durable` with a `RunStore` interface and a file store (synced appends, `flock`). `run.step`, `step_once` and `ask`, journaled and replayed by name. The agent loop journals its turns, results, waits and decisions. Labels, `untrusted_from` and waiting calls survive a restart. A run without `approvals` suspends, and `durable.decide` answers it from another process. Ways out in doubt after a crash run at most once (a person decides), or again with `durable.key()` when marked `.idempotent()`. Versioned journals; compile-time checks of journaled types and step functions; a test harness that kills and restarts programs | Planned |
+| M16 | Durable runs (§10, "Durable runs"). `std/durable` with a `RunStore` interface and a file store (synced appends, `flock`). `run.step`, `step_once` and `ask`, journaled and replayed by name. The agent loop journals its turns, results, waits and decisions. Labels, `untrusted_from` and waiting calls survive a restart. A run without `approvals` suspends, and `durable.decide` answers it from another process. A `start` record is synced before each way out: one that was running at a crash is in doubt and runs at most once (a person decides, `in_doubt` on the `ToolCall` and in the events), or again with `durable.key()` when marked `.idempotent()` (listed by `lu caps`); a read-only tool runs again. Versioned journals (the record of the way out and the run's version win over new code); compile-time checks of journaled types and step functions; a test harness that kills and restarts programs; `examples/durable_invoices.lu`. The usage and time of each turn are M17; the remaining limits are in "Limits" | Done |
 | M17 | Budgets (§10, "Budgets", a draft). `Duration` literals. `Budget`, `Limits` and `scope(...)`, carried by tasks like capabilities; a nested budget gets the least of what each level has left, with atomic accounting. `ModelRequest.max_tokens` and `ModelResponse.usage` from every provider and the mock, and `ai.priced`. The points that check a budget fail at once when it runs out. On a durable resume, the recorded usage is charged again | Planned |

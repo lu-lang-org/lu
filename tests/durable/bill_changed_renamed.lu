@@ -1,0 +1,96 @@
+// run: v1
+// run: v2
+// run: decide order-77:bill:call-2 yes
+// run: v2
+// crash: 1 before result order-77:bill:call-2
+// The program changes between runs: a tool is renamed, the instructions are new, and
+// so is the version. The recorded turns stand. Process 1 (v1) stops while the second
+// call runs, so it is in doubt. Process 2 (v2) takes the first call's result from the
+// journal (`lookup_order` does not run again); the second call is to a tool that has
+// another name now, but it may have run, so it waits for a person instead of being
+// reported as unknown. Their yes (3) cannot run it: in process 4 the model is told
+// that it may have run, and a person must check. The model, asked live for the next
+// turn, uses the new name. The run keeps the version it began with.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    if last.role == "tool" {
+        print("model sees: {last.content}")
+    }
+    return w.inner.complete(request)
+}
+
+/// Looks an order up.
+fn lookup_order(
+    /// The number of the order.
+    order: int,
+) -> str {
+    print("tool: lookup_order {order}")
+    return "order {order}: 1 item"
+}
+
+/// Emails the receipt (v1).
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+) -> str! uses net("smtp.example.org") {
+    print("v1 mail: sent to {to}")
+    return "sent"
+}
+
+/// Emails the receipt (v2).
+fn send_mail(
+    /// The address to send it to.
+    to: str,
+) -> str! uses net("smtp.example.org") {
+    print("v2 mail: sent to {to}")
+    return "sent"
+}
+
+fn main() -> ! {
+    let args = os.args()
+    if args[0] == "decide" {
+        let found = durable.decide(durable.files("runs"), args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    let v1 = args[0] == "v1"
+    var script = [
+        mock.tool_call("send_mail", "\{\"to\": \"ana@example.org\"\}"),
+        mock.text("Receipt sent with the new tool."),
+    ]
+    var tools = [ai.tool(lookup_order), ai.tool(send_mail)]
+    var instructions = "Look the order up, then mail the receipt with send_mail."
+    if v1 {
+        script = [
+            mock.tool_call("lookup_order", "\{\"order\": 77\}"),
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\"\}"),
+            mock.text("Receipt sent."),
+        ]
+        tools = [ai.tool(lookup_order), ai.tool(send_receipt)]
+        instructions = "Look the order up, then email the receipt."
+    }
+    let agent = Agent[str]{ model: Watch{ inner: mock.model(script) }, instructions: instructions, tools: tools }
+    let run = durable.run(durable.files("runs"), "order-77", if v1 { "1" } else { "2" })?
+    print("version: {run.version()}")
+    let said = run.ask("bill", agent, "Bill order 77.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            return
+        }
+        return err
+    }
+    print("answer: {said}")
+    run.finish()?
+}

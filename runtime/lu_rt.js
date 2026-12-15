@@ -261,6 +261,21 @@ function $scmp(a, b) {
     return a.length - b.length;
 }
 
+function $task_key_set(key) {
+    if ($cur) $cur.key = key;
+}
+
+let $nonce_count = 0;
+
+function $nonce() {
+    $nonce_count += 1;
+    return Date.now().toString(16) + Math.floor(Math.random() * 0xffffffff).toString(16) + "-" + $nonce_count.toString(16);
+}
+
+function $task_key() {
+    return $cur ? $cur.key : "";
+}
+
 function $lower(s) {
     return s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
 }
@@ -352,9 +367,11 @@ function $keys(m) {
 // ------------------------------------------------------------------- scheduler
 
 class $Task {
-    constructor(gen, caps) {
+    constructor(gen, caps, key) {
         this.gen = gen;
         this.caps = caps;
+        // The key of the tool call the task runs (`durable.key()`): a task starts with its spawner's.
+        this.key = key || "";
         this.done = false;
         this.result = undefined;
         this.resume = undefined;
@@ -386,7 +403,7 @@ function $kick() {
 }
 
 function $spawn(body, scope) {
-    const t = new $Task(body(), $cur ? $cur.caps : null);
+    const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "");
     if (scope) scope.push(t);
     $readyQ.push(t);
     return t;

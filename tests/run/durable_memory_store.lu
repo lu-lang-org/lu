@@ -76,7 +76,9 @@ fn work(run: Run) -> ! {
         print("sending")
         return true
     })?
-    print("receipt {receipt.number} with {receipt.lines.len()} lines, sent {sent}, key {run.key("send")}")
+    // The key has the run's nonce, a text that differs on every run: show a `*` in its place.
+    let parts = run.key("send").split(":")
+    print("receipt {receipt.number} with {receipt.lines.len()} lines, sent {sent}, key {parts[0]}:*:{parts[parts.len() - 1]} ({parts.len()} parts)")
 }
 
 fn main() -> ! {
@@ -92,6 +94,12 @@ fn main() -> ! {
     second.finish()?
     print("runs left: {memory.list()?.len()}")
     for line in memory.log.get() {
-        print(line)
+        // The nonce of the header is different on every run: show a `*`.
+        let at = line.find(",\"nonce\":")
+        if let i = at {
+            print("{line.slice(0, i)},\"nonce\":\"*\"\}")
+        } else {
+            print(line)
+        }
     }
 }

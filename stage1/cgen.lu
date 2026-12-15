@@ -3765,6 +3765,9 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
     return match name {
         "durable_close" => "lu_durable_close({cs[0]})"
         "durable_crash_point" => "lu_durable_crash_point({cs[0]}, {cs[1]}, {cs[2]})"
+        "task_key_set" => "lu_task_key_set({cs[0]})"
+        "task_key" => "lu_task_key()"
+        "nonce" => "lu_nonce()"
         "close" => "lu_sock_close({cs[0]})"
         "shutdown" => "lu_sock_shutdown({cs[0]})"
         "timeout" => "lu_sock_timeout({cs[0]}, {cs[1]})"

@@ -894,10 +894,47 @@ static void lu_caps_leave(lu_caps *saved) {
 /* The frames a task's thread started with, which it owns until it is done. */
 static __thread lu_caps *lu_caps_base = NULL;
 
+/* The key of the tool call a task runs (`durable.key()`, SPEC §10, "Durable runs"):
+ * the agent loop of a run sets it in the task of each call. Like the capability
+ * frames it is per task: a task starts with its spawner's key (a tool may spawn
+ * the task that does the work), and the WebAssembly scheduler saves and restores
+ * it on every switch. "" is no key. The slot owns one count of the string. */
+static __thread lu_str lu_task_key_cur = {0};
+
+static void lu_task_key_set(lu_str key) {
+    lu_str old = lu_task_key_cur;
+    lu_task_key_cur = lu_str_retain(key);
+    lu_str_release(old);
+}
+
+static lu_str lu_task_key(void) { return lu_str_retain(lu_task_key_cur); }
+
+/* A text no other call gives (in practice): the clock, the process and a counter.
+ * A durable run keeps one in its header, so that the keys of a run are not those of
+ * an earlier run that had the same id (`durable.key()`). */
+static lu_str lu_nonce(void) {
+    static int64_t counter = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+#ifdef LU_WASM
+    long long pid = 0;
+#else
+    long long pid = (long long)getpid();
+#endif
+    char buf[96];
+    int len = snprintf(buf, sizeof buf, "%llx%08llx-%llx-%llx", (long long)ts.tv_sec, (long long)ts.tv_nsec, pid, (long long)n);
+    lu_str s = lu_str_new(len);
+    memcpy((uint8_t *)s.ptr, buf, (size_t)len);
+    return s;
+}
+
 static void lu_caps_thread_end(void) {
     lu_caps_release(lu_caps_base);
     lu_caps_base = NULL;
     lu_caps_top = NULL;
+    lu_str_release(lu_task_key_cur);
+    lu_task_key_cur = (lu_str){0};
 }
 
 static bool lu_ieq(const uint8_t *a, const uint8_t *b, int64_t n) {
@@ -1881,12 +1918,14 @@ typedef struct {
     void *(*run)(void *);
     void *arg;
     lu_caps *caps;
+    lu_str key; /* the spawner's `durable.key()` */
 } lu_task_boot;
 
 static void *lu_task_boot_run(void *p) {
     lu_task_boot *boot = p;
     lu_caps_base = boot->caps; /* the count taken by lu_task_start moves to the thread */
     lu_caps_top = lu_caps_base;
+    lu_task_key_cur = boot->key; /* so does the count of the key */
     void *(*run)(void *) = boot->run;
     void *arg = boot->arg;
     lu_free(boot);
@@ -1982,6 +2021,7 @@ typedef struct {
     void *(*run)(void *);
     void *arg;
     lu_caps *caps_top, *caps_base; /* these are per thread natively */
+    lu_str key;                    /* so is the key of `durable.key()` */
 } lu_wtask;
 
 static lu_wtask **lu_wtasks = NULL;
@@ -2181,6 +2221,7 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_cur = t;
         lu_caps_top = t->caps_top;
         lu_caps_base = t->caps_base;
+        lu_task_key_cur = t->key;
         lu_depth = t->depth;
         lu_stack_floor = t->floor;
         if (t->started) {
@@ -2194,6 +2235,7 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_sp_set(mine);
         t->caps_top = lu_caps_top;
         t->caps_base = lu_caps_base;
+        t->key = lu_task_key_cur;
         t->depth = lu_depth;
         if (t->parked) {
             lu_asyncify_stop_unwind();
@@ -2261,6 +2303,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->run = run;
     boot->arg = arg;
     boot->caps = lu_caps_retain(lu_caps_top);
+    boot->key = lu_str_retain(lu_task_key_cur);
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -2274,6 +2317,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->run = run;
     boot->arg = arg;
     boot->caps = lu_caps_retain(lu_caps_top);
+    boot->key = lu_str_retain(lu_task_key_cur);
     lu_lock();
     lu_awake++;
     lu_unlock();

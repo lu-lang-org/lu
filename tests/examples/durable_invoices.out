@@ -1,0 +1,18 @@
+== Monday: the agent reads the invoices and wants to pay one
+tool: read_invoices
+waiting: invoices:pay:call-2 pay_invoice
+a person says yes to invoices:pay:call-2
+decided
+== Thursday: the bank is paid, and the power fails before it is written down
+bank: pay INV-1042 125000
+stopped: the power went out
+== Friday: the payment is in doubt, and runs again with its key
+bank: the key was seen before, so it does not pay twice
+mail: sent to ana@example.org
+stopped: the power went out
+== Saturday: the mail may have gone out, so it is not sent again
+waiting: invoices:pay:call-3 send_receipt (in doubt: it may have run already)
+a person says no to invoices:pay:call-3
+decided
+== Sunday: the model is told, and answers
+answer: Paid INV-1042. The receipt may have gone out already.

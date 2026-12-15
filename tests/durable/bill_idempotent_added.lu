@@ -1,0 +1,55 @@
+// run: v1
+// run: v2
+// run: decide order-77:bill:call-1 yes
+// run: v2
+// crash: 1 before result order-77:bill:call-1
+// A deploy cannot launder a doubt by adding `.idempotent()`. In v1 `charge` is not
+// idempotent, and process 1 stops while it runs. In v2 the code says `.idempotent()`,
+// but the `start` of the call (written by v1) says it was not, and a tool re-runs
+// without a person only if it was idempotent when it started and still is. So
+// process 2 still waits for a person (3), who says yes, and process 4 runs it once.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Charges the customer's card.
+fn charge(
+    /// The customer's id.
+    customer: str,
+) -> str! uses net("bank.example.org") {
+    print("bank: charged {customer}")
+    return "charged"
+}
+
+fn main() -> ! {
+    let args = os.args()
+    let store = durable.files("runs")
+    if args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    let v1 = args[0] == "v1"
+    var script = [mock.text("Charged.")]
+    if v1 {
+        script = [mock.tool_call("charge", "\{\"customer\": \"ana\"\}"), mock.text("Charged.")]
+    }
+    var charge_tool = ai.tool(charge)
+    if !v1 {
+        charge_tool = charge_tool.idempotent()
+    }
+    let agent = Agent[str]{ model: mock.model(script), instructions: "Charge the customer.", tools: [charge_tool] }
+    let run = durable.run(store, "order-77", "1")?
+    let said = run.ask("bill", agent, "Charge ana.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            return
+        }
+        return err
+    }
+    print("answer: {said}")
+    run.finish()?
+}

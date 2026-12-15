@@ -27,5 +27,13 @@ fn main() -> ! {
         0
     }
     print("broken = {broken}")
-    print(fs.read_file("runs/onceb.jsonl")?)
+    // The nonce of the header is different on every run: show a `*`.
+    for line in fs.read_file("runs/onceb.jsonl")?.split("\n") {
+        let at = line.find(",\"nonce\":")
+        if let i = at {
+            print("{line.slice(0, i)},\"nonce\":\"*\"\}")
+        } else {
+            print(line)
+        }
+    }
 }

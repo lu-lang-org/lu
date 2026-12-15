@@ -11,7 +11,13 @@ fn show(path: str) -> ! {
     let text = fs.read_file(path)?
     for line in text.split("\n") {
         if line != "" {
-            print(line)
+            // The nonce of the header is different on every run: show a `*`.
+            let at = line.find(",\"nonce\":")
+            if let i = at {
+                print("{line.slice(0, i)},\"nonce\":\"*\"\}")
+            } else {
+                print(line)
+            }
         }
     }
 }

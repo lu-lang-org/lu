@@ -1,0 +1,65 @@
+// run: first
+// run: decide order-77:bill:call-1 yes
+// run: resume
+// run: resume
+// crash: 3 after decision order-77:bill:call-1
+// A call with a `decision` and no `start` never started, so it is not in doubt:
+// it runs, without asking again. Process 1 suspends on the call, which needs a
+// person. A person says yes (2). Process 3 writes the `decision` and stops right
+// after it, before the `start`. Process 4 finds the approval and no `start`, sends
+// the mail (once, and not before), and finishes.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Email the receipt.",
+        tools: [ai.tool(send_receipt).needs_approval()],
+    }
+}
+
+fn main() -> ! {
+    let args = os.args()
+    let store = durable.files("runs")
+    if args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    var script = [mock.text("Receipt sent.")]
+    if args[0] == "first" {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77: 49.00 EUR\"\}"),
+            mock.text("Receipt sent."),
+        ]
+    }
+    let run = durable.run(store, "order-77", "1")?
+    let said = run.ask("bill", biller(script), "Bill order 77.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            return
+        }
+        return err
+    }
+    print("answer: {said}")
+    let journal = fs.read_file("runs/order-77.jsonl")?
+    print("start records: {journal.split("\"kind\":\"start\"").len() - 1}")
+    run.finish()?
+}

@@ -1,0 +1,77 @@
+// run:
+// `durable.key()` is the id of the call, per task. Two calls of one turn run at
+// the same time, each in its own task, and each sees its own key before and after
+// it waits (a sleep lets the other task run in between). A task that a tool spawns
+// has its tool's key. Outside a tool there is none. The key is the same id in the
+// journal ("order-77:bill:call-1").
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/time"
+
+/// The key of the call without its nonce (a text that differs on every run), which
+/// is shown as `*`: `<run>:*:<ask>:call-<n>`.
+fn plain_key() -> str {
+    let key = durable.key() ?? "none"
+    let parts = key.split(":")
+    if parts.len() != 4 {
+        return key
+    }
+    return "{parts[0]}:*:{parts[2]}:{parts[3]}"
+}
+
+/// Shows the key of the call, before and after waiting, and in a task it spawns.
+fn show_key(
+    /// A tag for the call.
+    tag: str,
+) -> str {
+    let before = plain_key()
+    time.sleep(40ms)
+    let inner = spawn { return plain_key() }
+    let from_task = inner.wait()
+    time.sleep(40ms)
+    let after = plain_key()
+    return "{tag}: {before} {from_task} {after}"
+}
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    for i in 0..request.messages.len() {
+        let m = request.messages[i].clone()
+        if m.role == "tool" {
+            print("model sees: {m.content}")
+        }
+    }
+    return w.inner.complete(request)
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: Watch{ inner: mock.model(script) },
+        instructions: "Show the keys.",
+        tools: [ai.tool(show_key)],
+    }
+}
+
+fn main() -> ! {
+    print("outside a tool: {durable.key() ?? "none"}")
+    let both = ModelResponse{
+        text: "",
+        tool_calls: [
+            ToolCall{ id: "a", name: "show_key", input: json("\{\"tag\": \"one\"\}")? },
+            ToolCall{ id: "b", name: "show_key", input: json("\{\"tag\": \"two\"\}")? },
+        ],
+    }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    let said = run.ask("bill", biller([both.clone(), mock.text("Shown.")]), "Show the keys.")?
+    print("answer: {said}")
+    print("outside a tool: {durable.key() ?? "none"}")
+    // Outside a run, a tool has no key either.
+    let alone = biller([both, mock.text("Shown again.")]).ask("Show the keys.")?
+    print("answer: {alone}")
+    run.finish()?
+}

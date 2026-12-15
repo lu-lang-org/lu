@@ -46,5 +46,7 @@ fn main() -> ! {
         })?
         print("loop-{i} = {n}")
     }
-    print("{run.key("send")} {run.version()} {again}")
+    // The key has the run's nonce, a text that differs on every run: show a `*` in its place.
+    let parts = run.key("send").split(":")
+    print("{parts[0]}:*:{parts[parts.len() - 1]} {run.version()} {again}")
 }

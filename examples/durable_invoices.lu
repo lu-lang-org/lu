@@ -1,0 +1,209 @@
+// An agent that pays invoices, and survives restarts (SPEC §10, "Durable runs").
+//
+// The run lives in a journal, so the process that runs it can stop at any point:
+// a deploy, a crash, a reboot. This program plays the stops itself, so that it runs
+// on its own with a scripted model (put `ai.model("anthropic/claude-opus-5-5")` in
+// its place for a real one). Each "process" below opens the run, asks, and ends;
+// what it knows comes from the journal, as it would after a real restart. The
+// journal here is in memory (`Disk`); `durable.files("./runs")` keeps it in files.
+//
+// - Monday: paying needs a person, and nobody is there to ask. The run suspends.
+// - Thursday: a person approves, and the payment goes through. The power fails
+//   before the payment was written down.
+// - Friday: the payment is in doubt, but `pay_invoice` is `.idempotent()`: it runs
+//   again with the same `durable.key()`, and a bank that drops repeated requests
+//   pays once. Then the receipt is mailed, and the power fails again.
+// - Saturday: `send_receipt` is not idempotent, so a mail that may have gone out is
+//   not sent again. The run suspends, and the call says it is in doubt.
+// - Sunday: a person looked at the mail log and said no. The model is told.
+//
+//     lu run examples/durable_invoices.lu
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+
+/// An invoice to pay.
+struct Invoice {
+    id: str
+    /// The amount, in cents.
+    cents: int
+    due: str
+}
+
+/// Reads the invoices that are due.
+fn read_invoices(
+    /// How many to read (1-20).
+    limit: int,
+) -> []Invoice {
+    print("tool: read_invoices")
+    return [Invoice{ id: "INV-1042", cents: 125000, due: "2027-01-10" }]
+}
+
+/// Pays an invoice from the company account.
+fn pay_invoice(
+    /// The invoice's id.
+    invoice: str,
+    /// The amount, in cents.
+    cents: int,
+) -> str! uses net("bank.example.org") {
+    // The key is the same every time this call runs, also after a restart. A bank
+    // that drops repeated requests (`bank_dedupes`, below) pays once.
+    print("bank: pay {invoice} {cents}")
+    return "paid {invoice}"
+}
+
+/// A bank that keeps the keys it has seen: a request with a key it knows is dropped,
+/// and answered as the first one was. `Idempotency-Key` is its header.
+fn bank_dedupes(tool: Tool, seen: Mutex[map[str]bool]) -> Tool {
+    var behind = tool.clone()
+    let inner = tool.run
+    behind.run = fn(input: Json) -> Untrusted[str]! {
+        let key = durable.key() ?? "no key"
+        let again = seen.with(fn(keys: mut map[str]bool) -> bool {
+            let known = keys.get(key) ?? false
+            keys.set(key, true)
+            return known
+        })
+        if again {
+            print("bank: the key was seen before, so it does not pay twice")
+            return "paid INV-1042"
+        }
+        return inner(input)
+    }
+    return behind
+}
+
+/// Emails the receipt of a payment.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn payer(script: own []ModelResponse, bank: Mutex[map[str]bool]) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Pay the invoices that are due, mail the receipt, and say what you did.",
+        tools: [ai.tool(read_invoices), bank_dedupes(ai.tool(pay_invoice).needs_approval().idempotent(), bank), ai.tool(send_receipt)],
+    }
+}
+
+/// A journal in memory, which can lose the power: the record of the result of one call
+/// is not written (`cut`), and the program that asked finds out when it fails.
+struct Disk {
+    runs: Mutex[map[str][]str]
+    cut: Mutex[str]
+}
+
+fn (d: Disk) open(id: str) -> []str! {
+    return d.runs.with(fn(runs: mut map[str][]str) -> []str {
+        return runs.get(id) ?? []
+    })
+}
+
+fn (d: Disk) append(id: str, record: str) -> ! {
+    let lost = d.cut.with(fn(cut: mut str) -> bool {
+        if cut != "" && record.contains("\"kind\":\"result\"") && record.contains("\"id\":\"{cut}\"") {
+            cut = ""
+            return true
+        }
+        return false
+    })
+    if lost {
+        return error("the power went out")
+    }
+    d.runs.with(fn(runs: mut map[str][]str) {
+        var records = runs.get(id) ?? []
+        records.push(record)
+        runs.set(id, records)
+    })
+}
+
+fn (d: Disk) post(id: str, record: str) -> ! {
+    d.append(id, record)?
+}
+
+fn (d: Disk) read(id: str) -> []str! {
+    return d.open(id)
+}
+
+fn (d: Disk) close(id: str) {}
+
+fn (d: Disk) list() -> []str! {
+    return d.runs.with(fn(runs: mut map[str][]str) -> []str { return runs.keys() })
+}
+
+fn (d: Disk) remove(id: str) -> ! {
+    d.runs.with(fn(runs: mut map[str][]str) {
+        runs.remove(id)
+    })
+}
+
+/// The power will fail when the result of the call `id` is written.
+fn (d: Disk) fail_at(id: str) {
+    d.cut.with(fn(cut: mut str) {
+        cut = id
+    })
+}
+
+/// One process: it opens the run, asks, and says how it ended. Then it ends, and the
+/// run is given back, as it is when a process stops.
+fn process(store: RunStore, bank: Mutex[map[str]bool], title: str, script: own []ModelResponse) -> ! {
+    print("== {title}")
+    let run = durable.run(store, "invoices", "1")?
+    let said = run.ask("pay", payer(script, bank),"Pay what is due this week.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                let doubt = if call.in_doubt { " (in doubt: it may have run already)" } else { "" }
+                print("waiting: {call.id} {call.name}{doubt}")
+            }
+        } else {
+            print("stopped: {err.message()}")
+        }
+        run.close()
+        return
+    }
+    print("answer: {said}")
+    run.finish()?
+}
+
+/// A person answers a call that waits.
+fn person(store: RunStore, id: str, approve: bool) -> ! {
+    print("a person says {if approve { "yes" } else { "no" }} to {id}")
+    let found = durable.decide(store, id, approve)?
+    print(if found { "decided" } else { "nothing waits with that id" })
+}
+
+fn main() -> ! {
+    let runs: map[str][]str = {}
+    let disk = Disk{ runs: Mutex(runs), cut: Mutex("") }
+    let store: RunStore = disk.clone()
+    // The keys the bank has seen: they outlive the processes, as a bank does.
+    let seen: map[str]bool = {}
+    let bank = Mutex(seen)
+    let pay = "\{\"invoice\": \"INV-1042\", \"cents\": 125000\}"
+    let mail = "\{\"to\": \"ana@example.org\", \"text\": \"Paid INV-1042: 1250.00 EUR\"\}"
+
+    process(store.clone(), bank.clone(), "Monday: the agent reads the invoices and wants to pay one", [
+        mock.tool_call("read_invoices", "\{\"limit\": 5\}"),
+        mock.tool_call("pay_invoice", pay),
+        mock.tool_call("send_receipt", mail),
+        mock.text("Paid INV-1042 and mailed the receipt."),
+    ])?
+
+    person(store.clone(), "invoices:pay:call-2", true)?
+    disk.fail_at("invoices:pay:call-2")
+    process(store.clone(), bank.clone(), "Thursday: the bank is paid, and the power fails before it is written down", [])?
+
+    disk.fail_at("invoices:pay:call-3")
+    process(store.clone(), bank.clone(), "Friday: the payment is in doubt, and runs again with its key", [mock.tool_call("send_receipt", mail)])?
+
+    process(store.clone(), bank.clone(), "Saturday: the mail may have gone out, so it is not sent again", [])?
+
+    person(store.clone(), "invoices:pay:call-3", false)?
+    process(store.clone(), bank.clone(), "Sunday: the model is told, and answers", [mock.text("Paid INV-1042. The receipt may have gone out already.")])?
+}

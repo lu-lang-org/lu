@@ -1,0 +1,64 @@
+// run: first
+// run: resume
+// crash: 1 before result order-77:bill:call-1
+// A call in doubt in an agent with `approvals`: the run does not suspend, the
+// person is asked. The mail is sent in process 1, which stops before its result is
+// written. In process 2 the stream sends `resumed`, then `in_doubt` and `approval`
+// for the call, and the request of `approvals` says it is in doubt. The person says
+// no, so the mail is not sent again.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn biller(script: own []ModelResponse, approvals: Approvals) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Email the receipt.",
+        tools: [ai.tool(send_receipt)],
+        approvals: approvals,
+    }
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script = [mock.text("Receipt sent, or not.")]
+    if first {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77: 49.00 EUR\"\}"),
+            mock.text("Receipt sent."),
+        ]
+    }
+    let approvals = ai.approvals()
+    // The person's lines are printed after the events, so that the order does not
+    // depend on which task runs first.
+    let person = spawn {
+        if let call = <-approvals.requests {
+            let pending = approvals.pending().len()
+            let said = approvals.decide(call.id, false)
+            return "request: {call.id} {call.name} in_doubt: {call.in_doubt}\npending: {pending}\nthe person says no: {said}"
+        }
+        return ""
+    }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    var events: []str = []
+    for e in run.stream("bill", biller(script, approvals), "Bill order 77.") {
+        events.push("event: {e.kind} {e.name} {e.id}")
+    }
+    print(events.join("\n"))
+    if !first {
+        print(person.wait())
+    }
+    run.finish()?
+}

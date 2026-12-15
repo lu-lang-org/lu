@@ -251,6 +251,10 @@ struct Durable__Peek {
 struct Durable__Header {
     id: ?str
     version: ?str
+    /// A text made when the run was created, which `durable.key()` mixes in: a new run
+    /// with the id of a finished one does not repeat its keys. Journals from before it
+    /// have none.
+    nonce: ?str
 }
 
 /// Every other record has a `kind`. The kinds this version does not know are
@@ -290,6 +294,8 @@ struct Durable__State {
     store: RunStore
     id: str
     version: str
+    /// The nonce of the header ("" for a journal that has none).
+    nonce: str
     /// The steps with a result.
     done: map[str]Durable__Done
     /// The steps `step_once` started, in the journal.
@@ -356,9 +362,10 @@ fn durable__run(store: RunStore, id: str, version: str) -> Run! {
 /// The state of a run from the records of its journal. A new run writes its
 /// header.
 fn Durable__load(store: RunStore, id: str, version: str, lines: []str) -> Durable__State! {
-    var state = Durable__State{ store: store.clone(), id: id, version: version, done: {}, started: {}, ran: {}, by_ask: {}, asked: {}, ask_order: [], waiting: {}, ended: "" }
+    var state = Durable__State{ store: store.clone(), id: id, version: version, nonce: "", done: {}, started: {}, ran: {}, by_ask: {}, asked: {}, ask_order: [], waiting: {}, ended: "" }
     if lines.is_empty() {
-        let header = "\{\"v\":{DURABLE__FORMAT},\"kind\":\"run\",\"id\":{ai__to_json(id)},\"version\":{ai__to_json(version)}\}"
+        state.nonce = sys.nonce()
+        let header = "\{\"v\":{DURABLE__FORMAT},\"kind\":\"run\",\"id\":{ai__to_json(id)},\"version\":{ai__to_json(version)},\"nonce\":{ai__to_json(state.nonce)}\}"
         durable__crash_point("before", "run", id)
         state.store.append(id, header)?
         durable__crash_point("after", "run", id)
@@ -386,6 +393,7 @@ fn Durable__load(store: RunStore, id: str, version: str, lines: []str) -> Durabl
         return error("the journal of run `{id}` is the journal of run `{owner}`")
     }
     state.version = header.version ?? ""
+    state.nonce = header.nonce ?? ""
     for i in 1..lines.len() {
         let head = ai__from_json[Durable__Kind](lines[i]) or err {
             return error("the journal of run `{id}` has a record that is not valid: {err.message()}")
@@ -430,10 +438,16 @@ fn (r: Run) version() -> str {
     })
 }
 
-/// `"<run>:<name>"`: the same every time the step `name` runs, for a service
-/// that drops repeated requests.
+/// `"<run>:<nonce>:<name>"`: the same every time the step `name` runs, for a service
+/// that drops repeated requests. The nonce is the run's own (see `durable.key()`), so
+/// a new run that reuses the id of a finished one does not repeat it; a run from before
+/// the nonce has `"<run>:<name>"`.
 fn (r: Run) key(name: str) -> str {
-    return "{r.id}:{name}"
+    let nonce = r.state.with(fn(s: mut Durable__State) -> str { return s.nonce })
+    if nonce == "" {
+        return "{r.id}:{name}"
+    }
+    return "{r.id}:{nonce}:{name}"
 }
 
 /// The run is done: it is removed from the store, so the next `durable.run`
@@ -667,6 +681,7 @@ fn Durable__journal(run: Run, name: str) -> Ai__Journal! {
         return error("`{name}` is not a valid name for an ask: use 1 to 128 letters, digits, `.`, `_` or `-`, and do not end it with `.inbox`")
     }
     let id = run.id
+    let nonce = run.state.with(fn(s: mut Durable__State) -> str { return s.nonce })
     let lines = run.state.with(fn(s: mut Durable__State) -> []str! {
         if s.ended != "" {
             return error("run `{id}` is {s.ended}, so it has no more steps")
@@ -684,7 +699,7 @@ fn Durable__journal(run: Run, name: str) -> Ai__Journal! {
         return mine
     })?
     let rec: Ai__Recorder = Durable__Recorder{ run: run }
-    return Ai__journal(id, name, lines, rec)
+    return Ai__journal(id, name, nonce, lines, rec)
 }
 
 /// `run.ask(name, agent, prompt)`: `agent.ask(prompt)` with its journal in the
@@ -754,16 +769,24 @@ fn durable__decide(store: RunStore, id: str, approve: bool) -> bool! {
     let lines = mine.read(run)?
     let calls = Ai__waiting(run, lines)?
     var waits = false
-    for call in calls {
-        if call.id == id {
+    var doubt = false
+    var n = 0
+    for w in calls {
+        if w.call.id == id && !waits {
             waits = true
+            doubt = w.call.in_doubt
+            n = w.n
         }
     }
     if !waits || !Durable__listed(mine, run)? {
         return false
     }
-    let record = "\{\"kind\":\"decide\",\"ask\":{ai__to_json(parts[1])},\"id\":{ai__to_json(id)},\"approve\":{approve}\}"
-    mine.post(run, record)?
+    var record = "\{\"kind\":\"decide\",\"ask\":{ai__to_json(parts[1])},\"id\":{ai__to_json(id)},\"approve\":{approve}"
+    if doubt {
+        // The answer to "run it again?", for the start the call is in doubt about.
+        record = "{record},\"in_doubt\":true,\"n\":{n}"
+    }
+    mine.post(run, "{record}\}")?
     return true
 }
 
@@ -793,9 +816,23 @@ fn durable__pending(store: RunStore) -> []ToolCall! {
         let waiting = Ai__waiting(run, lines) or err {
             continue
         }
-        for call in waiting {
-            calls.push(call.clone())
+        for w in waiting {
+            calls.push(w.call.clone())
         }
     }
     return calls
+}
+
+/// The key of the tool call that this task is running, in a durable run: the id of the
+/// call (`<run>:<ask>:call-<n>`), the same every time the call runs, also when it runs
+/// again after the process stopped. Give it to a service that drops repeated requests
+/// (an `Idempotency-Key` header, a `Message-ID`): that is what `ai.tool(f).idempotent()`
+/// promises. `none` outside a tool that a run's agent calls. A task a tool spawns has
+/// its key too.
+fn durable__key() -> ?str {
+    let key = sys.task_key()
+    if key == "" {
+        return none
+    }
+    return key
 }

@@ -470,8 +470,9 @@ struct AgentSite {
     listed: Listed
 }
 
-/// A place that checks untrusted data (`one_of`, `validate`, `trust`) or a `Tool`
-/// literal that vouches for itself (`vouch`).
+/// A place that checks untrusted data (`one_of`, `validate`, `trust`), a `Tool`
+/// literal that vouches for itself (`vouch`), or a tool the program promises can run
+/// again after a crash (`idempotent`).
 struct VouchSite {
     kind: str
     at: int
@@ -616,6 +617,10 @@ fn (w: TaintWalker) tool_of(e: Expr, depth: int) -> ?ToolFacts {
                     return approved
                 }
             }
+            // `idempotent()` only changes what a durable run does after a crash.
+            if method == "idempotent" && args.len() == 0 {
+                return w.tool_of(receiver, depth + 1)
+            }
         }
         StructLit(name, type_args, fields) => {
             if name == "Tool" {
@@ -739,6 +744,11 @@ fn (w: mut TaintWalker) agent(e: Expr, fields: []FieldInit) {
 /// A `Tool` literal: one that says it is `trusted`, `contained` or `bounded`
 /// vouches for itself, and `lu caps` lists it.
 fn (w: mut TaintWalker) tool_literal(e: Expr, fields: []FieldInit) {
+    for f in fields {
+        if f.name == "idempotent" && !is_false(f.value) {
+            w.vouches.push(VouchSite{ kind: "idempotent", at: e.span.start, owner: w.owner, detail: "Tool sets idempotent" })
+        }
+    }
     var set: []str = []
     for name in ["trusted", "contained", "bounded"] {
         for f in fields {
@@ -839,6 +849,9 @@ fn (w: mut TaintWalker) assigned(target: Expr, value: Expr) {
         Field(x, field, span) => {
             if (field == "trusted" || field == "contained" || field == "bounded") && is_named_struct(w.info.ty(x), "Tool") && !is_false(value) {
                 w.vouches.push(VouchSite{ kind: "vouch", at: target.span.start, owner: w.owner, detail: "Tool sets {field}" })
+            }
+            if field == "idempotent" && is_named_struct(w.info.ty(x), "Tool") && !is_false(value) {
+                w.vouches.push(VouchSite{ kind: "idempotent", at: target.span.start, owner: w.owner, detail: "Tool sets idempotent" })
             }
         }
         _ => {}
@@ -1026,6 +1039,15 @@ fn (w: mut TaintWalker) expr(e: Expr) {
             if (method == "one_of" || method == "validate" || method == "trust") && w.info.is_trusted_receiver(receiver) {
                 w.vouch(e, method, args)
             }
+            // `ai.tool(f).idempotent()`: the program promises that a call of the tool can
+            // run again after a crash, so `lu caps` lists it, at the method.
+            if method == "idempotent" && args.len() == 0 && is_named_struct(w.info.ty(receiver), "Tool") {
+                var detail = ""
+                if let t = w.tool_of(receiver, 0) {
+                    detail = t.name
+                }
+                w.vouches.push(VouchSite{ kind: "idempotent", at: method_span.start, owner: w.owner, detail: detail })
+            }
             // Any method but the ones that only read changes the list in place.
             if method != "len" && method != "is_empty" && method != "clone" && method != "get" && method != "contains" {
                 w.tools_written(receiver)
@@ -1184,10 +1206,11 @@ fn audit_lines(map: SourceMap, program: Program, limited: []Limited) -> []str {
             lines.push(line)
         }
     }
-    // Where untrusted data is checked, in source order, then the tools that vouch for themselves.
+    // Where untrusted data is checked, in source order, then the tools that vouch for
+    // themselves and the tools promised to be safe to run again.
     for pass in 0..2 {
         for v in w.vouches {
-            if (v.kind == "vouch") != (pass == 1) {
+            if (v.kind == "vouch" || v.kind == "idempotent") != (pass == 1) {
                 continue
             }
             let here = place(map, v.at)

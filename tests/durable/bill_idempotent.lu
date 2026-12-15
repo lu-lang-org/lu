@@ -1,0 +1,90 @@
+// run: first
+// run: second
+// crash: 1 before result order-77:bill:call-1
+// The billing example of the spec ("A way out that was running when the process
+// stopped"). `charge` is a way out, but it is `.idempotent()`: it gives
+// `durable.key()` to the bank, which drops a request it has seen. Process 1
+// stops after the bank charged the customer and before the result was written.
+// Process 2 finds the `start` with no `result`, runs `charge` again with the same
+// key, the bank sees it twice and charges once, and nobody is asked.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    if last.role == "tool" {
+        print("model sees: {last.content}")
+    }
+    return w.inner.complete(request)
+}
+
+/// Charges the customer's card at the bank, which keeps the keys it has seen.
+fn charge(
+    /// The customer's id.
+    customer: str,
+    /// The amount, in cents.
+    cents: int,
+) -> str! uses fs.read("bank.txt"), fs.write("bank.txt") {
+    let key = durable.key() ?? "no key"
+    var seen = ""
+    if fs.exists("bank.txt") {
+        seen = fs.read_file("bank.txt")?
+    }
+    if seen.contains("{key}\n") {
+        print("bank: the key was seen before, no second charge")
+        return "charged {customer}"
+    }
+    fs.write_file("bank.txt", "{seen}{key}\n")?
+    print("bank: charged {customer} {cents}")
+    return "charged {customer}"
+}
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: Watch{ inner: mock.model(script) },
+        instructions: "Charge the order, then email the receipt.",
+        tools: [ai.tool(charge).idempotent(), ai.tool(send_receipt)],
+    }
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script = [mock.text("Billed order 77.")]
+    if first {
+        script = [
+            mock.tool_call("charge", "\{\"customer\": \"ana\", \"cents\": 4900\}"),
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77: 49.00 EUR\"\}"),
+            mock.text("Billed order 77."),
+        ]
+    } else {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77: 49.00 EUR\"\}"),
+            mock.text("Billed order 77."),
+        ]
+    }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    let said = run.ask("bill", biller(script), "Bill order 77.")?
+    print("answer: {said}")
+    let bank = fs.read_file("bank.txt")?
+    print("charges on file: {bank.split("\n").len() - 1}")
+    run.finish()?
+}

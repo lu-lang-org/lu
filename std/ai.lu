@@ -9,6 +9,7 @@
 
 import "std/os"
 import "std/http"
+import "std/sys"
 
 // ------------------------------------------------------- provider-neutral types
 
@@ -24,6 +25,11 @@ struct ToolCall {
     /// the source calls the agent had read data from when it decided on the
     /// call, such as `["read_inbox (call_1)"]`. Empty when it had read none.
     untrusted_from: []str
+    /// For a call that waits for a person in a durable run: the call was running
+    /// when the process stopped, so it may have happened already, and approving it
+    /// runs it again (SPEC §10, "A way out that was running when the process
+    /// stopped"). `false` for every other call.
+    in_doubt: bool
 }
 
 /// A message of the conversation an agent sends to its model.
@@ -88,6 +94,10 @@ struct Tool {
     bounded: bool
     /// It reads private data: its `uses` clause has `fs.read`, `fs.write` or `env`.
     private: bool
+    /// The tool passes `durable.key()` to a service that drops repeated requests, so
+    /// a call of it that was running when a durable run stopped can run again
+    /// without asking a person (see `idempotent()`).
+    idempotent: bool
 }
 
 /// The same tool, but each call waits for a person's approval.
@@ -95,6 +105,17 @@ fn (t: Tool) needs_approval() -> Tool {
     var guarded = t.clone()
     guarded.approval = true
     return guarded
+}
+
+/// The same tool, with the program's promise that it is safe to run again: it gives
+/// `durable.key()` to a service that drops repeated requests (an `Idempotency-Key`
+/// header, a `Message-ID`). In a durable run, a call of a way out that was running
+/// when the process stopped runs again, with the same key, instead of waiting for a
+/// person. `lu caps` lists it, like a `.trust`: the program vouches for it.
+fn (t: Tool) idempotent() -> Tool {
+    var vouched = t.clone()
+    vouched.idempotent = true
+    return vouched
 }
 
 /// An agent whose answers are `T`s.
@@ -113,9 +134,10 @@ struct Agent[T] {
 /// What happens while an agent works, as `stream` reports it.
 struct Event {
     /// "text", "tool_call", "approval", "blocked", "tool_result", "answer",
-    /// "error" or "done"; and "resumed" for an agent in a durable run (see
-    /// `Run.stream`), once the events of the journal have been sent again and
-    /// before the first new one.
+    /// "error" or "done"; and, for an agent in a durable run (see `Run.stream`),
+    /// "resumed", once the events of the journal have been sent again and before the
+    /// first new one, and "in_doubt", before the "approval" of a call that was
+    /// running when the process stopped.
     kind: str
     /// The model's text, a tool's input or output, the answer (as JSON), the
     /// error, or why a call was blocked. It may come from outside: a page shows
@@ -155,7 +177,38 @@ struct Ai__TurnRec {
     kind: str
     ask: str
     n: int
-    response: ModelResponse
+    response: Ai__RecResponse
+}
+
+/// A tool call as the journal keeps it: the fields of format v1 as they were first
+/// written, so that a `turn` of an older journal still reads (a field `ToolCall`
+/// gained later, like `in_doubt`, is not part of the record).
+struct Ai__RecCall {
+    id: str
+    name: str
+    input: Untrusted[Json]
+    untrusted_from: []str
+}
+
+struct Ai__RecResponse {
+    text: str
+    tool_calls: []Ai__RecCall
+}
+
+fn Ai__to_rec(r: ModelResponse) -> Ai__RecResponse {
+    var calls: []Ai__RecCall = []
+    for c in r.tool_calls {
+        calls.push(Ai__RecCall{ id: c.id, name: c.name, input: c.input.clone(), untrusted_from: c.untrusted_from.clone() })
+    }
+    return Ai__RecResponse{ text: r.text, tool_calls: calls }
+}
+
+fn Ai__from_rec(r: Ai__RecResponse) -> ModelResponse {
+    var calls: []ToolCall = []
+    for c in r.tool_calls {
+        calls.push(ToolCall{ id: c.id, name: c.name, input: c.input.clone(), untrusted_from: c.untrusted_from.clone() })
+    }
+    return ModelResponse{ text: r.text, tool_calls: calls }
 }
 
 struct Ai__WaitRec {
@@ -165,6 +218,10 @@ struct Ai__WaitRec {
     name: str
     input: Untrusted[Json]
     untrusted_from: []str
+    /// The call waits because it was running when the process stopped, not to be
+    /// approved: `n` says which of its `start`s (the first is 1) it is in doubt about.
+    in_doubt: ?bool
+    n: ?int
 }
 
 /// `decision` (the loop's record of a person's answer) and `decide` (what
@@ -177,6 +234,62 @@ struct Ai__DecisionRec {
     /// Who decided: "person" (the default) or "fn" (the agent's `approve` function,
     /// whose decision does not stand once the agent has read untrusted data).
     by: ?str
+    /// The answer is to the question "run it again?" of a call in doubt (the one that
+    /// began with its `n`th `start`), not to the question of whether to run it.
+    in_doubt: ?bool
+    n: ?int
+}
+
+/// `start`: a way out is about to run. A start with no `result` after it means the
+/// process stopped while the call ran: it is in doubt.
+struct Ai__StartRec {
+    kind: str
+    ask: str
+    id: str
+    name: str
+    /// The tool was a way out when it started, and stays one whatever the code says
+    /// now (a record without it counts as one).
+    way_out: ?bool
+    /// The tool was `.idempotent()` when it started (a record without it counts as not).
+    idempotent: ?bool
+}
+
+/// What the journal says about the starts of a call: how many, and whether the last
+/// one was of a way out, and of an idempotent tool.
+struct Ai__Started {
+    n: int
+    way_out: bool
+    idempotent: bool
+}
+
+/// The id of a record about a call, and, for a `wait`, whether it is about a call in doubt.
+struct Ai__WaitHead {
+    id: str
+    in_doubt: ?bool
+    n: ?int
+}
+
+/// The key of the question "run it again?" about the `n`th start of a call.
+fn Ai__doubt_key(id: str, n: int) -> str {
+    return "{id}#{n}"
+}
+
+/// What the model is told of a call in doubt whose tool is gone: a person's yes cannot
+/// run a tool the agent no longer has.
+fn Ai__gone(name: str) -> str {
+    return "error: `{name}` may have run before the program stopped and no longer exists; a person must check before anything is retried"
+}
+
+/// What a person's no to "run it again?" tells the model.
+fn Ai__not_again(name: str) -> str {
+    return "error: `{name}` may have run before the program stopped, and a person chose not to run it again"
+}
+
+/// A call that waits for a person, and what it waits for: `n` is 0 for an approval,
+/// and for a call in doubt the number of the start it is in doubt about.
+struct Ai__Waiter {
+    call: ToolCall
+    n: int
 }
 
 /// The loop's record that replay made a call's result untrusted data it had not
@@ -230,6 +343,9 @@ struct Ai__Journal {
     ask: str
     /// `"<run>:<ask>:"`, the start of the ids of the calls.
     prefix: str
+    /// The start of the keys of the calls (`durable.key()`): the ids' with the run's
+    /// nonce after the run's name, or the ids' for a run that has none.
+    key_prefix: str
     rec: Ai__Recorder
     begun: bool
     /// The label the ask started with.
@@ -248,6 +364,14 @@ struct Ai__Journal {
     decided: map[str]bool
     /// What replay added to the label of a call's result (see `taint`), by call.
     taints: map[str][]str
+    /// The starts of each call (a way out that began to run), by call.
+    starts: map[str]Ai__Started
+    /// For the calls in doubt, by `Ai__doubt_key`: the ones that waited for a person,
+    /// the answers of people the journal has (the first stands), and the ones
+    /// `durable.decide` left in the inbox.
+    doubt_waits: map[str]bool
+    doubt_decisions: map[str]bool
+    doubt_decided: map[str]bool
     answer: ?Ai__AnswerRec
 }
 
@@ -257,7 +381,7 @@ fn Ai__bad_record(run: str, ask: str, kind: str, why: str) -> str {
 
 /// The records of the ask `ask` among the lines of a run's journal (and of what
 /// was left in its inbox). Other asks and other kinds of records are not its own.
-fn Ai__journal(run: str, ask: str, lines: []str, rec: own Ai__Recorder) -> Ai__Journal! {
+fn Ai__journal(run: str, ask: str, nonce: str, lines: []str, rec: own Ai__Recorder) -> Ai__Journal! {
     let turns: map[int]ModelResponse = {}
     let results: map[str]Ai__ResultRec = {}
     let waits: map[str]bool = {}
@@ -265,7 +389,12 @@ fn Ai__journal(run: str, ask: str, lines: []str, rec: own Ai__Recorder) -> Ai__J
     let decided: map[str]bool = {}
     let fn_decisions: map[str]bool = {}
     let taints: map[str][]str = {}
-    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", rec: rec, begun: false, start_label: [], turns: turns, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, answer: none }
+    let starts: map[str]Ai__Started = {}
+    let doubt_waits: map[str]bool = {}
+    let doubt_decisions: map[str]bool = {}
+    let doubt_decided: map[str]bool = {}
+    let key_prefix = if nonce == "" { "{run}:{ask}:" } else { "{run}:{nonce}:{ask}:" }
+    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", key_prefix: key_prefix, rec: rec, begun: false, start_label: [], turns: turns, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, starts: starts, doubt_waits: doubt_waits, doubt_decisions: doubt_decisions, doubt_decided: doubt_decided, answer: none }
     for line in lines {
         let head = ai__from_json[Ai__Head](line) or err {
             return error("the journal of run `{run}` has a record that is not valid: {err.message()}")
@@ -284,18 +413,36 @@ fn Ai__journal(run: str, ask: str, lines: []str, rec: own Ai__Recorder) -> Ai__J
             let r = ai__from_json[Ai__TurnRec](line) or err {
                 return error(Ai__bad_record(run, ask, kind, err.message()))
             }
-            j.turns.set(r.n, r.response.clone())
+            j.turns.set(r.n, Ai__from_rec(r.response))
         } else if kind == "wait" {
-            let r = ai__from_json[Ai__Id](line) or err {
+            let r = ai__from_json[Ai__WaitHead](line) or err {
                 return error(Ai__bad_record(run, ask, kind, err.message()))
             }
-            j.waits.set(r.id, true)
+            if r.in_doubt ?? false {
+                j.doubt_waits.set(Ai__doubt_key(r.id, r.n ?? 0), true)
+            } else {
+                j.waits.set(r.id, true)
+            }
+        } else if kind == "start" {
+            let r = ai__from_json[Ai__StartRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            var count = 1
+            if let have = j.starts.get(r.id) {
+                count = have.n + 1
+            }
+            j.starts.set(r.id, Ai__Started{ n: count, way_out: r.way_out ?? true, idempotent: r.idempotent ?? false })
         } else if kind == "decision" {
             let r = ai__from_json[Ai__DecisionRec](line) or err {
                 return error(Ai__bad_record(run, ask, kind, err.message()))
             }
             // The first answer to a call stands.
-            if (r.by ?? "person") == "fn" {
+            if r.in_doubt ?? false {
+                let key = Ai__doubt_key(r.id, r.n ?? 0)
+                if !j.doubt_decisions.has(key) {
+                    j.doubt_decisions.set(key, r.approve)
+                }
+            } else if (r.by ?? "person") == "fn" {
                 if !j.fn_decisions.has(r.id) {
                     j.fn_decisions.set(r.id, r.approve)
                 }
@@ -307,7 +454,12 @@ fn Ai__journal(run: str, ask: str, lines: []str, rec: own Ai__Recorder) -> Ai__J
             let parsed = ai__from_json[Ai__DecisionRec](line) or err {
                 continue
             }
-            if !j.decided.has(parsed.id) {
+            if parsed.in_doubt ?? false {
+                let key = Ai__doubt_key(parsed.id, parsed.n ?? 0)
+                if !j.doubt_decided.has(key) {
+                    j.doubt_decided.set(key, parsed.approve)
+                }
+            } else if !j.decided.has(parsed.id) {
                 j.decided.set(parsed.id, parsed.approve)
             }
         } else if kind == "taint" {
@@ -341,9 +493,12 @@ fn Ai__journal(run: str, ask: str, lines: []str, rec: own Ai__Recorder) -> Ai__J
 
 /// The calls of a run's journal that wait for a person: a `wait` that has no
 /// decision (`decision`, or `decide` in the inbox) and no `result` yet. In order.
-fn Ai__waiting(run: str, lines: []str) -> []ToolCall! {
+/// A call in doubt waits for the answer to its own question (`n` is the start it is
+/// in doubt about): an earlier approval of the call is not an answer to it.
+fn Ai__waiting(run: str, lines: []str) -> []Ai__Waiter! {
     var waits: []Ai__WaitRec = []
     var done: map[str]bool = {}
+    var finished: map[str]bool = {}
     for line in lines {
         let head = ai__from_json[Ai__Head](line) or err {
             return error("the journal of run `{run}` has a record that is not valid: {err.message()}")
@@ -363,20 +518,26 @@ fn Ai__waiting(run: str, lines: []str) -> []ToolCall! {
             }
             // The decision of the `approve` function does not settle a call: it does not
             // stand once the label has grown (see `Ai__run`).
-            if (r.by ?? "person") != "fn" {
+            if r.in_doubt ?? false {
+                done.set(Ai__doubt_key(r.id, r.n ?? 0), true)
+            } else if (r.by ?? "person") != "fn" {
                 done.set(r.id, true)
             }
         } else if head.kind == "result" {
             let r = ai__from_json[Ai__Id](line) or err {
                 return error(Ai__bad_record(run, head.ask ?? "", head.kind, err.message()))
             }
-            done.set(r.id, true)
+            finished.set(r.id, true)
         }
     }
-    var calls: []ToolCall = []
+    var calls: []Ai__Waiter = []
     for w in waits {
-        if !done.has(w.id) {
-            calls.push(ToolCall{ id: w.id, name: w.name, input: w.input.clone(), untrusted_from: w.untrusted_from.clone() })
+        let in_doubt = w.in_doubt ?? false
+        let n = w.n ?? 0
+        let key = if in_doubt { Ai__doubt_key(w.id, n) } else { w.id }
+        if !done.has(key) && !finished.has(w.id) {
+            let call = ToolCall{ id: w.id, name: w.name, input: w.input.clone(), untrusted_from: w.untrusted_from.clone(), in_doubt: in_doubt }
+            calls.push(Ai__Waiter{ call: call, n: if in_doubt { n } else { 0 } })
         }
     }
     return calls
@@ -400,16 +561,32 @@ fn Ai__save_answer(j: Ai__Journal, value: Untrusted[str], type_name: str, tainte
 }
 
 /// A call starts to wait for a person: its name and arguments are kept too, so
-/// that `durable.pending` can show it to someone who is not in this process.
-fn Ai__save_wait(j: Ai__Journal, call: ToolCall) -> ! {
-    let record = "\{\"kind\":\"wait\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(call.id)},\"name\":{ai__to_json(call.name)},\"input\":{ai__to_json(call.input)},\"untrusted_from\":{ai__to_json(call.untrusted_from)}\}"
-    Ai__record(j, "wait", call.id, record)?
+/// that `durable.pending` can show it to someone who is not in this process. A call
+/// in doubt (`call.in_doubt`) says which of its starts it is in doubt about (`n`).
+fn Ai__save_wait(j: Ai__Journal, call: ToolCall, n: int) -> ! {
+    var record = "\{\"kind\":\"wait\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(call.id)},\"name\":{ai__to_json(call.name)},\"input\":{ai__to_json(call.input)},\"untrusted_from\":{ai__to_json(call.untrusted_from)}"
+    if call.in_doubt {
+        record = "{record},\"in_doubt\":true,\"n\":{n}"
+    }
+    Ai__record(j, "wait", call.id, "{record}\}")?
 }
 
 /// A decision on a call: `by` is "person" or "fn" (the agent's `approve` function).
-fn Ai__save_decision(j: Ai__Journal, id: str, approve: bool, by: str) -> ! {
-    let record = "\{\"kind\":\"decision\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(id)},\"approve\":{approve},\"by\":{ai__to_json(by)}\}"
-    Ai__record(j, "decision", id, record)?
+/// With `n` above 0 it answers "run it again?" for the call that is in doubt about its
+/// `n`th start, and not whether to run it.
+fn Ai__save_decision(j: Ai__Journal, id: str, approve: bool, by: str, n: int) -> ! {
+    var record = "\{\"kind\":\"decision\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(id)},\"approve\":{approve},\"by\":{ai__to_json(by)}"
+    if n > 0 {
+        record = "{record},\"in_doubt\":true,\"n\":{n}"
+    }
+    Ai__record(j, "decision", id, "{record}\}")?
+}
+
+/// A call is about to run: if it is a way out, a stop from here to its `result` leaves
+/// it in doubt. Written to the disk before the tool runs.
+fn Ai__save_start(j: Ai__Journal, id: str, name: str, way_out: bool, idempotent: bool) -> ! {
+    let record = "\{\"kind\":\"start\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(id)},\"name\":{ai__to_json(name)},\"way_out\":{way_out},\"idempotent\":{idempotent}\}"
+    Ai__record(j, "start", id, record)?
 }
 
 /// Replay found that the tool of a call is a source today and its result was not
@@ -607,7 +784,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
             Ai__resume(events, mut live)
             response = a.model.complete(request)?
             if let j = journal {
-                let record = "\{\"kind\":\"turn\",\"ask\":{ai__to_json(j.ask)},\"n\":{turn},\"response\":{ai__to_json(response)}\}"
+                let record = "\{\"kind\":\"turn\",\"ask\":{ai__to_json(j.ask)},\"n\":{turn},\"response\":{ai__to_json(Ai__to_rec(response))}\}"
                 Ai__record(j, "turn", "{j.ask}:{turn}", record)?
             }
         }
@@ -737,7 +914,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                     if verdict.is_none() && j.waits.has(call.id) {
                         verdict = j.decided.get(call.id)
                         if let v = verdict {
-                            Ai__save_decision(j, call.id, v, "person")?
+                            Ai__save_decision(j, call.id, v, "person", 0)?
                         }
                     }
                     if verdict.is_none() && !under {
@@ -754,7 +931,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                         if let decide = a.approve {
                             Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
                             let yes = decide(call)
-                            Ai__save_decision(j, call.id, yes, "fn")?
+                            Ai__save_decision(j, call.id, yes, "fn", 0)?
                             if yes {
                                 denied = ""
                             }
@@ -762,13 +939,13 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                     } else {
                         // Written first, so a stop while it waits keeps the call and what it read.
                         if !j.waits.has(call.id) {
-                            Ai__save_wait(j, shown)?
+                            Ai__save_wait(j, shown, 0)?
                         }
                         if let hub = a.approvals {
                             let ticket = hub.Ai__wait_for(shown)
                             Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
                             let yes = (<-ticket.answer) ?? false
-                            Ai__save_decision(j, call.id, yes, "person")?
+                            Ai__save_decision(j, call.id, yes, "person", 0)?
                             if yes {
                                 denied = ""
                             }
@@ -800,6 +977,87 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                     denied = "error: this tool needs a person's approval, and the agent has no `approvals`"
                 }
             }
+            // In a durable run, the key of the call (`durable.key()`) is the id of the
+            // call, and a way out is written down before it runs (SPEC §10, "A way out
+            // that was running when the process stopped"): a `start` with no `result`
+            // means the process stopped while it ran, so it may have happened.
+            var call_key = ""
+            if let j = journal {
+                if true {
+                    if !park && denied == "" {
+                        // The key does not repeat for a run that reuses the id of a finished one.
+                        call_key = j.key_prefix + call.id.slice(j.prefix.len(), call.id.len())
+                        var way_out = false
+                        var idem_now = false
+                        if let t = tool {
+                            way_out = !t.contained && !t.bounded
+                            idem_now = t.idempotent
+                        }
+                        var tries = 0
+                        var was_way_out = false
+                        var was_idem = false
+                        if let s = j.starts.get(call.id) {
+                            tries = s.n
+                            was_way_out = s.way_out
+                            was_idem = s.idempotent
+                        }
+                        // In doubt: it started (as a way out) and has no result. A tool that
+                        // only reads runs again, and so does one that was `idempotent()` when
+                        // it started and still is; any other waits for a person, who runs it
+                        // again or not (a tool that is gone cannot be run, whatever they say).
+                        if tries > 0 && was_way_out && !(was_idem && idem_now) {
+                            let doubt = Ai__doubt_key(call.id, tries)
+                            var verdict: ?bool = j.doubt_decisions.get(doubt)
+                            if verdict.is_none() && j.doubt_waits.has(doubt) {
+                                verdict = j.doubt_decided.get(doubt)
+                                if let v = verdict {
+                                    Ai__save_decision(j, call.id, v, "person", tries)?
+                                }
+                            }
+                            // The name the model used, which a tool that is gone does not have.
+                            let real = model_call.name.clone()
+                            var shown = call.clone()
+                            shown.name = real.clone()
+                            shown.untrusted_from = started.clone()
+                            shown.in_doubt = true
+                            Ai__emit(events, Ai__event("in_doubt", call.input.text(), real, call.id, started))
+                            if let v = verdict {
+                                Ai__emit(events, Ai__event("approval", call.input.text(), real, call.id, started))
+                                if !v {
+                                    denied = Ai__not_again(real)
+                                } else if tool.is_none() {
+                                    denied = Ai__gone(real)
+                                }
+                            } else {
+                                // Written first, so a stop while it waits keeps the question.
+                                if !j.doubt_waits.has(doubt) {
+                                    Ai__save_wait(j, shown, tries)?
+                                }
+                                if let hub = a.approvals {
+                                    let ticket = hub.Ai__wait_for(shown)
+                                    Ai__emit(events, Ai__event("approval", call.input.text(), real, ticket.id, started))
+                                    let yes = (<-ticket.answer) ?? false
+                                    Ai__save_decision(j, call.id, yes, "person", tries)?
+                                    if !yes {
+                                        denied = Ai__not_again(real)
+                                    } else if tool.is_none() {
+                                        denied = Ai__gone(real)
+                                    }
+                                } else {
+                                    // Nobody to ask: the run stops, and `durable.decide` answers it later.
+                                    Ai__emit(events, Ai__event("approval", call.input.text(), real, call.id, started))
+                                    park = true
+                                    waiting.push(shown.clone())
+                                }
+                            }
+                        }
+                        if !park && denied == "" && !tool.is_none() && (way_out || tries > 0) {
+                            Ai__save_start(j, call.id, call.name, way_out || was_way_out, idem_now)?
+                        }
+                    }
+                }
+            }
+            let task_key = call_key
             let run: ?fn(Json) -> Untrusted[str]! = if let t = tool { t.run } else { none }
             let name = model_call.name
             // The tool gets the arguments the model wrote: that is what a tool is for,
@@ -811,7 +1069,12 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
             } else if denied != "" {
                 tasks.push(spawn { return denied })
             } else {
-                tasks.push(spawn { return Ai__run_tool(run, name, input) })
+                // The task has the key of its call, and none outside a run: a tool that asks
+                // an agent of its own does not hand its key to that agent's tools.
+                tasks.push(spawn {
+                    sys.task_key_set(task_key)
+                    return Ai__run_tool(run, name, input)
+                })
                 if source {
                     // Whether it succeeds or fails, what it returns is on its way to the model.
                     add = "{call.name} ({call.id})"

@@ -1,0 +1,43 @@
+// run: first
+// run: resume
+// crash: 1 before result order-77:bill:call-1
+// A tool that only reads is not a way out, so it has no `start` record and a stop
+// while it runs leaves nothing in doubt: it runs again, and nobody is asked. The
+// journal has no `start` at all, only the `result` of the second run.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Looks an order up.
+fn lookup_order(
+    /// The number of the order.
+    order: int,
+) -> str uses fs.read("orders.txt") {
+    print("tool: lookup_order {order}")
+    return "order {order}: 1 item"
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Look the order up.",
+        tools: [ai.tool(lookup_order)],
+    }
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script = [mock.text("Order 77 has 1 item.")]
+    if first {
+        script = [mock.tool_call("lookup_order", "\{\"order\": 77\}"), mock.text("Order 77 has 1 item.")]
+    }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    let said = run.ask("bill", biller(script), "What is in order 77?")?
+    print("answer: {said}")
+    let journal = fs.read_file("runs/order-77.jsonl")?
+    print("start records: {journal.split("\"kind\":\"start\"").len() - 1}")
+    print("result records: {journal.split("\"kind\":\"result\"").len() - 1}")
+    run.finish()?
+}

@@ -1,0 +1,45 @@
+// run: first
+// run: second
+// A run that reuses the id of a finished one does not repeat its keys. Process 1
+// runs `order-77`, finishes it and prints the key the bank saw. A new process
+// creates the run `order-77` again (the id is free once the first has finished) and
+// the key is not the same, so a bank that remembers keys does not take the second
+// charge for the first. Inside one run the key stays the same (see `bill_idempotent`).
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Charges the customer's card at the bank, which keeps the keys it has seen.
+fn charge(
+    /// The customer's id.
+    customer: str,
+) -> str! uses fs.read("keys.txt"), fs.write("keys.txt"), net("bank.example.org") {
+    let key = durable.key() ?? "no key"
+    var seen = ""
+    if fs.exists("keys.txt") {
+        seen = fs.read_file("keys.txt")?
+    }
+    if seen.contains("{key}\n") {
+        print("bank: key seen before, the charge is dropped")
+        return "dropped"
+    }
+    fs.write_file("keys.txt", "{seen}{key}\n")?
+    print("bank: charged {customer}")
+    return "charged"
+}
+
+fn main() -> ! {
+    let agent = Agent[str]{
+        model: mock.model([mock.tool_call("charge", "\{\"customer\": \"ana\"\}"), mock.text("Done.")]),
+        instructions: "Charge the customer.",
+        tools: [ai.tool(charge).idempotent()],
+    }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    let said = run.ask("bill", agent, "Charge ana.")?
+    print("answer: {said}")
+    run.finish()?
+    let keys = fs.read_file("keys.txt")?
+    print("distinct keys on file: {keys.split("\n").len() - 1}")
+}

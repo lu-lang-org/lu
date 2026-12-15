@@ -1,0 +1,20 @@
+== run 1
+version: 1
+waiting: order-77:notify:call-1 notify in_doubt: false
+notify: (waiting)
+mail: sent to ana@example.org
+== run 2
+decided
+== run 3
+version: 1
+notify sees: error: there is no tool `notify`
+notify: Customer told, or not.
+waiting: order-77:mail:call-1 send_receipt in_doubt: true
+mail: (waiting)
+== run 4
+decided
+== run 5
+version: 1
+notify: Customer told, or not.
+mail sees: error: `send_receipt` may have run before the program stopped and no longer exists; a person must check before anything is retried
+mail: Receipt sent, or not.

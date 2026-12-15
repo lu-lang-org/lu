@@ -1,0 +1,80 @@
+// run: first
+// run: resume
+// run: decide order-77:bill:call-1 yes
+// run: resume
+// run: resume
+// run: decide order-77:bill:call-1 no
+// run: resume
+// crash: 1 before result order-77:bill:call-1
+// crash: 4 before result order-77:bill:call-1
+// A person's yes runs a call in doubt once: it is an answer to that doubt, not to
+// the next one. The mail is sent in process 1, which stops before its result is
+// written. The person says yes (3), and process 4 sends it again and stops again.
+// The call is in doubt a second time: process 5 suspends on it, and the earlier
+// yes does not run it a third time. The person says no (6), and process 7 gives the
+// model the answer.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    if last.role == "tool" {
+        print("model sees: {last.content}")
+    }
+    return w.inner.complete(request)
+}
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: Watch{ inner: mock.model(script) },
+        instructions: "Email the receipt.",
+        tools: [ai.tool(send_receipt)],
+    }
+}
+
+fn main() -> ! {
+    let args = os.args()
+    let store = durable.files("runs")
+    if args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    var script = [mock.text("Receipt sent, or not.")]
+    if args[0] == "first" {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77: 49.00 EUR\"\}"),
+            mock.text("Receipt sent."),
+        ]
+    }
+    let run = durable.run(store, "order-77", "1")?
+    let said = run.ask("bill", biller(script), "Bill order 77.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            return
+        }
+        return err
+    }
+    print("answer: {said}")
+    run.finish()?
+}

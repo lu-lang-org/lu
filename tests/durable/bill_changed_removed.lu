@@ -1,0 +1,114 @@
+// run: v1
+// run: decide order-77:notify:call-1 yes
+// run: v2
+// run: decide order-77:mail:call-1 yes
+// run: v2
+// crash: 1 before result order-77:mail:call-1
+// The program changes between runs and the tools of v1 are gone in v2. Process 1
+// (v1) suspends the ask `notify` on a call that waits for a person, and stops while
+// the ask `mail` runs a way out, so that call is in doubt. A person says yes to the
+// first (2). Process 3 is v2, which has no such tools: `notify` gets `error: there
+// is no tool` and nothing runs, but `mail` may have run, so it is not hidden: it
+// waits for a person, as a call in doubt does. Their yes (4) cannot run a tool that
+// is gone, so the model is told that it may have run and that a person must check
+// (5). The version of the run is still the one it began with, whatever v2 passes.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    name: str
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    if last.role == "tool" {
+        print("{w.name} sees: {last.content}")
+    }
+    return w.inner.complete(request)
+}
+
+/// Tells the customer.
+fn notify(
+    /// What to say.
+    text: str,
+) -> str! uses net("sms.example.org") {
+    print("sms: {text}")
+    return "told"
+}
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+/// A way to look the order up, which both versions have.
+fn lookup(
+    /// The number of the order.
+    order: int,
+) -> str {
+    return "order {order}"
+}
+
+fn agent(name: str, script: own []ModelResponse, tools: own []Tool) -> Agent[str] {
+    return Agent{
+        model: Watch{ name: name, inner: mock.model(script) },
+        instructions: "Help with order 77.",
+        tools: tools,
+    }
+}
+
+fn main() -> ! {
+    let args = os.args()
+    let store = durable.files("runs")
+    if args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    let v1 = args[0] == "v1"
+    let run = durable.run(store, "order-77", if v1 { "1" } else { "2" })?
+    print("version: {run.version()}")
+    var notify_script = [mock.text("Customer told, or not.")]
+    var mail_script = [mock.text("Receipt sent, or not.")]
+    var notify_tools = [ai.tool(lookup)]
+    var mail_tools = [ai.tool(lookup)]
+    if v1 {
+        notify_script = [mock.tool_call("notify", "\{\"text\": \"Order 77 is paid\"\}"), mock.text("Customer told.")]
+        mail_script = [mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\"\}"), mock.text("Receipt sent.")]
+        notify_tools = [ai.tool(notify).needs_approval(), ai.tool(lookup)]
+        mail_tools = [ai.tool(send_receipt), ai.tool(lookup)]
+    }
+    let told = run.ask("notify", agent("notify", notify_script, notify_tools), "Tell the customer.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            "(waiting)"
+        } else {
+            return err
+        }
+    }
+    print("notify: {told}")
+    let sent = run.ask("mail", agent("mail", mail_script, mail_tools), "Email the receipt.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            "(waiting)"
+        } else {
+            return err
+        }
+    }
+    print("mail: {sent}")
+    if !run.suspended() {
+        run.finish()?
+    }
+}

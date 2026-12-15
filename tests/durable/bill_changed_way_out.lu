@@ -1,0 +1,83 @@
+// run: v1
+// run: v2
+// run: decide order-77:bill:call-1 no
+// run: v2
+// crash: 1 before result order-77:bill:call-1
+// A call that its `start` recorded as a way out stays one, whatever the code says
+// now. In v1 `send_receipt` can send data out (`net`), and process 1 stops while it
+// runs. In v2 the same tool only reads (`fs.read`), so it is not a way out any more,
+// but the call began as one: it is in doubt (process 2), and a person says no
+// (process 3). The instructions of the agent and the version of the program changed
+// too, and the recorded turn stands; the run keeps the version it began with.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    if last.role == "tool" {
+        print("model sees: {last.content}")
+    }
+    return w.inner.complete(request)
+}
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+) -> str! uses net("smtp.example.org") {
+    print("v1 mail: sent to {to}")
+    return "sent"
+}
+
+/// Emails the receipt (the outbox is a file now, and a program sends it).
+fn queue_receipt(
+    /// The address to send it to.
+    to: str,
+) -> str! uses fs.read("outbox.txt") {
+    print("v2 outbox: {to}")
+    return "queued"
+}
+
+fn main() -> ! {
+    let args = os.args()
+    let store = durable.files("runs")
+    if args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    let v1 = args[0] == "v1"
+    var script = [mock.text("Receipt handled.")]
+    var tools = [ai.tool(send_receipt)]
+    var instructions = "Email the receipt."
+    if v1 {
+        script = [mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\"\}"), mock.text("Receipt sent.")]
+    } else {
+        // The same tool under the same name, now only a reader.
+        var reader = ai.tool(queue_receipt)
+        reader.spec.name = "send_receipt"
+        tools = [reader]
+        instructions = "Put the receipt in the outbox."
+    }
+    let agent = Agent[str]{ model: Watch{ inner: mock.model(script) }, instructions: instructions, tools: tools }
+    let run = durable.run(store, "order-77", if v1 { "1" } else { "2" })?
+    print("version: {run.version()}")
+    let said = run.ask("bill", agent, "Bill order 77.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            return
+        }
+        return err
+    }
+    print("answer: {said}")
+    run.finish()?
+}

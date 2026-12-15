@@ -2089,6 +2089,16 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.percent_decode" {
         return "$percent_decode({v[0]})"
     }
+    // The key of the tool call a task runs (`durable.key()`).
+    if key == "sys.task_key_set" {
+        return "$task_key_set({v[0]})"
+    }
+    if key == "sys.nonce" {
+        return "$nonce()"
+    }
+    if key == "sys.task_key" {
+        return "$task_key()"
+    }
     // The crash point is a test hook of the native side: it does nothing here.
     if key == "sys.durable_crash_point" {
         return "undefined"

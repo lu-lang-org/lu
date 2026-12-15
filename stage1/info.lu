@@ -515,6 +515,11 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.durable_close" => FnSig{ params: [param("path", Ty.Str)], ret: Ty.Unit }
         "sys.durable_remove" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.durable_crash_point" => FnSig{ params: [param("when", Ty.Str), param("kind", Ty.Str), param("id", Ty.Str)], ret: Ty.Unit }
+        // The key of the tool call a task runs (`durable.key()`); "" is none.
+        "sys.task_key_set" => FnSig{ params: [param("key", Ty.Str)], ret: Ty.Unit }
+        "sys.task_key" => FnSig{ params: [], ret: Ty.Str }
+        // A text that no other call gives, for the header of a durable run.
+        "sys.nonce" => FnSig{ params: [], ret: Ty.Str }
         _ => none
     }
 }

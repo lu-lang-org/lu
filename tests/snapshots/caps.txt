@@ -31,6 +31,62 @@ vouch at tests/durable/ask_label_tightened.lu:36:12 in read_tool: Tool sets trus
 tool read_page: nothing (pure)
 === tests/durable/ask_waiting_many.lu (exit 0)
 tool refund: nothing (pure)
+=== tests/durable/bill_changed_removed.lu (exit 0)
+tool lookup: nothing (pure)
+tool notify: net("sms.example.org"); a way out
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_changed_removed.lu:61:12: tools not known at compile time; checked when it runs
+=== tests/durable/bill_changed_renamed.lu (exit 0)
+tool lookup_order: nothing (pure)
+tool send_mail: net("smtp.example.org"); a way out
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_changed_renamed.lu:82:17: tools not known at compile time; checked when it runs
+=== tests/durable/bill_changed_way_out.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+tool queue_receipt: fs.read("outbox.txt"); reads private data
+agent at tests/durable/bill_changed_way_out.lu:69:17: tools not known at compile time; checked when it runs
+=== tests/durable/bill_crash_points.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_crash_points.lu:27:12: a way out (send_receipt)
+=== tests/durable/bill_decision_no_start.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_decision_no_start.lu:29:12: a way out (send_receipt, needs approval)
+=== tests/durable/bill_idempotent.lu (exit 0)
+tool charge: fs.read("bank.txt"), fs.write("bank.txt"); reads private data, a way out
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_idempotent.lu:62:12: private data (charge), a way out (charge; send_receipt)
+idempotent at tests/durable/bill_idempotent.lu:65:33 in biller: charge
+=== tests/durable/bill_idempotent_added.lu (exit 0)
+tool charge: net("bank.example.org"); a way out
+agent at tests/durable/bill_idempotent_added.lu:42:17: tools not known at compile time; checked when it runs
+idempotent at tests/durable/bill_idempotent_added.lu:40:35 in main
+=== tests/durable/bill_in_doubt_again.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_in_doubt_again.lu:29:12: a way out (send_receipt)
+=== tests/durable/bill_in_doubt_denied.lu (exit 0)
+tool charge: fs.read("bank.txt"), fs.write("bank.txt"); reads private data, a way out
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_in_doubt_denied.lu:64:12: private data (charge), a way out (charge; send_receipt)
+idempotent at tests/durable/bill_in_doubt_denied.lu:67:33 in biller: charge
+=== tests/durable/bill_in_doubt_stream.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_in_doubt_stream.lu:26:12: a way out (send_receipt)
+=== tests/durable/bill_in_doubt_twice.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_in_doubt_twice.lu:46:12: a way out (send_receipt)
+=== tests/durable/bill_keys.lu (exit 0)
+tool show_key: nothing (pure)
+=== tests/durable/bill_keys_new_run.lu (exit 0)
+tool charge: fs.read("keys.txt"), fs.write("keys.txt"), net("bank.example.org"); reads private data, a way out
+agent at tests/durable/bill_keys_new_run.lu:34:17: private data (charge), a way out (charge)
+idempotent at tests/durable/bill_keys_new_run.lu:37:33 in main: charge
+=== tests/durable/bill_old_journal.lu (exit 0)
+tool send_receipt: net("smtp.example.org"); a way out
+agent at tests/durable/bill_old_journal.lu:32:17: a way out (send_receipt)
+idempotent at tests/durable/bill_old_journal.lu:35:39 in main: send_receipt
+=== tests/durable/bill_read_only.lu (exit 0)
+tool lookup_order: fs.read("orders.txt"); reads private data
+agent at tests/durable/bill_read_only.lu:23:12: private data (lookup_order)
 === tests/durable/decide_edges.lu (exit 0)
 tool refund: nothing (pure)
 === tests/durable/decide_held.lu (exit 0)

@@ -1,0 +1,41 @@
+// run: write
+// run: resume
+// A journal written before the in-doubt change (format v1 as it was first written):
+// the header has no `nonce`, a call in a `turn` has no `in_doubt`, and nothing has a
+// `start`. Process 1 writes that file by hand, as it was. Process 2 opens it and the
+// run goes on: the recorded turn is read (no "missing field"), the call runs, and
+// its key is the old one, `<run>:<ask>:call-<n>`, since the run has no nonce.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to} with key {durable.key() ?? "no key"}")
+    return "sent"
+}
+
+fn main() -> ! {
+    if os.args()[0] == "write" {
+        let header = "\{\"v\":1,\"kind\":\"run\",\"id\":\"order-77\",\"version\":\"1\"\}\n"
+        let begin = "\{\"kind\":\"begin\",\"ask\":\"bill\",\"label\":[]\}\n"
+        let turn = "\{\"kind\":\"turn\",\"ask\":\"bill\",\"n\":0,\"response\":\{\"text\":\"\",\"tool_calls\":[\{\"id\":\"call_mail\",\"name\":\"send_receipt\",\"input\":\{\"to\": \"ana@example.org\"\},\"untrusted_from\":[]\}]\}\}\n"
+        fs.write_file("order-77.jsonl", "{header}{begin}{turn}")?
+        print("wrote an old journal")
+        return
+    }
+    let agent = Agent[str]{
+        model: mock.model([mock.text("Receipt sent.")]),
+        instructions: "Email the receipt.",
+        tools: [ai.tool(send_receipt).idempotent()],
+    }
+    let run = durable.run(durable.files("."), "order-77", "1")?
+    let said = run.ask("bill", agent, "Bill order 77.")?
+    print("answer: {said}")
+    run.finish()?
+}

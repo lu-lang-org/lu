@@ -1,0 +1,101 @@
+// run: first
+// run: resume
+// run: decide order-77:bill:call-2 no
+// run: resume
+// crash: 1 before result order-77:bill:call-2
+// The second half of the billing example. `send_receipt` is a way out and not
+// `.idempotent()`, so it runs at most once. Process 1 stops after the mail was sent
+// and before its result was written. Process 2 finds the `start` with no `result`:
+// the call is in doubt, the agent has no `approvals`, so the run suspends and the
+// call says it is in doubt. A person checks the mail log and says no (process 3).
+// Process 4 does not send the mail again: the model is told, and answers.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// A model that says what the tools answered, so that the test sees it.
+struct Watch {
+    inner: Model
+}
+
+fn (w: Watch) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    if last.role == "tool" {
+        print("model sees: {last.content}")
+    }
+    return w.inner.complete(request)
+}
+
+/// Charges the customer's card at the bank, which keeps the keys it has seen.
+fn charge(
+    /// The customer's id.
+    customer: str,
+    /// The amount, in cents.
+    cents: int,
+) -> str! uses fs.read("bank.txt"), fs.write("bank.txt") {
+    let key = durable.key() ?? "no key"
+    var seen = ""
+    if fs.exists("bank.txt") {
+        seen = fs.read_file("bank.txt")?
+    }
+    if seen.contains("{key}\n") {
+        print("bank: the key was seen before, no second charge")
+        return "charged {customer}"
+    }
+    fs.write_file("bank.txt", "{seen}{key}\n")?
+    print("bank: charged {customer} {cents}")
+    return "charged {customer}"
+}
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: Watch{ inner: mock.model(script) },
+        instructions: "Charge the order, then email the receipt.",
+        tools: [ai.tool(charge).idempotent(), ai.tool(send_receipt)],
+    }
+}
+
+fn main() -> ! {
+    let args = os.args()
+    let store = durable.files("runs")
+    if args.len() == 3 && args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    var script = [mock.text("Billed order 77. The receipt may have gone out already.")]
+    if args[0] == "first" {
+        script = [
+            mock.tool_call("charge", "\{\"customer\": \"ana\", \"cents\": 4900\}"),
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77: 49.00 EUR\"\}"),
+            mock.text("Billed order 77."),
+        ]
+    }
+    let run = durable.run(store, "order-77", "1")?
+    let said = run.ask("bill", biller(script), "Bill order 77.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} in_doubt: {call.in_doubt}")
+            }
+            return
+        }
+        return err
+    }
+    print("answer: {said}")
+    let bank = fs.read_file("bank.txt")?
+    print("charges on file: {bank.split("\n").len() - 1}")
+    run.finish()?
+}

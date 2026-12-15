@@ -1,0 +1,53 @@
+// run: first
+// run: second
+// run: third
+// crash: 1 before start order-77:bill:call-1
+// crash: 2 after result order-77:bill:call-1
+// The crash points around a way out. Process 1 stops before the `start` of the
+// first mail is written: nothing happened, and nothing is in doubt, so process 2
+// sends it. Process 2 stops right after the `result`: the mail is done, so process
+// 3 does not send it again (and nobody is asked) and goes on to the second one.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Emails the receipt.
+fn send_receipt(
+    /// The address to send it to.
+    to: str,
+    /// The text of the receipt.
+    text: str,
+) -> str! uses net("smtp.example.org") {
+    print("mail: sent to {to}")
+    return "sent"
+}
+
+fn biller(script: own []ModelResponse) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Email the receipts.",
+        tools: [ai.tool(send_receipt)],
+    }
+}
+
+fn main() -> ! {
+    let stage = os.args()[0]
+    var script = [mock.text("unused")]
+    if stage == "first" {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"ana@example.org\", \"text\": \"Order 77\"\}"),
+            mock.tool_call("send_receipt", "\{\"to\": \"bo@example.org\", \"text\": \"Order 77\"\}"),
+            mock.text("Both receipts sent."),
+        ]
+    } else if stage == "third" {
+        script = [
+            mock.tool_call("send_receipt", "\{\"to\": \"bo@example.org\", \"text\": \"Order 77\"\}"),
+            mock.text("Both receipts sent."),
+        ]
+    }
+    let run = durable.run(durable.files("runs"), "order-77", "1")?
+    let said = run.ask("bill", biller(script), "Email the receipts of order 77.")?
+    print("answer: {said}")
+    run.finish()?
+}

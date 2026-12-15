@@ -97,8 +97,8 @@ struct Gen {
 /// `script` the browser part as JavaScript, for `http.script()` (empty when
 /// the program has none). Values are destroyed (see `drops.lu`).
 fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str, script: str) -> str {
-    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit }
-    g.plan_moves()
+    let plan = plan_moves(info)
+    var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit, flagged: plan.flagged, leaky: plan.leaky, part_moved: plan.part_moved, part_paths: plan.part_paths }
     let tables = line_tables(map)
     g.line_starts = tables.starts
     g.bases = tables.bases
@@ -1522,7 +1522,7 @@ fn (g: mut Gen) stmt(s: Stmt) {
                 t = g.info.final_ty(value)
             }
             if name == "_" || !c_has_value(t) {
-                if name == "_" && c_has_value(t) && needs_drop(g.info, t) && g.owned_rvalue(value) {
+                if name == "_" && c_has_value(t) && needs_drop(g.info, t) && owned_rvalue(g.info, value) {
                     // `_` binds nothing: the value dies at once.
                     let tmp = g.fresh("t_drop")
                     g.line("\{ {c_type(t)} {tmp} = {value_c}; {drop_stmt(g.info, t, tmp)} \}")
@@ -1682,7 +1682,7 @@ fn (g: mut Gen) discard(e: Expr) {
             let c = g.expr(e)
             let ty = g.info.final_ty(e)
             if c_has_value(ty) {
-                if needs_drop(g.info, ty) && g.owned_rvalue(e) {
+                if needs_drop(g.info, ty) && owned_rvalue(g.info, e) {
                     // The result is owned by no one: it dies at once.
                     let tmp = g.fresh("t_drop")
                     g.line("\{ {c_type(ty)} {tmp} = {c}; {drop_stmt(g.info, ty, tmp)} \}")
@@ -1726,7 +1726,7 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.let_else = g.drop_lines(base)
                 g.scopes.push({})
                 // The binding owns the value of a temporary.
-                let owns = g.owned_rvalue(cond) && needs_drop(g.info, inner)
+                let owns = owned_rvalue(g.info, cond) && needs_drop(g.info, inner)
                 if b.name != "_" {
                     let c_name = g.declare(b.name, false)
                     g.line("    {c_type(inner)} {c_name} = {t}.value;")
@@ -3631,7 +3631,7 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
             let s = g.fresh("t_scrut")
             g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
             // The arms own what a temporary scrutinee holds.
-            let owns = g.owned_rvalue(scrutinee) && needs_drop(g.info, scrut_ty)
+            let owns = owned_rvalue(g.info, scrutinee) && needs_drop(g.info, scrut_ty)
             let target = tmp ?? ""
             let enum_name = type_name(scrut_ty) ?? ""
             var ends_with_wildcard = false

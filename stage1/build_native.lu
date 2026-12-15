@@ -290,7 +290,7 @@ fn build_llvm(l: LlOut, work: str, out: str, dsym: bool) -> bool! {
     let shim_o = "{work}/shim.o"
     // The runtime has line tables too: on macOS the linker keeps the map that
     // `dsymutil` follows to the debug information only if every object has some.
-    var shim_flags: []str = ["-std=gnu11", "-O2", "-gline-tables-only", "-w", "-pthread", "-c", "-o", shim_o]
+    var shim_flags: []str = ["-std=gnu11", "-O2", "-gline-tables-only", "-w", "-Werror=implicit-function-declaration", "-pthread", "-c", "-o", shim_o]
     let ir_o = "{work}/program.o"
     // Without a target triple in the IR, clang uses its own and says so.
     var ir_flags: []str = ["-O2", "-g", "-w", "-Wno-override-module", "-c", "-o", ir_o]

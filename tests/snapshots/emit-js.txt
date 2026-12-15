@@ -99879,7 +99879,7 @@ function* f_main() {
     const t7 = [];
     {
         (yield* f_budget__enter(({ d: l_gate_6, vt: vt_14Budget__Scoped_T6Budget })));
-        const l_guarded_11 = ({ model: f_mock__model([f_call(100, 50), f_mock__text("never asked")]), instructions: "x", tools: [m_4Tool_needs_approval(f_lookup__tool())], max_turns: 0, approvals: null, approve: $closure(function* (l_c_8) {
+        const l_guarded_11 = ({ model: f_mock__model([f_noisy_call(100, 50), f_mock__text("never asked")]), instructions: "x", tools: [m_4Tool_needs_approval(f_noisy__tool())], max_turns: 0, approvals: null, approve: $closure(function* (l_c_8) {
             const t9 = f_budget__charge(1000, 0);
             if (t9.ok) {
             } else {
@@ -99929,7 +99929,7 @@ function f_mock__text(l_text_25) {
 }
 
 function f_lookup__tool() {
-    return ({ spec: ({ name: "lookup", description: "Looks something up.", schema: "{\"type\":\"object\",\"properties\":{\"what\":{\"description\":\"What to look for.\",\"type\":\"string\"}},\"required\":[\"what\"],\"additionalProperties\":false}" }), run: g_lookup__run, approval: false, trusted: true, contained: true, bounded: false, private: false, idempotent: false });
+    return ({ spec: ({ name: "lookup", description: "Looks something up. It prints nothing: a stream runs the tool in a task of its\nown, and the events are printed by the task that reads them, so a print here\ncould come before or after them. The result is in the `tool_result` event.", schema: "{\"type\":\"object\",\"properties\":{\"what\":{\"description\":\"What to look for.\",\"type\":\"string\"}},\"required\":[\"what\"],\"additionalProperties\":false}" }), run: g_lookup__run, approval: false, trusted: true, contained: true, bounded: false, private: false, idempotent: false });
 }
 
 function* f_show(l_events_26) {
@@ -99938,13 +99938,17 @@ function* f_show(l_events_26) {
         const t28 = yield* $recv(t27);
         if (t28 === $CLOSED) break;
         const l_e_29 = t28;
-        if (((l_e_29.kind === "tool_call") || (l_e_29.kind === "tool_result"))) {
+        if ((l_e_29.kind === "tool_call")) {
             $print((l_e_29.kind + " " + l_e_29.name));
         } else {
-            if ((l_e_29.kind === "done")) {
-                $print("done");
+            if ((l_e_29.kind === "tool_result")) {
+                $print((l_e_29.kind + " " + l_e_29.name + ": " + l_e_29.text));
             } else {
-                $print((l_e_29.kind + ": " + l_e_29.text));
+                if ((l_e_29.kind === "done")) {
+                    $print("done");
+                } else {
+                    $print((l_e_29.kind + ": " + l_e_29.text));
+                }
             }
         }
     }
@@ -99997,1012 +100001,1036 @@ function m_6Budget_budget__open(l_b_47) {
     return l_b_47;
 }
 
-function m_4Tool_needs_approval(l_t_48) {
-    let l_guarded_49 = c_T4Tool(l_t_48);
-    l_guarded_49.approval = true;
-    return l_guarded_49;
+function f_noisy_call(l_input_48, l_output_49) {
+    return f_mock__usage(f_mock__tool_call("noisy", "{\"what\": \"x\"}"), l_input_48, l_output_49);
 }
 
-function f_budget__charge(l_tokens_50, l_micro_usd_51) {
-    if (((l_tokens_50 < 0) || (l_micro_usd_51 < 0))) {
+function m_4Tool_needs_approval(l_t_50) {
+    let l_guarded_51 = c_T4Tool(l_t_50);
+    l_guarded_51.approval = true;
+    return l_guarded_51;
+}
+
+function f_noisy__tool() {
+    return ({ spec: ({ name: "noisy", description: "Looks something up, and says it ran. Only `ask` runs it, which waits for the\ntool, so nothing else prints at the same time.", schema: "{\"type\":\"object\",\"properties\":{\"what\":{\"description\":\"What to look for.\",\"type\":\"string\"}},\"required\":[\"what\"],\"additionalProperties\":false}" }), run: g_noisy__run, approval: false, trusted: true, contained: true, bounded: false, private: false, idempotent: false });
+}
+
+function f_budget__charge(l_tokens_52, l_micro_usd_53) {
+    if (((l_tokens_52 < 0) || (l_micro_usd_53 < 0))) {
         return $fail($error("a charge cannot be negative"));
     }
-    const l_why_52 = $budget_charge(l_tokens_50, l_micro_usd_51);
-    if ((!(l_why_52.length === 0))) {
-        return $fail($error(l_why_52));
+    const l_why_54 = $budget_charge(l_tokens_52, l_micro_usd_53);
+    if ((!(l_why_54.length === 0))) {
+        return $fail($error(l_why_54));
     }
     return $OK;
 }
 
-function* m_8Agent__s_ask(l_a_53, l_prompt_54) {
-    return (yield* f_Ai__run__s(l_a_53, l_prompt_54, null, [], null));
+function* m_8Agent__s_ask(l_a_55, l_prompt_56) {
+    return (yield* f_Ai__run__s(l_a_55, l_prompt_56, null, [], null));
 }
 
-function m_6Budget_spent(l_b_55) {
-    return ({ tokens: $budget_spent(l_b_55.budget__cell, 0), micro_usd: $budget_spent(l_b_55.budget__cell, 1), time: $mul($budget_spent(l_b_55.budget__cell, 2), 1, "<std>/budget.lu:65") });
+function m_6Budget_spent(l_b_57) {
+    return ({ tokens: $budget_spent(l_b_57.budget__cell, 0), micro_usd: $budget_spent(l_b_57.budget__cell, 1), time: $mul($budget_spent(l_b_57.budget__cell, 2), 1, "<std>/budget.lu:65") });
 }
 
-function* m_11Mock__Model_complete(l_m_56, l_request_57) {
-    const t60 = l_m_56.replies;
-    const t61 = $closure(function* (l_rs_58) {
-        const t59 = l_rs_58.v;
-        return (t59.length > 0 ? t59.pop() : null);
+function* m_11Mock__Model_complete(l_m_58, l_request_59) {
+    const t62 = l_m_58.replies;
+    const t63 = $closure(function* (l_rs_60) {
+        const t61 = l_rs_60.v;
+        return (t61.length > 0 ? t61.pop() : null);
     });
-    (yield* $lock(t60, "<std>/ai.lu:1971"));
-    const t62 = (yield* t61(t60));
-    $unlock(t60);
-    const l_next_63 = t62;
-    const t64 = l_next_63;
-    if (t64 !== null) {
-        const l_found_65 = t64;
-        let l_r_66 = l_found_65;
-        if ((l_r_66.usage === null)) {
-            const l_input_67 = f_Mock__tokens(f_Mock__request_bytes(l_request_57));
-            const l_output_68 = f_Mock__tokens(f_Mock__reply_bytes(l_r_66));
-            l_r_66.usage = ({ input_tokens: l_input_67, output_tokens: l_output_68, micro_usd: null });
+    (yield* $lock(t62, "<std>/ai.lu:1971"));
+    const t64 = (yield* t63(t62));
+    $unlock(t62);
+    const l_next_65 = t64;
+    const t66 = l_next_65;
+    if (t66 !== null) {
+        const l_found_67 = t66;
+        let l_r_68 = l_found_67;
+        if ((l_r_68.usage === null)) {
+            const l_input_69 = f_Mock__tokens(f_Mock__request_bytes(l_request_59));
+            const l_output_70 = f_Mock__tokens(f_Mock__reply_bytes(l_r_68));
+            l_r_68.usage = ({ input_tokens: l_input_69, output_tokens: l_output_70, micro_usd: null });
         }
-        return $ok(l_r_66);
+        return $ok(l_r_68);
     }
     return $fail($error("the mock model has no more replies"));
 }
 
-function f_mock__tool_call(l_name_69, l_input_70) {
-    let t71;
-    const t72 = $jparse(l_input_70);
-    if (t72.ok) {
-        t71 = t72.v;
+function f_mock__tool_call(l_name_71, l_input_72) {
+    let t73;
+    const t74 = $jparse(l_input_72);
+    if (t74.ok) {
+        t73 = t74.v;
     } else {
         $panic("mock.tool_call: the input is not valid JSON", "<std>/ai.lu:2052");
     }
-    const l_args_73 = t71;
-    return ({ text: "", tool_calls: [({ id: ("call_" + l_name_69), name: l_name_69, input: l_args_73, untrusted_from: [], in_doubt: false })], usage: null });
+    const l_args_75 = t73;
+    return ({ text: "", tool_calls: [({ id: ("call_" + l_name_71), name: l_name_71, input: l_args_75, untrusted_from: [], in_doubt: false })], usage: null });
 }
 
-function f_lookup__run(l_input_74) {
-    const t75 = $jdecode(l_input_74, jd_T12lookup__args);
-    if (!t75.ok) {
-        return t75;
+function f_lookup__run(l_input_76) {
+    const t77 = $jdecode(l_input_76, jd_T12lookup__args);
+    if (!t77.ok) {
+        return t77;
     }
-    const l_a_76 = t75.v;
+    const l_a_78 = t77.v;
     $caps_push("lookup", []);
-    const l_r_77 = f_lookup(l_a_76.what);
+    const l_r_79 = f_lookup(l_a_78.what);
     $caps_pop();
-    return $ok($jenc_s(l_r_77));
+    return $ok($jenc_s(l_r_79));
 }
 
-function* f_Ai__run__s(l_a_78, l_prompt_79, l_events_80, l_read_81, l_journal_82) {
-    const t83 = l_a_78.limits;
-    if (t83 !== null) {
-        const l_lim_84 = t83;
-        if ((((l_lim_84.tokens < 0) || (l_lim_84.micro_usd < 0)) || (l_lim_84.time < 0))) {
+function* f_Ai__run__s(l_a_80, l_prompt_81, l_events_82, l_read_83, l_journal_84) {
+    const t85 = l_a_80.limits;
+    if (t85 !== null) {
+        const l_lim_86 = t85;
+        if ((((l_lim_86.tokens < 0) || (l_lim_86.micro_usd < 0)) || (l_lim_86.time < 0))) {
             return $fail($error("a limit cannot be negative: `0` means no limit"));
         }
-        const l_b_85 = f_budget__new(l_lim_84);
-        $budget_push(l_b_85.budget__cell);
-        let t86;
-        const t87 = (yield* f_Ai__loop__s(l_a_78, l_prompt_79, l_events_80, l_read_81, l_journal_82));
-        if (t87.ok) {
-            t86 = t87.v;
+        const l_b_87 = f_budget__new(l_lim_86);
+        $budget_push(l_b_87.budget__cell);
+        let t88;
+        const t89 = (yield* f_Ai__loop__s(l_a_80, l_prompt_81, l_events_82, l_read_83, l_journal_84));
+        if (t89.ok) {
+            t88 = t89.v;
         } else {
-            const l_err_88 = t87.e;
+            const l_err_90 = t89.e;
             $budget_pop();
-            return $fail($error(l_err_88.message));
+            return $fail($error(l_err_90.message));
         }
-        const l_answer_89 = t86;
+        const l_answer_91 = t88;
         $budget_pop();
-        return $ok(l_answer_89);
+        return $ok(l_answer_91);
     }
-    return (yield* f_Ai__loop__s(l_a_78, l_prompt_79, l_events_80, l_read_81, l_journal_82));
+    return (yield* f_Ai__loop__s(l_a_80, l_prompt_81, l_events_82, l_read_83, l_journal_84));
 }
 
-function f_Ai__event(l_kind_90, l_text_91, l_name_92, l_id_93, l_from_94) {
-    return ({ kind: l_kind_90, text: l_text_91, name: l_name_92, id: l_id_93, untrusted_from: c_Ls(l_from_94) });
+function f_Ai__event(l_kind_92, l_text_93, l_name_94, l_id_95, l_from_96) {
+    return ({ kind: l_kind_92, text: l_text_93, name: l_name_94, id: l_id_95, untrusted_from: c_Ls(l_from_96) });
 }
 
-function f_Mock__tokens(l_bytes_95) {
-    const l_n_96 = $div(l_bytes_95, 4, "<std>/ai.lu:1988");
-    if ((l_n_96 < 1)) {
+function f_noisy__run(l_input_97) {
+    const t98 = $jdecode(l_input_97, jd_T11noisy__args);
+    if (!t98.ok) {
+        return t98;
+    }
+    const l_a_99 = t98.v;
+    $caps_push("noisy", []);
+    const l_r_100 = f_noisy(l_a_99.what);
+    $caps_pop();
+    return $ok($jenc_s(l_r_100));
+}
+
+function f_Mock__tokens(l_bytes_101) {
+    const l_n_102 = $div(l_bytes_101, 4, "<std>/ai.lu:1988");
+    if ((l_n_102 < 1)) {
         return 1;
     }
-    return l_n_96;
+    return l_n_102;
 }
 
-function f_Mock__request_bytes(l_request_97) {
-    let l_n_98 = $len(l_request_97.system);
-    const t99 = l_request_97.messages;
-    for (let t100 = 0; t100 < t99.length; t100++) {
-        const l_m_101 = t99[t100];
-        l_n_98 = $add(l_n_98, $len(l_m_101.content), "<std>/ai.lu:2000");
-        const t102 = l_m_101.tool_calls;
-        for (let t103 = 0; t103 < t102.length; t103++) {
-            const l_c_104 = t102[t103];
-            l_n_98 = $add(l_n_98, $add($len(l_c_104.name), $len(l_c_104.input), "<std>/ai.lu:2002"), "<std>/ai.lu:2002");
+function f_Mock__request_bytes(l_request_103) {
+    let l_n_104 = $len(l_request_103.system);
+    const t105 = l_request_103.messages;
+    for (let t106 = 0; t106 < t105.length; t106++) {
+        const l_m_107 = t105[t106];
+        l_n_104 = $add(l_n_104, $len(l_m_107.content), "<std>/ai.lu:2000");
+        const t108 = l_m_107.tool_calls;
+        for (let t109 = 0; t109 < t108.length; t109++) {
+            const l_c_110 = t108[t109];
+            l_n_104 = $add(l_n_104, $add($len(l_c_110.name), $len(l_c_110.input), "<std>/ai.lu:2002"), "<std>/ai.lu:2002");
         }
     }
-    const t105 = l_request_97.tools;
-    for (let t106 = 0; t106 < t105.length; t106++) {
-        const l_t_107 = t105[t106];
-        l_n_98 = $add(l_n_98, $add($add($len(l_t_107.name), $len(l_t_107.description), "<std>/ai.lu:2006"), $len(l_t_107.schema), "<std>/ai.lu:2006"), "<std>/ai.lu:2006");
+    const t111 = l_request_103.tools;
+    for (let t112 = 0; t112 < t111.length; t112++) {
+        const l_t_113 = t111[t112];
+        l_n_104 = $add(l_n_104, $add($add($len(l_t_113.name), $len(l_t_113.description), "<std>/ai.lu:2006"), $len(l_t_113.schema), "<std>/ai.lu:2006"), "<std>/ai.lu:2006");
     }
-    return l_n_98;
+    return l_n_104;
 }
 
-function f_Mock__reply_bytes(l_reply_108) {
-    let l_n_109 = $len(l_reply_108.text);
-    const t110 = l_reply_108.tool_calls;
-    for (let t111 = 0; t111 < t110.length; t111++) {
-        const l_c_112 = t110[t111];
-        l_n_109 = $add(l_n_109, $add($len(l_c_112.name), $len(l_c_112.input), "<std>/ai.lu:2015"), "<std>/ai.lu:2015");
+function f_Mock__reply_bytes(l_reply_114) {
+    let l_n_115 = $len(l_reply_114.text);
+    const t116 = l_reply_114.tool_calls;
+    for (let t117 = 0; t117 < t116.length; t117++) {
+        const l_c_118 = t116[t117];
+        l_n_115 = $add(l_n_115, $add($len(l_c_118.name), $len(l_c_118.input), "<std>/ai.lu:2015"), "<std>/ai.lu:2015");
     }
-    return l_n_109;
+    return l_n_115;
 }
 
-function f_lookup(l_what_113) {
-    $print("lookup ran");
-    return ("found " + l_what_113);
+function f_lookup(l_what_119) {
+    return ("found " + l_what_119);
 }
 
-function* f_Ai__loop__s(l_a_114, l_prompt_115, l_events_116, l_read_117, l_journal_118) {
-    const t119 = l_journal_118;
-    if (t119 !== null) {
-        const l_j_120 = t119;
-        if ((l_events_116 === null)) {
-            const t121 = l_j_120.answer;
-            if (t121 !== null) {
-                const l_done_122 = t121;
-                const t123 = f_Ai__charge_recorded(l_j_120, (l_a_114.limits !== null));
-                if (!t123.ok) {
-                    return t123;
+function* f_Ai__loop__s(l_a_120, l_prompt_121, l_events_122, l_read_123, l_journal_124) {
+    const t125 = l_journal_124;
+    if (t125 !== null) {
+        const l_j_126 = t125;
+        if ((l_events_122 === null)) {
+            const t127 = l_j_126.answer;
+            if (t127 !== null) {
+                const l_done_128 = t127;
+                const t129 = f_Ai__charge_recorded(l_j_126, (l_a_120.limits !== null));
+                if (!t129.ok) {
+                    return t129;
                 }
-                return f_Ai__recorded_answer__s(l_j_120, l_done_122);
+                return f_Ai__recorded_answer__s(l_j_126, l_done_128);
             }
         }
     }
-    const l_schema_124 = null;
-    let l_system_125 = l_a_114.instructions;
-    const t126 = l_schema_124;
-    if (t126 !== null) {
-        const l_s_127 = t126;
-        l_system_125 = (l_system_125 + "\n\nAnswer only with a JSON value that follows this JSON Schema, with no other text:\n" + l_s_127);
+    const l_schema_130 = null;
+    let l_system_131 = l_a_120.instructions;
+    const t132 = l_schema_130;
+    if (t132 !== null) {
+        const l_s_133 = t132;
+        l_system_131 = (l_system_131 + "\n\nAnswer only with a JSON value that follows this JSON Schema, with no other text:\n" + l_s_133);
     }
-    let l_specs_128 = [];
-    const t129 = l_a_114.tools;
-    for (let t130 = 0; t130 < t129.length; t130++) {
-        const l_t_131 = t129[t130];
-        l_specs_128.push(c_T8ToolSpec(l_t_131.spec));
+    let l_specs_134 = [];
+    const t135 = l_a_120.tools;
+    for (let t136 = 0; t136 < t135.length; t136++) {
+        const l_t_137 = t135[t136];
+        l_specs_134.push(c_T8ToolSpec(l_t_137.spec));
     }
-    let l_messages_132 = [f_Ai__message("user", l_prompt_115)];
-    let l_retries_133 = 0;
-    let l_invalid_134 = "";
-    let l_label_135 = c_Ls(l_read_117);
-    let l_seq_136 = 0;
-    let l_id_start_137 = "";
-    let l_live_138 = true;
-    const t139 = l_journal_118;
-    if (t139 !== null) {
-        const l_j_140 = t139;
-        l_id_start_137 = l_j_140.prefix;
-        if (l_j_140.begun) {
-            l_live_138 = false;
-            const t141 = l_j_140.start_label;
-            for (let t142 = 0; t142 < t141.length; t142++) {
-                const l_entry_143 = t141[t142];
-                let l_known_144 = false;
-                const t145 = l_label_135;
-                for (let t146 = 0; t146 < t145.length; t146++) {
-                    const l_have_147 = t145[t146];
-                    if ((l_have_147 === l_entry_143)) {
-                        l_known_144 = true;
+    let l_messages_138 = [f_Ai__message("user", l_prompt_121)];
+    let l_retries_139 = 0;
+    let l_invalid_140 = "";
+    let l_label_141 = c_Ls(l_read_123);
+    let l_seq_142 = 0;
+    let l_id_start_143 = "";
+    let l_live_144 = true;
+    const t145 = l_journal_124;
+    if (t145 !== null) {
+        const l_j_146 = t145;
+        l_id_start_143 = l_j_146.prefix;
+        if (l_j_146.begun) {
+            l_live_144 = false;
+            const t147 = l_j_146.start_label;
+            for (let t148 = 0; t148 < t147.length; t148++) {
+                const l_entry_149 = t147[t148];
+                let l_known_150 = false;
+                const t151 = l_label_141;
+                for (let t152 = 0; t152 < t151.length; t152++) {
+                    const l_have_153 = t151[t152];
+                    if ((l_have_153 === l_entry_149)) {
+                        l_known_150 = true;
                     }
                 }
-                if ((!l_known_144)) {
-                    l_label_135.push(l_entry_143);
+                if ((!l_known_150)) {
+                    l_label_141.push(l_entry_149);
                 }
             }
         } else {
-            const l_begin_148 = ("{\"kind\":\"begin\",\"ask\":" + $jenc_s(l_j_140.ask) + ",\"label\":" + je_Ls(l_label_135) + "}");
-            const t149 = (yield* f_Ai__record(l_j_140, "begin", l_j_140.ask, l_begin_148));
-            if (!t149.ok) {
-                return t149;
+            const l_begin_154 = ("{\"kind\":\"begin\",\"ask\":" + $jenc_s(l_j_146.ask) + ",\"label\":" + je_Ls(l_label_141) + "}");
+            const t155 = (yield* f_Ai__record(l_j_146, "begin", l_j_146.ask, l_begin_154));
+            if (!t155.ok) {
+                return t155;
             }
         }
     }
-    let t150;
-    if ((l_a_114.max_turns > 0)) {
-        t150 = l_a_114.max_turns;
+    let t156;
+    if ((l_a_120.max_turns > 0)) {
+        t156 = l_a_120.max_turns;
     } else {
-        t150 = 10;
+        t156 = 10;
     }
-    const l_turns_151 = t150;
-    const t152 = l_turns_151;
-    for (let l_turn_153 = 0; l_turn_153 < t152; l_turn_153++) {
-        let l_request_154 = ({ system: l_system_125, messages: c_LT7Message(l_messages_132), tools: c_LT8ToolSpec(l_specs_128), output_schema: l_schema_124, max_tokens: 0 });
-        let l_response_155 = ({ text: "", tool_calls: [], usage: null });
-        let l_recorded_156 = false;
-        const t157 = l_journal_118;
-        if (t157 !== null) {
-            const l_j_158 = t157;
-            const t159 = l_j_158.turns;
-            const t160 = t159.get(l_turn_153);
-            const t161 = (t160 === undefined ? null : c_T13ModelResponse(t160));
-            if (t161 !== null) {
-                const l_r_162 = t161;
-                l_response_155 = c_T13ModelResponse(l_r_162);
-                l_recorded_156 = true;
-                let l_over_163 = "";
-                const t167 = l_response_155.usage;
-                const t164 = l_j_158.turn_ms;
-                const t165 = t164.get(l_turn_153);
-                const t166 = (t165 === undefined ? null : t165);
-                const t168 = f_Ai__replay_charge(t167, (t166 !== null ? t166 : 0), (l_a_114.limits !== null));
-                if (t168.ok) {
+    const l_turns_157 = t156;
+    const t158 = l_turns_157;
+    for (let l_turn_159 = 0; l_turn_159 < t158; l_turn_159++) {
+        let l_request_160 = ({ system: l_system_131, messages: c_LT7Message(l_messages_138), tools: c_LT8ToolSpec(l_specs_134), output_schema: l_schema_130, max_tokens: 0 });
+        let l_response_161 = ({ text: "", tool_calls: [], usage: null });
+        let l_recorded_162 = false;
+        const t163 = l_journal_124;
+        if (t163 !== null) {
+            const l_j_164 = t163;
+            const t165 = l_j_164.turns;
+            const t166 = t165.get(l_turn_159);
+            const t167 = (t166 === undefined ? null : c_T13ModelResponse(t166));
+            if (t167 !== null) {
+                const l_r_168 = t167;
+                l_response_161 = c_T13ModelResponse(l_r_168);
+                l_recorded_162 = true;
+                let l_over_169 = "";
+                const t173 = l_response_161.usage;
+                const t170 = l_j_164.turn_ms;
+                const t171 = t170.get(l_turn_159);
+                const t172 = (t171 === undefined ? null : t171);
+                const t174 = f_Ai__replay_charge(t173, (t172 !== null ? t172 : 0), (l_a_120.limits !== null));
+                if (t174.ok) {
                 } else {
-                    const l_err_169 = t168.e;
-                    l_over_163 = l_err_169.message;
+                    const l_err_175 = t174.e;
+                    l_over_169 = l_err_175.message;
                 }
-                (yield* f_Ai__usage_event(l_events_116, l_response_155.usage, l_label_135));
-                if ((!(l_over_163.length === 0))) {
-                    return $fail($error(l_over_163));
+                (yield* f_Ai__usage_event(l_events_122, l_response_161.usage, l_label_141));
+                if ((!(l_over_169.length === 0))) {
+                    return $fail($error(l_over_169));
                 }
             }
         }
-        if ((!l_recorded_156)) {
-            const t170 = l_events_116;
-            const t171 = { v: l_live_138 };
-            (yield* f_Ai__resume(t170, t171));
-            l_live_138 = t171.v;
-            const t172 = (yield* f_Ai__hold(l_a_114.max_out));
-            if (!t172.ok) {
-                return t172;
+        if ((!l_recorded_162)) {
+            const t176 = l_events_122;
+            const t177 = { v: l_live_144 };
+            (yield* f_Ai__resume(t176, t177));
+            l_live_144 = t177.v;
+            const t178 = (yield* f_Ai__hold(l_a_120.max_out));
+            if (!t178.ok) {
+                return t178;
             }
-            const l_hold_173 = t172.v;
-            l_request_154.max_tokens = l_hold_173;
-            let t174;
-            if ((l_journal_118 !== null)) {
-                t174 = $now();
+            const l_hold_179 = t178.v;
+            l_request_160.max_tokens = l_hold_179;
+            let t180;
+            if ((l_journal_124 !== null)) {
+                t180 = $now();
             } else {
-                t174 = 0;
+                t180 = 0;
             }
-            const l_began_175 = t174;
-            let t176;
-            const t177 = l_a_114.model;
-            const t178 = (yield* t177.vt.complete(t177, l_request_154));
-            if (t178.ok) {
-                t176 = t178.v;
+            const l_began_181 = t180;
+            let t182;
+            const t183 = l_a_120.model;
+            const t184 = (yield* t183.vt.complete(t183, l_request_160));
+            if (t184.ok) {
+                t182 = t184.v;
             } else {
-                const l_err_179 = t178.e;
-                f_Ai__release(l_hold_173);
-                return $fail($error(l_err_179.message));
+                const l_err_185 = t184.e;
+                f_Ai__release(l_hold_179);
+                return $fail($error(l_err_185.message));
             }
-            l_response_155 = t176;
-            const l_problem_180 = f_Ai__usage_problem(l_response_155.usage);
-            if ((!(l_problem_180.length === 0))) {
-                f_Ai__release(l_hold_173);
-                return $fail($error(l_problem_180));
+            l_response_161 = t182;
+            const l_problem_186 = f_Ai__usage_problem(l_response_161.usage);
+            if ((!(l_problem_186.length === 0))) {
+                f_Ai__release(l_hold_179);
+                return $fail($error(l_problem_186));
             }
-            const t181 = l_journal_118;
-            if (t181 !== null) {
-                const l_j_182 = t181;
-                let l_more_183 = "";
-                const t184 = l_response_155.usage;
-                if (t184 !== null) {
-                    const l_u_185 = t184;
-                    l_more_183 = (",\"usage\":" + je_T5Usage(l_u_185));
+            const t187 = l_journal_124;
+            if (t187 !== null) {
+                const l_j_188 = t187;
+                let l_more_189 = "";
+                const t190 = l_response_161.usage;
+                if (t190 !== null) {
+                    const l_u_191 = t190;
+                    l_more_189 = (",\"usage\":" + je_T5Usage(l_u_191));
                 }
-                const l_record_186 = ("{\"kind\":\"turn\",\"ask\":" + $jenc_s(l_j_182.ask) + ",\"n\":" + String(l_turn_153) + ",\"response\":" + je_T15Ai__RecResponse(f_Ai__to_rec(l_response_155)) + l_more_183 + ",\"ms\":" + String(f_Ai__elapsed(l_began_175)) + "}");
-                const t187 = (yield* f_Ai__record(l_j_182, "turn", (l_j_182.ask + ":" + String(l_turn_153)), l_record_186));
-                if (t187.ok) {
+                const l_record_192 = ("{\"kind\":\"turn\",\"ask\":" + $jenc_s(l_j_188.ask) + ",\"n\":" + String(l_turn_159) + ",\"response\":" + je_T15Ai__RecResponse(f_Ai__to_rec(l_response_161)) + l_more_189 + ",\"ms\":" + String(f_Ai__elapsed(l_began_181)) + "}");
+                const t193 = (yield* f_Ai__record(l_j_188, "turn", (l_j_188.ask + ":" + String(l_turn_159)), l_record_192));
+                if (t193.ok) {
                 } else {
-                    const l_err_188 = t187.e;
-                    f_Ai__release(l_hold_173);
-                    return $fail($error(l_err_188.message));
+                    const l_err_194 = t193.e;
+                    f_Ai__release(l_hold_179);
+                    return $fail($error(l_err_194.message));
                 }
             }
-            let l_over_189 = "";
-            const t190 = f_Ai__settle(l_hold_173, l_response_155.usage);
-            if (t190.ok) {
+            let l_over_195 = "";
+            const t196 = f_Ai__settle(l_hold_179, l_response_161.usage);
+            if (t196.ok) {
             } else {
-                const l_err_191 = t190.e;
-                l_over_189 = l_err_191.message;
+                const l_err_197 = t196.e;
+                l_over_195 = l_err_197.message;
             }
-            (yield* f_Ai__usage_event(l_events_116, l_response_155.usage, l_label_135));
-            if ((!(l_over_189.length === 0))) {
-                return $fail($error(l_over_189));
+            (yield* f_Ai__usage_event(l_events_122, l_response_161.usage, l_label_141));
+            if ((!(l_over_195.length === 0))) {
+                return $fail($error(l_over_195));
             }
         }
-        if ((l_response_155.tool_calls.length === 0)) {
-            if (((l_label_135.length > 0) && (!false))) {
-                return $fail($error(("the agent read untrusted data (from " + f_Ai__sources(l_label_135) + "), so its answer type must be Untrusted[...]")));
+        if ((l_response_161.tool_calls.length === 0)) {
+            if (((l_label_141.length > 0) && (!false))) {
+                return $fail($error(("the agent read untrusted data (from " + f_Ai__sources(l_label_141) + "), so its answer type must be Untrusted[...]")));
             }
-            let t192;
-            const t193 = $ok(l_response_155.text);
-            if (t193.ok) {
-                t192 = t193.v;
+            let t198;
+            const t199 = $ok(l_response_161.text);
+            if (t199.ok) {
+                t198 = t199.v;
             } else {
-                const l_err_194 = t193.e;
-                l_invalid_134 = l_err_194.message;
-                if ((l_retries_133 >= 2)) {
-                    return $fail($error(("the answer of the model is not valid: " + l_invalid_134)));
+                const l_err_200 = t199.e;
+                l_invalid_140 = l_err_200.message;
+                if ((l_retries_139 >= 2)) {
+                    return $fail($error(("the answer of the model is not valid: " + l_invalid_140)));
                 }
-                l_retries_133 = $add(l_retries_133, 1, "<std>/ai.lu:1073");
-                let t195;
-                if ((l_response_155.text === "")) {
-                    t195 = "(no answer)";
+                l_retries_139 = $add(l_retries_139, 1, "<std>/ai.lu:1073");
+                let t201;
+                if ((l_response_161.text === "")) {
+                    t201 = "(no answer)";
                 } else {
-                    t195 = l_response_155.text;
+                    t201 = l_response_161.text;
                 }
-                const l_said_196 = t195;
-                l_messages_132.push(f_Ai__message("assistant", l_said_196));
-                l_messages_132.push(f_Ai__message("user", ("Your answer is not valid (" + l_invalid_134 + "). Answer again, only with JSON that follows the schema.")));
+                const l_said_202 = t201;
+                l_messages_138.push(f_Ai__message("assistant", l_said_202));
+                l_messages_138.push(f_Ai__message("user", ("Your answer is not valid (" + l_invalid_140 + "). Answer again, only with JSON that follows the schema.")));
                 continue;
             }
-            const l_answer_197 = t192;
-            const t198 = l_journal_118;
-            if (t198 !== null) {
-                const l_j_199 = t198;
-                if ((l_j_199.answer === null)) {
-                    const t200 = l_events_116;
-                    const t201 = { v: l_live_138 };
-                    (yield* f_Ai__resume(t200, t201));
-                    l_live_138 = t201.v;
-                    const t202 = (yield* f_Ai__save_answer(l_j_199, $jenc_s(l_answer_197), "str", false));
-                    if (!t202.ok) {
-                        return t202;
+            const l_answer_203 = t198;
+            const t204 = l_journal_124;
+            if (t204 !== null) {
+                const l_j_205 = t204;
+                if ((l_j_205.answer === null)) {
+                    const t206 = l_events_122;
+                    const t207 = { v: l_live_144 };
+                    (yield* f_Ai__resume(t206, t207));
+                    l_live_144 = t207.v;
+                    const t208 = (yield* f_Ai__save_answer(l_j_205, $jenc_s(l_answer_203), "str", false));
+                    if (!t208.ok) {
+                        return t208;
                     }
                 }
             }
-            return $ok(l_answer_197);
+            return $ok(l_answer_203);
         }
-        if ((l_response_155.text !== "")) {
-            (yield* f_Ai__emit(l_events_116, f_Ai__event("text", l_response_155.text, "", "", l_label_135)));
+        if ((l_response_161.text !== "")) {
+            (yield* f_Ai__emit(l_events_122, f_Ai__event("text", l_response_161.text, "", "", l_label_141)));
         }
-        l_messages_132.push(({ role: "assistant", content: l_response_155.text, tool_calls: c_LT8ToolCall(l_response_155.tool_calls), tool_call_id: "" }));
-        const l_started_203 = c_Ls(l_label_135);
-        const l_under_204 = (l_started_203.length > 0);
-        let l_reads_205 = [];
-        let l_ids_206 = [];
-        let l_names_207 = [];
-        let l_tasks_208 = [];
-        let l_kept_209 = [];
-        let l_parked_210 = [];
-        let l_adds_211 = [];
-        let l_waiting_212 = [];
-        let l_expired_213 = "";
-        const t214 = l_response_155.tool_calls;
-        for (let t215 = 0; t215 < t214.length; t215++) {
-            const l_model_call_216 = t214[t215];
-            const l_tool_217 = f_Ai__find_tool(l_a_114.tools, l_model_call_216.name);
-            l_seq_136 = $add(l_seq_136, 1, "<std>/ai.lu:1115");
-            let l_call_218 = c_T8ToolCall(l_model_call_216);
-            l_call_218.id = (l_id_start_137 + "call-" + String(l_seq_136));
-            if ((l_tool_217 === null)) {
-                l_call_218.name = "unknown";
+        l_messages_138.push(({ role: "assistant", content: l_response_161.text, tool_calls: c_LT8ToolCall(l_response_161.tool_calls), tool_call_id: "" }));
+        const l_started_209 = c_Ls(l_label_141);
+        const l_under_210 = (l_started_209.length > 0);
+        let l_reads_211 = [];
+        let l_ids_212 = [];
+        let l_names_213 = [];
+        let l_tasks_214 = [];
+        let l_kept_215 = [];
+        let l_parked_216 = [];
+        let l_adds_217 = [];
+        let l_waiting_218 = [];
+        let l_expired_219 = "";
+        const t220 = l_response_161.tool_calls;
+        for (let t221 = 0; t221 < t220.length; t221++) {
+            const l_model_call_222 = t220[t221];
+            const l_tool_223 = f_Ai__find_tool(l_a_120.tools, l_model_call_222.name);
+            l_seq_142 = $add(l_seq_142, 1, "<std>/ai.lu:1115");
+            let l_call_224 = c_T8ToolCall(l_model_call_222);
+            l_call_224.id = (l_id_start_143 + "call-" + String(l_seq_142));
+            if ((l_tool_223 === null)) {
+                l_call_224.name = "unknown";
             }
-            l_ids_206.push(l_call_218.id);
-            l_names_207.push(l_call_218.name);
-            (yield* f_Ai__emit(l_events_116, f_Ai__event("tool_call", l_call_218.input, l_call_218.name, l_call_218.id, l_started_203)));
-            let l_needs_219 = false;
-            let l_source_220 = false;
-            const t221 = l_tool_217;
-            if (t221 !== null) {
-                const l_t_222 = t221;
-                l_needs_219 = l_t_222.approval;
-                l_source_220 = (!l_t_222.trusted);
-                if (((l_under_204 && (!l_t_222.contained)) && (!l_t_222.bounded))) {
-                    l_needs_219 = true;
+            l_ids_212.push(l_call_224.id);
+            l_names_213.push(l_call_224.name);
+            (yield* f_Ai__emit(l_events_122, f_Ai__event("tool_call", l_call_224.input, l_call_224.name, l_call_224.id, l_started_209)));
+            let l_needs_225 = false;
+            let l_source_226 = false;
+            const t227 = l_tool_223;
+            if (t227 !== null) {
+                const l_t_228 = t227;
+                l_needs_225 = l_t_228.approval;
+                l_source_226 = (!l_t_228.trusted);
+                if (((l_under_210 && (!l_t_228.contained)) && (!l_t_228.bounded))) {
+                    l_needs_225 = true;
                 }
             }
-            let l_done_223 = null;
-            const t224 = l_journal_118;
-            if (t224 !== null) {
-                const l_j_225 = t224;
-                const t226 = l_j_225.results;
-                const t227 = t226.get(l_call_218.id);
-                l_done_223 = (t227 === undefined ? null : c_T13Ai__ResultRec(t227));
+            let l_done_229 = null;
+            const t230 = l_journal_124;
+            if (t230 !== null) {
+                const l_j_231 = t230;
+                const t232 = l_j_231.results;
+                const t233 = t232.get(l_call_224.id);
+                l_done_229 = (t233 === undefined ? null : c_T13Ai__ResultRec(t233));
             }
-            const t228 = l_done_223;
-            if (t228 !== null) {
-                const l_r_229 = t228;
-                if (l_needs_219) {
-                    (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_call_218.id, l_started_203)));
+            const t234 = l_done_229;
+            if (t234 !== null) {
+                const l_r_235 = t234;
+                if (l_needs_225) {
+                    (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_call_224.id, l_started_209)));
                 }
-                let l_entries_230 = c_Ls(l_r_229.label);
-                const t231 = l_journal_118;
-                if (t231 !== null) {
-                    const l_j_232 = t231;
-                    const t233 = l_j_232.taints;
-                    const t234 = t233.get(l_call_218.id);
-                    const t235 = (t234 === undefined ? null : c_Ls(t234));
-                    if (t235 !== null) {
-                        const l_more_236 = t235;
-                        const t237 = l_more_236;
-                        for (let t238 = 0; t238 < t237.length; t238++) {
-                            const l_entry_239 = t237[t238];
-                            l_entries_230.push(l_entry_239);
+                let l_entries_236 = c_Ls(l_r_235.label);
+                const t237 = l_journal_124;
+                if (t237 !== null) {
+                    const l_j_238 = t237;
+                    const t239 = l_j_238.taints;
+                    const t240 = t239.get(l_call_224.id);
+                    const t241 = (t240 === undefined ? null : c_Ls(t240));
+                    if (t241 !== null) {
+                        const l_more_242 = t241;
+                        const t243 = l_more_242;
+                        for (let t244 = 0; t244 < t243.length; t244++) {
+                            const l_entry_245 = t243[t244];
+                            l_entries_236.push(l_entry_245);
                         }
                     }
-                    if (l_source_220) {
-                        const l_entry_240 = (l_call_218.name + " (" + l_call_218.id + ")");
-                        let l_have_241 = false;
-                        const t242 = l_entries_230;
-                        for (let t243 = 0; t243 < t242.length; t243++) {
-                            const l_known_244 = t242[t243];
-                            if ((l_known_244 === l_entry_240)) {
-                                l_have_241 = true;
+                    if (l_source_226) {
+                        const l_entry_246 = (l_call_224.name + " (" + l_call_224.id + ")");
+                        let l_have_247 = false;
+                        const t248 = l_entries_236;
+                        for (let t249 = 0; t249 < t248.length; t249++) {
+                            const l_known_250 = t248[t249];
+                            if ((l_known_250 === l_entry_246)) {
+                                l_have_247 = true;
                             }
                         }
-                        if ((!l_have_241)) {
-                            const t245 = (yield* f_Ai__save_taint(l_j_232, l_call_218.id, l_entry_240));
-                            if (!t245.ok) {
-                                return t245;
+                        if ((!l_have_247)) {
+                            const t251 = (yield* f_Ai__save_taint(l_j_238, l_call_224.id, l_entry_246));
+                            if (!t251.ok) {
+                                return t251;
                             }
-                            l_entries_230.push(l_entry_240);
+                            l_entries_236.push(l_entry_246);
                         }
                     }
                 }
-                const t246 = l_entries_230;
-                for (let t247 = 0; t247 < t246.length; t247++) {
-                    const l_entry_248 = t246[t247];
-                    l_reads_205.push(l_entry_248);
+                const t252 = l_entries_236;
+                for (let t253 = 0; t253 < t252.length; t253++) {
+                    const l_entry_254 = t252[t253];
+                    l_reads_211.push(l_entry_254);
                 }
-                const l_output_249 = l_r_229.output;
-                const t250 = l_r_229.ms;
-                const l_took_251 = f_Ai__ms((t250 !== null ? t250 : 0));
-                const t254 = l_tasks_208;
-                const t252 = l_output_249;
-                const t253 = l_took_251;
-                t254.push($spawn($closure(function* () {
-                    return ({ text: t252, ms: t253 });
+                const l_output_255 = l_r_235.output;
+                const t256 = l_r_235.ms;
+                const l_took_257 = f_Ai__ms((t256 !== null ? t256 : 0));
+                const t260 = l_tasks_214;
+                const t258 = l_output_255;
+                const t259 = l_took_257;
+                t260.push($spawn($closure(function* () {
+                    return ({ text: t258, ms: t259 });
                 }), null));
-                l_kept_209.push(true);
-                l_parked_210.push(false);
-                l_adds_211.push("");
+                l_kept_215.push(true);
+                l_parked_216.push(false);
+                l_adds_217.push("");
                 continue;
             }
-            const t255 = l_events_116;
-            const t256 = { v: l_live_138 };
-            (yield* f_Ai__resume(t255, t256));
-            l_live_138 = t256.v;
-            let l_denied_257 = "";
-            let l_park_258 = false;
-            if (l_needs_219) {
-                l_denied_257 = "error: a person did not approve this call";
-                const t259 = l_journal_118;
-                if (t259 !== null) {
-                    const l_j_260 = t259;
-                    const t261 = l_j_260.decisions;
-                    const t262 = t261.get(l_call_218.id);
-                    let l_verdict_263 = (t262 === undefined ? null : t262);
-                    if (((l_verdict_263 === null) && l_j_260.waits.has(l_call_218.id))) {
-                        const t264 = l_j_260.decided;
-                        const t265 = t264.get(l_call_218.id);
-                        l_verdict_263 = (t265 === undefined ? null : t265);
-                        const t266 = l_verdict_263;
-                        if (t266 !== null) {
-                            const l_v_267 = t266;
-                            const t268 = (yield* f_Ai__save_decision(l_j_260, l_call_218.id, l_v_267, "person", 0));
-                            if (!t268.ok) {
-                                return t268;
+            const t261 = l_events_122;
+            const t262 = { v: l_live_144 };
+            (yield* f_Ai__resume(t261, t262));
+            l_live_144 = t262.v;
+            let l_denied_263 = "";
+            let l_park_264 = false;
+            if (l_needs_225) {
+                l_denied_263 = "error: a person did not approve this call";
+                const t265 = l_journal_124;
+                if (t265 !== null) {
+                    const l_j_266 = t265;
+                    const t267 = l_j_266.decisions;
+                    const t268 = t267.get(l_call_224.id);
+                    let l_verdict_269 = (t268 === undefined ? null : t268);
+                    if (((l_verdict_269 === null) && l_j_266.waits.has(l_call_224.id))) {
+                        const t270 = l_j_266.decided;
+                        const t271 = t270.get(l_call_224.id);
+                        l_verdict_269 = (t271 === undefined ? null : t271);
+                        const t272 = l_verdict_269;
+                        if (t272 !== null) {
+                            const l_v_273 = t272;
+                            const t274 = (yield* f_Ai__save_decision(l_j_266, l_call_224.id, l_v_273, "person", 0));
+                            if (!t274.ok) {
+                                return t274;
                             }
                         }
                     }
-                    if (((l_verdict_263 === null) && (!l_under_204))) {
-                        const t269 = l_j_260.fn_decisions;
-                        const t270 = t269.get(l_call_218.id);
-                        l_verdict_263 = (t270 === undefined ? null : t270);
+                    if (((l_verdict_269 === null) && (!l_under_210))) {
+                        const t275 = l_j_266.fn_decisions;
+                        const t276 = t275.get(l_call_224.id);
+                        l_verdict_269 = (t276 === undefined ? null : t276);
                     }
-                    let l_shown_271 = c_T8ToolCall(l_call_218);
-                    l_shown_271.untrusted_from = c_Ls(l_started_203);
-                    const t272 = l_verdict_263;
-                    if (t272 !== null) {
-                        const l_v_273 = t272;
-                        (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_call_218.id, l_started_203)));
-                        if (l_v_273) {
-                            l_denied_257 = "";
+                    let l_shown_277 = c_T8ToolCall(l_call_224);
+                    l_shown_277.untrusted_from = c_Ls(l_started_209);
+                    const t278 = l_verdict_269;
+                    if (t278 !== null) {
+                        const l_v_279 = t278;
+                        (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_call_224.id, l_started_209)));
+                        if (l_v_279) {
+                            l_denied_263 = "";
                         }
                     } else {
-                        if ((((l_a_114.approvals === null) && (!l_under_204)) && (l_a_114.approve !== null))) {
-                            const t274 = l_a_114.approve;
-                            if (t274 !== null) {
-                                const l_decide_275 = t274;
-                                (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_call_218.id, l_started_203)));
-                                const t276 = l_decide_275;
-                                const l_yes_277 = (yield* t276(l_call_218));
-                                const t278 = (yield* f_Ai__save_decision(l_j_260, l_call_218.id, l_yes_277, "fn", 0));
-                                if (!t278.ok) {
-                                    return t278;
+                        if ((((l_a_120.approvals === null) && (!l_under_210)) && (l_a_120.approve !== null))) {
+                            const t280 = l_a_120.approve;
+                            if (t280 !== null) {
+                                const l_decide_281 = t280;
+                                (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_call_224.id, l_started_209)));
+                                const t282 = l_decide_281;
+                                const l_yes_283 = (yield* t282(l_call_224));
+                                const t284 = (yield* f_Ai__save_decision(l_j_266, l_call_224.id, l_yes_283, "fn", 0));
+                                if (!t284.ok) {
+                                    return t284;
                                 }
-                                if (l_yes_277) {
-                                    l_denied_257 = "";
+                                if (l_yes_283) {
+                                    l_denied_263 = "";
                                 }
                             }
                         } else {
-                            if ((!l_j_260.waits.has(l_call_218.id))) {
-                                const t279 = (yield* f_Ai__save_wait(l_j_260, l_shown_271, 0));
-                                if (!t279.ok) {
-                                    return t279;
+                            if ((!l_j_266.waits.has(l_call_224.id))) {
+                                const t285 = (yield* f_Ai__save_wait(l_j_266, l_shown_277, 0));
+                                if (!t285.ok) {
+                                    return t285;
                                 }
                             }
-                            const t280 = l_a_114.approvals;
-                            if (t280 !== null) {
-                                const l_hub_281 = t280;
-                                const l_ticket_282 = (yield* m_9Approvals_Ai__wait_for(l_hub_281, l_shown_271));
-                                (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_ticket_282.id, l_started_203)));
-                                const t283 = (yield* m_9Approvals_Ai__answer(l_hub_281, l_ticket_282));
-                                if (t283 !== null) {
-                                    const l_yes_284 = t283;
-                                    const t285 = (yield* f_Ai__save_decision(l_j_260, l_call_218.id, l_yes_284, "person", 0));
-                                    if (!t285.ok) {
-                                        return t285;
+                            const t286 = l_a_120.approvals;
+                            if (t286 !== null) {
+                                const l_hub_287 = t286;
+                                const l_ticket_288 = (yield* m_9Approvals_Ai__wait_for(l_hub_287, l_shown_277));
+                                (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_ticket_288.id, l_started_209)));
+                                const t289 = (yield* m_9Approvals_Ai__answer(l_hub_287, l_ticket_288));
+                                if (t289 !== null) {
+                                    const l_yes_290 = t289;
+                                    const t291 = (yield* f_Ai__save_decision(l_j_266, l_call_224.id, l_yes_290, "person", 0));
+                                    if (!t291.ok) {
+                                        return t291;
                                     }
-                                    if (l_yes_284) {
-                                        l_denied_257 = "";
+                                    if (l_yes_290) {
+                                        l_denied_263 = "";
                                     }
                                 } else {
-                                    l_park_258 = true;
-                                    l_expired_213 = f_Ai__expired();
+                                    l_park_264 = true;
+                                    l_expired_219 = f_Ai__expired();
                                 }
                             } else {
-                                (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_call_218.id, l_started_203)));
-                                l_park_258 = true;
-                                l_waiting_212.push(c_T8ToolCall(l_shown_271));
+                                (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_call_224.id, l_started_209)));
+                                l_park_264 = true;
+                                l_waiting_218.push(c_T8ToolCall(l_shown_277));
                             }
                         }
                     }
                 } else {
-                    const t286 = l_a_114.approvals;
-                    if (t286 !== null) {
-                        const l_hub_287 = t286;
-                        let l_shown_288 = c_T8ToolCall(l_call_218);
-                        l_shown_288.untrusted_from = c_Ls(l_started_203);
-                        const l_ticket_289 = (yield* m_9Approvals_Ai__wait_for(l_hub_287, l_shown_288));
-                        (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_ticket_289.id, l_started_203)));
-                        const t290 = (yield* m_9Approvals_Ai__answer(l_hub_287, l_ticket_289));
-                        if ((t290 !== null ? t290 : false)) {
-                            l_denied_257 = "";
+                    const t292 = l_a_120.approvals;
+                    if (t292 !== null) {
+                        const l_hub_293 = t292;
+                        let l_shown_294 = c_T8ToolCall(l_call_224);
+                        l_shown_294.untrusted_from = c_Ls(l_started_209);
+                        const l_ticket_295 = (yield* m_9Approvals_Ai__wait_for(l_hub_293, l_shown_294));
+                        (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_ticket_295.id, l_started_209)));
+                        const t296 = (yield* m_9Approvals_Ai__answer(l_hub_293, l_ticket_295));
+                        if ((t296 !== null ? t296 : false)) {
+                            l_denied_263 = "";
                         }
                     } else {
-                        if (l_under_204) {
-                            l_denied_257 = ("error: " + l_call_218.name + " cannot run: this agent read untrusted data (from " + f_Ai__sources(l_started_203) + "), and a person must approve what it sends out");
-                            (yield* f_Ai__emit(l_events_116, f_Ai__event("blocked", l_denied_257, l_call_218.name, l_call_218.id, l_started_203)));
+                        if (l_under_210) {
+                            l_denied_263 = ("error: " + l_call_224.name + " cannot run: this agent read untrusted data (from " + f_Ai__sources(l_started_209) + "), and a person must approve what it sends out");
+                            (yield* f_Ai__emit(l_events_122, f_Ai__event("blocked", l_denied_263, l_call_224.name, l_call_224.id, l_started_209)));
                         } else {
-                            const t291 = l_a_114.approve;
-                            if (t291 !== null) {
-                                const l_decide_292 = t291;
-                                (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_call_218.name, l_call_218.id, l_started_203)));
-                                const t293 = l_decide_292;
-                                if ((yield* t293(l_call_218))) {
-                                    l_denied_257 = "";
+                            const t297 = l_a_120.approve;
+                            if (t297 !== null) {
+                                const l_decide_298 = t297;
+                                (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_call_224.name, l_call_224.id, l_started_209)));
+                                const t299 = l_decide_298;
+                                if ((yield* t299(l_call_224))) {
+                                    l_denied_263 = "";
                                 }
                             } else {
-                                l_denied_257 = "error: this tool needs a person's approval, and the agent has no `approvals`";
+                                l_denied_263 = "error: this tool needs a person's approval, and the agent has no `approvals`";
                             }
                         }
                     }
                 }
             }
-            if (((!l_park_258) && (l_denied_257 === ""))) {
-                const l_why_294 = $budget_check();
-                if ((!(l_why_294.length === 0))) {
-                    l_park_258 = true;
-                    l_expired_213 = l_why_294;
+            if (((!l_park_264) && (l_denied_263 === ""))) {
+                const l_why_300 = $budget_check();
+                if ((!(l_why_300.length === 0))) {
+                    l_park_264 = true;
+                    l_expired_219 = l_why_300;
                 }
             }
-            let l_call_key_295 = "";
-            const t296 = l_journal_118;
-            if (t296 !== null) {
-                const l_j_297 = t296;
+            let l_call_key_301 = "";
+            const t302 = l_journal_124;
+            if (t302 !== null) {
+                const l_j_303 = t302;
                 if (true) {
-                    if (((!l_park_258) && (l_denied_257 === ""))) {
-                        l_call_key_295 = (l_j_297.key_prefix + $slice(l_call_218.id, $len(l_j_297.prefix), $len(l_call_218.id), "<std>/ai.lu:1281"));
-                        let l_way_out_298 = false;
-                        let l_idem_now_299 = false;
-                        const t300 = l_tool_217;
-                        if (t300 !== null) {
-                            const l_t_301 = t300;
-                            l_way_out_298 = ((!l_t_301.contained) && (!l_t_301.bounded));
-                            l_idem_now_299 = l_t_301.idempotent;
+                    if (((!l_park_264) && (l_denied_263 === ""))) {
+                        l_call_key_301 = (l_j_303.key_prefix + $slice(l_call_224.id, $len(l_j_303.prefix), $len(l_call_224.id), "<std>/ai.lu:1281"));
+                        let l_way_out_304 = false;
+                        let l_idem_now_305 = false;
+                        const t306 = l_tool_223;
+                        if (t306 !== null) {
+                            const l_t_307 = t306;
+                            l_way_out_304 = ((!l_t_307.contained) && (!l_t_307.bounded));
+                            l_idem_now_305 = l_t_307.idempotent;
                         }
-                        let l_tries_302 = 0;
-                        let l_was_way_out_303 = false;
-                        let l_was_idem_304 = false;
-                        const t305 = l_j_297.starts;
-                        const t306 = t305.get(l_call_218.id);
-                        const t307 = (t306 === undefined ? null : c_T11Ai__Started(t306));
-                        if (t307 !== null) {
-                            const l_s_308 = t307;
-                            l_tries_302 = l_s_308.n;
-                            l_was_way_out_303 = l_s_308.way_out;
-                            l_was_idem_304 = l_s_308.idempotent;
+                        let l_tries_308 = 0;
+                        let l_was_way_out_309 = false;
+                        let l_was_idem_310 = false;
+                        const t311 = l_j_303.starts;
+                        const t312 = t311.get(l_call_224.id);
+                        const t313 = (t312 === undefined ? null : c_T11Ai__Started(t312));
+                        if (t313 !== null) {
+                            const l_s_314 = t313;
+                            l_tries_308 = l_s_314.n;
+                            l_was_way_out_309 = l_s_314.way_out;
+                            l_was_idem_310 = l_s_314.idempotent;
                         }
-                        if ((((l_tries_302 > 0) && l_was_way_out_303) && (!(l_was_idem_304 && l_idem_now_299)))) {
-                            const l_doubt_309 = f_Ai__doubt_key(l_call_218.id, l_tries_302);
-                            const t310 = l_j_297.doubt_decisions;
-                            const t311 = t310.get(l_doubt_309);
-                            let l_verdict_312 = (t311 === undefined ? null : t311);
-                            if (((l_verdict_312 === null) && l_j_297.doubt_waits.has(l_doubt_309))) {
-                                const t313 = l_j_297.doubt_decided;
-                                const t314 = t313.get(l_doubt_309);
-                                l_verdict_312 = (t314 === undefined ? null : t314);
-                                const t315 = l_verdict_312;
-                                if (t315 !== null) {
-                                    const l_v_316 = t315;
-                                    const t317 = (yield* f_Ai__save_decision(l_j_297, l_call_218.id, l_v_316, "person", l_tries_302));
-                                    if (!t317.ok) {
-                                        return t317;
+                        if ((((l_tries_308 > 0) && l_was_way_out_309) && (!(l_was_idem_310 && l_idem_now_305)))) {
+                            const l_doubt_315 = f_Ai__doubt_key(l_call_224.id, l_tries_308);
+                            const t316 = l_j_303.doubt_decisions;
+                            const t317 = t316.get(l_doubt_315);
+                            let l_verdict_318 = (t317 === undefined ? null : t317);
+                            if (((l_verdict_318 === null) && l_j_303.doubt_waits.has(l_doubt_315))) {
+                                const t319 = l_j_303.doubt_decided;
+                                const t320 = t319.get(l_doubt_315);
+                                l_verdict_318 = (t320 === undefined ? null : t320);
+                                const t321 = l_verdict_318;
+                                if (t321 !== null) {
+                                    const l_v_322 = t321;
+                                    const t323 = (yield* f_Ai__save_decision(l_j_303, l_call_224.id, l_v_322, "person", l_tries_308));
+                                    if (!t323.ok) {
+                                        return t323;
                                     }
                                 }
                             }
-                            const l_real_318 = l_model_call_216.name;
-                            let l_shown_319 = c_T8ToolCall(l_call_218);
-                            l_shown_319.name = l_real_318;
-                            l_shown_319.untrusted_from = c_Ls(l_started_203);
-                            l_shown_319.in_doubt = true;
-                            (yield* f_Ai__emit(l_events_116, f_Ai__event("in_doubt", l_call_218.input, l_real_318, l_call_218.id, l_started_203)));
-                            const t320 = l_verdict_312;
-                            if (t320 !== null) {
-                                const l_v_321 = t320;
-                                (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_real_318, l_call_218.id, l_started_203)));
-                                if ((!l_v_321)) {
-                                    l_denied_257 = f_Ai__not_again(l_real_318);
+                            const l_real_324 = l_model_call_222.name;
+                            let l_shown_325 = c_T8ToolCall(l_call_224);
+                            l_shown_325.name = l_real_324;
+                            l_shown_325.untrusted_from = c_Ls(l_started_209);
+                            l_shown_325.in_doubt = true;
+                            (yield* f_Ai__emit(l_events_122, f_Ai__event("in_doubt", l_call_224.input, l_real_324, l_call_224.id, l_started_209)));
+                            const t326 = l_verdict_318;
+                            if (t326 !== null) {
+                                const l_v_327 = t326;
+                                (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_real_324, l_call_224.id, l_started_209)));
+                                if ((!l_v_327)) {
+                                    l_denied_263 = f_Ai__not_again(l_real_324);
                                 } else {
-                                    if ((l_tool_217 === null)) {
-                                        l_denied_257 = f_Ai__gone(l_real_318);
+                                    if ((l_tool_223 === null)) {
+                                        l_denied_263 = f_Ai__gone(l_real_324);
                                     }
                                 }
                             } else {
-                                if ((!l_j_297.doubt_waits.has(l_doubt_309))) {
-                                    const t322 = (yield* f_Ai__save_wait(l_j_297, l_shown_319, l_tries_302));
-                                    if (!t322.ok) {
-                                        return t322;
+                                if ((!l_j_303.doubt_waits.has(l_doubt_315))) {
+                                    const t328 = (yield* f_Ai__save_wait(l_j_303, l_shown_325, l_tries_308));
+                                    if (!t328.ok) {
+                                        return t328;
                                     }
                                 }
-                                const t323 = l_a_114.approvals;
-                                if (t323 !== null) {
-                                    const l_hub_324 = t323;
-                                    const l_ticket_325 = (yield* m_9Approvals_Ai__wait_for(l_hub_324, l_shown_319));
-                                    (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_real_318, l_ticket_325.id, l_started_203)));
-                                    const t326 = (yield* m_9Approvals_Ai__answer(l_hub_324, l_ticket_325));
-                                    if (t326 !== null) {
-                                        const l_yes_327 = t326;
-                                        const t328 = (yield* f_Ai__save_decision(l_j_297, l_call_218.id, l_yes_327, "person", l_tries_302));
-                                        if (!t328.ok) {
-                                            return t328;
+                                const t329 = l_a_120.approvals;
+                                if (t329 !== null) {
+                                    const l_hub_330 = t329;
+                                    const l_ticket_331 = (yield* m_9Approvals_Ai__wait_for(l_hub_330, l_shown_325));
+                                    (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_real_324, l_ticket_331.id, l_started_209)));
+                                    const t332 = (yield* m_9Approvals_Ai__answer(l_hub_330, l_ticket_331));
+                                    if (t332 !== null) {
+                                        const l_yes_333 = t332;
+                                        const t334 = (yield* f_Ai__save_decision(l_j_303, l_call_224.id, l_yes_333, "person", l_tries_308));
+                                        if (!t334.ok) {
+                                            return t334;
                                         }
-                                        if ((!l_yes_327)) {
-                                            l_denied_257 = f_Ai__not_again(l_real_318);
+                                        if ((!l_yes_333)) {
+                                            l_denied_263 = f_Ai__not_again(l_real_324);
                                         } else {
-                                            if ((l_tool_217 === null)) {
-                                                l_denied_257 = f_Ai__gone(l_real_318);
+                                            if ((l_tool_223 === null)) {
+                                                l_denied_263 = f_Ai__gone(l_real_324);
                                             }
                                         }
                                     } else {
-                                        l_park_258 = true;
-                                        l_expired_213 = f_Ai__expired();
+                                        l_park_264 = true;
+                                        l_expired_219 = f_Ai__expired();
                                     }
                                 } else {
-                                    (yield* f_Ai__emit(l_events_116, f_Ai__event("approval", l_call_218.input, l_real_318, l_call_218.id, l_started_203)));
-                                    l_park_258 = true;
-                                    l_waiting_212.push(c_T8ToolCall(l_shown_319));
+                                    (yield* f_Ai__emit(l_events_122, f_Ai__event("approval", l_call_224.input, l_real_324, l_call_224.id, l_started_209)));
+                                    l_park_264 = true;
+                                    l_waiting_218.push(c_T8ToolCall(l_shown_325));
                                 }
                             }
                         }
-                        if (((!l_park_258) && (l_denied_257 === ""))) {
-                            const l_why_329 = $budget_check();
-                            if ((!(l_why_329.length === 0))) {
-                                l_park_258 = true;
-                                l_expired_213 = l_why_329;
+                        if (((!l_park_264) && (l_denied_263 === ""))) {
+                            const l_why_335 = $budget_check();
+                            if ((!(l_why_335.length === 0))) {
+                                l_park_264 = true;
+                                l_expired_219 = l_why_335;
                             }
                         }
-                        if (((((!l_park_258) && (l_denied_257 === "")) && (!(l_tool_217 === null))) && (l_way_out_298 || (l_tries_302 > 0)))) {
-                            const t330 = (yield* f_Ai__save_start(l_j_297, l_call_218.id, l_call_218.name, (l_way_out_298 || l_was_way_out_303), l_idem_now_299));
-                            if (!t330.ok) {
-                                return t330;
+                        if (((((!l_park_264) && (l_denied_263 === "")) && (!(l_tool_223 === null))) && (l_way_out_304 || (l_tries_308 > 0)))) {
+                            const t336 = (yield* f_Ai__save_start(l_j_303, l_call_224.id, l_call_224.name, (l_way_out_304 || l_was_way_out_309), l_idem_now_305));
+                            if (!t336.ok) {
+                                return t336;
                             }
                         }
                     }
                 }
             }
-            const l_task_key_331 = l_call_key_295;
-            let t332;
-            const t333 = l_tool_217;
-            if (t333 !== null) {
-                const l_t_334 = t333;
-                t332 = l_t_334.run;
+            const l_task_key_337 = l_call_key_301;
+            let t338;
+            const t339 = l_tool_223;
+            if (t339 !== null) {
+                const l_t_340 = t339;
+                t338 = l_t_340.run;
             } else {
-                t332 = null;
+                t338 = null;
             }
-            const l_run_335 = t332;
-            const l_name_336 = l_model_call_216.name;
-            const l_input_337 = l_call_218.input;
-            let l_add_338 = "";
-            const l_timed_339 = (l_journal_118 !== null);
-            if (l_park_258) {
-                l_tasks_208.push($spawn($closure(function* () {
+            const l_run_341 = t338;
+            const l_name_342 = l_model_call_222.name;
+            const l_input_343 = l_call_224.input;
+            let l_add_344 = "";
+            const l_timed_345 = (l_journal_124 !== null);
+            if (l_park_264) {
+                l_tasks_214.push($spawn($closure(function* () {
                     return ({ text: "", ms: 0 });
                 }), null));
             } else {
-                if ((l_denied_257 !== "")) {
-                    const t341 = l_tasks_208;
-                    const t340 = l_denied_257;
-                    t341.push($spawn($closure(function* () {
-                        return ({ text: t340, ms: 0 });
+                if ((l_denied_263 !== "")) {
+                    const t347 = l_tasks_214;
+                    const t346 = l_denied_263;
+                    t347.push($spawn($closure(function* () {
+                        return ({ text: t346, ms: 0 });
                     }), null));
                 } else {
-                    const t352 = l_tasks_208;
-                    const t342 = l_task_key_331;
-                    const t343 = l_timed_339;
-                    const t344 = l_run_335;
-                    const t345 = l_name_336;
-                    const t346 = l_input_337;
-                    t352.push($spawn($closure(function* () {
-                        $task_key_set(t342);
-                        let t347;
-                        if (t343) {
-                            t347 = $now();
+                    const t358 = l_tasks_214;
+                    const t348 = l_task_key_337;
+                    const t349 = l_timed_345;
+                    const t350 = l_run_341;
+                    const t351 = l_name_342;
+                    const t352 = l_input_343;
+                    t358.push($spawn($closure(function* () {
+                        $task_key_set(t348);
+                        let t353;
+                        if (t349) {
+                            t353 = $now();
                         } else {
-                            t347 = 0;
+                            t353 = 0;
                         }
-                        const l_began_348 = t347;
-                        const l_text_349 = (yield* f_Ai__run_tool(t344, t345, t346));
-                        const t351 = l_text_349;
-                        let t350;
-                        if (t343) {
-                            t350 = f_Ai__elapsed(l_began_348);
+                        const l_began_354 = t353;
+                        const l_text_355 = (yield* f_Ai__run_tool(t350, t351, t352));
+                        const t357 = l_text_355;
+                        let t356;
+                        if (t349) {
+                            t356 = f_Ai__elapsed(l_began_354);
                         } else {
-                            t350 = 0;
+                            t356 = 0;
                         }
-                        return ({ text: t351, ms: t350 });
+                        return ({ text: t357, ms: t356 });
                     }), null));
-                    if (l_source_220) {
-                        l_add_338 = (l_call_218.name + " (" + l_call_218.id + ")");
-                        l_reads_205.push(l_add_338);
+                    if (l_source_226) {
+                        l_add_344 = (l_call_224.name + " (" + l_call_224.id + ")");
+                        l_reads_211.push(l_add_344);
                     }
                 }
             }
-            l_kept_209.push(false);
-            l_parked_210.push(l_park_258);
-            l_adds_211.push(l_add_338);
+            l_kept_215.push(false);
+            l_parked_216.push(l_park_264);
+            l_adds_217.push(l_add_344);
         }
-        const t353 = l_reads_205;
-        for (let t354 = 0; t354 < t353.length; t354++) {
-            const l_r_355 = t353[t354];
-            l_label_135.push(l_r_355);
+        const t359 = l_reads_211;
+        for (let t360 = 0; t360 < t359.length; t360++) {
+            const l_r_361 = t359[t360];
+            l_label_141.push(l_r_361);
         }
-        let l_i_356 = 0;
-        let l_replayed_ms_357 = 0;
-        const t358 = l_tasks_208;
-        for (let t359 = 0; t359 < t358.length; t359++) {
-            const l_t_360 = t358[t359];
-            const l_took_361 = (yield* $wait(l_t_360));
-            const l_output_362 = l_took_361.text;
-            if ((!$at(l_parked_210, l_i_356, "<std>/ai.lu:1407"))) {
-                (yield* f_Ai__emit(l_events_116, f_Ai__event("tool_result", l_output_362, $at(l_names_207, l_i_356, "<std>/ai.lu:1408"), $at(l_ids_206, l_i_356, "<std>/ai.lu:1408"), l_label_135)));
-                if (($at(l_kept_209, l_i_356, "<std>/ai.lu:1409") && (l_took_361.ms > l_replayed_ms_357))) {
-                    l_replayed_ms_357 = l_took_361.ms;
+        let l_i_362 = 0;
+        let l_replayed_ms_363 = 0;
+        const t364 = l_tasks_214;
+        for (let t365 = 0; t365 < t364.length; t365++) {
+            const l_t_366 = t364[t365];
+            const l_took_367 = (yield* $wait(l_t_366));
+            const l_output_368 = l_took_367.text;
+            if ((!$at(l_parked_216, l_i_362, "<std>/ai.lu:1407"))) {
+                (yield* f_Ai__emit(l_events_122, f_Ai__event("tool_result", l_output_368, $at(l_names_213, l_i_362, "<std>/ai.lu:1408"), $at(l_ids_212, l_i_362, "<std>/ai.lu:1408"), l_label_141)));
+                if (($at(l_kept_215, l_i_362, "<std>/ai.lu:1409") && (l_took_367.ms > l_replayed_ms_363))) {
+                    l_replayed_ms_363 = l_took_367.ms;
                 }
-                const t363 = l_journal_118;
-                if (t363 !== null) {
-                    const l_j_364 = t363;
-                    if ((!$at(l_kept_209, l_i_356, "<std>/ai.lu:1413"))) {
-                        let t365;
-                        if (($at(l_adds_211, l_i_356, "<std>/ai.lu:1414") === "")) {
-                            t365 = [];
+                const t369 = l_journal_124;
+                if (t369 !== null) {
+                    const l_j_370 = t369;
+                    if ((!$at(l_kept_215, l_i_362, "<std>/ai.lu:1413"))) {
+                        let t371;
+                        if (($at(l_adds_217, l_i_362, "<std>/ai.lu:1414") === "")) {
+                            t371 = [];
                         } else {
-                            t365 = [$at(l_adds_211, l_i_356, "<std>/ai.lu:1414")];
+                            t371 = [$at(l_adds_217, l_i_362, "<std>/ai.lu:1414")];
                         }
-                        const l_entries_366 = t365;
-                        const l_record_367 = ("{\"kind\":\"result\",\"ask\":" + $jenc_s(l_j_364.ask) + ",\"id\":" + $jenc_s($at(l_ids_206, l_i_356, "<std>/ai.lu:1415")) + ",\"output\":" + $jenc_s(l_output_362) + ",\"label\":" + je_Ls(l_entries_366) + ",\"ms\":" + String(l_took_361.ms) + "}");
-                        const t368 = (yield* f_Ai__record(l_j_364, "result", $at(l_ids_206, l_i_356, "<std>/ai.lu:1416"), l_record_367));
-                        if (!t368.ok) {
-                            return t368;
+                        const l_entries_372 = t371;
+                        const l_record_373 = ("{\"kind\":\"result\",\"ask\":" + $jenc_s(l_j_370.ask) + ",\"id\":" + $jenc_s($at(l_ids_212, l_i_362, "<std>/ai.lu:1415")) + ",\"output\":" + $jenc_s(l_output_368) + ",\"label\":" + je_Ls(l_entries_372) + ",\"ms\":" + String(l_took_367.ms) + "}");
+                        const t374 = (yield* f_Ai__record(l_j_370, "result", $at(l_ids_212, l_i_362, "<std>/ai.lu:1416"), l_record_373));
+                        if (!t374.ok) {
+                            return t374;
                         }
                     }
                 }
-                l_messages_132.push(({ role: "tool", content: l_output_362, tool_calls: [], tool_call_id: $at(l_response_155.tool_calls, l_i_356, "<std>/ai.lu:1419").id }));
+                l_messages_138.push(({ role: "tool", content: l_output_368, tool_calls: [], tool_call_id: $at(l_response_161.tool_calls, l_i_362, "<std>/ai.lu:1419").id }));
             }
-            l_i_356 = $add(l_i_356, 1, "<std>/ai.lu:1421");
+            l_i_362 = $add(l_i_362, 1, "<std>/ai.lu:1421");
         }
-        let l_late_369 = "";
-        if ((l_replayed_ms_357 > 0)) {
-            const t370 = f_Ai__replay_charge(null, l_replayed_ms_357, (l_a_114.limits !== null));
-            if (t370.ok) {
+        let l_late_375 = "";
+        if ((l_replayed_ms_363 > 0)) {
+            const t376 = f_Ai__replay_charge(null, l_replayed_ms_363, (l_a_120.limits !== null));
+            if (t376.ok) {
             } else {
-                const l_err_371 = t370.e;
-                l_late_369 = l_err_371.message;
+                const l_err_377 = t376.e;
+                l_late_375 = l_err_377.message;
             }
         }
-        if ((l_waiting_212.length > 0)) {
-            const t372 = l_journal_118;
-            if (t372 !== null) {
-                const l_j_373 = t372;
-                let l_wanted_374 = [];
-                const t375 = l_waiting_212;
-                for (let t376 = 0; t376 < t375.length; t376++) {
-                    const l_w_377 = t375[t376];
-                    l_wanted_374.push(l_w_377.id);
+        if ((l_waiting_218.length > 0)) {
+            const t378 = l_journal_124;
+            if (t378 !== null) {
+                const l_j_379 = t378;
+                let l_wanted_380 = [];
+                const t381 = l_waiting_218;
+                for (let t382 = 0; t382 < t381.length; t382++) {
+                    const l_w_383 = t381[t382];
+                    l_wanted_380.push(l_w_383.id);
                 }
-                const t378 = l_j_373.rec;
-                (yield* t378.vt.suspend(t378, l_j_373.ask, l_waiting_212));
-                return $fail($error(("run `" + l_j_373.run + "` is waiting for a person: " + l_wanted_374.join(", "))));
+                const t384 = l_j_379.rec;
+                (yield* t384.vt.suspend(t384, l_j_379.ask, l_waiting_218));
+                return $fail($error(("run `" + l_j_379.run + "` is waiting for a person: " + l_wanted_380.join(", "))));
             }
         }
-        if ((l_late_369 !== "")) {
-            return $fail($error(l_late_369));
+        if ((l_late_375 !== "")) {
+            return $fail($error(l_late_375));
         }
-        if ((l_expired_213 !== "")) {
-            return $fail($error(l_expired_213));
+        if ((l_expired_219 !== "")) {
+            return $fail($error(l_expired_219));
         }
     }
-    if ((l_invalid_134 !== "")) {
-        return $fail($error(("the answer of the model is not valid: " + l_invalid_134)));
+    if ((l_invalid_140 !== "")) {
+        return $fail($error(("the answer of the model is not valid: " + l_invalid_140)));
     }
-    return $fail($error(("the agent did not finish in " + String(l_turns_151) + " turns")));
+    return $fail($error(("the agent did not finish in " + String(l_turns_157) + " turns")));
 }
 
-function f_Ai__charge_recorded(l_j_379, l_solo_380) {
-    let l_seq_381 = 0;
-    let l_n_382 = 0;
-    while (l_j_379.turns.has(l_n_382)) {
-        const t383 = l_j_379.turns;
-        const t384 = t383.get(l_n_382);
-        const t385 = (t384 === undefined ? null : c_T13ModelResponse(t384));
-        const l_response_386 = (t385 !== null ? t385 : ({ text: "", tool_calls: [], usage: null }));
-        let l_slowest_387 = 0;
-        const t388 = l_response_386.tool_calls;
-        for (let t389 = 0; t389 < t388.length; t389++) {
-            const l_c_390 = t388[t389];
-            l_seq_381 = $add(l_seq_381, 1, "<std>/ai.lu:917");
-            const t391 = l_j_379.results;
-            const t392 = t391.get((l_j_379.prefix + "call-" + String(l_seq_381)));
-            const t393 = (t392 === undefined ? null : c_T13Ai__ResultRec(t392));
-            if (t393 !== null) {
-                const l_r_394 = t393;
-                const t395 = l_r_394.ms;
-                const l_took_396 = f_Ai__ms((t395 !== null ? t395 : 0));
-                if ((l_took_396 > l_slowest_387)) {
-                    l_slowest_387 = l_took_396;
+function f_noisy(l_what_385) {
+    $print("noisy ran");
+    return ("found " + l_what_385);
+}
+
+function f_Ai__charge_recorded(l_j_386, l_solo_387) {
+    let l_seq_388 = 0;
+    let l_n_389 = 0;
+    while (l_j_386.turns.has(l_n_389)) {
+        const t390 = l_j_386.turns;
+        const t391 = t390.get(l_n_389);
+        const t392 = (t391 === undefined ? null : c_T13ModelResponse(t391));
+        const l_response_393 = (t392 !== null ? t392 : ({ text: "", tool_calls: [], usage: null }));
+        let l_slowest_394 = 0;
+        const t395 = l_response_393.tool_calls;
+        for (let t396 = 0; t396 < t395.length; t396++) {
+            const l_c_397 = t395[t396];
+            l_seq_388 = $add(l_seq_388, 1, "<std>/ai.lu:917");
+            const t398 = l_j_386.results;
+            const t399 = t398.get((l_j_386.prefix + "call-" + String(l_seq_388)));
+            const t400 = (t399 === undefined ? null : c_T13Ai__ResultRec(t399));
+            if (t400 !== null) {
+                const l_r_401 = t400;
+                const t402 = l_r_401.ms;
+                const l_took_403 = f_Ai__ms((t402 !== null ? t402 : 0));
+                if ((l_took_403 > l_slowest_394)) {
+                    l_slowest_394 = l_took_403;
                 }
             }
         }
-        const t400 = l_response_386.usage;
-        const t397 = l_j_379.turn_ms;
-        const t398 = t397.get(l_n_382);
-        const t399 = (t398 === undefined ? null : t398);
-        const t401 = f_Ai__replay_charge(t400, $add((t399 !== null ? t399 : 0), l_slowest_387, "<std>/ai.lu:925"), l_solo_380);
-        if (!t401.ok) {
-            return t401;
+        const t407 = l_response_393.usage;
+        const t404 = l_j_386.turn_ms;
+        const t405 = t404.get(l_n_389);
+        const t406 = (t405 === undefined ? null : t405);
+        const t408 = f_Ai__replay_charge(t407, $add((t406 !== null ? t406 : 0), l_slowest_394, "<std>/ai.lu:925"), l_solo_387);
+        if (!t408.ok) {
+            return t408;
         }
-        l_n_382 = $add(l_n_382, 1, "<std>/ai.lu:926");
+        l_n_389 = $add(l_n_389, 1, "<std>/ai.lu:926");
     }
     return $OK;
 }
 
-function f_Ai__recorded_answer__s(l_j_402, l_done_403) {
-    const l_type_name_404 = "str";
-    const t405 = l_done_403.untrusted;
-    if (((t405 !== null ? t405 : false) && (!false))) {
-        return $fail($error(("the journal of run `" + l_j_402.run + "` has an untrusted answer for ask `" + l_j_402.ask + "`, and the agent answers with a `" + l_type_name_404 + "`, which is not untrusted")));
+function f_Ai__recorded_answer__s(l_j_409, l_done_410) {
+    const l_type_name_411 = "str";
+    const t412 = l_done_410.untrusted;
+    if (((t412 !== null ? t412 : false) && (!false))) {
+        return $fail($error(("the journal of run `" + l_j_409.run + "` has an untrusted answer for ask `" + l_j_409.ask + "`, and the agent answers with a `" + l_type_name_411 + "`, which is not untrusted")));
     }
-    const t406 = l_done_403.type_;
-    const l_recorded_407 = (t406 !== null ? t406 : "");
-    if (((l_recorded_407 !== "") && (l_recorded_407 !== l_type_name_404))) {
-        return $fail($error(("the journal of run `" + l_j_402.run + "` has an answer for ask `" + l_j_402.ask + "` that is a `" + l_recorded_407 + "`, not a `" + l_type_name_404 + "`")));
+    const t413 = l_done_410.type_;
+    const l_recorded_414 = (t413 !== null ? t413 : "");
+    if (((l_recorded_414 !== "") && (l_recorded_414 !== l_type_name_411))) {
+        return $fail($error(("the journal of run `" + l_j_409.run + "` has an answer for ask `" + l_j_409.ask + "` that is a `" + l_recorded_414 + "`, not a `" + l_type_name_411 + "`")));
     }
-    let t408;
-    const t409 = l_done_403.value;
-    if (t409 !== null) {
-        const l_value_410 = t409;
-        t408 = l_value_410;
+    let t415;
+    const t416 = l_done_410.value;
+    if (t416 !== null) {
+        const l_value_417 = t416;
+        t415 = l_value_417;
     } else {
-        t408 = "null";
+        t415 = "null";
     }
-    const l_text_411 = t408;
-    let t412;
-    const t413 = $jdecode(l_text_411, (p) => p.str());
-    if (t413.ok) {
-        t412 = t413.v;
+    const l_text_418 = t415;
+    let t419;
+    const t420 = $jdecode(l_text_418, (p) => p.str());
+    if (t420.ok) {
+        t419 = t420.v;
     } else {
-        const l_err_414 = t413.e;
-        return $fail($error(("the journal of run `" + l_j_402.run + "` has an answer for ask `" + l_j_402.ask + "` that is not a `" + l_type_name_404 + "`: " + l_err_414.message)));
+        const l_err_421 = t420.e;
+        return $fail($error(("the journal of run `" + l_j_409.run + "` has an answer for ask `" + l_j_409.ask + "` that is not a `" + l_type_name_411 + "`: " + l_err_421.message)));
     }
-    return $ok(t412);
+    return $ok(t419);
 }
 
-function f_Ai__message(l_role_415, l_content_416) {
-    return ({ role: l_role_415, content: l_content_416, tool_calls: [], tool_call_id: "" });
+function f_Ai__message(l_role_422, l_content_423) {
+    return ({ role: l_role_422, content: l_content_423, tool_calls: [], tool_call_id: "" });
 }
 
-function* f_Ai__record(l_j_417, l_kind_418, l_id_419, l_text_420) {
-    const l_line_421 = $split($split(l_text_420, "\n", "<std>/ai.lu:602").join(" "), "\r", "<std>/ai.lu:602").join(" ");
-    const t422 = l_j_417.rec;
-    const t423 = (yield* t422.vt.record(t422, l_kind_418, l_id_419, l_line_421));
-    if (!t423.ok) {
-        return t423;
-    }
-    return $OK;
-}
-
-function f_Ai__replay_charge(l_usage_424, l_ms_425, l_solo_426) {
-    const t427 = l_usage_424;
-    if (t427 !== null) {
-        const l_u_428 = t427;
-        const t430 = $add(l_u_428.input_tokens, l_u_428.output_tokens, "<std>/ai.lu:894");
-        const t429 = l_u_428.micro_usd;
-        const l_why_431 = $budget_charge(t430, (t429 !== null ? t429 : 0));
-        if ((!(l_why_431.length === 0))) {
-            return $fail($error(l_why_431));
-        }
-    }
-    if ((l_ms_425 > 0)) {
-        const l_why_432 = $budget_time(l_ms_425, l_solo_426);
-        if ((!(l_why_432.length === 0))) {
-            return $fail($error(l_why_432));
-        }
+function* f_Ai__record(l_j_424, l_kind_425, l_id_426, l_text_427) {
+    const l_line_428 = $split($split(l_text_427, "\n", "<std>/ai.lu:602").join(" "), "\r", "<std>/ai.lu:602").join(" ");
+    const t429 = l_j_424.rec;
+    const t430 = (yield* t429.vt.record(t429, l_kind_425, l_id_426, l_line_428));
+    if (!t430.ok) {
+        return t430;
     }
     return $OK;
 }
 
-function* f_Ai__usage_event(l_events_433, l_usage_434, l_label_435) {
-    const t436 = l_usage_434;
-    if (t436 !== null) {
-        const l_u_437 = t436;
-        (yield* f_Ai__emit(l_events_433, f_Ai__event("usage", je_T5Usage(l_u_437), "", "", l_label_435)));
+function f_Ai__replay_charge(l_usage_431, l_ms_432, l_solo_433) {
+    const t434 = l_usage_431;
+    if (t434 !== null) {
+        const l_u_435 = t434;
+        const t437 = $add(l_u_435.input_tokens, l_u_435.output_tokens, "<std>/ai.lu:894");
+        const t436 = l_u_435.micro_usd;
+        const l_why_438 = $budget_charge(t437, (t436 !== null ? t436 : 0));
+        if ((!(l_why_438.length === 0))) {
+            return $fail($error(l_why_438));
+        }
+    }
+    if ((l_ms_432 > 0)) {
+        const l_why_439 = $budget_time(l_ms_432, l_solo_433);
+        if ((!(l_why_439.length === 0))) {
+            return $fail($error(l_why_439));
+        }
+    }
+    return $OK;
+}
+
+function* f_Ai__usage_event(l_events_440, l_usage_441, l_label_442) {
+    const t443 = l_usage_441;
+    if (t443 !== null) {
+        const l_u_444 = t443;
+        (yield* f_Ai__emit(l_events_440, f_Ai__event("usage", je_T5Usage(l_u_444), "", "", l_label_442)));
     }
 }
 
-function* f_Ai__resume(l_events_438, l_live_439) {
-    if ((!l_live_439.v)) {
-        l_live_439.v = true;
-        (yield* f_Ai__emit(l_events_438, f_Ai__event("resumed", "", "", "", [])));
+function* f_Ai__resume(l_events_445, l_live_446) {
+    if ((!l_live_446.v)) {
+        l_live_446.v = true;
+        (yield* f_Ai__emit(l_events_445, f_Ai__event("resumed", "", "", "", [])));
     }
 }
 
-function* f_Ai__hold(l_most_440) {
+function* f_Ai__hold(l_most_447) {
     for (;;) {
-        const l_why_441 = $budget_check();
-        if ((!(l_why_441.length === 0))) {
-            return $fail($error(l_why_441));
+        const l_why_448 = $budget_check();
+        if ((!(l_why_448.length === 0))) {
+            return $fail($error(l_why_448));
         }
-        let t442;
-        if ((l_most_440 > 0)) {
-            t442 = l_most_440;
+        let t449;
+        if ((l_most_447 > 0)) {
+            t449 = l_most_447;
         } else {
-            t442 = k_AI__MAX_OUT;
+            t449 = k_AI__MAX_OUT;
         }
-        const l_hold_443 = $budget_reserve_up_to(t442);
-        if ((l_hold_443 === -2)) {
+        const l_hold_450 = $budget_reserve_up_to(t449);
+        if ((l_hold_450 === -2)) {
             (yield* $sleep(2));
             continue;
         }
-        if ((l_hold_443 < 0)) {
+        if ((l_hold_450 < 0)) {
             return $ok(0);
         }
-        if ((l_hold_443 === 0)) {
+        if ((l_hold_450 === 0)) {
             return $fail($error("the budget has no tokens left for another model call"));
         }
-        return $ok(l_hold_443);
+        return $ok(l_hold_450);
     }
     return $ok(0);
 }
 
-function f_Ai__release(l_hold_444) {
-    if ((l_hold_444 > 0)) {
-        $budget_settle(l_hold_444, 0, 0, 0);
+function f_Ai__release(l_hold_451) {
+    if ((l_hold_451 > 0)) {
+        $budget_settle(l_hold_451, 0, 0, 0);
     }
 }
 
-function f_Ai__usage_problem(l_usage_445) {
-    const t446 = l_usage_445;
-    if (t446 !== null) {
-        const l_u_447 = t446;
-        if (((((l_u_447.input_tokens < 0) || (l_u_447.output_tokens < 0)) || (l_u_447.input_tokens > k_AI__MAX_USAGE)) || (l_u_447.output_tokens > k_AI__MAX_USAGE))) {
+function f_Ai__usage_problem(l_usage_452) {
+    const t453 = l_usage_452;
+    if (t453 !== null) {
+        const l_u_454 = t453;
+        if (((((l_u_454.input_tokens < 0) || (l_u_454.output_tokens < 0)) || (l_u_454.input_tokens > k_AI__MAX_USAGE)) || (l_u_454.output_tokens > k_AI__MAX_USAGE))) {
             return "the model reported a usage that is not valid: tokens must be between 0 and 2^53 - 1";
         }
-        const t448 = l_u_447.micro_usd;
-        if (t448 !== null) {
-            const l_cost_449 = t448;
-            if (((l_cost_449 < 0) || (l_cost_449 > k_AI__MAX_USAGE))) {
+        const t455 = l_u_454.micro_usd;
+        if (t455 !== null) {
+            const l_cost_456 = t455;
+            if (((l_cost_456 < 0) || (l_cost_456 > k_AI__MAX_USAGE))) {
                 return "the model reported a usage that is not valid: a cost must be between 0 and 2^53 - 1";
             }
         }
@@ -101010,315 +101038,315 @@ function f_Ai__usage_problem(l_usage_445) {
     return "";
 }
 
-function f_Ai__to_rec(l_r_450) {
-    let l_calls_451 = [];
-    const t452 = l_r_450.tool_calls;
-    for (let t453 = 0; t453 < t452.length; t453++) {
-        const l_c_454 = t452[t453];
-        l_calls_451.push(({ id: l_c_454.id, name: l_c_454.name, input: l_c_454.input, untrusted_from: c_Ls(l_c_454.untrusted_from) }));
+function f_Ai__to_rec(l_r_457) {
+    let l_calls_458 = [];
+    const t459 = l_r_457.tool_calls;
+    for (let t460 = 0; t460 < t459.length; t460++) {
+        const l_c_461 = t459[t460];
+        l_calls_458.push(({ id: l_c_461.id, name: l_c_461.name, input: l_c_461.input, untrusted_from: c_Ls(l_c_461.untrusted_from) }));
     }
-    return ({ text: l_r_450.text, tool_calls: l_calls_451 });
+    return ({ text: l_r_457.text, tool_calls: l_calls_458 });
 }
 
-function f_Ai__elapsed(l_began_455) {
-    const l_took_456 = $sub($now(), l_began_455, "<std>/ai.lu:840");
-    let t457;
-    if ((l_took_456 < 0)) {
-        t457 = 0;
+function f_Ai__elapsed(l_began_462) {
+    const l_took_463 = $sub($now(), l_began_462, "<std>/ai.lu:840");
+    let t464;
+    if ((l_took_463 < 0)) {
+        t464 = 0;
     } else {
-        t457 = l_took_456;
+        t464 = l_took_463;
     }
-    return t457;
+    return t464;
 }
 
-function f_Ai__settle(l_hold_458, l_usage_459) {
-    let l_tokens_460 = 0;
-    let l_micro_461 = 0;
-    let l_missing_462 = "";
-    const t463 = l_usage_459;
-    if (t463 !== null) {
-        const l_u_464 = t463;
-        l_tokens_460 = $add(l_u_464.input_tokens, l_u_464.output_tokens, "<std>/ai.lu:860");
-        const t465 = l_u_464.micro_usd;
-        if (t465 !== null) {
-            const l_cost_466 = t465;
-            l_micro_461 = l_cost_466;
+function f_Ai__settle(l_hold_465, l_usage_466) {
+    let l_tokens_467 = 0;
+    let l_micro_468 = 0;
+    let l_missing_469 = "";
+    const t470 = l_usage_466;
+    if (t470 !== null) {
+        const l_u_471 = t470;
+        l_tokens_467 = $add(l_u_471.input_tokens, l_u_471.output_tokens, "<std>/ai.lu:860");
+        const t472 = l_u_471.micro_usd;
+        if (t472 !== null) {
+            const l_cost_473 = t472;
+            l_micro_468 = l_cost_473;
         } else {
             if (($budget_left(1) >= 0)) {
-                l_missing_462 = "the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price{ ... })`";
+                l_missing_469 = "the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price{ ... })`";
             }
         }
     } else {
         if (($budget_left(0) >= 0)) {
-            l_missing_462 = "the budget limits tokens, but the model did not report its usage";
+            l_missing_469 = "the budget limits tokens, but the model did not report its usage";
         } else {
             if (($budget_left(1) >= 0)) {
-                l_missing_462 = "the budget limits money, but the model did not report its usage";
+                l_missing_469 = "the budget limits money, but the model did not report its usage";
             }
         }
     }
-    const l_why_467 = $budget_settle(l_hold_458, 0, l_tokens_460, l_micro_461);
-    if ((!(l_why_467.length === 0))) {
-        return $fail($error(l_why_467));
+    const l_why_474 = $budget_settle(l_hold_465, 0, l_tokens_467, l_micro_468);
+    if ((!(l_why_474.length === 0))) {
+        return $fail($error(l_why_474));
     }
-    if ((!(l_missing_462.length === 0))) {
-        return $fail($error(l_missing_462));
+    if ((!(l_missing_469.length === 0))) {
+        return $fail($error(l_missing_469));
     }
     return $OK;
 }
 
-function f_Ai__sources(l_label_468) {
-    let l_names_469 = [];
-    const t470 = l_label_468;
-    for (let t471 = 0; t471 < t470.length; t471++) {
-        const l_entry_472 = t470[t471];
-        const t474 = l_entry_472;
-        const t473 = $find(l_entry_472, " (");
-        const l_name_475 = $slice(t474, 0, (t473 !== null ? t473 : $len(l_entry_472)), "<std>/ai.lu:746");
-        let l_seen_476 = false;
-        const t477 = l_names_469;
-        for (let t478 = 0; t478 < t477.length; t478++) {
-            const l_n_479 = t477[t478];
-            if ((l_n_479 === l_name_475)) {
-                l_seen_476 = true;
+function f_Ai__sources(l_label_475) {
+    let l_names_476 = [];
+    const t477 = l_label_475;
+    for (let t478 = 0; t478 < t477.length; t478++) {
+        const l_entry_479 = t477[t478];
+        const t481 = l_entry_479;
+        const t480 = $find(l_entry_479, " (");
+        const l_name_482 = $slice(t481, 0, (t480 !== null ? t480 : $len(l_entry_479)), "<std>/ai.lu:746");
+        let l_seen_483 = false;
+        const t484 = l_names_476;
+        for (let t485 = 0; t485 < t484.length; t485++) {
+            const l_n_486 = t484[t485];
+            if ((l_n_486 === l_name_482)) {
+                l_seen_483 = true;
             }
         }
-        if ((!l_seen_476)) {
-            l_names_469.push(l_name_475);
+        if ((!l_seen_483)) {
+            l_names_476.push(l_name_482);
         }
     }
-    return l_names_469.join(", ");
+    return l_names_476.join(", ");
 }
 
-function* f_Ai__save_answer(l_j_480, l_value_481, l_type_name_482, l_tainted_483) {
-    let l_head_484 = ("{\"kind\":\"answer\",\"ask\":" + $jenc_s(l_j_480.ask) + ",\"type\":" + $jenc_s(l_type_name_482));
-    if (l_tainted_483) {
-        l_head_484 = (l_head_484 + ",\"untrusted\":true");
+function* f_Ai__save_answer(l_j_487, l_value_488, l_type_name_489, l_tainted_490) {
+    let l_head_491 = ("{\"kind\":\"answer\",\"ask\":" + $jenc_s(l_j_487.ask) + ",\"type\":" + $jenc_s(l_type_name_489));
+    if (l_tainted_490) {
+        l_head_491 = (l_head_491 + ",\"untrusted\":true");
     }
-    const t485 = (yield* f_Ai__record(l_j_480, "answer", l_j_480.ask, (l_head_484 + ",\"value\":" + l_value_481 + "}")));
-    if (!t485.ok) {
-        return t485;
+    const t492 = (yield* f_Ai__record(l_j_487, "answer", l_j_487.ask, (l_head_491 + ",\"value\":" + l_value_488 + "}")));
+    if (!t492.ok) {
+        return t492;
     }
     return $OK;
 }
 
-function* f_Ai__emit(l_events_486, l_event_487) {
-    const t488 = l_events_486;
-    if (t488 !== null) {
-        const l_c_489 = t488;
-        (yield* $send(l_c_489, l_event_487, "<std>/ai.lu:191"));
+function* f_Ai__emit(l_events_493, l_event_494) {
+    const t495 = l_events_493;
+    if (t495 !== null) {
+        const l_c_496 = t495;
+        (yield* $send(l_c_496, l_event_494, "<std>/ai.lu:191"));
     }
 }
 
-function f_Ai__find_tool(l_tools_490, l_name_491) {
-    const t492 = l_tools_490;
-    for (let t493 = 0; t493 < t492.length; t493++) {
-        const l_t_494 = t492[t493];
-        if ((l_t_494.spec.name === l_name_491)) {
-            return c_T4Tool(l_t_494);
+function f_Ai__find_tool(l_tools_497, l_name_498) {
+    const t499 = l_tools_497;
+    for (let t500 = 0; t500 < t499.length; t500++) {
+        const l_t_501 = t499[t500];
+        if ((l_t_501.spec.name === l_name_498)) {
+            return c_T4Tool(l_t_501);
         }
     }
     return null;
 }
 
-function* f_Ai__save_taint(l_j_495, l_id_496, l_entry_497) {
-    const l_record_498 = ("{\"kind\":\"taint\",\"ask\":" + $jenc_s(l_j_495.ask) + ",\"id\":" + $jenc_s(l_id_496) + ",\"label\":" + je_Ls([l_entry_497]) + "}");
-    const t499 = (yield* f_Ai__record(l_j_495, "taint", l_id_496, l_record_498));
-    if (!t499.ok) {
-        return t499;
+function* f_Ai__save_taint(l_j_502, l_id_503, l_entry_504) {
+    const l_record_505 = ("{\"kind\":\"taint\",\"ask\":" + $jenc_s(l_j_502.ask) + ",\"id\":" + $jenc_s(l_id_503) + ",\"label\":" + je_Ls([l_entry_504]) + "}");
+    const t506 = (yield* f_Ai__record(l_j_502, "taint", l_id_503, l_record_505));
+    if (!t506.ok) {
+        return t506;
     }
     return $OK;
 }
 
-function f_Ai__ms(l_ms_500) {
-    let t501;
-    if (((l_ms_500 < 0) || (l_ms_500 > k_AI__MAX_USAGE))) {
-        t501 = 0;
+function f_Ai__ms(l_ms_507) {
+    let t508;
+    if (((l_ms_507 < 0) || (l_ms_507 > k_AI__MAX_USAGE))) {
+        t508 = 0;
     } else {
-        t501 = l_ms_500;
+        t508 = l_ms_507;
     }
-    return t501;
+    return t508;
 }
 
-function* f_Ai__save_decision(l_j_502, l_id_503, l_approve_504, l_by_505, l_n_506) {
-    let l_record_507 = ("{\"kind\":\"decision\",\"ask\":" + $jenc_s(l_j_502.ask) + ",\"id\":" + $jenc_s(l_id_503) + ",\"approve\":" + String(l_approve_504) + ",\"by\":" + $jenc_s(l_by_505));
-    if ((l_n_506 > 0)) {
-        l_record_507 = (l_record_507 + ",\"in_doubt\":true,\"n\":" + String(l_n_506));
+function* f_Ai__save_decision(l_j_509, l_id_510, l_approve_511, l_by_512, l_n_513) {
+    let l_record_514 = ("{\"kind\":\"decision\",\"ask\":" + $jenc_s(l_j_509.ask) + ",\"id\":" + $jenc_s(l_id_510) + ",\"approve\":" + String(l_approve_511) + ",\"by\":" + $jenc_s(l_by_512));
+    if ((l_n_513 > 0)) {
+        l_record_514 = (l_record_514 + ",\"in_doubt\":true,\"n\":" + String(l_n_513));
     }
-    const t508 = (yield* f_Ai__record(l_j_502, "decision", l_id_503, (l_record_507 + "}")));
-    if (!t508.ok) {
-        return t508;
+    const t515 = (yield* f_Ai__record(l_j_509, "decision", l_id_510, (l_record_514 + "}")));
+    if (!t515.ok) {
+        return t515;
     }
     return $OK;
 }
 
-function* f_Ai__save_wait(l_j_509, l_call_510, l_n_511) {
-    let l_record_512 = ("{\"kind\":\"wait\",\"ask\":" + $jenc_s(l_j_509.ask) + ",\"id\":" + $jenc_s(l_call_510.id) + ",\"name\":" + $jenc_s(l_call_510.name) + ",\"input\":" + l_call_510.input + ",\"untrusted_from\":" + je_Ls(l_call_510.untrusted_from));
-    if (l_call_510.in_doubt) {
-        l_record_512 = (l_record_512 + ",\"in_doubt\":true,\"n\":" + String(l_n_511));
+function* f_Ai__save_wait(l_j_516, l_call_517, l_n_518) {
+    let l_record_519 = ("{\"kind\":\"wait\",\"ask\":" + $jenc_s(l_j_516.ask) + ",\"id\":" + $jenc_s(l_call_517.id) + ",\"name\":" + $jenc_s(l_call_517.name) + ",\"input\":" + l_call_517.input + ",\"untrusted_from\":" + je_Ls(l_call_517.untrusted_from));
+    if (l_call_517.in_doubt) {
+        l_record_519 = (l_record_519 + ",\"in_doubt\":true,\"n\":" + String(l_n_518));
     }
-    const t513 = (yield* f_Ai__record(l_j_509, "wait", l_call_510.id, (l_record_512 + "}")));
-    if (!t513.ok) {
-        return t513;
+    const t520 = (yield* f_Ai__record(l_j_516, "wait", l_call_517.id, (l_record_519 + "}")));
+    if (!t520.ok) {
+        return t520;
     }
     return $OK;
 }
 
-function* m_9Approvals_Ai__wait_for(l_h_514, l_call_515) {
-    const l_answer_516 = $chan(1, "<std>/ai.lu:1501");
-    const l_count_517 = l_h_514.count;
-    const l_retired_518 = l_h_514.retired;
-    const t534 = l_h_514.waiting;
-    const t535 = $closure(function* (l_m_519) {
-        let l_id_520 = l_call_515.id;
-        let l_taken_521 = ((l_id_520 === "") || l_m_519.v.has(l_id_520));
-        if ((!l_taken_521)) {
-            const l_probe_522 = l_id_520;
-            const t524 = l_retired_518;
-            const t525 = $closure(function* (l_r_523) {
-                return l_r_523.v.has(l_probe_522);
+function* m_9Approvals_Ai__wait_for(l_h_521, l_call_522) {
+    const l_answer_523 = $chan(1, "<std>/ai.lu:1501");
+    const l_count_524 = l_h_521.count;
+    const l_retired_525 = l_h_521.retired;
+    const t541 = l_h_521.waiting;
+    const t542 = $closure(function* (l_m_526) {
+        let l_id_527 = l_call_522.id;
+        let l_taken_528 = ((l_id_527 === "") || l_m_526.v.has(l_id_527));
+        if ((!l_taken_528)) {
+            const l_probe_529 = l_id_527;
+            const t531 = l_retired_525;
+            const t532 = $closure(function* (l_r_530) {
+                return l_r_530.v.has(l_probe_529);
             });
-            (yield* $lock(t524, "<std>/ai.lu:1509"));
-            const t526 = (yield* t525(t524));
-            $unlock(t524);
-            l_taken_521 = t526;
+            (yield* $lock(t531, "<std>/ai.lu:1509"));
+            const t533 = (yield* t532(t531));
+            $unlock(t531);
+            l_taken_528 = t533;
         }
-        while (l_taken_521) {
-            l_id_520 = (l_call_515.id + "-" + String($atomic_add(l_count_517, 1, "<std>/ai.lu:1514")));
-            const l_probe_527 = l_id_520;
-            let t532 = l_m_519.v.has(l_id_520);
-            if (!t532) {
-                const t529 = l_retired_518;
-                const t530 = $closure(function* (l_r_528) {
-                    return l_r_528.v.has(l_probe_527);
+        while (l_taken_528) {
+            l_id_527 = (l_call_522.id + "-" + String($atomic_add(l_count_524, 1, "<std>/ai.lu:1514")));
+            const l_probe_534 = l_id_527;
+            let t539 = l_m_526.v.has(l_id_527);
+            if (!t539) {
+                const t536 = l_retired_525;
+                const t537 = $closure(function* (l_r_535) {
+                    return l_r_535.v.has(l_probe_534);
                 });
-                (yield* $lock(t529, "<std>/ai.lu:1516"));
-                const t531 = (yield* t530(t529));
-                $unlock(t529);
-                t532 = t531;
+                (yield* $lock(t536, "<std>/ai.lu:1516"));
+                const t538 = (yield* t537(t536));
+                $unlock(t536);
+                t539 = t538;
             }
-            l_taken_521 = t532;
+            l_taken_528 = t539;
         }
-        let l_waiting_533 = c_T8ToolCall(l_call_515);
-        l_waiting_533.id = l_id_520;
-        l_m_519.v.set(l_id_520, ({ call: l_waiting_533, answer: l_answer_516 }));
-        return l_id_520;
+        let l_waiting_540 = c_T8ToolCall(l_call_522);
+        l_waiting_540.id = l_id_527;
+        l_m_526.v.set(l_id_527, ({ call: l_waiting_540, answer: l_answer_523 }));
+        return l_id_527;
     });
-    (yield* $lock(t534, "<std>/ai.lu:1504"));
-    const t536 = (yield* t535(t534));
-    $unlock(t534);
-    const l_id_537 = t536;
-    let l_request_538 = c_T8ToolCall(l_call_515);
-    l_request_538.id = l_id_537;
-    const t539 = l_h_514.requests;
-    const t540 = l_request_538;
-    const t541 = yield* $select([{ send: true, ch: t539, v: t540 }], (0 < 0 ? 0 : 0), "<std>/ai.lu:1527");
-    if (t541.i === 0) {
+    (yield* $lock(t541, "<std>/ai.lu:1504"));
+    const t543 = (yield* t542(t541));
+    $unlock(t541);
+    const l_id_544 = t543;
+    let l_request_545 = c_T8ToolCall(l_call_522);
+    l_request_545.id = l_id_544;
+    const t546 = l_h_521.requests;
+    const t547 = l_request_545;
+    const t548 = yield* $select([{ send: true, ch: t546, v: t547 }], (0 < 0 ? 0 : 0), "<std>/ai.lu:1527");
+    if (t548.i === 0) {
     }
-    else if (t541.i === 1) {
+    else if (t548.i === 1) {
     }
-    return ({ id: l_id_537, answer: l_answer_516 });
+    return ({ id: l_id_544, answer: l_answer_523 });
 }
 
-function* m_9Approvals_Ai__answer(l_h_542, l_ticket_543) {
-    const l_left_544 = $budget_left(2);
-    if ((l_left_544 < 0)) {
-        const t545 = (yield* $recv(l_ticket_543.answer));
-        const t546 = (t545 === $CLOSED ? null : t545);
-        return (t546 !== null ? t546 : false);
+function* m_9Approvals_Ai__answer(l_h_549, l_ticket_550) {
+    const l_left_551 = $budget_left(2);
+    if ((l_left_551 < 0)) {
+        const t552 = (yield* $recv(l_ticket_550.answer));
+        const t553 = (t552 === $CLOSED ? null : t552);
+        return (t553 !== null ? t553 : false);
     }
-    let l_yes_547 = null;
-    const t548 = l_ticket_543.answer;
-    const t549 = l_left_544;
-    const t550 = yield* $select([{ send: false, ch: t548, v: undefined }], (t549 < 0 ? 0 : t549), "<std>/ai.lu:1543");
-    if (t550.i === 0) {
-        const l_v_551 = t550.v === $CLOSED ? null : t550.v;
-        const t552 = l_v_551;
-        l_yes_547 = (t552 !== null ? t552 : false);
+    let l_yes_554 = null;
+    const t555 = l_ticket_550.answer;
+    const t556 = l_left_551;
+    const t557 = yield* $select([{ send: false, ch: t555, v: undefined }], (t556 < 0 ? 0 : t556), "<std>/ai.lu:1543");
+    if (t557.i === 0) {
+        const l_v_558 = t557.v === $CLOSED ? null : t557.v;
+        const t559 = l_v_558;
+        l_yes_554 = (t559 !== null ? t559 : false);
     }
-    else if (t550.i === 1) {
+    else if (t557.i === 1) {
     }
-    if ((l_yes_547 === null)) {
-        const l_id_553 = l_ticket_543.id;
-        const l_retired_554 = l_h_542.retired;
-        const t564 = l_h_542.waiting;
-        const t565 = $closure(function* (l_m_555) {
-            const t556 = l_m_555.v;
-            const t557 = l_id_553;
-            const t558 = t556.get(t557);
-            if (t558 !== undefined) t556.delete(t557);
-            const l_found_559 = ((t558 === undefined ? null : t558) !== null);
-            if (l_found_559) {
-                const t561 = l_retired_554;
-                const t562 = $closure(function* (l_r_560) {
-                    l_r_560.v.set(l_id_553, true);
+    if ((l_yes_554 === null)) {
+        const l_id_560 = l_ticket_550.id;
+        const l_retired_561 = l_h_549.retired;
+        const t571 = l_h_549.waiting;
+        const t572 = $closure(function* (l_m_562) {
+            const t563 = l_m_562.v;
+            const t564 = l_id_560;
+            const t565 = t563.get(t564);
+            if (t565 !== undefined) t563.delete(t564);
+            const l_found_566 = ((t565 === undefined ? null : t565) !== null);
+            if (l_found_566) {
+                const t568 = l_retired_561;
+                const t569 = $closure(function* (l_r_567) {
+                    l_r_567.v.set(l_id_560, true);
                     return true;
                 });
-                (yield* $lock(t561, "<std>/ai.lu:1555"));
-                const t563 = (yield* t562(t561));
-                $unlock(t561);
+                (yield* $lock(t568, "<std>/ai.lu:1555"));
+                const t570 = (yield* t569(t568));
+                $unlock(t568);
             }
-            return l_found_559;
+            return l_found_566;
         });
-        (yield* $lock(t564, "<std>/ai.lu:1552"));
-        const t566 = (yield* t565(t564));
-        $unlock(t564);
-        const l_gone_567 = t566;
-        if ((!l_gone_567)) {
-            const t568 = (yield* $recv(l_ticket_543.answer));
-            const t569 = (t568 === $CLOSED ? null : t568);
-            return (t569 !== null ? t569 : false);
+        (yield* $lock(t571, "<std>/ai.lu:1552"));
+        const t573 = (yield* t572(t571));
+        $unlock(t571);
+        const l_gone_574 = t573;
+        if ((!l_gone_574)) {
+            const t575 = (yield* $recv(l_ticket_550.answer));
+            const t576 = (t575 === $CLOSED ? null : t575);
+            return (t576 !== null ? t576 : false);
         }
     }
-    return l_yes_547;
+    return l_yes_554;
 }
 
 function f_Ai__expired() {
-    const l_why_570 = $budget_check();
-    if ((l_why_570.length === 0)) {
+    const l_why_577 = $budget_check();
+    if ((l_why_577.length === 0)) {
         return "the budget ran out of time";
     }
-    return l_why_570;
+    return l_why_577;
 }
 
-function f_Ai__doubt_key(l_id_571, l_n_572) {
-    return (l_id_571 + "#" + String(l_n_572));
+function f_Ai__doubt_key(l_id_578, l_n_579) {
+    return (l_id_578 + "#" + String(l_n_579));
 }
 
-function f_Ai__not_again(l_name_573) {
-    return ("error: `" + l_name_573 + "` may have run before the program stopped, and a person chose not to run it again");
+function f_Ai__not_again(l_name_580) {
+    return ("error: `" + l_name_580 + "` may have run before the program stopped, and a person chose not to run it again");
 }
 
-function f_Ai__gone(l_name_574) {
-    return ("error: `" + l_name_574 + "` may have run before the program stopped and no longer exists; a person must check before anything is retried");
+function f_Ai__gone(l_name_581) {
+    return ("error: `" + l_name_581 + "` may have run before the program stopped and no longer exists; a person must check before anything is retried");
 }
 
-function* f_Ai__save_start(l_j_575, l_id_576, l_name_577, l_way_out_578, l_idempotent_579) {
-    const l_record_580 = ("{\"kind\":\"start\",\"ask\":" + $jenc_s(l_j_575.ask) + ",\"id\":" + $jenc_s(l_id_576) + ",\"name\":" + $jenc_s(l_name_577) + ",\"way_out\":" + String(l_way_out_578) + ",\"idempotent\":" + String(l_idempotent_579) + "}");
-    const t581 = (yield* f_Ai__record(l_j_575, "start", l_id_576, l_record_580));
-    if (!t581.ok) {
-        return t581;
+function* f_Ai__save_start(l_j_582, l_id_583, l_name_584, l_way_out_585, l_idempotent_586) {
+    const l_record_587 = ("{\"kind\":\"start\",\"ask\":" + $jenc_s(l_j_582.ask) + ",\"id\":" + $jenc_s(l_id_583) + ",\"name\":" + $jenc_s(l_name_584) + ",\"way_out\":" + String(l_way_out_585) + ",\"idempotent\":" + String(l_idempotent_586) + "}");
+    const t588 = (yield* f_Ai__record(l_j_582, "start", l_id_583, l_record_587));
+    if (!t588.ok) {
+        return t588;
     }
     return $OK;
 }
 
-function* f_Ai__run_tool(l_run_582, l_name_583, l_input_584) {
-    const t585 = l_run_582;
-    if (t585 !== null) {
-        const l_f_586 = t585;
-        let t587;
-        const t588 = l_f_586;
-        const t589 = (yield* t588(l_input_584));
-        if (t589.ok) {
-            t587 = t589.v;
+function* f_Ai__run_tool(l_run_589, l_name_590, l_input_591) {
+    const t592 = l_run_589;
+    if (t592 !== null) {
+        const l_f_593 = t592;
+        let t594;
+        const t595 = l_f_593;
+        const t596 = (yield* t595(l_input_591));
+        if (t596.ok) {
+            t594 = t596.v;
         } else {
-            const l_err_590 = t589.e;
-            t587 = ("error: " + l_err_590.message);
+            const l_err_597 = t596.e;
+            t594 = ("error: " + l_err_597.message);
         }
-        const l_output_591 = t587;
-        return l_output_591;
+        const l_output_598 = t594;
+        return l_output_598;
     }
-    return ("error: there is no tool `" + l_name_583 + "`");
+    return ("error: there is no tool `" + l_name_590 + "`");
 }
 
 function c_LT7Message(v) { return v.map((x) => c_T7Message(x)); }
@@ -101334,6 +101362,8 @@ function c_T8ToolCall(v) { return { id: v.id, name: v.name, input: v.input, untr
 function c_T8ToolSpec(v) { return { name: v.name, description: v.description, schema: v.schema }; }
 function je_Ls(v) { return "[" + v.map((x) => $jenc_s(x)).join(",") + "]"; }
 function jd_Ls(p) { if (!p.expect("[", "expected a list")) return undefined; const r = []; if (!p.eat("]")) for (;;) { const x = p.str(); if (x === undefined) { p.wrap("a list item", ""); return undefined; } r.push(x); if (p.eat("]")) break; if (!p.expect(",", "expected `,` or `]`")) return undefined; } return r; }
+function je_T11noisy__args(v) { const parts = []; parts.push("\"what\":" + $jenc_s(v.what)); return "{" + parts.join(",") + "}"; }
+function jd_T11noisy__args(p) { const r = { what: "" }; const seen = [false]; if (!p.expect("{", "expected an object")) return undefined; if (!p.eat("}")) for (;;) { const k = p.str(); if (k === undefined || !p.expect(":", "expected `:`")) return undefined; if (k === "what") { const x = p.str(); if (x === undefined) { p.wrap("field", "what"); return undefined; } r.what = x; seen[0] = true; } else if (!p.skip()) return undefined; if (p.eat("}")) break; if (!p.expect(",", "expected `,` or `}`")) return undefined; } if (!seen[0]) { p.fail("missing field `what`"); return undefined; } return r; }
 function je_T12lookup__args(v) { const parts = []; parts.push("\"what\":" + $jenc_s(v.what)); return "{" + parts.join(",") + "}"; }
 function jd_T12lookup__args(p) { const r = { what: "" }; const seen = [false]; if (!p.expect("{", "expected an object")) return undefined; if (!p.eat("}")) for (;;) { const k = p.str(); if (k === undefined || !p.expect(":", "expected `:`")) return undefined; if (k === "what") { const x = p.str(); if (x === undefined) { p.wrap("field", "what"); return undefined; } r.what = x; seen[0] = true; } else if (!p.skip()) return undefined; if (p.eat("}")) break; if (!p.expect(",", "expected `,` or `}`")) return undefined; } if (!seen[0]) { p.fail("missing field `what`"); return undefined; } return r; }
 function je_T15Ai__RecResponse(v) { const parts = []; parts.push("\"text\":" + $jenc_s(v.text)); parts.push("\"tool_calls\":" + je_LT11Ai__RecCall(v.tool_calls)); return "{" + parts.join(",") + "}"; }
@@ -101364,6 +101394,7 @@ function jd_Oi(p) { if (p.null()) return null; const x = p.int(); return x === u
 function je_T11Ai__RecCall(v) { const parts = []; parts.push("\"id\":" + $jenc_s(v.id)); parts.push("\"name\":" + $jenc_s(v.name)); parts.push("\"input\":" + v.input); parts.push("\"untrusted_from\":" + je_Ls(v.untrusted_from)); return "{" + parts.join(",") + "}"; }
 function jd_T11Ai__RecCall(p) { const r = { id: "", name: "", input: "", untrusted_from: [] }; const seen = [false, false, false, false]; if (!p.expect("{", "expected an object")) return undefined; if (!p.eat("}")) for (;;) { const k = p.str(); if (k === undefined || !p.expect(":", "expected `:`")) return undefined; if (k === "id") { const x = p.str(); if (x === undefined) { p.wrap("field", "id"); return undefined; } r.id = x; seen[0] = true; } else if (k === "name") { const x = p.str(); if (x === undefined) { p.wrap("field", "name"); return undefined; } r.name = x; seen[1] = true; } else if (k === "input") { const x = p.raw(); if (x === undefined) { p.wrap("field", "input"); return undefined; } r.input = x; seen[2] = true; } else if (k === "untrusted_from") { const x = jd_Ls(p); if (x === undefined) { p.wrap("field", "untrusted_from"); return undefined; } r.untrusted_from = x; seen[3] = true; } else if (!p.skip()) return undefined; if (p.eat("}")) break; if (!p.expect(",", "expected `,` or `}`")) return undefined; } if (!seen[0]) { p.fail("missing field `id`"); return undefined; } if (!seen[1]) { p.fail("missing field `name`"); return undefined; } if (!seen[2]) { p.fail("missing field `input`"); return undefined; } return r; }
 function* g_lookup__run(...a) { return f_lookup__run(...a); }
+function* g_noisy__run(...a) { return f_noisy__run(...a); }
 
 const k_AI__MAX_OUT = 4096;
 const k_AI__MAX_USAGE = 9007199254740991;
@@ -111479,46 +111510,75 @@ $main(function* () { return (yield* f_main()); }, true);
 
 
 function f_main() {
-    let l_a_1 = 1;
-    const t4 = l_a_1;
-    const t2 = { v: l_a_1 };
-    const t3 = f_grow(t2);
-    l_a_1 = t2.v;
-    l_a_1 = $add(t4, t3, "tests/run/compound_order.lu:12");
-    $print(String(l_a_1));
-    let l_b_5 = 20;
-    const t8 = l_b_5;
-    const t6 = { v: l_b_5 };
-    const t7 = f_grow(t6);
-    l_b_5 = t6.v;
-    l_b_5 = $sub(t8, t7, "tests/run/compound_order.lu:16");
-    $print(String(l_b_5));
-    let l_c_9 = 2;
-    const t12 = l_c_9;
-    const t10 = { v: l_c_9 };
+    let l_strs_1 = ["a"];
+    const t4 = $at(l_strs_1, 0, "tests/run/compound_order.lu:28");
+    const t2 = { v: l_strs_1 };
+    const t3 = f_grow_list(t2);
+    l_strs_1 = t2.v;
+    $set_at(l_strs_1, 0, (t4 + t3), "tests/run/compound_order.lu:28");
+    $print($at(l_strs_1, 0, "tests/run/compound_order.lu:29"));
+    $print(String(l_strs_1.length));
+    let l_nums_5 = [1];
+    const t8 = $at(l_nums_5, 0, "tests/run/compound_order.lu:33");
+    const t6 = { v: l_nums_5 };
+    const t7 = f_grow_ints(t6);
+    l_nums_5 = t6.v;
+    $set_at(l_nums_5, 0, $add(t8, t7, "tests/run/compound_order.lu:33"), "tests/run/compound_order.lu:33");
+    $print(String($at(l_nums_5, 0, "tests/run/compound_order.lu:34")));
+    let l_a_9 = 1;
+    const t12 = l_a_9;
+    const t10 = { v: l_a_9 };
     const t11 = f_grow(t10);
-    l_c_9 = t10.v;
-    l_c_9 = $mul(t12, t11, "tests/run/compound_order.lu:20");
-    $print(String(l_c_9));
-    let l_d_13 = 1000;
-    const t16 = l_d_13;
-    const t14 = { v: l_d_13 };
+    l_a_9 = t10.v;
+    l_a_9 = $add(t12, t11, "tests/run/compound_order.lu:37");
+    $print(String(l_a_9));
+    let l_b_13 = 20;
+    const t16 = l_b_13;
+    const t14 = { v: l_b_13 };
     const t15 = f_grow(t14);
-    l_d_13 = t14.v;
-    l_d_13 = $div(t16, t15, "tests/run/compound_order.lu:24");
-    $print(String(l_d_13));
-    let l_e_17 = 7;
-    const t20 = l_e_17;
-    const t18 = { v: l_e_17 };
+    l_b_13 = t14.v;
+    l_b_13 = $sub(t16, t15, "tests/run/compound_order.lu:41");
+    $print(String(l_b_13));
+    let l_c_17 = 2;
+    const t20 = l_c_17;
+    const t18 = { v: l_c_17 };
     const t19 = f_grow(t18);
-    l_e_17 = t18.v;
-    l_e_17 = $rem(t20, t19, "tests/run/compound_order.lu:28");
-    $print(String(l_e_17));
+    l_c_17 = t18.v;
+    l_c_17 = $mul(t20, t19, "tests/run/compound_order.lu:45");
+    $print(String(l_c_17));
+    let l_d_21 = 1000;
+    const t24 = l_d_21;
+    const t22 = { v: l_d_21 };
+    const t23 = f_grow(t22);
+    l_d_21 = t22.v;
+    l_d_21 = $div(t24, t23, "tests/run/compound_order.lu:49");
+    $print(String(l_d_21));
+    let l_e_25 = 7;
+    const t28 = l_e_25;
+    const t26 = { v: l_e_25 };
+    const t27 = f_grow(t26);
+    l_e_25 = t26.v;
+    l_e_25 = $rem(t28, t27, "tests/run/compound_order.lu:53");
+    $print(String(l_e_25));
 }
 
-function f_grow(l_x_21) {
-    l_x_21.v = $add(l_x_21.v, 10, "tests/run/compound_order.lu:6");
-    return l_x_21.v;
+function f_grow_list(l_xs_29) {
+    for (let l_i_30 = 0; l_i_30 < 100; l_i_30++) {
+        l_xs_29.v.push("p");
+    }
+    return "z";
+}
+
+function f_grow_ints(l_xs_31) {
+    for (let l_i_32 = 0; l_i_32 < 100; l_i_32++) {
+        l_xs_31.v.push(l_i_32);
+    }
+    return 5;
+}
+
+function f_grow(l_x_33) {
+    l_x_33.v = $add(l_x_33.v, 10, "tests/run/compound_order.lu:6");
+    return l_x_33.v;
 }
 
 
@@ -111843,25 +111903,25 @@ function f_main() {
     $print(l_label_3);
     let l_sum_4 = 0;
     for (let l_i_5 = 0; l_i_5 < 5; l_i_5++) {
-        l_sum_4 = $add(l_sum_4, l_i_5, "tests/run/control_flow.lu:23");
+        l_sum_4 = $add(l_sum_4, l_i_5, "tests/run/control_flow.lu:22");
     }
     $print(String(l_sum_4));
     let l_countdown_6 = 3;
     while ((l_countdown_6 > 0)) {
         $print(String(l_countdown_6));
-        l_countdown_6 = $sub(l_countdown_6, 1, "tests/run/control_flow.lu:30");
+        l_countdown_6 = $sub(l_countdown_6, 1, "tests/run/control_flow.lu:29");
     }
     let l_odd_7 = 0;
     for (let l_i_8 = 0; l_i_8 < 10; l_i_8++) {
-        if (($rem(l_i_8, 2, "tests/run/control_flow.lu:35") === 0)) {
+        if (($rem(l_i_8, 2, "tests/run/control_flow.lu:34") === 0)) {
             continue;
         }
-        l_odd_7 = $add(l_odd_7, 1, "tests/run/control_flow.lu:38");
+        l_odd_7 = $add(l_odd_7, 1, "tests/run/control_flow.lu:37");
     }
     $print(String(l_odd_7));
     let l_steps_9 = 0;
     for (;;) {
-        l_steps_9 = $add(l_steps_9, 1, "tests/run/control_flow.lu:44");
+        l_steps_9 = $add(l_steps_9, 1, "tests/run/control_flow.lu:43");
         if ((l_steps_9 === 4)) {
             break;
         }
@@ -111873,14 +111933,14 @@ function f_main() {
             if ((l_b_12 > l_a_11)) {
                 break;
             }
-            l_pairs_10 = $add(l_pairs_10, 1, "tests/run/control_flow.lu:57");
+            l_pairs_10 = $add(l_pairs_10, 1, "tests/run/control_flow.lu:56");
         }
     }
     $print(String(l_pairs_10));
     let t13;
     if ((l_sum_4 > 5)) {
-        const l_doubled_14 = $mul(l_sum_4, 2, "tests/run/control_flow.lu:63");
-        t13 = $add(l_doubled_14, 1, "tests/run/control_flow.lu:64");
+        const l_doubled_14 = $mul(l_sum_4, 2, "tests/run/control_flow.lu:62");
+        t13 = $add(l_doubled_14, 1, "tests/run/control_flow.lu:63");
     } else {
         t13 = 0;
     }
@@ -113247,17 +113307,17 @@ error: `fs.read_file` is not available in the browser
 
 function f_main() {
     $print(String(f_pair(f_trace("first", 1), f_trace("second", 2))));
-    $print(String($sub(f_trace("left", 3), f_trace("right", 1), "tests/run/eval_order.lu:18")));
+    $print(String($sub(f_trace("left", 3), f_trace("right", 1), "tests/run/eval_order.lu:17")));
     const t1 = f_trace("b", 2);
     const t2 = f_trace("a", 1);
     const l_p_3 = ({ a: t2, b: t1 });
-    $print(String($add(l_p_3.a, l_p_3.b, "tests/run/eval_order.lu:20")));
+    $print(String($add(l_p_3.a, l_p_3.b, "tests/run/eval_order.lu:19")));
     $print((String(f_trace("x", 1)) + String(f_trace("y", 2))));
     $print(String((false && (f_trace("never", 1) === 1))));
 }
 
 function f_pair(l_a_4, l_b_5) {
-    return $add($mul(l_a_4, 10, "tests/run/eval_order.lu:8"), l_b_5, "tests/run/eval_order.lu:8");
+    return $add($mul(l_a_4, 10, "tests/run/eval_order.lu:7"), l_b_5, "tests/run/eval_order.lu:7");
 }
 
 function f_trace(l_label_6, l_value_7) {
@@ -113397,11 +113457,11 @@ function f_fib(l_n_4) {
     if ((l_n_4 < 2)) {
         return l_n_4;
     }
-    return $add(f_fib($sub(l_n_4, 1, "tests/run/functions.lu:6")), f_fib($sub(l_n_4, 2, "tests/run/functions.lu:6")), "tests/run/functions.lu:6");
+    return $add(f_fib($sub(l_n_4, 1, "tests/run/functions.lu:5")), f_fib($sub(l_n_4, 2, "tests/run/functions.lu:5")), "tests/run/functions.lu:5");
 }
 
 function f_increment(l_counter_5, l_by_6) {
-    l_counter_5.v = $add(l_counter_5.v, l_by_6, "tests/run/functions.lu:10");
+    l_counter_5.v = $add(l_counter_5.v, l_by_6, "tests/run/functions.lu:9");
 }
 
 function f_shout(l_text_7) {
@@ -113410,13 +113470,13 @@ function f_shout(l_text_7) {
 
 function f_first_multiple(l_of_8, l_above_9) {
     const t10 = l_above_9;
-    const t11 = $add($add(l_above_9, l_of_8, "tests/run/functions.lu:18"), 1, "tests/run/functions.lu:18");
+    const t11 = $add($add(l_above_9, l_of_8, "tests/run/functions.lu:17"), 1, "tests/run/functions.lu:17");
     for (let l_i_12 = t10; l_i_12 < t11; l_i_12++) {
-        if (($rem(l_i_12, l_of_8, "tests/run/functions.lu:19") === 0)) {
+        if (($rem(l_i_12, l_of_8, "tests/run/functions.lu:18") === 0)) {
             return l_i_12;
         }
     }
-    $panic("unreachable", "tests/run/functions.lu:23");
+    $panic("unreachable", "tests/run/functions.lu:22");
 }
 
 function f_say(l_msg_13) {
@@ -115300,7 +115360,7 @@ $main(function* () { return f_main(); }, false);
 
 function f_main() {
     const l_xs_1 = [1, 2];
-    $print(String($at(l_xs_1, 3, "tests/run/panic_index.lu:5")));
+    $print(String($at(l_xs_1, 3, "tests/run/panic_index.lu:4")));
 }
 
 
@@ -115844,7 +115904,7 @@ function f_main() {
     const l_ghost_3 = ({ name: "Ghost", pos: ({ x: 0, y: 0 }), score: 0, alive: false });
     $print(f_describe(l_ghost_3));
     const l_origin_4 = ({ x: 0, y: 0 });
-    $print(String($add(l_origin_4.x, l_origin_4.y, "tests/run/structs.lu:43")));
+    $print(String($add(l_origin_4.x, l_origin_4.y, "tests/run/structs.lu:42")));
 }
 
 function f_describe(l_p_5) {
@@ -115852,12 +115912,12 @@ function f_describe(l_p_5) {
 }
 
 function f_reward(l_player_6, l_points_7) {
-    l_player_6.v.score = $add(l_player_6.v.score, l_points_7, "tests/run/structs.lu:19");
-    l_player_6.v.pos = ({ ...l_player_6.v.pos, y: $add(l_player_6.v.pos.y, 1, "tests/run/structs.lu:20") });
+    l_player_6.v.score = $add(l_player_6.v.score, l_points_7, "tests/run/structs.lu:18");
+    l_player_6.v.pos = ({ ...l_player_6.v.pos, y: $add(l_player_6.v.pos.y, 1, "tests/run/structs.lu:19") });
 }
 
 function f_moved(l_p_8, l_dx_9) {
-    return ({ x: $add(l_p_8.x, l_dx_9, "tests/run/structs.lu:15"), y: l_p_8.y });
+    return ({ x: $add(l_p_8.x, l_dx_9, "tests/run/structs.lu:14"), y: l_p_8.y });
 }
 
 
@@ -119208,15 +119268,15 @@ function f_describe__UT4Rect(l_x_6) {
 }
 
 function f_twice_area__T6Square(l_x_7) {
-    return $mul(m_6Square_area(l_x_7), 2, "tests/run/untrusted_bound.lu:43");
+    return $mul(m_6Square_area(l_x_7), 2, "tests/run/untrusted_bound.lu:42");
 }
 
 function f_twice_area__UT6Square(l_x_8) {
-    return $mul(m_6Square_area(l_x_8), 2, "tests/run/untrusted_bound.lu:43");
+    return $mul(m_6Square_area(l_x_8), 2, "tests/run/untrusted_bound.lu:42");
 }
 
 function f_twice_area__UT4Rect(l_x_9) {
-    return $mul(m_4Rect_area(l_x_9), 2, "tests/run/untrusted_bound.lu:43");
+    return $mul(m_4Rect_area(l_x_9), 2, "tests/run/untrusted_bound.lu:42");
 }
 
 function m_6Square_label(l_s_10) {
@@ -119228,14 +119288,14 @@ function m_4Rect_label(l_r_11) {
 }
 
 function m_6Square_area(l_s_12) {
-    return $mul(l_s_12.side, l_s_12.side, "tests/run/untrusted_bound.lu:14");
+    return $mul(l_s_12.side, l_s_12.side, "tests/run/untrusted_bound.lu:13");
 }
 
 function m_4Rect_area(l_r_13) {
     if (((l_r_13.w < 0) || (l_r_13.h < 0))) {
         return 0;
     }
-    return $mul(l_r_13.w, l_r_13.h, "tests/run/untrusted_bound.lu:30");
+    return $mul(l_r_13.w, l_r_13.h, "tests/run/untrusted_bound.lu:29");
 }
 
 
@@ -127671,7 +127731,7 @@ function f_level_name(l_n_3) {
     if ((l_n_3 === 2)) {
         return "high";
     }
-    $panic("no such level", "tests/run/untrusted_panic.lu:13");
+    $panic("no such level", "tests/run/untrusted_panic.lu:12");
 }
 
 

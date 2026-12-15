@@ -1,0 +1,122 @@
+// LLVM backend (M14b): strings made of other values, and the functions of the
+// standard modules that are one call of the runtime.
+
+/// `os.exit(1)`, `io.write(text)`...: a call of the standard library.
+fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) -> str {
+    var module = ""
+    match receiver.kind {
+        Ident(m) => {
+            module = m
+        }
+        _ => {}
+    }
+    let key = "{module}.{name}"
+    let found = module_fn(module, name)
+    if found.is_none() {
+        g.fail("`{key}`")
+        return ""
+    }
+    let sig = found ?? FnSig{ ret: Ty.Unit }
+    var modes: []Mode = []
+    var tys: []Ty = []
+    var exprs: []Expr = []
+    for i in 0..sig.params.len() {
+        modes.push(sig.params[i].mode)
+        tys.push(sig.params[i].ty.clone())
+        exprs.push(args[i].e.clone())
+    }
+    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "os.exit" || key == "os.args" {
+        let ops = g.operands(modes, tys, exprs)
+        g.at = e.span.start
+        let all = ops_text(ops)
+        if key == "io.write" {
+            g.call_rt("io_write", all)
+        } else if key == "io.eprint" {
+            g.call_rt("io_eprint", all)
+        } else if key == "time.sleep" {
+            g.call_rt("sleep_ms", all)
+        } else if key == "os.exit" {
+            g.call_rt("os_exit", all)
+            g.term("unreachable")
+        } else if key == "fs.exists" {
+            let r = g.call_rt_val("fs_exists", "i64", all)
+            return g.val("icmp ne i64 {r}, 0")
+        } else if key == "time.now_ms" {
+            return g.call_rt_val("now_ms", "i64", "")
+        } else {
+            let out = g.new_slot(sig.ret)
+            g.call_rt("os_args", "ptr {out}")
+            return out
+        }
+        return ""
+    }
+    g.fail("`{key}`")
+    return ""
+}
+
+/// Writes the text of a number or a boolean to `out`; whether it is owned.
+fn (g: mut LGen) scalar_to_str(e: Expr, t: Ty, out: str) -> bool {
+    if ll_scalar(t) == "" {
+        g.fail("showing a value of type `{show(t)}`")
+        return false
+    }
+    let v = g.ev(e)
+    g.at = e.span.start
+    if is_bool(t) {
+        let wide = g.val("zext i1 {v} to i64")
+        g.call_rt("bool_to_str", "ptr {out}, i64 {wide}")
+        return false
+    }
+    if is_duration(t) {
+        g.call_rt("duration_to_str", "ptr {out}, i64 {v}")
+    } else {
+        g.call_rt("int_to_str", "ptr {out}, i64 {v}")
+    }
+    return true
+}
+
+/// `"a {x} b"`: the parts in an array, joined into a new string.
+fn (g: mut LGen) interpolation(segments: []StrSegment, offset: int) -> str {
+    let n = segments.len()
+    let parts = g.alloca("[{n} x %lu_str]", 8)
+    var owned: []str = []
+    for i in 0..n {
+        match segments[i] {
+            Text(piece) => {
+                let at = g.val("getelementptr inbounds [{n} x %lu_str], ptr {parts}, i64 0, i64 {i}")
+                let text = g.lit(piece)
+                g.copy_str(text, at)
+            }
+            Code(x) => {
+                let t = g.vty(x)
+                if is_str(t) {
+                    let s = g.borrow(x)
+                    let at = g.val("getelementptr inbounds [{n} x %lu_str], ptr {parts}, i64 0, i64 {i}")
+                    g.copy_str(s, at)
+                } else {
+                    // The value first: it may need blocks of its own.
+                    let v = g.alloca("%lu_str", 8)
+                    let is_owned = g.scalar_to_str(x, t, v)
+                    let at = g.val("getelementptr inbounds [{n} x %lu_str], ptr {parts}, i64 0, i64 {i}")
+                    g.copy_str(v, at)
+                    if is_owned {
+                        owned.push(at)
+                    }
+                }
+            }
+        }
+    }
+    g.at = offset
+    let out = g.new_slot(Ty.Str)
+    g.call_rt("str_join", "ptr {out}, i64 {n}, ptr {parts}")
+    for p in owned {
+        g.call_rt("str_release", "ptr {p}")
+    }
+    return out
+}
+
+/// Copies the `lu_str` at `from` to `to`.
+fn (g: mut LGen) copy_str(from: str, to: str) {
+    let v = g.val("load %lu_str, ptr {from}")
+    g.ins("store %lu_str {v}, ptr {to}")
+}

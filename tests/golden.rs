@@ -107,9 +107,9 @@ fn run_all(target: Option<&str>) {
         let output = command.output().unwrap();
         let mut problems = common::problems(&src, &program.expected(), &output);
         if !problems.is_empty() {
-            // Programs that wait on timers or print from two tasks (`sleep_order`,
-            // `agents_budget_events`) can see another order on a loaded machine: a
-            // wrong run gets one more; a program that is really wrong fails twice.
+            // Programs that wait on timers (`sleep_order`) can see another order on a
+            // loaded machine: a wrong run gets one more; a program that is really
+            // wrong fails twice.
             let again = command.output().unwrap();
             problems = common::problems(&src, &program.expected(), &again);
         }

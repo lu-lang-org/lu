@@ -1,0 +1,1342 @@
+// LLVM backend (M14b): statements and expressions.
+//
+// A number or a boolean is an operand (`%t5`, `42`); a string, a struct, a list
+// or a map is a pointer to its memory. Two ways to evaluate an expression
+// (the twins of `expr` and `borrowed` in `cgen.lu`):
+//
+// - `ev`: the value is taken. A new value (a result, a literal) is used as it
+//   is; a place is moved out of (its bytes are copied and the place is left
+//   empty) or, for a copy type with heap data, duplicated (see `lldrops.lu`).
+//   The memory is the caller's to own: it is writable and nobody else uses it.
+// - `borrow`: the value is only read. A place is not copied; a new value that
+//   nobody takes is a temporary and dies with the statement.
+
+// -------------------------------------------------------------- statements
+
+fn (g: mut LGen) stmts(stmts: []Stmt) {
+    for s in stmts {
+        g.stmt(s)
+    }
+}
+
+/// A block in a scope of its own.
+fn (g: mut LGen) block(b: Block) {
+    g.scopes.push({})
+    let mark = g.cleanups.len()
+    g.stmts(b.stmts)
+    g.end_scope(mark)
+    g.scopes.pop()
+}
+
+/// A block whose last expression, if it is one, is stored at `slot`.
+fn (g: mut LGen) value_block(b: Block, slot: str, t: Ty) {
+    g.scopes.push({})
+    let mark = g.cleanups.len()
+    let n = b.stmts.len()
+    for i in 0..n {
+        var done = false
+        if i == n - 1 {
+            match b.stmts[i] {
+                Expr(x) => {
+                    g.begin_temps()
+                    if has_value(g.vty(x)) {
+                        let v = g.ev(x)
+                        g.at = x.span.start
+                        g.store_v(slot, t, v)
+                    } else {
+                        g.discard(x)
+                    }
+                    g.end_temps()
+                    done = true
+                }
+                _ => {}
+            }
+        }
+        if !done {
+            g.stmt(b.stmts[i])
+        }
+    }
+    g.end_scope(mark)
+    g.scopes.pop()
+}
+
+fn (g: mut LGen) stmt(s: Stmt) {
+    // The temporaries of the statement die at its end.
+    g.begin_temps()
+    let depth = g.temp_frames.len()
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            g.at = name_span.start
+            let t = erase_untrusted(g.info.local_types.get(name_span.start) ?? g.info.final_ty(value))
+            if name == "_" {
+                // Binds nothing: the value dies at once.
+                g.discard(value)
+            } else if g.ty_ok(t) {
+                let v = g.ev(value)
+                g.at = name_span.start
+                var slot = v
+                if ll_scalar(t) != "" {
+                    slot = g.alloca_ty(t)
+                    g.store(slot, ll_mem(t), v)
+                }
+                // The temporaries die before the variable starts to live.
+                g.end_temps()
+                g.declare(name, LLocal{ addr: slot, ty: t.clone() })
+                g.own_local(slot, t)
+            }
+        }
+        Assign(target, op, value) => {
+            g.assign(target, op, value)
+        }
+        Expr(e) => {
+            g.at = e.span.start
+            g.discard(e)
+        }
+        Return(value, span) => {
+            g.at = span.start
+            var result = ""
+            if let v = value {
+                if has_value(g.vty(v)) {
+                    result = g.ev(v)
+                } else {
+                    g.discard(v)
+                }
+            }
+            g.at = span.start
+            // Everything the function owns is dropped on the way out, after the value is computed.
+            g.exit_drops(0)
+            if ll_scalar(g.ret) != "" && result != "" {
+                g.term("ret {ll_scalar(g.ret)} {result}")
+            } else {
+                if g.ret_ptr && result != "" {
+                    g.copy_agg("%ret", result, g.ret)
+                }
+                g.term("ret void")
+            }
+        }
+        Break(span) => {
+            g.at = span.start
+            if g.loops.len() > 0 {
+                let l = g.loops[g.loops.len() - 1]
+                g.exit_drops(l.mark)
+                g.term("br label %{l.brk}")
+            }
+        }
+        Continue(span) => {
+            g.at = span.start
+            if g.loops.len() > 0 {
+                let l = g.loops[g.loops.len() - 1]
+                g.exit_drops(l.mark)
+                g.term("br label %{l.cont}")
+            }
+        }
+        For(kind, body) => {
+            g.for_stmt(kind, body)
+        }
+    }
+    if g.temp_frames.len() == depth {
+        g.end_temps()
+    }
+}
+
+fn (g: mut LGen) assign(target: Expr, op: str, value: Expr) {
+    g.at = target.span.start
+    let t = g.vty(target)
+    if !g.ty_ok(t) {
+        return
+    }
+    if op == "=" {
+        // The new value is computed first; the old one dies after it.
+        let v = g.ev(value)
+        let p = g.addr(target)
+        g.at = target.span.start
+        g.drop_at(p, t)
+        g.store_v(p, t, v)
+        return
+    }
+    if is_str(t) {
+        // The value first, then the place, as in C: the value may change the
+        // list the place is in, so the address is taken after it ran.
+        let v = g.borrow(value)
+        let p = g.addr(target)
+        g.at = target.span.start
+        let joined = g.new_slot(t)
+        g.call_rt("str_concat", "ptr {joined}, ptr {p}, ptr {v}")
+        g.drop_at(p, t)
+        g.copy_agg(p, joined, t)
+        return
+    }
+    if ll_scalar(t) == "" {
+        g.fail("`{op}` on `{show(t)}`")
+        return
+    }
+    let mem = ll_mem(t)
+    if contains_index(target) {
+        // The value, then the place, as in C.
+        let v = g.ev(value)
+        let p = g.addr(target)
+        g.at = target.span.start
+        let current = g.load(p, mem)
+        let result = g.arith(op.slice(0, 1), current, v, value.span.start)
+        g.at = target.span.start
+        g.store(p, mem, result)
+    } else {
+        // The target is read before the right side runs.
+        let p = g.addr(target)
+        let current = g.load(p, mem)
+        let v = g.ev(value)
+        let result = g.arith(op.slice(0, 1), current, v, value.span.start)
+        g.at = target.span.start
+        g.store(p, mem, result)
+    }
+}
+
+/// An expression whose value is not used.
+fn (g: mut LGen) discard(e: Expr) {
+    g.at = e.span.start
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            g.if_stmt(e)
+        }
+        _ => {
+            let t = g.vty(e)
+            if !has_value(t) {
+                let v = g.raw(e)
+            } else if is_place_expr(g.info, e) {
+                // Reading a place does nothing.
+            } else {
+                let v = g.ev(e)
+                if ll_scalar(t) == "" {
+                    g.drop_at(v, t)
+                }
+            }
+        }
+    }
+}
+
+fn (g: mut LGen) if_stmt(e: Expr) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if binding.is_some() {
+                g.fail("`if let`")
+                return
+            }
+            // The condition is an expression of its own: its temporaries die before the branch runs.
+            g.begin_temps()
+            let c = g.ev(cond)
+            g.end_temps()
+            let then_l = g.label("then")
+            let end_l = g.label("endif")
+            var else_l = end_l
+            if otherwise.is_some() {
+                else_l = g.label("else")
+            }
+            g.at = e.span.start
+            g.term("br i1 {c}, label %{then_l}, label %{else_l}")
+            g.open(then_l)
+            g.block(then)
+            g.jump(end_l)
+            if let o = otherwise {
+                g.open(else_l)
+                match o {
+                    Block(b) => {
+                        g.block(b)
+                    }
+                    If(x) => {
+                        g.if_stmt(x)
+                    }
+                }
+                g.jump(end_l)
+            }
+            g.open(end_l)
+        }
+        _ => {}
+    }
+}
+
+/// An `if` with a value: each branch stores its value at `slot`.
+fn (g: mut LGen) if_value(e: Expr, slot: str, t: Ty) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if binding.is_some() {
+                g.fail("`if let`")
+                return
+            }
+            g.begin_temps()
+            let c = g.ev(cond)
+            g.end_temps()
+            let then_l = g.label("then")
+            let else_l = g.label("else")
+            let end_l = g.label("endif")
+            g.at = e.span.start
+            g.term("br i1 {c}, label %{then_l}, label %{else_l}")
+            g.open(then_l)
+            g.value_block(then, slot, t)
+            g.jump(end_l)
+            g.open(else_l)
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        g.value_block(b, slot, t)
+                    }
+                    If(x) => {
+                        g.if_value(x, slot, t)
+                    }
+                }
+            }
+            g.jump(end_l)
+            g.open(end_l)
+        }
+        _ => {}
+    }
+}
+
+fn (g: mut LGen) if_expr(e: Expr) -> str {
+    let t = g.vty(e)
+    if !has_value(t) {
+        g.if_stmt(e)
+        return ""
+    }
+    if !g.ty_ok(t) {
+        return "0"
+    }
+    var slot = ""
+    if ll_scalar(t) != "" {
+        slot = g.alloca_ty(t)
+    } else {
+        slot = g.new_slot(t)
+    }
+    g.if_value(e, slot, t)
+    g.at = e.span.start
+    return g.load_v(slot, t)
+}
+
+fn (g: mut LGen) for_stmt(kind: ForKind, body: Block) {
+    match kind {
+        Infinite => {
+            g.at = body.span.start
+            let head = g.label("loop")
+            let done = g.label("endloop")
+            g.enter(head)
+            g.loops.push(LoopCtx{ brk: done, cont: head, mark: g.cleanups.len() })
+            g.block(body)
+            g.loops.pop()
+            g.jump(head)
+            g.open(done)
+        }
+        Cond(cond) => {
+            g.at = cond.span.start
+            let head = g.label("while")
+            let inside = g.label("do")
+            let done = g.label("endwhile")
+            g.enter(head)
+            // The temporaries of the condition die every time it has been evaluated.
+            g.begin_temps()
+            let c = g.ev(cond)
+            g.end_temps()
+            g.at = cond.span.start
+            g.term("br i1 {c}, label %{inside}, label %{done}")
+            g.open(inside)
+            g.loops.push(LoopCtx{ brk: done, cont: head, mark: g.cleanups.len() })
+            g.block(body)
+            g.loops.pop()
+            g.jump(head)
+            g.open(done)
+        }
+        Range(name, name_span, start, end) => {
+            g.at = name_span.start
+            let from = g.ev(start)
+            let to = g.ev(end)
+            let i = g.alloca("i64", 8)
+            let stop = g.alloca("i64", 8)
+            g.at = name_span.start
+            g.store(i, "i64", from)
+            g.store(stop, "i64", to)
+            let head = g.label("for")
+            let inside = g.label("do")
+            let step = g.label("step")
+            let done = g.label("endfor")
+            g.enter(head)
+            let current = g.load(i, "i64")
+            let limit = g.load(stop, "i64")
+            let more = g.val("icmp slt i64 {current}, {limit}")
+            g.term("br i1 {more}, label %{inside}, label %{done}")
+            g.open(inside)
+            g.scopes.push({})
+            g.declare(name, LLocal{ addr: i, ty: Ty.Int })
+            g.loops.push(LoopCtx{ brk: done, cont: step, mark: g.cleanups.len() })
+            g.block(body)
+            g.loops.pop()
+            g.scopes.pop()
+            g.enter(step)
+            g.at = name_span.start
+            let again = g.load(i, "i64")
+            let next = g.val("add nsw i64 {again}, 1")
+            g.store(i, "i64", next)
+            g.term("br label %{head}")
+            g.open(done)
+        }
+        Each(name, name_span, owned, iter) => {
+            g.each_stmt(name, name_span, owned, iter, body)
+        }
+    }
+}
+
+/// `for x in list` (the loop borrows the items) and `for x in own list` (it
+/// owns the list, and the items one at a time).
+fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, body: Block) {
+    g.at = name_span.start
+    var item = Ty.Bad
+    match g.ety(iter) {
+        List(x) => {
+            item = x.clone()
+        }
+        _ => {
+            g.fail("a `for` over a channel or a map")
+            return
+        }
+    }
+    if !g.ty_ok(item) {
+        return
+    }
+    let list_ty = Ty.List(item.clone())
+    // A list that is a temporary dies with the statement.
+    var list = ""
+    if owned {
+        list = g.ev(iter)
+    } else {
+        list = g.borrow(iter)
+    }
+    let idx = g.alloca("i64", 8)
+    g.at = name_span.start
+    g.store(idx, "i64", "0")
+    let list_mark = g.cleanups.len()
+    if owned {
+        // The loop owns the list: whatever it has not reached when it ends,
+        // early or not, is dropped, and then the buffer is freed.
+        g.cleanups.push(LCleanup{ addr: list, ty: list_ty.clone(), rest: idx })
+    }
+    let head = g.label("each")
+    let inside = g.label("do")
+    let step = g.label("step")
+    let done = g.label("endeach")
+    g.enter(head)
+    let at = g.load(idx, "i64")
+    let len_p = g.gep_list(list, 1)
+    let len = g.load(len_p, "i64")
+    let more = g.val("icmp slt i64 {at}, {len}")
+    g.term("br i1 {more}, label %{inside}, label %{done}")
+    g.open(inside)
+    let data_p = g.gep_list(list, 0)
+    let data = g.val("load ptr, ptr {data_p}")
+    let cell = g.gep_item(item, data, at)
+    g.scopes.push({})
+    g.declare(name, LLocal{ addr: cell, ty: item.clone() })
+    let mark = g.cleanups.len()
+    g.loops.push(LoopCtx{ brk: done, cont: step, mark: mark })
+    if owned {
+        // The loop owns the items, one at a time: this one lives in the list's memory.
+        g.own_local(cell, item)
+    }
+    g.block(body)
+    g.end_scope(mark)
+    g.loops.pop()
+    g.scopes.pop()
+    g.enter(step)
+    g.at = name_span.start
+    let again = g.load(idx, "i64")
+    let next = g.val("add nsw i64 {again}, 1")
+    g.store(idx, "i64", next)
+    g.term("br label %{head}")
+    g.open(done)
+    if owned {
+        g.end_scope(list_mark)
+    }
+}
+
+// ------------------------------------------------------------- expressions
+
+/// What an expression is, for the messages about what is not supported yet.
+fn expr_kind(e: Expr) -> str {
+    match e.kind {
+        Int(v) => { return "integer" }
+        Duration(ms) => { return "duration" }
+        Bool(b) => { return "boolean" }
+        Str(segments) => { return "string" }
+        None => { return "`none`" }
+        List(items) => { return "list" }
+        Map(entries) => { return "map" }
+        Propagate(inner) => { return "`?`" }
+        Or(value, binding, handler) => { return "`or`" }
+        TryCatch(body, binding, handler) => { return "`try`/`catch`" }
+        Ident(name) => { return "name" }
+        Index(base, index) => { return "indexing" }
+        Unary(op, operand) => { return "unary" }
+        Binary(op, left, right) => { return "binary" }
+        Call(callee, callee_span, type_args, args) => { return "call" }
+        Field(base, name, name_span) => { return "field access" }
+        MethodCall(receiver, method, method_span, args) => { return "method call" }
+        Match(scrutinee, arms) => { return "`match`" }
+        StructLit(name, type_args, fields) => { return "struct literal" }
+        TypePath(name, args) => { return "type path" }
+        If(binding, cond, then, otherwise) => { return "`if`" }
+        Closure(c) => { return "closure" }
+        Spawn(c) => { return "`spawn`" }
+        ChanNew(item, cap) => { return "channel" }
+        Send(channel, value) => { return "`send`" }
+        Recv(channel) => { return "`recv`" }
+        Select(arms) => { return "`select`" }
+        Scope(body) => { return "`scope`" }
+    }
+}
+
+/// Whether the expression names memory that exists apart from it: a variable,
+/// a field or an item.
+fn is_place_expr(info: Info, e: Expr) -> bool {
+    return match e.kind {
+        Ident(name) => !info.fn_refs.has(e.id)
+        Field(base, name, name_span) => !info.variant_refs.has(e.id)
+        Index(base, index) => true
+        _ => false
+    }
+}
+
+/// Whether the value of the expression is a new owned value, which nobody
+/// else owns (so it is a temporary if nobody takes it).
+fn (g: LGen) fresh_owned(e: Expr) -> bool {
+    if owned_rvalue(g.info, e) {
+        return true
+    }
+    return match e.kind {
+        If(binding, cond, then, otherwise) => true
+        _ => false
+    }
+}
+
+/// Whether a conversion of the value is something the backend does (only
+/// the `Untrusted` label, which is a compile-time matter).
+fn (g: mut LGen) coerced(e: Expr) -> bool {
+    if let c = g.info.coercions.get(e.id) {
+        match c {
+            Untrusted(target) => {
+                return false
+            }
+            _ => {
+                g.at = e.span.start
+                g.fail("a value converted to another type")
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// The value of an expression, taken: see the top of the file.
+fn (g: mut LGen) ev(e: Expr) -> str {
+    if g.coerced(e) {
+        return "0"
+    }
+    let v = g.raw(e)
+    let t = g.vty(e)
+    if ll_scalar(t) != "" || !has_value(t) {
+        return v
+    }
+    g.at = e.span.start
+    if let site = g.info.moves.get(e.id) {
+        if site.moved.len() > 0 {
+            return g.take(v, t)
+        }
+        if site.dups.len() > 0 {
+            return g.dup(v, t)
+        }
+    }
+    if is_place_expr(g.info, e) {
+        if temp_root(g.info, e) && g.owns(t) {
+            // A field of a temporary: a copy type is copied and the temporary
+            // dies with the statement; any other is taken, and the rest of
+            // the temporary dies field by field.
+            if g.info.is_copy(t) {
+                return g.dup(v, t)
+            }
+            return g.take(v, t)
+        }
+        return g.snapshot(v, t)
+    }
+    if g.fresh_owned(e) {
+        return v
+    }
+    // A literal or a constant: a copy that can be written.
+    return g.snapshot(v, t)
+}
+
+/// The value of an expression that is only read: a place is not copied, and a
+/// new value dies with the statement.
+fn (g: mut LGen) borrow(e: Expr) -> str {
+    if g.coerced(e) {
+        return "0"
+    }
+    let v = g.raw(e)
+    let t = g.vty(e)
+    if ll_scalar(t) != "" || !has_value(t) {
+        return v
+    }
+    if !is_place_expr(g.info, e) && g.fresh_owned(e) {
+        return g.hold(v, t)
+    }
+    return v
+}
+
+/// A pointer to the memory of the value of `e`: the place itself, or a
+/// temporary that holds the value.
+fn (g: mut LGen) place_of(e: Expr) -> str {
+    if is_place_expr(g.info, e) {
+        return g.addr(e)
+    }
+    if g.coerced(e) {
+        return "null"
+    }
+    let t = g.vty(e)
+    let v = g.raw(e)
+    if ll_scalar(t) != "" {
+        return g.spill(v, t)
+    }
+    if g.fresh_owned(e) {
+        return g.hold(v, t)
+    }
+    return v
+}
+
+/// The memory of a place: `x`, `p.field`, `list[i]`.
+fn (g: mut LGen) addr(e: Expr) -> str {
+    g.at = e.span.start
+    match e.kind {
+        Ident(name) => {
+            if let local = g.lookup(name) {
+                return local.addr
+            }
+            return g.const_addr(name)
+        }
+        Field(base, name, name_span) => {
+            if g.info.variant_refs.has(e.id) {
+                g.fail("an enum variant")
+                return "null"
+            }
+            let bt = g.ety(base)
+            let sname = type_name(bt) ?? ""
+            if !is_struct(bt) {
+                g.fail("a field of `{show(bt)}`")
+                return "null"
+            }
+            let b = g.place_of(base)
+            g.at = e.span.start
+            return g.gep_field(sname, b, g.field_index(sname, name))
+        }
+        Index(base, index) => {
+            var item = Ty.Bad
+            match g.ety(base) {
+                List(x) => {
+                    item = x.clone()
+                }
+                _ => {
+                    g.fail("indexing a value that is not a list")
+                    return "null"
+                }
+            }
+            let b = g.place_of(base)
+            let i = g.ev(index)
+            g.at = e.span.start
+            let len_p = g.gep_list(b, 1)
+            let len = g.load(len_p, "i64")
+            let outside = g.val("icmp uge i64 {i}, {len}")
+            let failing = g.label("panic")
+            let fine = g.label("ok")
+            g.term("br i1 {outside}, label %{failing}, label %{fine}")
+            g.open(failing)
+            g.call_rt("index_panic", "i64 {i}, i64 {len}, i64 {site_of(position(g.lt, e.span.start))}")
+            g.term("unreachable")
+            g.open(fine)
+            let data_p = g.gep_list(b, 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            return g.gep_item(item, data, i)
+        }
+        _ => {
+            return g.place_of(e)
+        }
+    }
+}
+
+/// The memory of a constant: a literal.
+fn (g: mut LGen) const_addr(name: str) -> str {
+    if let value = g.consts.get(name) {
+        match value.kind {
+            Str(segments) => {
+                var text = ""
+                for s in segments {
+                    match s {
+                        Text(piece) => {
+                            text += piece
+                        }
+                        Code(x) => {
+                            g.fail("a constant string with `\{...\}` in it")
+                        }
+                    }
+                }
+                return g.lit(text)
+            }
+            Int(v) => {
+                return g.spill("{v}", Ty.Int)
+            }
+            Duration(ms) => {
+                return g.spill("{ms}", Ty.Duration)
+            }
+            Bool(b) => {
+                return g.spill(if b { "true" } else { "false" }, Ty.Bool)
+            }
+            _ => {}
+        }
+    }
+    g.fail("the constant `{name}`")
+    return "null"
+}
+
+/// The value of an expression, as it is: an operand, or a pointer.
+fn (g: mut LGen) raw(e: Expr) -> str {
+    g.at = e.span.start
+    match e.kind {
+        Int(v) => {
+            return "{v}"
+        }
+        Duration(ms) => {
+            return "{ms}"
+        }
+        Bool(b) => {
+            return if b { "true" } else { "false" }
+        }
+        Str(segments) => {
+            var plain = true
+            var text = ""
+            for s in segments {
+                match s {
+                    Text(piece) => {
+                        text += piece
+                    }
+                    Code(x) => {
+                        plain = false
+                    }
+                }
+            }
+            if plain {
+                return g.lit(text)
+            }
+            return g.interpolation(segments, e.span.start)
+        }
+        Ident(name) => {
+            if g.info.fn_refs.has(e.id) {
+                g.fail("a function used as a value")
+                return "0"
+            }
+            let t = g.vty(e)
+            if !g.ty_ok(t) {
+                return "0"
+            }
+            let p = g.addr(e)
+            return g.load_v(p, t)
+        }
+        Field(base, name, name_span) => {
+            let t = g.vty(e)
+            if !g.ty_ok(t) {
+                return "0"
+            }
+            let p = g.addr(e)
+            g.at = e.span.start
+            return g.load_v(p, t)
+        }
+        Index(base, index) => {
+            let t = g.vty(e)
+            if !g.ty_ok(t) {
+                return "0"
+            }
+            let p = g.addr(e)
+            g.at = e.span.start
+            return g.load_v(p, t)
+        }
+        Unary(op, operand) => {
+            let v = g.ev(operand)
+            g.at = e.span.start
+            if op == "-" {
+                return g.checked("ssub", "0", v, site_of(position(g.lt, e.span.start)))
+            }
+            return g.val("xor i1 {v}, true")
+        }
+        Binary(op, left, right) => {
+            return g.binary(e, op, left, right)
+        }
+        Call(callee, callee_span, type_args, args) => {
+            return g.call(e, callee, args)
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            return g.method_call(e, receiver, method, args)
+        }
+        If(binding, cond, then, otherwise) => {
+            return g.if_expr(e)
+        }
+        StructLit(name, type_args, fields) => {
+            return g.struct_lit(e, name, fields)
+        }
+        List(items) => {
+            return g.list_lit(e, items)
+        }
+        Map(entries) => {
+            return g.map_lit(e, entries)
+        }
+        _ => {
+            g.fail("{expr_kind(e)} expressions")
+            return "0"
+        }
+    }
+}
+
+fn (g: mut LGen) struct_lit(e: Expr, name: str, fields: []FieldInit) -> str {
+    let t = g.vty(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let slot = g.new_slot(t)
+    var count = 0
+    if let s = g.info.structs.get(name) {
+        count = s.fields.len()
+    }
+    if fields.len() < count {
+        g.at = e.span.start
+        g.clear(slot, t)
+        // An omitted field has the default of its type, which is alive if it has a `drop`.
+        if let s = g.info.structs.get(name) {
+            for i in 0..s.fields.len() {
+                let f = s.fields[i].clone()
+                var given = false
+                for init in fields {
+                    if init.name == f.name {
+                        given = true
+                    }
+                }
+                if !given {
+                    let p = g.gep_field(name, slot, i)
+                    g.default_into(p, f.ty)
+                }
+            }
+        }
+    }
+    for f in fields {
+        let v = g.ev(f.value)
+        g.at = f.span.start
+        let idx = g.field_index(name, f.name)
+        var fty = Ty.Bad
+        if let s = g.info.structs.get(name) {
+            fty = erase_untrusted(s.fields[idx].ty)
+        }
+        let p = g.gep_field(name, slot, idx)
+        g.store_v(p, fty, v)
+    }
+    if g.has_drop(name) {
+        g.at = e.span.start
+        let live = g.gep_field(name, slot, g.live_index(name))
+        g.ins("store i8 1, ptr {live}")
+    }
+    return slot
+}
+
+fn (g: mut LGen) list_lit(e: Expr, items: []Expr) -> str {
+    let t = g.vty(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    var item = Ty.Bad
+    match t {
+        List(x) => {
+            item = x.clone()
+        }
+        _ => {}
+    }
+    let slot = g.new_slot(t)
+    let n = items.len()
+    if n == 0 {
+        g.clear(slot, t)
+        return slot
+    }
+    let buf = g.call_rt_val("alloc", "ptr", "i64 {n * g.lay(item).size}")
+    for i in 0..n {
+        let v = g.ev(items[i])
+        g.at = items[i].span.start
+        let p = g.gep_item(item, buf, "{i}")
+        g.store_v(p, item, v)
+    }
+    g.at = e.span.start
+    let data_p = g.gep_list(slot, 0)
+    g.ins("store ptr {buf}, ptr {data_p}")
+    let len_p = g.gep_list(slot, 1)
+    g.ins("store i64 {n}, ptr {len_p}")
+    let cap_p = g.gep_list(slot, 2)
+    g.ins("store i64 {n}, ptr {cap_p}")
+    return slot
+}
+
+fn (g: mut LGen) map_lit(e: Expr, entries: []MapEntry) -> str {
+    let t = g.vty(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    var key = Ty.Bad
+    var value = Ty.Bad
+    match t {
+        Map(k, v) => {
+            key = k.clone()
+            value = v.clone()
+        }
+        _ => {}
+    }
+    let slot = g.new_slot(t)
+    g.clear(slot, t)
+    for entry in entries {
+        let k = g.ev(entry.key)
+        let v = g.ev(entry.value)
+        g.at = entry.key.span.start
+        let kp = g.spill(k, key)
+        let vp = g.spill(v, value)
+        let set = g.request("mapset", t)
+        g.ins("call void {set}(ptr {slot}, ptr {kp}, ptr {vp})")
+    }
+    return slot
+}
+
+// ----------------------------------------------------------------- operators
+
+fn (g: mut LGen) binary(e: Expr, op: str, left: Expr, right: Expr) -> str {
+    if op == "&&" || op == "||" {
+        return g.short_circuit(e, op, left, right)
+    }
+    if op == "??" {
+        g.fail("`??`")
+        return "0"
+    }
+    let operand_ty = g.ety(left)
+    if is_str(operand_ty) {
+        var a = g.borrow(left)
+        if has_effects(right) && is_place_expr(g.info, left) {
+            a = g.snapshot(a, operand_ty)
+        }
+        let b = g.borrow(right)
+        g.at = e.span.start
+        if op == "+" {
+            let joined = g.new_slot(Ty.Str)
+            g.call_rt("str_concat", "ptr {joined}, ptr {a}, ptr {b}")
+            return joined
+        }
+        let same = g.call_rt_val("str_eq", "i64", "ptr {a}, ptr {b}")
+        if op == "==" {
+            return g.val("icmp ne i64 {same}, 0")
+        }
+        return g.val("icmp eq i64 {same}, 0")
+    }
+    if ll_scalar(operand_ty) == "" {
+        g.fail("`{op}` on `{show(operand_ty)}`")
+        return "0"
+    }
+    let a = g.ev(left)
+    let b = g.ev(right)
+    g.at = e.span.start
+    if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+        return g.arith(op, a, b, e.span.start)
+    }
+    let pred = match op {
+        "==" => "eq"
+        "!=" => "ne"
+        "<" => "slt"
+        "<=" => "sle"
+        ">" => "sgt"
+        _ => "sge"
+    }
+    return g.val("icmp {pred} {ll_scalar(operand_ty)} {a}, {b}")
+}
+
+/// `a && b` and `a || b`: the right side only runs when it decides.
+fn (g: mut LGen) short_circuit(e: Expr, op: str, left: Expr, right: Expr) -> str {
+    let a = g.ev(left)
+    let rhs = g.label("rhs")
+    let end = g.label("endlogic")
+    g.at = e.span.start
+    if op == "&&" {
+        g.term("br i1 {a}, label %{rhs}, label %{end}")
+    } else {
+        g.term("br i1 {a}, label %{end}, label %{rhs}")
+    }
+    let from_left = g.cur_label
+    g.open(rhs)
+    let b = g.ev(right)
+    g.at = e.span.start
+    g.term("br label %{end}")
+    let from_right = g.cur_label
+    g.open(end)
+    let decided = if op == "&&" { "false" } else { "true" }
+    return g.val("phi i1 [ {decided}, %{from_left} ], [ {b}, %{from_right} ]")
+}
+
+/// `+ - * / %` with the checks of the runtime (`lu_add`...): overflow, and
+/// division by zero. `offset` is where a panic is reported.
+fn (g: mut LGen) arith(op: str, a: str, b: str, offset: int) -> str {
+    let site = site_of(position(g.lt, offset))
+    g.at = offset
+    if op == "+" {
+        return g.checked("sadd", a, b, site)
+    }
+    if op == "-" {
+        return g.checked("ssub", a, b, site)
+    }
+    if op == "*" {
+        return g.checked("smul", a, b, site)
+    }
+    let zero = g.val("icmp eq i64 {b}, 0")
+    g.guard(zero, "division by zero", site)
+    if op == "/" {
+        let min = g.val("icmp eq i64 {a}, -9223372036854775808")
+        let minus = g.val("icmp eq i64 {b}, -1")
+        let both = g.val("and i1 {min}, {minus}")
+        g.guard(both, "integer overflow", site)
+        return g.val("sdiv i64 {a}, {b}")
+    }
+    // `x % -1` is 0 (and `MIN % -1` has no result in hardware).
+    let minus = g.val("icmp eq i64 {b}, -1")
+    let safe = g.val("select i1 {minus}, i64 1, i64 {b}")
+    let rem = g.val("srem i64 {a}, {safe}")
+    return g.val("select i1 {minus}, i64 0, i64 {rem}")
+}
+
+/// An operation with an overflow intrinsic (`sadd`, `ssub`, `smul`): its
+/// result, after a check that panics when it overflowed.
+fn (g: mut LGen) checked(name: str, a: str, b: str, site: int) -> str {
+    let r = g.val("call {OVF} @llvm.{name}.with.overflow.i64(i64 {a}, i64 {b})")
+    let v = g.val("extractvalue {OVF} {r}, 0")
+    let o = g.val("extractvalue {OVF} {r}, 1")
+    g.guard(o, "integer overflow", site)
+    return v
+}
+
+/// Goes on in a new block, unless `bad` (an `i1`): then a block panics with
+/// `message`.
+fn (g: mut LGen) guard(bad: str, message: str, site: int) {
+    let failing = g.label("panic")
+    let fine = g.label("ok")
+    g.term("br i1 {bad}, label %{failing}, label %{fine}")
+    g.open(failing)
+    let text = g.cstr(message)
+    g.call_rt("panic", "ptr {text}, i64 {site}")
+    g.term("unreachable")
+    g.open(fine)
+}
+
+// ------------------------------------------------------------------- calls
+
+/// An operand of a call: its IR type (`i64`, `i1` or `ptr`) and its value.
+struct Op {
+    ty: str
+    v: str
+}
+
+fn ops_text(ops: []Op) -> str {
+    var parts: []str = []
+    for o in ops {
+        parts.push("{o.ty} {o.v}")
+    }
+    return parts.join(", ")
+}
+
+/// The operands of a call, in source order: a `mut` one is the address of its
+/// place, an `own` one is taken, and a `read` one is only read. `tys` are the
+/// types of the parameters.
+fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
+    var out: []Op = []
+    for i in 0..exprs.len() {
+        let e = exprs[i].clone()
+        let t = erase_untrusted(tys[i])
+        var later = false
+        for j in (i + 1)..exprs.len() {
+            later = later || has_effects(exprs[j])
+        }
+        if modes[i] == Mode.Mut {
+            out.push(Op{ ty: "ptr", v: g.addr(e) })
+            continue
+        }
+        var v = ""
+        if modes[i] == Mode.Own {
+            v = g.ev(e)
+        } else {
+            v = g.borrow(e)
+            // A later operand may change the place: keep what it held now.
+            if later && ll_scalar(t) == "" && is_place_expr(g.info, e) {
+                v = g.snapshot(v, t)
+            }
+        }
+        if ll_scalar(t) != "" {
+            out.push(Op{ ty: ll_scalar(t), v: v })
+        } else {
+            out.push(Op{ ty: "ptr", v: v })
+        }
+    }
+    return out
+}
+
+/// A call of a function made by the program: `ret` is the type of its result.
+fn (g: mut LGen) emit_call(e: Expr, name: str, ret: Ty, modes: []Mode, tys: []Ty, exprs: []Expr) -> str {
+    let r = erase_untrusted(ret)
+    let ops = g.operands(modes, tys, exprs)
+    g.at = e.span.start
+    if !has_value(r) {
+        g.ins("call void {name}({ops_text(ops)})")
+        return ""
+    }
+    if ll_scalar(r) != "" {
+        return g.val("call {ll_scalar(r)} {name}({ops_text(ops)})")
+    }
+    let slot = g.new_slot(r)
+    var all = ["ptr {slot}"]
+    if ops.len() > 0 {
+        all.push(ops_text(ops))
+    }
+    g.ins("call void {name}({all.join(", ")})")
+    return slot
+}
+
+fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
+    if g.info.fn_calls.has(e.id) || g.info.json_calls.has(e.id) {
+        g.fail("a call of `{callee}`")
+        return ""
+    }
+    let site = site_of(position(g.lt, e.span.start))
+    if callee == "print" {
+        let a = args[0].e.clone()
+        let t = g.vty(a)
+        if is_str(t) {
+            let s = g.borrow(a)
+            g.at = e.span.start
+            g.call_rt("print", "ptr {s}")
+        } else {
+            let out = g.alloca("%lu_str", 8)
+            let owned = g.scalar_to_str(a, t, out)
+            g.at = e.span.start
+            g.call_rt("print", "ptr {out}")
+            if owned {
+                g.call_rt("str_release", "ptr {out}")
+            }
+        }
+        return ""
+    }
+    if callee == "panic" {
+        let s = g.borrow(args[0].e)
+        g.at = e.span.start
+        g.call_rt("panic_str", "ptr {s}, i64 {site}")
+        g.term("unreachable")
+        return ""
+    }
+    if callee == "chr" {
+        let code = g.ev(args[0].e)
+        g.at = e.span.start
+        let out = g.new_slot(Ty.Str)
+        g.call_rt("chr", "ptr {out}, i64 {code}, i64 {site}")
+        return out
+    }
+    let found = g.info.fns.get(callee)
+    if found.is_none() || g.info.lu_module_calls.has(e.id) {
+        g.fail("a call of `{callee}`")
+        return ""
+    }
+    let sig = found ?? FnSig{ ret: Ty.Unit }
+    if sig.type_params.len() > 0 {
+        g.fail("a generic function")
+        return ""
+    }
+    var modes: []Mode = []
+    var tys: []Ty = []
+    var exprs: []Expr = []
+    for i in 0..sig.params.len() {
+        modes.push(sig.params[i].mode)
+        tys.push(sig.params[i].ty.clone())
+        exprs.push(args[i].e.clone())
+    }
+    if !g.ty_ok(sig.ret) {
+        return ""
+    }
+    return g.emit_call(e, "@lu_fn_{callee}", sig.ret, modes, tys, exprs)
+}
+
+fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) -> str {
+    if g.info.field_calls.has(e.id) || g.info.lu_module_calls.has(e.id) {
+        g.fail("a call of a function value")
+        return ""
+    }
+    if g.info.variant_refs.has(e.id) {
+        g.fail("an enum variant")
+        return ""
+    }
+    if g.info.module_calls.has(e.id) {
+        return g.module_call(e, receiver, method, args)
+    }
+    if method == "trust" && g.info.is_trusted_receiver(receiver) {
+        g.fail("`trust`")
+        return ""
+    }
+    let recv_ty = g.ety(receiver)
+    if let tn = type_name(recv_ty) {
+        if let m = g.info.method(tn, method) {
+            if !is_struct(recv_ty) || m.type_params.len() > 0 {
+                g.fail("the method `{method}`")
+                return ""
+            }
+            if !g.ty_ok(m.ret) || !g.ty_ok(recv_ty) {
+                return ""
+            }
+            var modes = [m.recv_mode]
+            var tys = [recv_ty.clone()]
+            var exprs = [receiver.clone()]
+            for i in 0..m.params.len() {
+                modes.push(m.params[i].mode)
+                tys.push(m.params[i].ty.clone())
+                exprs.push(args[i].e.clone())
+            }
+            return g.emit_call(e, "@{method_name(tn, method)}", m.ret, modes, tys, exprs)
+        }
+    }
+    return g.builtin_method(e, recv_ty, receiver, method, args)
+}
+
+/// The methods every list, string and map has, and `clone`.
+fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: str, args: []Arg) -> str {
+    let found = builtin_method(recv_ty, method)
+    if found.is_none() {
+        g.fail("the method `{method}`")
+        return ""
+    }
+    let sig = found ?? MethodSig{ recv_mode: Mode.Read, ret: Ty.Unit }
+    if !g.ty_ok(recv_ty) || !g.ty_ok(sig.ret) {
+        return ""
+    }
+    var modes = [sig.recv_mode]
+    var tys = [recv_ty.clone()]
+    var exprs = [receiver.clone()]
+    for i in 0..sig.params.len() {
+        if !g.ty_ok(sig.params[i].ty) {
+            return ""
+        }
+        modes.push(sig.params[i].mode)
+        tys.push(sig.params[i].ty.clone())
+        exprs.push(args[i].e.clone())
+    }
+    let site = site_of(position(g.lt, e.span.start))
+    if method == "clone" {
+        let from = g.place_of(receiver)
+        g.at = e.span.start
+        if ll_scalar(recv_ty) != "" {
+            return g.load_v(from, recv_ty)
+        }
+        let out = g.new_slot(recv_ty)
+        g.clone_into(out, from, recv_ty)
+        return out
+    }
+    // Everything else reads or takes its operands in order.
+    let ops = g.operands(modes, tys, exprs)
+    g.at = e.span.start
+    let all = ops_text(ops)
+    let recv = ops[0].v
+    match recv_ty {
+        Str => {
+            if method == "len" {
+                let p = g.gep_str(recv, 1)
+                return g.load(p, "i64")
+            }
+            if method == "is_empty" {
+                let p = g.gep_str(recv, 1)
+                let n = g.load(p, "i64")
+                return g.val("icmp eq i64 {n}, 0")
+            }
+            if method == "byte" {
+                return g.call_rt_val("str_byte", "i64", "{all}, i64 {site}")
+            }
+            if method == "slice" {
+                let out = g.new_slot(Ty.Str)
+                g.call_rt("str_slice", "ptr {out}, {all}, i64 {site}")
+                return out
+            }
+            if method == "contains" || method == "starts_with" || method == "ends_with" {
+                let r = g.call_rt_val("str_{method}", "i64", all)
+                return g.val("icmp ne i64 {r}, 0")
+            }
+            if method == "split" {
+                let out = g.new_slot(sig.ret)
+                g.call_rt("str_split", "ptr {out}, {all}, i64 {site}")
+                return out
+            }
+            if method == "trim" {
+                let out = g.new_slot(Ty.Str)
+                g.call_rt("str_trim", "ptr {out}, {all}")
+                return out
+            }
+            if method == "repeat" {
+                let out = g.new_slot(Ty.Str)
+                g.call_rt("str_repeat", "ptr {out}, {all}, i64 {site}")
+                return out
+            }
+        }
+        List(item) => {
+            if method == "len" {
+                let p = g.gep_list(recv, 1)
+                return g.load(p, "i64")
+            }
+            if method == "is_empty" {
+                let p = g.gep_list(recv, 1)
+                let n = g.load(p, "i64")
+                return g.val("icmp eq i64 {n}, 0")
+            }
+            if method == "push" {
+                // The item moves into the list: its bytes are copied.
+                let cell = g.spill(ops[1].v, item)
+                g.call_rt("list_push", "ptr {recv}, ptr {cell}, i64 {g.lay(item).size}")
+                return ""
+            }
+            if method == "join" {
+                let out = g.new_slot(Ty.Str)
+                g.call_rt("str_list_join", "ptr {out}, {all}")
+                return out
+            }
+        }
+        Map(key, value) => {
+            if method == "len" {
+                let p = g.gep_map(recv, 5)
+                return g.load(p, "i64")
+            }
+            if method == "is_empty" {
+                let p = g.gep_map(recv, 5)
+                let n = g.load(p, "i64")
+                return g.val("icmp eq i64 {n}, 0")
+            }
+            if method == "has" {
+                let k = g.spill(ops[1].v, key)
+                let found = g.call_rt_val("map_find", "i64", "ptr {recv}, ptr {k}, i64 {key_kind(key)}, i64 {g.lay(key).size}")
+                return g.val("icmp sge i64 {found}, 0")
+            }
+            if method == "set" {
+                let k = g.spill(ops[1].v, key)
+                let v = g.spill(ops[2].v, value)
+                let set = g.request("mapset", recv_ty)
+                g.ins("call void {set}(ptr {recv}, ptr {k}, ptr {v})")
+                return ""
+            }
+            if method == "keys" || method == "values" {
+                let out = g.new_slot(sig.ret)
+                let helper = g.request("map{method}", recv_ty)
+                g.ins("call void {helper}(ptr {out}, ptr {recv})")
+                return out
+            }
+        }
+        _ => {}
+    }
+    g.fail("the method `{method}`")
+    return ""
+}

@@ -1,0 +1,323 @@
+// LLVM backend (M14b): the functions made on demand for a type, the twin of
+// the drop, clone and map helpers of `drops.lu` and `cgen.lu`.
+//
+// - `@lu_drop_<key>(ptr)`: destroys what a value owns (never the memory of the
+//   value itself): the fields of a struct in order, the items of a list in
+//   order and then its buffer, the live entries of a map in insertion order and
+//   then its arrays.
+// - `@lu_clone_<key>(ptr out, ptr src)`: a deep copy, which is also the
+//   duplicate of a copy type (the strings count once more).
+// - `@lu_mapset_<key>(ptr map, ptr key, ptr value)`: `set`, which takes the
+//   key and the value (the old value, and the key if the entry exists, die).
+// - `@lu_mapkeys_<key>(ptr out, ptr map)` and `@lu_mapvalues_<key>`: lists of
+//   copies of the keys and the values.
+//
+// Nothing is made until a function asks for it (`LGen.request`); the module
+// ends by making what was asked, which may ask for more.
+
+/// A loop `for i in from..limit`: the blocks and the value of `i`.
+fn (g: mut LGen) counter_begin(from: str, limit: str) -> Counter {
+    let slot = g.alloca("i64", 8)
+    g.store(slot, "i64", from)
+    let head = g.label("lp")
+    let body = g.label("lb")
+    let done = g.label("le")
+    g.enter(head)
+    let i = g.load(slot, "i64")
+    let more = g.val("icmp slt i64 {i}, {limit}")
+    g.term("br i1 {more}, label %{body}, label %{done}")
+    g.open(body)
+    return Counter{ slot: slot, head: head, done: done, i: i }
+}
+
+fn (g: mut LGen) counter_end(c: Counter) {
+    let next = g.val("add nsw i64 {c.i}, 1")
+    g.store(c.slot, "i64", next)
+    g.term("br label %{c.head}")
+    g.open(c.done)
+}
+
+/// The kind of key of a map for the runtime: 0 is an `int`, 1 a `str`.
+fn key_kind(key: Ty) -> int {
+    return if is_str(untrusted_inner(key)) { 1 } else { 0 }
+}
+
+/// Starts the function of a helper: nothing of the function being made is left.
+fn (g: mut LGen) begin_helper(name: str, shown: str) {
+    g.allocas = []
+    g.body = []
+    g.scopes = []
+    g.loops = []
+    g.cleanups = []
+    g.temp_frames = []
+    g.cur_label = "entry"
+    g.terminated = false
+    g.at = -1
+    let file = g.file_ids[0]
+    g.sp = g.meta.add("distinct !DISubprogram(name: \"{ll_escape(shown)}\", linkageName: \"{name.slice(1, name.len())}\", scope: !{file}, file: !{file}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
+}
+
+fn (g: mut LGen) end_helper(name: str, params: str) {
+    if !g.terminated {
+        g.term("ret void")
+    }
+    g.funcs.push("define internal void {name}({params}) #1 !dbg !{g.sp} \{\nentry:\n")
+    g.funcs.push(g.allocas.join(""))
+    g.funcs.push(g.body.join(""))
+    g.funcs.push("\}\n\n")
+}
+
+/// Makes what was asked for, and what that asks for.
+fn (g: mut LGen) helpers() {
+    var i = 0
+    for i < g.pending.len() {
+        let req = g.pending[i].clone()
+        i += 1
+        if g.failure != "" {
+            return
+        }
+        g.helper(req)
+    }
+}
+
+fn (g: mut LGen) helper(req: HelperReq) {
+    let t = req.ty.clone()
+    let name = "@lu_{req.kind}_{type_key(t)}"
+    let shown = "{req.kind} {show(t)}"
+    g.begin_helper(name, shown)
+    if req.kind == "drop" {
+        g.drop_helper(t)
+        g.end_helper(name, "ptr %p")
+    } else if req.kind == "clone" {
+        g.clone_helper(t)
+        g.end_helper(name, "ptr %out, ptr %src")
+    } else if req.kind == "mapset" {
+        g.mapset_helper(t)
+        g.end_helper(name, "ptr %m, ptr %k, ptr %v")
+    } else {
+        g.mapout_helper(t, req.kind == "mapkeys")
+        g.end_helper(name, "ptr %out, ptr %m")
+    }
+}
+
+fn (g: mut LGen) drop_helper(t: Ty) {
+    match t {
+        Struct(name, args) => {
+            let user = g.has_drop(name)
+            let done = g.label("dead")
+            if user {
+                // The `drop` method first, if the value is there to be dropped; then the fields.
+                let live_p = g.gep_field(name, "%p", g.live_index(name))
+                let live = g.val("load i8, ptr {live_p}")
+                let alive = g.val("icmp ne i8 {live}, 0")
+                let run = g.label("alive")
+                g.term("br i1 {alive}, label %{run}, label %{done}")
+                g.open(run)
+                g.ins("call void @{method_name(name, "drop")}(ptr %p)")
+            }
+            if let s = g.info.structs.get(name) {
+                for i in 0..s.fields.len() {
+                    let f = s.fields[i].clone()
+                    if needs_drop(g.info, erase_untrusted(f.ty)) {
+                        let at = g.gep_field(name, "%p", i)
+                        g.drop_at(at, f.ty)
+                    }
+                }
+            }
+            if user {
+                g.enter(done)
+            }
+        }
+        List(item) => {
+            let len_p = g.gep_list("%p", 1)
+            let len = g.load(len_p, "i64")
+            let data_p = g.gep_list("%p", 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            if needs_drop(g.info, erase_untrusted(item)) {
+                let n = g.counter_begin("0", len)
+                let at = g.gep_item(item, data, n.i)
+                g.drop_at(at, item)
+                g.counter_end(n)
+            }
+            g.call_rt("free", "ptr {data}")
+        }
+        Map(key, value) => {
+            let used_p = g.gep_map("%p", 3)
+            let used = g.load(used_p, "i64")
+            let keys_p = g.gep_map("%p", 0)
+            let keys = g.val("load ptr, ptr {keys_p}")
+            let vals_p = g.gep_map("%p", 1)
+            let vals = g.val("load ptr, ptr {vals_p}")
+            let alive_p = g.gep_map("%p", 2)
+            let alive = g.val("load ptr, ptr {alive_p}")
+            let slots_p = g.gep_map("%p", 6)
+            let slots = g.val("load ptr, ptr {slots_p}")
+            if needs_drop(g.info, erase_untrusted(key)) || needs_drop(g.info, erase_untrusted(value)) {
+                let n = g.counter_begin("0", used)
+                let flag_p = g.val("getelementptr inbounds i8, ptr {alive}, i64 {n.i}")
+                let flag = g.val("load i8, ptr {flag_p}")
+                let live = g.val("icmp ne i8 {flag}, 0")
+                let each = g.label("entry")
+                let next = g.label("next")
+                g.term("br i1 {live}, label %{each}, label %{next}")
+                g.open(each)
+                let k = g.gep_item(key, keys, n.i)
+                g.drop_at(k, key)
+                let v = g.gep_item(value, vals, n.i)
+                g.drop_at(v, value)
+                g.enter(next)
+                g.counter_end(n)
+            }
+            g.call_rt("free", "ptr {keys}")
+            g.call_rt("free", "ptr {vals}")
+            g.call_rt("free", "ptr {alive}")
+            g.call_rt("free", "ptr {slots}")
+        }
+        _ => {}
+    }
+}
+
+fn (g: mut LGen) clone_helper(t: Ty) {
+    match t {
+        Struct(name, args) => {
+            if let s = g.info.structs.get(name) {
+                for i in 0..s.fields.len() {
+                    let f = s.fields[i].clone()
+                    let from = g.gep_field(name, "%src", i)
+                    let to = g.gep_field(name, "%out", i)
+                    g.clone_into(to, from, f.ty)
+                }
+            }
+            if g.has_drop(name) {
+                let from = g.gep_field(name, "%src", g.live_index(name))
+                let to = g.gep_field(name, "%out", g.live_index(name))
+                let live = g.val("load i8, ptr {from}")
+                g.ins("store i8 {live}, ptr {to}")
+            }
+        }
+        List(item) => {
+            let len_p = g.gep_list("%src", 1)
+            let len = g.load(len_p, "i64")
+            let data_p = g.gep_list("%src", 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let empty = g.val("icmp eq i64 {len}, 0")
+            let nothing = g.label("nothing")
+            let copying = g.label("copying")
+            g.term("br i1 {empty}, label %{nothing}, label %{copying}")
+            g.open(nothing)
+            g.ins("store {LIST_T} zeroinitializer, ptr %out")
+            g.term("ret void")
+            g.open(copying)
+            let bytes = g.val("mul i64 {len}, {g.lay(item).size}")
+            let fresh = g.call_rt_val("alloc", "ptr", "i64 {bytes}")
+            let out_data = g.gep_list("%out", 0)
+            g.ins("store ptr {fresh}, ptr {out_data}")
+            let out_len = g.gep_list("%out", 1)
+            g.ins("store i64 {len}, ptr {out_len}")
+            let out_cap = g.gep_list("%out", 2)
+            g.ins("store i64 {len}, ptr {out_cap}")
+            let n = g.counter_begin("0", len)
+            let from = g.gep_item(item, data, n.i)
+            let to = g.gep_item(item, fresh, n.i)
+            g.clone_into(to, from, item)
+            g.counter_end(n)
+        }
+        Map(key, value) => {
+            g.ins("store {MAP_T} zeroinitializer, ptr %out")
+            let used_p = g.gep_map("%src", 3)
+            let used = g.load(used_p, "i64")
+            let keys_p = g.gep_map("%src", 0)
+            let keys = g.val("load ptr, ptr {keys_p}")
+            let vals_p = g.gep_map("%src", 1)
+            let vals = g.val("load ptr, ptr {vals_p}")
+            let alive_p = g.gep_map("%src", 2)
+            let alive = g.val("load ptr, ptr {alive_p}")
+            let key_slot = g.alloca_ty(key)
+            let val_slot = g.alloca_ty(value)
+            let set = g.request("mapset", t)
+            let n = g.counter_begin("0", used)
+            let flag_p = g.val("getelementptr inbounds i8, ptr {alive}, i64 {n.i}")
+            let flag = g.val("load i8, ptr {flag_p}")
+            let live = g.val("icmp ne i8 {flag}, 0")
+            let each = g.label("entry")
+            let next = g.label("next")
+            g.term("br i1 {live}, label %{each}, label %{next}")
+            g.open(each)
+            let k = g.gep_item(key, keys, n.i)
+            g.clone_into(key_slot, k, key)
+            let v = g.gep_item(value, vals, n.i)
+            g.clone_into(val_slot, v, value)
+            g.ins("call void {set}(ptr %out, ptr {key_slot}, ptr {val_slot})")
+            g.enter(next)
+            g.counter_end(n)
+        }
+        _ => {}
+    }
+}
+
+fn (g: mut LGen) mapset_helper(t: Ty) {
+    var key = Ty.Bad
+    var value = Ty.Bad
+    match t {
+        Map(k, v) => {
+            key = k.clone()
+            value = v.clone()
+        }
+        _ => {}
+    }
+    let kind = key_kind(key)
+    let ksize = g.lay(key).size
+    let vsize = g.lay(value).size
+    let found = g.call_rt_val("map_find", "i64", "ptr %m, ptr %k, i64 {kind}, i64 {ksize}")
+    let exists = g.val("icmp sge i64 {found}, 0")
+    let update = g.label("update")
+    let add = g.label("add")
+    g.term("br i1 {exists}, label %{update}, label %{add}")
+    g.open(update)
+    let vals_p = g.gep_map("%m", 1)
+    let vals = g.val("load ptr, ptr {vals_p}")
+    let old = g.gep_item(value, vals, found)
+    g.drop_at(old, value)
+    g.copy_agg(old, "%v", value)
+    // The map keeps its own key: the new one is not needed.
+    g.drop_at("%k", key)
+    g.term("ret void")
+    g.open(add)
+    g.call_rt("map_insert", "ptr %m, ptr %k, ptr %v, i64 {kind}, i64 {ksize}, i64 {vsize}")
+}
+
+/// `keys()` (`keys` is true) or `values()` of a map: a list of copies.
+fn (g: mut LGen) mapout_helper(t: Ty, keys_out: bool) {
+    var key = Ty.Bad
+    var value = Ty.Bad
+    match t {
+        Map(k, v) => {
+            key = k.clone()
+            value = v.clone()
+        }
+        _ => {}
+    }
+    let item = if keys_out { key.clone() } else { value.clone() }
+    g.ins("store {LIST_T} zeroinitializer, ptr %out")
+    let used_p = g.gep_map("%m", 3)
+    let used = g.load(used_p, "i64")
+    let items_p = g.gep_map("%m", if keys_out { 0 } else { 1 })
+    let items = g.val("load ptr, ptr {items_p}")
+    let alive_p = g.gep_map("%m", 2)
+    let alive = g.val("load ptr, ptr {alive_p}")
+    let cell = g.alloca_ty(item)
+    let n = g.counter_begin("0", used)
+    let flag_p = g.val("getelementptr inbounds i8, ptr {alive}, i64 {n.i}")
+    let flag = g.val("load i8, ptr {flag_p}")
+    let live = g.val("icmp ne i8 {flag}, 0")
+    let each = g.label("entry")
+    let next = g.label("next")
+    g.term("br i1 {live}, label %{each}, label %{next}")
+    g.open(each)
+    let from = g.gep_item(item, items, n.i)
+    g.clone_into(cell, from, item)
+    let size = g.lay(item).size
+    g.call_rt("list_push", "ptr %out, ptr {cell}, i64 {size}")
+    g.enter(next)
+    g.counter_end(n)
+}

@@ -7,7 +7,32 @@ fn grow(x: mut int) -> int {
     return x
 }
 
+// A string target is read after the right side ran, and the right side may
+// reallocate the list the target is in.
+fn grow_list(xs: mut []str) -> str {
+    for i in 0..100 {
+        xs.push("p")
+    }
+    return "z"
+}
+
+fn grow_ints(xs: mut []int) -> int {
+    for i in 0..100 {
+        xs.push(i)
+    }
+    return 5
+}
+
 fn main() {
+    var strs = ["a"]
+    strs[0] += grow_list(mut strs)
+    print(strs[0])
+    print(strs.len())
+
+    var nums = [1]
+    nums[0] += grow_ints(mut nums)
+    print(nums[0])
+
     var a = 1
     a += grow(mut a)
     print(a)

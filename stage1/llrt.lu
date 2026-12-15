@@ -1,13 +1,18 @@
 // LLVM backend (M14b): the way from the IR to the C runtime.
 //
 // A program is two translation units: `program.ll` (the code of the program)
-// and `shim.c`, which is `lu_rt.h` as it is, a wrapper for each runtime
-// function the IR uses, and `main`. The wrappers are the only place where the
-// two meet, and they follow one rule: scalars (`int64_t`, pointers) pass
-// directly, every `lu_str` passes by pointer and a `lu_str` result is written
-// through a first pointer. The IR then never has to know how the C ABI of the
-// platform passes a 24-byte struct. One table makes both the IR `declare` and
-// the C wrapper, so they cannot disagree.
+// and `shim.c`, which is `lu_rt.h` as it is, a few helpers for lists and maps,
+// a wrapper for each runtime function the IR uses, and `main`. The wrappers
+// are the only place where the two meet, and they follow one rule: scalars
+// (`int64_t`, pointers) pass directly, every `lu_str` and list passes by
+// pointer and such a result is written through a first pointer. The IR then
+// never has to know how the C ABI of the platform passes a 24-byte struct. One
+// table makes both the IR `declare` and the C wrapper, so they cannot disagree.
+//
+// Lists and maps are laid out by the IR (`%lu_list`, `%lu_map`: see
+// `llgen.lu`); the helpers of the shim that grow a list or index a map work on
+// the same layout, mirrored by `lu_ll_list` and `lu_ll_map`, and the shim
+// asserts every offset the IR relies on.
 
 /// What crosses the boundary.
 enum RtTy {
@@ -19,6 +24,8 @@ enum RtTy {
     Ptr
     /// A `lu_str`, by pointer (a result: through the first parameter).
     Str
+    /// A list (`lu_ll_list`), by pointer (a result: through the first parameter).
+    List
     Void
 }
 
@@ -41,12 +48,39 @@ fn rt_table() -> []RtFn {
     return [
         rt_fn("panic", "lu_panic", RtTy.Void, [RtTy.Ptr, RtTy.I64], true),
         rt_fn("panic_str", "lu_panic_str", RtTy.Void, [RtTy.Str, RtTy.I64], true),
+        rt_fn("index_panic", "lu_index_panic", RtTy.Void, [RtTy.I64, RtTy.I64, RtTy.I64], true),
         rt_fn("print", "lu_print", RtTy.Void, [RtTy.Str], false),
         rt_fn("int_to_str", "lu_int_to_str", RtTy.Str, [RtTy.I64], false),
         rt_fn("duration_to_str", "lu_duration_to_str", RtTy.Str, [RtTy.I64], false),
         rt_fn("bool_to_str", "lu_bool_to_str", RtTy.Str, [RtTy.Bool], false),
         rt_fn("str_join", "lu_str_join", RtTy.Str, [RtTy.I64, RtTy.Ptr], false),
-        rt_fn("str_release", "lu_str_release", RtTy.Void, [RtTy.Str], false)
+        rt_fn("str_release", "lu_str_release", RtTy.Void, [RtTy.Str], false),
+        rt_fn("str_retain", "lu_str_retain", RtTy.Str, [RtTy.Str], false),
+        rt_fn("str_concat", "lu_str_concat", RtTy.Str, [RtTy.Str, RtTy.Str], false),
+        rt_fn("str_eq", "lu_str_eq", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
+        rt_fn("str_byte", "lu_str_byte", RtTy.I64, [RtTy.Str, RtTy.I64, RtTy.I64], false),
+        rt_fn("str_slice", "lu_str_slice", RtTy.Str, [RtTy.Str, RtTy.I64, RtTy.I64, RtTy.I64], false),
+        rt_fn("str_contains", "lu_str_contains", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
+        rt_fn("str_starts_with", "lu_str_starts_with", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
+        rt_fn("str_ends_with", "lu_str_ends_with", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
+        rt_fn("str_trim", "lu_str_trim", RtTy.Str, [RtTy.Str], false),
+        rt_fn("str_repeat", "lu_str_repeat", RtTy.Str, [RtTy.Str, RtTy.I64, RtTy.I64], false),
+        rt_fn("str_split", "lu_hl_str_split", RtTy.List, [RtTy.Str, RtTy.Str, RtTy.I64], false),
+        rt_fn("str_list_join", "lu_hl_str_list_join", RtTy.Str, [RtTy.List, RtTy.Str], false),
+        rt_fn("chr", "lu_chr", RtTy.Str, [RtTy.I64, RtTy.I64], false),
+        rt_fn("io_write", "lu_io_write", RtTy.Void, [RtTy.Str], false),
+        rt_fn("io_eprint", "lu_io_eprint", RtTy.Void, [RtTy.Str], false),
+        rt_fn("os_args", "lu_hl_os_args", RtTy.List, [], false),
+        rt_fn("os_exit", "lu_os_exit", RtTy.Void, [RtTy.I64], true),
+        rt_fn("fs_exists", "lu_fs_exists", RtTy.Bool, [RtTy.Str], false),
+        rt_fn("sleep_ms", "lu_sleep_ms", RtTy.Void, [RtTy.I64], false),
+        rt_fn("now_ms", "lu_time_now_ms", RtTy.I64, [], false),
+        rt_fn("alloc", "lu_alloc", RtTy.Ptr, [RtTy.I64], false),
+        rt_fn("free", "lu_free", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("memdup", "lu_hl_memdup", RtTy.Ptr, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("list_push", "lu_hl_list_push", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.I64], false),
+        rt_fn("map_find", "lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
+        rt_fn("map_insert", "lu_hl_map_insert", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64, RtTy.I64], false)
     ]
 }
 
@@ -57,20 +91,26 @@ fn rt_ir(t: RtTy) -> str {
         Bool => "i64"
         Ptr => "ptr"
         Str => "ptr"
+        List => "ptr"
         Void => "void"
     }
+}
+
+/// Whether a result comes back through a first pointer.
+fn rt_out(t: RtTy) -> bool {
+    return t == RtTy.Str || t == RtTy.List
 }
 
 /// `declare` of a wrapper, for the IR.
 fn rt_decl(f: RtFn) -> str {
     var params: []str = []
-    if f.ret == RtTy.Str {
+    if rt_out(f.ret) {
         params.push("ptr")
     }
     for p in f.params {
         params.push(rt_ir(p))
     }
-    let ret = if f.ret == RtTy.Str { "void" } else { rt_ir(f.ret) }
+    let ret = if rt_out(f.ret) { "void" } else { rt_ir(f.ret) }
     let attrs = if f.noreturn { " #0" } else { "" }
     return "declare {ret} @lu_ll_{f.name}({params.join(", ")}){attrs}\n"
 }
@@ -81,6 +121,8 @@ fn rt_wrapper(f: RtFn) -> str {
     var args: []str = []
     if f.ret == RtTy.Str {
         params.push("lu_str *out")
+    } else if f.ret == RtTy.List {
+        params.push("lu_ll_list *out")
     }
     for i in 0..f.params.len() {
         match f.params[i] {
@@ -93,11 +135,15 @@ fn rt_wrapper(f: RtFn) -> str {
                 args.push("a{i} != 0")
             }
             Ptr => {
-                params.push("const void *a{i}")
+                params.push("void *a{i}")
                 args.push("a{i}")
             }
             Str => {
                 params.push("const lu_str *a{i}")
+                args.push("*a{i}")
+            }
+            List => {
+                params.push("const lu_ll_list *a{i}")
                 args.push("*a{i}")
             }
             Void => {}
@@ -122,6 +168,9 @@ fn rt_wrapper(f: RtFn) -> str {
         Str => {
             body = "*out = {call};"
         }
+        List => {
+            body = "*out = {call};"
+        }
         Void => {}
     }
     let attr = if f.noreturn { "__attribute__((noreturn)) " } else { "" }
@@ -129,8 +178,139 @@ fn rt_wrapper(f: RtFn) -> str {
     return "{attr}{ret} lu_ll_{f.name}({shown}) \{ {body} \}\n"
 }
 
-/// The C file of a program: the runtime, the wrappers the IR uses (`used`, by
-/// name) and `main`. `paths` are the source files, for the panic messages.
+/// The helpers of the shim: the C side of lists and maps. They mirror the
+/// layout the IR gives `%lu_list` and `%lu_map` (see the asserts in
+/// `shim_c`), and treat items as bytes of a size the IR passes. The IR does
+/// whatever depends on the type of an item (dropping, cloning).
+fn shim_helpers() -> []str {
+    var c: []str = []
+    c.push("typedef struct \{ void *ptr; int64_t len; int64_t cap; \} lu_ll_list;\n")
+    c.push("typedef struct \{ void *keys; void *vals; bool *alive; int64_t n; int64_t cap; int64_t len; int64_t *slots; int64_t nslots; \} lu_ll_map;\n")
+    c.push("_Static_assert(sizeof(bool) == 1, \"the `alive` array of a map is read as bytes by program.ll\");\n")
+    c.push("_Static_assert(sizeof(lu_ll_list) == 24 && _Alignof(lu_ll_list) == 8 && offsetof(lu_ll_list, ptr) == 0 && offsetof(lu_ll_list, len) == 8 && offsetof(lu_ll_list, cap) == 16, \"lu_ll_list does not have the layout of %lu_list\");\n")
+    c.push("_Static_assert(sizeof(lu_ll_map) == 64 && _Alignof(lu_ll_map) == 8 && offsetof(lu_ll_map, keys) == 0 && offsetof(lu_ll_map, vals) == 8 && offsetof(lu_ll_map, alive) == 16 && offsetof(lu_ll_map, n) == 24 && offsetof(lu_ll_map, cap) == 32 && offsetof(lu_ll_map, len) == 40 && offsetof(lu_ll_map, slots) == 48 && offsetof(lu_ll_map, nslots) == 56, \"lu_ll_map does not have the layout of %lu_map\");\n")
+    c.push("_Static_assert(sizeof(int64_t) == 8 && sizeof(void *) == 8, \"program.ll assumes 64-bit pointers and integers\");\n\n")
+
+    c.push("static void *lu_hl_memdup(void *p, int64_t n) \{\n")
+    c.push("    if (n <= 0) return NULL;\n")
+    c.push("    void *q = lu_alloc(n);\n")
+    c.push("    memcpy(q, p, (size_t)n);\n")
+    c.push("    return q;\n")
+    c.push("\}\n")
+
+    c.push("static void lu_hl_list_push(void *list, void *item, int64_t size) \{\n")
+    c.push("    lu_ll_list *l = list;\n")
+    c.push("    if (l->len == l->cap) \{\n")
+    c.push("        int64_t cap = l->cap ? l->cap * 2 : 4;\n")
+    c.push("        void *p = lu_alloc(cap * size);\n")
+    c.push("        if (l->len > 0) memcpy(p, l->ptr, (size_t)(l->len * size));\n")
+    c.push("        lu_free(l->ptr);\n")
+    c.push("        l->ptr = p; l->cap = cap;\n")
+    c.push("    \}\n")
+    c.push("    memcpy((char *)l->ptr + l->len * size, item, (size_t)size);\n")
+    c.push("    l->len++;\n")
+    c.push("\}\n")
+
+    c.push("static lu_ll_list lu_hl_str_split(lu_str s, lu_str sep, int64_t line) \{\n")
+    c.push("    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);\n")
+    c.push("    lu_ll_list out = \{0\};\n")
+    c.push("    int64_t start = 0;\n")
+    c.push("    for (int64_t i = 0; i + sep.len <= s.len;) \{\n")
+    c.push("        if (memcmp(s.ptr + i, sep.ptr, (size_t)sep.len) == 0) \{\n")
+    c.push("            lu_str part = lu_str_part(s, start, i - start);\n")
+    c.push("            lu_hl_list_push(&out, &part, (int64_t)sizeof part);\n")
+    c.push("            i += sep.len;\n")
+    c.push("            start = i;\n")
+    c.push("        \} else \{\n")
+    c.push("            i++;\n")
+    c.push("        \}\n")
+    c.push("    \}\n")
+    c.push("    lu_str last = lu_str_part(s, start, s.len - start);\n")
+    c.push("    lu_hl_list_push(&out, &last, (int64_t)sizeof last);\n")
+    c.push("    return out;\n")
+    c.push("\}\n")
+
+    c.push("static lu_str lu_hl_str_list_join(lu_ll_list l, lu_str sep) \{\n")
+    c.push("    return lu_str_join_sep(l.len, l.ptr, sep);\n")
+    c.push("\}\n")
+
+    c.push("static lu_ll_list lu_hl_os_args(void) \{\n")
+    c.push("    lu_ll_list out = \{0\};\n")
+    c.push("    for (int i = 1; i < lu_argc; i++) \{\n")
+    c.push("        lu_str a = \{(const uint8_t *)lu_argv[i], (int64_t)strlen(lu_argv[i]), NULL\};\n")
+    c.push("        lu_hl_list_push(&out, &a, (int64_t)sizeof a);\n")
+    c.push("    \}\n")
+    c.push("    return out;\n")
+    c.push("\}\n")
+
+    // The kind of a key: 0 is an `int`, 1 a `str`.
+    c.push("static bool lu_hl_key_eq(int64_t kind, const void *a, const void *b) \{\n")
+    c.push("    return kind ? lu_eq_s(*(const lu_str *)a, *(const lu_str *)b) : lu_eq_i(*(const int64_t *)a, *(const int64_t *)b);\n")
+    c.push("\}\n")
+    c.push("static int64_t lu_hl_map_slot(const lu_ll_map *m, const void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("    uint64_t mask = (uint64_t)m->nslots - 1;\n")
+    c.push("    uint64_t i = (kind ? lu_hash_s(*(const lu_str *)key) : lu_hash_i(*(const int64_t *)key)) & mask;\n")
+    c.push("    for (;;) \{\n")
+    c.push("        int64_t s = m->slots[i];\n")
+    c.push("        if (s == 0 || (s > 0 && lu_hl_key_eq(kind, (const char *)m->keys + (s - 1) * ksize, key))) return (int64_t)i;\n")
+    c.push("        i = (i + 1) & mask;\n")
+    c.push("    \}\n")
+    c.push("\}\n")
+    c.push("static int64_t lu_hl_map_find(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("    lu_ll_map *m = map;\n")
+    c.push("    if (m->nslots == 0) return -1;\n")
+    c.push("    int64_t s = m->slots[lu_hl_map_slot(m, key, kind, ksize)];\n")
+    c.push("    return s > 0 ? s - 1 : -1;\n")
+    c.push("\}\n")
+    c.push("/* Compacts the live entries (keeping their order) and rebuilds the index. */\n")
+    c.push("static void lu_hl_map_rebuild(lu_ll_map *m, int64_t need, int64_t kind, int64_t ksize, int64_t vsize) \{\n")
+    c.push("    int64_t nslots = 8;\n")
+    c.push("    while (nslots * 3 / 4 <= need * 2) nslots *= 2;\n")
+    c.push("    int64_t cap = need > 4 ? need : 4;\n")
+    c.push("    char *keys = lu_alloc(cap * ksize);\n")
+    c.push("    char *vals = lu_alloc(cap * vsize);\n")
+    c.push("    bool *alive = lu_alloc(cap);\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    for (int64_t i = 0; i < m->n; i++) \{\n")
+    c.push("        if (!m->alive[i]) continue;\n")
+    c.push("        memcpy(keys + n * ksize, (char *)m->keys + i * ksize, (size_t)ksize);\n")
+    c.push("        memcpy(vals + n * vsize, (char *)m->vals + i * vsize, (size_t)vsize);\n")
+    c.push("        alive[n] = true; n++;\n")
+    c.push("    \}\n")
+    c.push("    int64_t *slots = lu_alloc(nslots * (int64_t)sizeof(int64_t));\n")
+    c.push("    memset(slots, 0, (size_t)nslots * sizeof(int64_t));\n")
+    c.push("    lu_free(m->keys); lu_free(m->vals); lu_free(m->alive); lu_free(m->slots);\n")
+    c.push("    m->keys = keys; m->vals = vals; m->alive = alive; m->n = n; m->cap = cap; m->len = n;\n")
+    c.push("    m->slots = slots; m->nslots = nslots;\n")
+    c.push("    for (int64_t i = 0; i < n; i++) m->slots[lu_hl_map_slot(m, keys + i * ksize, kind, ksize)] = i + 1;\n")
+    c.push("\}\n")
+    // Adds an entry whose key is not in the map: the bytes of the key and the value move in.
+    c.push("static void lu_hl_map_insert(void *map, void *key, void *val, int64_t kind, int64_t ksize, int64_t vsize) \{\n")
+    c.push("    lu_ll_map *m = map;\n")
+    c.push("    if ((m->n + 1) * 4 > m->nslots * 3) lu_hl_map_rebuild(m, m->len + 1, kind, ksize, vsize);\n")
+    c.push("    if (m->n == m->cap) \{\n")
+    c.push("        int64_t cap = m->cap * 2;\n")
+    c.push("        char *keys = lu_alloc(cap * ksize);\n")
+    c.push("        char *vals = lu_alloc(cap * vsize);\n")
+    c.push("        bool *alive = lu_alloc(cap);\n")
+    c.push("        memcpy(keys, m->keys, (size_t)(m->n * ksize));\n")
+    c.push("        memcpy(vals, m->vals, (size_t)(m->n * vsize));\n")
+    c.push("        memcpy(alive, m->alive, (size_t)m->n);\n")
+    c.push("        lu_free(m->keys); lu_free(m->vals); lu_free(m->alive);\n")
+    c.push("        m->keys = keys; m->vals = vals; m->alive = alive; m->cap = cap;\n")
+    c.push("    \}\n")
+    c.push("    memcpy((char *)m->keys + m->n * ksize, key, (size_t)ksize);\n")
+    c.push("    memcpy((char *)m->vals + m->n * vsize, val, (size_t)vsize);\n")
+    c.push("    m->alive[m->n] = true;\n")
+    c.push("    m->slots[lu_hl_map_slot(m, key, kind, ksize)] = m->n + 1;\n")
+    c.push("    m->n++; m->len++;\n")
+    c.push("\}\n\n")
+    return c
+}
+
+/// The C file of a program: the runtime, the helpers for lists and maps, the
+/// wrappers the IR uses (`used`, by name) and `main`. `paths` are the source
+/// files, for the panic messages.
 fn shim_c(paths: []str, used: map[str]bool, runtime: str) -> str {
     var quoted: []str = []
     for p in paths {
@@ -142,7 +322,10 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str) -> str {
     out.push(runtime)
     out.push("\n#include <stddef.h>\n")
     // The IR mirrors the layout of `lu_str`; a runtime that changes it breaks the build.
-    out.push("_Static_assert(sizeof(lu_str) == 24 && _Alignof(lu_str) == 8 && offsetof(lu_str, len) == 8 && offsetof(lu_str, buf) == 16, \"lu_str does not have the layout of program.ll\");\n\n")
+    out.push("_Static_assert(sizeof(lu_str) == 24 && _Alignof(lu_str) == 8 && offsetof(lu_str, ptr) == 0 && offsetof(lu_str, len) == 8 && offsetof(lu_str, buf) == 16, \"lu_str does not have the layout of program.ll\");\n")
+    for h in shim_helpers() {
+        out.push(h)
+    }
     for f in rt_table() {
         if used.has(f.name) {
             out.push(rt_wrapper(f))

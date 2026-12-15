@@ -5,12 +5,23 @@
 import "std/ai"
 import "std/ai/mock"
 
-/// Looks something up.
+/// Looks something up. It prints nothing: a stream runs the tool in a task of its
+/// own, and the events are printed by the task that reads them, so a print here
+/// could come before or after them. The result is in the `tool_result` event.
 fn lookup(
     /// What to look for.
     what: str,
 ) -> str {
-    print("lookup ran")
+    return "found {what}"
+}
+
+/// Looks something up, and says it ran. Only `ask` runs it, which waits for the
+/// tool, so nothing else prints at the same time.
+fn noisy(
+    /// What to look for.
+    what: str,
+) -> str {
+    print("noisy ran")
     return "found {what}"
 }
 
@@ -18,10 +29,16 @@ fn call(input: int, output: int) -> ModelResponse {
     return mock.usage(mock.tool_call("lookup", "\{\"what\": \"x\"\}"), input, output)
 }
 
+fn noisy_call(input: int, output: int) -> ModelResponse {
+    return mock.usage(mock.tool_call("noisy", "\{\"what\": \"x\"\}"), input, output)
+}
+
 fn show(events: chan[Event]) {
     for e in events {
-        if e.kind == "tool_call" || e.kind == "tool_result" {
+        if e.kind == "tool_call" {
             print("{e.kind} {e.name}")
+        } else if e.kind == "tool_result" {
+            print("{e.kind} {e.name}: {e.text}")
         } else if e.kind == "done" {
             print("done")
         } else {
@@ -61,9 +78,9 @@ fn main() {
     let gate = Budget(Limits{ tokens: 500 })
     scope(gate) {
         let guarded: Agent[str] = Agent{
-            model: mock.model([call(100, 50), mock.text("never asked")]),
+            model: mock.model([noisy_call(100, 50), mock.text("never asked")]),
             instructions: "x",
-            tools: [ai.tool(lookup).needs_approval()],
+            tools: [ai.tool(noisy).needs_approval()],
             approve: fn(c: ToolCall) -> bool {
                 budget.charge(1000, 0) or err { return true }
                 return true

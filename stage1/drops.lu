@@ -512,21 +512,34 @@ struct OwnedParam {
     ty: Ty
 }
 
+/// What the recorded moves decide: the variables (by `Place.key`) moved as a
+/// whole somewhere, which have a drop flag, and those that are never dropped;
+/// the variables an arm of a `match` or `if let` takes apart, moving a binding
+/// out; and the field paths (joined with `.`) of a variable that are moved on
+/// their own, each of which has a flag.
+struct MovePlan {
+    flagged: map[int]bool
+    leaky: map[int]bool
+    part_moved: map[int]bool
+    part_paths: map[int][]str
+}
+
 /// Decides from the recorded moves which variables need a drop flag
 /// (`flagged`) and which are never dropped (`leaky`).
-fn (g: mut Gen) plan_moves() {
-    for id in g.info.moves.keys() {
-        let site = g.info.moves.get(id) ?? MoveSite{}
+fn plan_moves(info: Info) -> MovePlan {
+    var plan = MovePlan{}
+    for id in info.moves.keys() {
+        let site = info.moves.get(id) ?? MoveSite{}
         for p in site.moved {
             if p.path.len() == 0 {
-                g.flagged.set(p.key, true)
+                plan.flagged.set(p.key, true)
             } else if p.path.len() == 1 && p.path[0] == PART {
                 // A binding moved a part out of the whole variable: the arm
                 // that does it takes the variable apart.
-                g.flagged.set(p.key, true)
-                g.part_moved.set(p.key, true)
+                plan.flagged.set(p.key, true)
+                plan.part_moved.set(p.key, true)
             } else if movable_path(p.path) {
-                var paths = g.part_paths.get(p.key) ?? []
+                var paths = plan.part_paths.get(p.key) ?? []
                 let joined = p.path.join(".")
                 var known = false
                 for q in paths {
@@ -534,18 +547,19 @@ fn (g: mut Gen) plan_moves() {
                 }
                 if !known {
                     paths.push(joined)
-                    g.part_paths.set(p.key, paths)
+                    plan.part_paths.set(p.key, paths)
                 }
             } else {
-                g.leaky.set(p.key, true)
+                plan.leaky.set(p.key, true)
             }
         }
         for t in site.captures {
             if t.moved {
-                g.leaky.set(t.outer, true)
+                plan.leaky.set(t.outer, true)
             }
         }
     }
+    return plan
 }
 
 /// Whether a path is made of fields only: no match binding and no item.
@@ -595,9 +609,9 @@ fn has_code(segments: []StrSegment) -> bool {
 
 /// Whether the value of an expression is certainly a new owned value (a
 /// result, a literal), as opposed to a place or something borrowed.
-fn (g: Gen) owned_rvalue(e: Expr) -> bool {
+fn owned_rvalue(info: Info, e: Expr) -> bool {
     // Boxing a value for an interface makes a new box.
-    if let coercion = g.info.coercions.get(e.id) {
+    if let coercion = info.coercions.get(e.id) {
         if coercion_iface(coercion).is_some() {
             return true
         }
@@ -617,24 +631,24 @@ fn (g: Gen) owned_rvalue(e: Expr) -> bool {
         // Either the success value, which the expression takes (a call gives a
         // new one, a place is moved or copied), or what the handler gives: the
         // handler decides.
-        Or(value, binding, handler) => g.handler_owned(handler)
+        Or(value, binding, handler) => handler_owned(info, handler)
         // The environment of a closure that escapes is new; one on the stack is
         // never counted.
         Closure(closure) => true
         // The text of a concatenation is new.
-        Binary(op, left, right) => (op == "+" && is_str(g.info.ty(left))) || (op == "??" && g.qq_owned(left, right))
+        Binary(op, left, right) => (op == "+" && is_str(info.ty(left))) || (op == "??" && qq_owned(info, left, right))
         // A value that comes out of a branch is new when every branch gives
         // a new value.
-        If(binding, cond, then, otherwise) => g.block_owned(then) && g.else_owned(otherwise)
-        Match(scrutinee, arms) => g.arms_owned(arms)
-        TryCatch(body, binding, handler) => g.block_owned(body) && g.block_owned(handler)
+        If(binding, cond, then, otherwise) => block_owned(info, then) && else_owned(info, otherwise)
+        Match(scrutinee, arms) => arms_owned(info, arms)
+        TryCatch(body, binding, handler) => block_owned(info, body) && block_owned(info, handler)
         _ => false
     }
 }
 
 /// Whether a block yields a new owned value: its last expression is one, or it
 /// ends in a jump and so yields nothing.
-fn (g: Gen) block_owned(b: Block) -> bool {
+fn block_owned(info: Info, b: Block) -> bool {
     if b.stmts.len() == 0 {
         return false
     }
@@ -642,7 +656,7 @@ fn (g: Gen) block_owned(b: Block) -> bool {
         return true
     }
     return match b.stmts[b.stmts.len() - 1] {
-        Expr(x) => g.owned_or_inert(x)
+        Expr(x) => owned_or_inert(info, x)
         _ => false
     }
 }
@@ -660,44 +674,44 @@ fn inert_const(e: Expr) -> bool {
     }
 }
 
-fn (g: Gen) owned_or_inert(e: Expr) -> bool {
-    return g.owned_rvalue(e) || inert_const(e)
+fn owned_or_inert(info: Info, e: Expr) -> bool {
+    return owned_rvalue(info, e) || inert_const(e)
 }
 
-fn (g: Gen) body_owned(body: ArmBody) -> bool {
+fn body_owned(info: Info, body: ArmBody) -> bool {
     return match body {
-        Expr(x) => g.owned_or_inert(x)
-        Block(b) => g.block_owned(b)
+        Expr(x) => owned_or_inert(info, x)
+        Block(b) => block_owned(info, b)
     }
 }
 
 /// The `else` of an `if` that gives a value: it must exist.
-fn (g: Gen) else_owned(otherwise: ?Else) -> bool {
+fn else_owned(info: Info, otherwise: ?Else) -> bool {
     if let o = otherwise {
         return match o {
-            Block(b) => g.block_owned(b)
-            If(x) => g.owned_or_inert(x)
+            Block(b) => block_owned(info, b)
+            If(x) => owned_or_inert(info, x)
         }
     }
     return false
 }
 
-fn (g: Gen) arms_owned(arms: []Arm) -> bool {
+fn arms_owned(info: Info, arms: []Arm) -> bool {
     if arms.len() == 0 {
         return false
     }
     for arm in arms {
-        if !g.body_owned(arm.body) {
+        if !body_owned(info, arm.body) {
             return false
         }
     }
     return true
 }
 
-fn (g: Gen) handler_owned(handler: OrHandler) -> bool {
+fn handler_owned(info: Info, handler: OrHandler) -> bool {
     return match handler {
-        Value(x) => g.owned_or_inert(x)
-        Block(b) => g.block_owned(b)
+        Value(x) => owned_or_inert(info, x)
+        Block(b) => block_owned(info, b)
     }
 }
 
@@ -705,15 +719,15 @@ fn (g: Gen) handler_owned(handler: OrHandler) -> bool {
 /// side is always taken by the expression (a call gives a new value, a place is
 /// moved or copied); the right is owned only if it is new. A right side that
 /// gives no value (`?? panic(...)`) never produces the result.
-fn (g: Gen) qq_owned(left: Expr, right: Expr) -> bool {
-    return !c_has_value(g.info.final_ty(right)) || g.owned_or_inert(right)
+fn qq_owned(info: Info, left: Expr, right: Expr) -> bool {
+    return !c_has_value(info.final_ty(right)) || owned_or_inert(info, right)
 }
 
 /// Whether `e` is `left ?? right` where the right side is a place: the result
 /// is owned only when the left was taken, which a flag records.
-fn (g: Gen) qq_mixed(e: Expr) -> bool {
+fn qq_mixed(info: Info, e: Expr) -> bool {
     return match e.kind {
-        Binary(op, left, right) => op == "??" && c_has_value(g.info.final_ty(right)) && needs_drop(g.info, g.info.final_ty(e)) && !g.owned_or_inert(right)
+        Binary(op, left, right) => op == "??" && c_has_value(info.final_ty(right)) && needs_drop(info, info.final_ty(e)) && !owned_or_inert(info, right)
         _ => false
     }
 }
@@ -1130,10 +1144,10 @@ fn (g: mut Gen) hold(c: str, t: Ty) -> str {
 
 /// Whether `e` is a field or item of a temporary (`make().name`), which
 /// reading does not move.
-fn (g: Gen) temp_root(e: Expr) -> bool {
+fn temp_root(info: Info, e: Expr) -> bool {
     return match e.kind {
-        Field(base, field, field_span) => !g.info.variant_refs.has(e.id) && (g.owned_rvalue(base) || g.temp_root(base) || g.qq_mixed(base))
-        Index(base, index) => g.owned_rvalue(base) || g.temp_root(base) || g.qq_mixed(base)
+        Field(base, field, field_span) => !info.variant_refs.has(e.id) && (owned_rvalue(info, base) || temp_root(info, base) || qq_mixed(info, base))
+        Index(base, index) => owned_rvalue(info, base) || temp_root(info, base) || qq_mixed(info, base)
         _ => false
     }
 }
@@ -1160,7 +1174,7 @@ fn (g: Gen) field_root(e: Expr, plain: bool) -> ?Expr {
                     return g.field_root(base, plain)
                 }
                 _ => {
-                    if g.owned_rvalue(base) {
+                    if owned_rvalue(g.info, base) {
                         return base.clone()
                     }
                 }
@@ -1229,12 +1243,12 @@ fn (g: mut Gen) field_of_temp(e: Expr) -> ?str {
 /// An operand that the code around it only reads: the temporary it makes, or
 /// the temporary a place of it is part of, dies with the statement.
 fn (g: mut Gen) borrowed(e: Expr) -> str {
-    g.hold_chain = g.temp_root(e)
-    g.hold_qq = g.temp_frames.len() > 0 && !g.owned_rvalue(e) && g.qq_mixed(e)
+    g.hold_chain = temp_root(g.info, e)
+    g.hold_qq = g.temp_frames.len() > 0 && !owned_rvalue(g.info, e) && qq_mixed(g.info, e)
     let c = g.expr(e)
     g.hold_chain = false
     g.hold_qq = false
-    if g.owned_rvalue(e) {
+    if owned_rvalue(g.info, e) {
         return g.hold(c, g.info.final_ty(e))
     }
     return c

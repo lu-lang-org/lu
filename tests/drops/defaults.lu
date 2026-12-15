@@ -1,0 +1,41 @@
+// A field left out of a struct literal has the default of its type, and a struct
+// with a `drop` method that is the default is still a value: its `drop` runs.
+// This holds through the fields of structs, however deep.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop [{g.name}]")
+}
+
+struct Outer {
+    g: Guard
+    n: int
+}
+
+struct Two {
+    a: Guard
+    n: int
+    b: Guard
+}
+
+struct Deep {
+    inner: Outer
+    pair: Two
+    tag: str
+}
+
+fn main() {
+    let o = Outer{ n: 1 }
+    print("outer {o.n}")
+    let t = Two{ n: 2 }
+    print("two {t.n}")
+    let given = Two{ a: Guard{ name: "given" }, n: 3 }
+    print("given {given.a.name}")
+    let d = Deep{ tag: "deep" }
+    print("deep {d.tag}")
+    let partial = Deep{ inner: Outer{ g: Guard{ name: "inner" }, n: 4 }, tag: "p" }
+    print("partial {partial.inner.n}")
+    print("end")
+}

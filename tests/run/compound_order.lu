@@ -1,0 +1,30 @@
+// The target of a compound assignment is read before the right side runs,
+// so a right side that changes the target (through a `mut` argument) does
+// not change what the operator starts from.
+
+fn grow(x: mut int) -> int {
+    x += 10
+    return x
+}
+
+fn main() {
+    var a = 1
+    a += grow(mut a)
+    print(a)
+
+    var b = 20
+    b -= grow(mut b)
+    print(b)
+
+    var c = 2
+    c *= grow(mut c)
+    print(c)
+
+    var d = 1000
+    d /= grow(mut d)
+    print(d)
+
+    var e = 7
+    e %= grow(mut e)
+    print(e)
+}

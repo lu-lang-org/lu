@@ -1,0 +1,112 @@
+// LLVM backend (M14b): source positions and debug metadata.
+//
+// The IR carries line tables (`emissionKind: LineTablesOnly`): one `DIFile` per
+// source file, one `DISubprogram` per function and a `DILocation` on each
+// instruction, so a debugger shows `.lu` lines. Metadata nodes are numbered
+// in order of creation and written at the end of the module.
+
+/// Where each line starts in each source file, and where each file starts in
+/// the global offsets.
+struct LineTables {
+    starts: [][]int
+    bases: []int
+}
+
+/// A source position: the file (its index in the source map), and the line
+/// and the column, both counted from 1.
+copy struct Pos {
+    file: int
+    line: int
+    col: int
+}
+
+/// The line tables of a source map.
+fn line_tables(map: SourceMap) -> LineTables {
+    var starts: [][]int = []
+    var bases: []int = []
+    for file in map.files {
+        var lines = [0]
+        for i in 0..file.src.len() {
+            if file.src.byte(i) == 10 {
+                lines.push(i + 1)
+            }
+        }
+        starts.push(lines)
+        bases.push(file.base)
+    }
+    return LineTables{ starts: starts, bases: bases }
+}
+
+/// The position of a global offset.
+fn position(lt: LineTables, offset: int) -> Pos {
+    var index = 0
+    for i in 0..lt.bases.len() {
+        if lt.bases[i] <= offset {
+            index = i
+        }
+    }
+    if index >= lt.starts.len() {
+        return Pos{ file: 0, line: 1, col: 1 }
+    }
+    let local = offset - lt.bases[index]
+    // The number of line starts at or before `local`.
+    var lo = 0
+    var hi = lt.starts[index].len()
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if lt.starts[index][mid] <= local {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = if lo > 0 { lt.starts[index][lo - 1] } else { 0 }
+    return Pos{ file: index, line: lo, col: local - line_start + 1 }
+}
+
+/// The site of a position for runtime panics, as the C backend encodes it:
+/// file index << 32 | line.
+fn site_of(p: Pos) -> int {
+    return p.file * 4294967296 + p.line
+}
+
+/// Bytes for a quoted LLVM string (`c"..."` or a metadata string): printable
+/// ASCII stays, the rest is `\XX`.
+fn ll_escape(text: str) -> str {
+    var pieces: []str = []
+    var run = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b > 126 || b == 34 || b == 92 {
+            if i > run {
+                pieces.push(text.slice(run, i))
+            }
+            pieces.push("\\" + ll_hex(b / 16) + ll_hex(b % 16))
+            run = i + 1
+        }
+    }
+    if run < text.len() {
+        pieces.push(text.slice(run, text.len()))
+    }
+    return pieces.join("")
+}
+
+fn ll_hex(n: int) -> str {
+    return "0123456789ABCDEF".slice(n, n + 1)
+}
+
+/// The metadata nodes of a module, numbered from 0.
+struct Meta {
+    lines: []str
+    next: int
+    /// The `DILocation`s made so far, by `line:column:scope`.
+    locs: map[str]int
+}
+
+/// Adds a node (the text after `!N = `) and returns its number.
+fn (m: mut Meta) add(def: str) -> int {
+    let id = m.next
+    m.next += 1
+    m.lines.push("!{id} = {def}\n")
+    return id
+}

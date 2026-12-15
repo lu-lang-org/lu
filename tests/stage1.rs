@@ -241,6 +241,134 @@ fn emit_js_snapshot() {
     snapshot("emit-js", "emit-js", programs);
 }
 
+/// The LLVM IR (`lu emit-ll`, without a directory in the debug information) of
+/// the programs of `tests/run` and `tests/drops` that the LLVM backend generates,
+/// and what it says about those it cannot generate yet.
+#[test]
+fn emit_ll_snapshot() {
+    let mut programs = files_in("run");
+    programs.extend(files_in("drops"));
+    snapshot("emit-ll", "emit-ll", programs);
+}
+
+/// The `// llvm: no` markers are not stale: `lu emit-ll` refuses every marked
+/// program saying that the backend does not support something, and generates
+/// every unmarked one.
+#[test]
+fn llvm_markers_are_current() {
+    let mut failures = Vec::new();
+    let mut unmarked = 0;
+    for program in common::programs(false) {
+        if program.id.starts_with("examples/") {
+            continue;
+        }
+        let out = Command::new(lu()).arg("emit-ll").arg(&program.path).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if common::runs_in_llvm(&program) {
+            unmarked += 1;
+            if !out.status.success() {
+                failures.push(format!("{}: has no `// llvm: no` marker, but emit-ll failed:\n{stderr}", program.id));
+            }
+        } else if out.status.success() {
+            failures.push(format!("{}: is marked `// llvm: no`, but emit-ll generates it: remove the marker", program.id));
+        } else if !stderr.contains("does not support") {
+            failures.push(format!("{}: is marked `// llvm: no`, but emit-ll failed for another reason:\n{stderr}", program.id));
+        }
+    }
+    assert!(unmarked >= common::LLVM_PROGRAMS_FLOOR, "only {unmarked} programs are unmarked");
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// A tool of LLVM, in `PATH` or in Homebrew's LLVM.
+fn llvm_tool(name: &str) -> Option<PathBuf> {
+    for dir in ["", "/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"] {
+        let path = if dir.is_empty() { PathBuf::from(name) } else { Path::new(dir).join(name) };
+        if Command::new(&path).arg("--version").output().is_ok() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// The IR of every program of `tests/run` that the backend generates passes
+/// LLVM's verifier (`opt -passes=verify`), when `opt` is there.
+#[test]
+fn ll_is_valid() {
+    let Some(opt) = llvm_tool("opt") else {
+        eprintln!("note: `opt` is not installed; the IR was not verified");
+        return;
+    };
+    let dir = scratch("ll-valid");
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for program in files_in("run").into_iter().chain(files_in("drops")) {
+        let out = Command::new(lu()).arg("emit-ll").arg(&program).output().unwrap();
+        if !out.status.success() {
+            continue; // not supported yet: `emit_ll_snapshot` says why
+        }
+        let ir = dir.join(format!("{}.ll", common::name(&program)));
+        std::fs::write(&ir, &out.stdout).unwrap();
+        let verified = Command::new(&opt).args(["-passes=verify", "-disable-output"]).arg(&ir).output().unwrap();
+        if !verified.status.success() {
+            failures.push(format!("{}:\n{}", common::name(&program), String::from_utf8_lossy(&verified.stderr)));
+        }
+        checked += 1;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(checked >= 5, "too few programs generated: {checked}");
+    assert!(failures.is_empty(), "{} invalid modules:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The line table of a program built with `lu build --llvm` maps its code to
+/// the lines of the `.lu` file (what a debugger shows).
+#[test]
+fn ll_line_tables() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the line table was not checked");
+        return;
+    }
+    let Some(dwarfdump) = llvm_tool("llvm-dwarfdump").or_else(|| llvm_tool("dwarfdump")) else {
+        eprintln!("note: no `llvm-dwarfdump` or `dwarfdump`; the line table was not checked");
+        return;
+    };
+    let dir = scratch("ll-lines");
+    let exe = dir.join("lines");
+    let built = Command::new(lu()).arg("build").arg("--llvm").arg(tests().join("llvm").join("lines.lu")).arg("-o").arg(&exe).current_dir(&dir).output().unwrap();
+    assert!(built.status.success(), "lu build --llvm failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    // macOS keeps the debug information next to the binary (`lines.dSYM`).
+    let dsym = dir.join("lines.dSYM");
+    let target = if dsym.exists() { dsym } else { exe.clone() };
+    let dump = Command::new(&dwarfdump).arg("--debug-line").arg(&target).output().unwrap();
+    let text = String::from_utf8_lossy(&dump.stdout).into_owned();
+    // The rows of the files named `lines.lu`: their lines. File numbers are per table.
+    let mut names: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+    let mut pending: Option<u64> = None;
+    let mut lines = std::collections::BTreeSet::new();
+    for row in text.lines() {
+        let trimmed = row.trim();
+        if trimmed.starts_with("debug_line[") {
+            names.clear();
+        } else if let Some(rest) = trimmed.strip_prefix("file_names[") {
+            pending = rest.split(']').next().and_then(|n| n.trim().parse().ok());
+        } else if let Some(name) = trimmed.strip_prefix("name: ") {
+            if let Some(n) = pending.take() {
+                names.insert(n, name.trim_matches('"').to_string());
+            }
+        } else if trimmed.starts_with("0x") {
+            let fields: Vec<&str> = trimmed.split_whitespace().collect();
+            if let (Some(line), Some(file)) = (fields.get(1).and_then(|f| f.parse::<u64>().ok()), fields.get(3).and_then(|f| f.parse::<u64>().ok())) {
+                if names.get(&file).is_some_and(|n| n.ends_with("lines.lu")) {
+                    lines.insert(line);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    for wanted in [4u64, 7, 13, 15] {
+        assert!(lines.contains(&wanted), "no machine code at lines.lu:{wanted}; the lines of lines.lu in the table: {lines:?}\n{text}");
+    }
+}
+
 /// The ownership pass over the expanded program: `lu moves` prints what each
 /// expression moves, copies (and so duplicates) and hands to a task, and the
 /// output matches `tests/moves/*.out`. Rewrite them with `LU_UPDATE_MOVES=1`.

@@ -10,17 +10,21 @@ import "std/io"
 import "std/os"
 import "std/time"
 
-/// `lu build <module> [-o out]`, `lu build --js <module> [-o out.js]` and
-/// `lu build --wasm <module> [-o out.wasm]`.
+/// `lu build <module> [-o out]`, `lu build --js <module> [-o out.js]`,
+/// `lu build --wasm <module> [-o out.wasm]` and `lu build --llvm <module> [-o out]`.
 fn build_command(args: []str) -> ! {
     var js = false
     var wasm = false
+    var llvm = false
     var at = 1
     if args.len() > 1 && args[1] == "--js" {
         js = true
         at = 2
     } else if args.len() > 1 && args[1] == "--wasm" {
         wasm = true
+        at = 2
+    } else if args.len() > 1 && args[1] == "--llvm" {
+        llvm = true
         at = 2
     }
     if args.len() <= at {
@@ -40,6 +44,24 @@ fn build_command(args: []str) -> ! {
         let target = out ?? js_name(default_output(module))
         fs.write_file(target, script) or err {
             return error(err.message())
+        }
+        return
+    }
+    if llvm {
+        let l = compile_to_ll(module)?
+        let target = out ?? default_output(module)
+        if is_dir(target) {
+            return error("`{target}` is a directory; choose the output with `-o <file>`")
+        }
+        let work = make_work_dir()?
+        // Also the `.dSYM` on macOS: the debug information stays in the object files.
+        let built = build_llvm(l, work, target, true) or err {
+            remove_dir(work)
+            return error(err.message())
+        }
+        remove_dir(work)
+        if !built {
+            os.exit(1)
         }
         return
     }
@@ -76,17 +98,22 @@ fn build_command(args: []str) -> ! {
     }
 }
 
-/// `lu run <module> [args...]`, `lu run --js <module> [args...]` and
-/// `lu run --wasm <module> [args...]`: the exit code is the program's.
+/// `lu run <module> [args...]`, `lu run --js <module> [args...]`,
+/// `lu run --wasm <module> [args...]` and `lu run --llvm <module> [args...]`:
+/// the exit code is the program's.
 fn run_command(args: []str) -> ! {
     var js = false
     var wasm = false
+    var llvm = false
     var at = 1
     if args.len() > 1 && args[1] == "--js" {
         js = true
         at = 2
     } else if args.len() > 1 && args[1] == "--wasm" {
         wasm = true
+        at = 2
+    } else if args.len() > 1 && args[1] == "--llvm" {
+        llvm = true
         at = 2
     }
     if args.len() <= at {
@@ -106,6 +133,25 @@ fn run_command(args: []str) -> ! {
     if wasm {
         run_wasm(module, program_args)?
         return
+    }
+    if llvm {
+        let l = compile_to_ll(module)?
+        let work = make_work_dir()?
+        let exe = "{work}/program"
+        let built = build_llvm(l, work, exe, false) or err {
+            remove_dir(work)
+            return error(err.message())
+        }
+        if !built {
+            remove_dir(work)
+            os.exit(1)
+        }
+        let code = os.run(exe, program_args) or err {
+            remove_dir(work)
+            return error("cannot run the program: {err.message()}")
+        }
+        remove_dir(work)
+        os.exit(code)
     }
     let c = compile_to_c(module, false)?
     let work = make_work_dir()?
@@ -210,6 +256,121 @@ fn compile_to_c(module: str, wasm: bool) -> str! {
         wasm_checks(checked)
     }
     return native_c(checked, RUNTIME_C, RUNTIME_JS)
+}
+
+/// Parses, checks and generates the LLVM IR and the C shim of a module.
+fn compile_to_ll(module: str) -> LlOut! {
+    let f = front(module, false)?
+    let checked = compile(f)
+    return native_ll(checked, RUNTIME_C, os.env("PWD") ?? "")
+}
+
+/// Builds the program from its IR and its C shim with clang (`LU_LLVM_CC`):
+/// both are compiled to objects with line tables and linked. `dsym`: on macOS,
+/// also writes the `.dSYM` next to `out` (the debug information is in the
+/// objects, which are gone with the work directory). `false` if clang refused
+/// a file; it has said why.
+fn build_llvm(l: LlOut, work: str, out: str, dsym: bool) -> bool! {
+    let cc = llvm_compiler()?
+    let ll_path = "{work}/program.ll"
+    let c_path = "{work}/shim.c"
+    fs.write_file(ll_path, l.ir) or err {
+        return error("cannot write LLVM IR file: {err.message()}")
+    }
+    fs.write_file(c_path, l.shim) or err {
+        return error("cannot write C file: {err.message()}")
+    }
+    // Extra flags from `LU_CFLAGS` go to both files (a sanitizer instruments the IR too).
+    var extra: []str = []
+    for flag in (os.env("LU_CFLAGS") ?? "").split(" ") {
+        if !flag.is_empty() {
+            extra.push(flag)
+        }
+    }
+    let shim_o = "{work}/shim.o"
+    // The runtime has line tables too: on macOS the linker keeps the map that
+    // `dsymutil` follows to the debug information only if every object has some.
+    var shim_flags: []str = ["-std=gnu11", "-O2", "-gline-tables-only", "-w", "-pthread", "-c", "-o", shim_o]
+    let ir_o = "{work}/program.o"
+    // Without a target triple in the IR, clang uses its own and says so.
+    var ir_flags: []str = ["-O2", "-g", "-w", "-Wno-override-module", "-c", "-o", ir_o]
+    for flag in extra {
+        shim_flags.push(flag)
+        ir_flags.push(flag)
+    }
+    shim_flags.push(c_path)
+    ir_flags.push(ll_path)
+    let shim_code = os.run(cc, shim_flags) or err {
+        return error("cannot run the C compiler `{cc}`: {err.message()}")
+    }
+    if shim_code != 0 {
+        io.eprint("internal error: the generated C did not compile (this is a lu bug)")
+        return false
+    }
+    let ir_code = os.run(cc, ir_flags) or err {
+        return error("cannot run the C compiler `{cc}`: {err.message()}")
+    }
+    if ir_code != 0 {
+        io.eprint("internal error: the generated LLVM IR did not compile (this is a lu bug)")
+        return false
+    }
+    var link_flags: []str = ["-pthread"]
+    for flag in extra {
+        link_flags.push(flag)
+    }
+    link_flags.push("-o")
+    link_flags.push(out)
+    link_flags.push(shim_o)
+    link_flags.push(ir_o)
+    let link_code = os.run(cc, link_flags) or err {
+        return error("cannot run the C compiler `{cc}`: {err.message()}")
+    }
+    if link_code != 0 {
+        io.eprint("error: the linker failed (see its messages above)")
+        return false
+    }
+    // A link that exits 0 must have made the file: say so here, not later.
+    if !fs.exists(out) {
+        io.eprint("error: the linker made no output file `{out}`")
+        return false
+    }
+    if dsym && is_macos() {
+        // The debug information is a convenience: the program is already built.
+        let made = os.run("dsymutil", [out]) or err {
+            0
+        }
+    }
+    return true
+}
+
+/// The clang for `--llvm`: `LU_LLVM_CC`, or `CC` when it is clang, or the
+/// first of `clang` and Homebrew's LLVM that exists.
+fn llvm_compiler() -> str! {
+    if let given = os.env("LU_LLVM_CC") {
+        if !is_clang(given) {
+            return error("`LU_LLVM_CC` is `{given}`, which is not a working clang")
+        }
+        return given
+    }
+    if let cc = os.env("CC") {
+        if is_clang(cc) {
+            return cc
+        }
+    }
+    for candidate in ["clang", "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"] {
+        if is_clang(candidate) {
+            return candidate
+        }
+    }
+    return error("no clang found for `--llvm`: install LLVM (`brew install llvm`) or set `LU_LLVM_CC`")
+}
+
+/// Whether this is macOS, where the debug information stays in the object files.
+fn is_macos() -> bool {
+    let code = os.run("sh", ["-c", "[ \"$(uname)\" = Darwin ]"]) or err {
+        return false
+    }
+    return code == 0
 }
 
 /// Compiles `c` into the binary `out` with the C compiler (`CC`, or `cc`).

@@ -863,19 +863,38 @@ fn (g: mut JsGen) ret_unit() {
 
 fn (g: mut JsGen) assign(target: Expr, op: str, value: Expr) {
     let site = g.site(value.span.start)
+    g.begin()
     var v = g.expr(value)
+    let value_lines = g.end()
     // The value first, then the place.
     g.begin()
     let place = g.place(target)
     let buf = g.end()
-    if buf != "" {
-        v = g.temp(v)
+    var held = ""
+    if op != "=" && value_lines != "" {
+        // The right side runs statements (a call with `mut` arguments, say):
+        // the target is read before them, as in C.
         g.emit(buf)
+        held = g.fresh("t")
+        let first = g.read_place(place)
+        g.line("const {held} = {first};")
+    } else {
+        g.emit(value_lines)
+        if buf != "" {
+            v = g.temp(v)
+            g.emit(buf)
+        }
+    }
+    if held != "" {
+        g.emit(value_lines)
     }
     let target_ty = g.info.ty(target)
     var new = v
     if op != "=" {
-        let current = g.read_place(place)
+        var current = g.read_place(place)
+        if held != "" {
+            current = held
+        }
         if op == "+=" && is_str(target_ty) {
             new = "({current} + {v})"
         } else if op == "+=" {

@@ -4,7 +4,7 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
+const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
 
 /// Prints the usage and exits.
 fn usage() {
@@ -63,6 +63,23 @@ fn main() -> ! {
             let f = front(args[1], false)?
             let checked = compile(f)
             io.write(native_c(checked, runtime, js_runtime))
+        }
+        "emit-ll" => {
+            // The IR of the program, or with `--shim` the C file it is linked with.
+            var shim = false
+            var path = ""
+            if args.len() == 2 {
+                path = args[1]
+            } else if args.len() == 3 && args[1] == "--shim" {
+                shim = true
+                path = args[2]
+            } else {
+                usage()
+            }
+            let f = front(path, false)?
+            let checked = compile(f)
+            let out = native_ll(checked, RUNTIME_C, "")
+            io.write(if shim { out.shim } else { out.ir })
         }
         "emit-js" => {
             if args.len() < 2 || args.len() > 3 {
@@ -393,6 +410,22 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
         script = browser_js(c, js_runtime)
     }
     return generate_c(c.program, c.info.clone(), c.map, runtime, script)
+}
+
+/// The native side as LLVM IR and the C file it is linked with (`--llvm`).
+/// Reports what the LLVM backend cannot generate yet and exits.
+fn native_ll(c: Checked, runtime: str, dir: str) -> LlOut {
+    if !c.info.fns.has("main") && !c.info.fns.has("main__guard") {
+        io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `lu build --js`")
+        os.exit(1)
+    }
+    native_checks(c)
+    let out = generate_ll(c.program, c.info.clone(), c.map, runtime, dir)
+    if out.error != "" {
+        io.eprint("error: the LLVM backend does not support {out.error} yet")
+        os.exit(1)
+    }
+    return out
 }
 
 /// The entry of a side: `name`, or `name__guard` when it has a `uses` clause.

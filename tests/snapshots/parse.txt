@@ -1431,547 +1431,547 @@ fn main @3-7
           int 1 @341-342
           int 2 @346-347
 === tests/run/enums.lu (exit 0)
-enum Shape @5-10
-  variant Empty @17-22
-  variant Circle @27-46
-    field radius @34-45
-      type int @42-45
-  variant Rect @51-71
-    field w @56-62
-      type int @59-62
-    field h @64-70
-      type int @67-70
-fn area @78-82
-  param s read @83-91
-    type Shape @86-91
+enum Shape @24-29
+  variant Empty @36-41
+  variant Circle @46-65
+    field radius @53-64
+      type int @61-64
+  variant Rect @70-90
+    field w @75-81
+      type int @78-81
+    field h @83-89
+      type int @86-89
+fn area @97-101
+  param s read @102-110
+    type Shape @105-110
   ret
-    type int @96-99
-  block @100-208
-    return @106-206
-      match @113-206
-        ident s @119-120
+    type int @115-118
+  block @119-227
+    return @125-225
+      match @132-225
+        ident s @138-139
         arm
-          pattern variant Empty @131-136
-          int 0 @140-141
+          pattern variant Empty @150-155
+          int 0 @159-160
         arm
-          pattern variant Circle() @150-159
-            binding r @157-158
-          binary * @163-172
-            binary * @163-168
-              int 3 @163-164
-              ident r @167-168
-            ident r @171-172
+          pattern variant Circle() @169-178
+            binding r @176-177
+          binary * @182-191
+            binary * @182-187
+              int 3 @182-183
+              ident r @186-187
+            ident r @190-191
         arm
-          pattern variant Rect() @181-191
-            binding w @186-187
-            binding h @189-190
-          binary * @195-200
-            ident w @195-196
-            ident h @199-200
-fn describe @213-221
-  param s read @222-230
-    type Shape @225-230
+          pattern variant Rect() @200-210
+            binding w @205-206
+            binding h @208-209
+          binary * @214-219
+            ident w @214-215
+            ident h @218-219
+fn describe @232-240
+  param s read @241-249
+    type Shape @244-249
   ret
-    type str @235-238
-  block @239-470
-    return @245-468
-      match @252-468
-        ident s @258-259
+    type str @254-257
+  block @258-489
+    return @264-487
+      match @271-487
+        ident s @277-278
         arm
-          pattern variant Empty @270-275
-          str @279-286
+          pattern variant Empty @289-294
+          str @298-305
             text "empty"
         arm
-          pattern variant Circle() @295-304
-            binding _ @302-303
-          str @308-316
+          pattern variant Circle() @314-323
+            binding _ @321-322
+          str @327-335
             text "circle"
         arm
-          pattern variant Rect() @325-335
-            binding w @330-331
-            binding h @333-334
-          block @339-462
-            if @353-452
-              binary == @356-362
-                ident w @356-357
-                ident h @361-362
-              block @363-403
-                str @381-389
+          pattern variant Rect() @344-354
+            binding w @349-350
+            binding h @352-353
+          block @358-481
+            if @372-471
+              binary == @375-381
+                ident w @375-376
+                ident h @380-381
+              block @382-422
+                str @400-408
                   text "square"
-              block @409-452
-                str @427-438
+              block @428-471
+                str @446-457
                   text "rectangle"
-enum Color @477-482
-  variant Red @489-492
-  variant Green @497-502
-  variant Blue @507-511
-fn main @518-522
-  block @525-934
-    let circle @535-541
-      method Circle @550-556 @544-559
-        ident Shape @544-549
+enum Color @496-501
+  variant Red @508-511
+  variant Green @516-521
+  variant Blue @526-530
+fn main @537-541
+  block @544-953
+    let circle @554-560
+      method Circle @569-575 @563-578
+        ident Shape @563-568
         arg
-          int 2 @557-558
-    call print @564-569 @564-588
+          int 2 @576-577
+    call print @583-588 @583-607
       arg
-        call area @570-574 @570-587
+        call area @589-593 @589-606
           arg
-            field Empty @581-586 @575-586
-              ident Shape @575-580
-    call print @593-598 @593-612
+            field Empty @600-605 @594-605
+              ident Shape @594-599
+    call print @612-617 @612-631
       arg
-        call area @599-603 @599-611
+        call area @618-622 @618-630
           arg
-            ident circle @604-610
-    call print @617-622 @617-646
+            ident circle @623-629
+    call print @636-641 @636-665
       arg
-        call area @623-627 @623-645
+        call area @642-646 @642-664
           arg
-            method Rect @634-638 @628-644
-              ident Shape @628-633
+            method Rect @653-657 @647-663
+              ident Shape @647-652
               arg
-                int 3 @639-640
+                int 3 @658-659
               arg
-                int 4 @642-643
-    call print @651-656 @651-684
+                int 4 @661-662
+    call print @670-675 @670-703
       arg
-        call describe @657-665 @657-683
+        call describe @676-684 @676-702
           arg
-            method Rect @672-676 @666-682
-              ident Shape @666-671
+            method Rect @691-695 @685-701
+              ident Shape @685-690
               arg
-                int 5 @677-678
+                int 5 @696-697
               arg
-                int 5 @680-681
-    call print @689-694 @689-722
+                int 5 @699-700
+    call print @708-713 @708-741
       arg
-        call describe @695-703 @695-721
+        call describe @714-722 @714-740
           arg
-            method Rect @710-714 @704-720
-              ident Shape @704-709
+            method Rect @729-733 @723-739
+              ident Shape @723-728
               arg
-                int 5 @715-716
+                int 5 @734-735
               arg
-                int 6 @718-719
-    call print @727-732 @727-759
+                int 6 @737-738
+    call print @746-751 @746-778
       arg
-        call describe @733-741 @733-758
+        call describe @752-760 @752-777
           arg
-            method Circle @748-754 @742-757
-              ident Shape @742-747
+            method Circle @767-773 @761-776
+              ident Shape @761-766
               arg
-                int 1 @755-756
-    var c @769-770
-      field Red @779-782 @773-782
-        ident Color @773-778
-    call print @787-792 @787-808
+                int 1 @774-775
+    var c @788-789
+      field Red @798-801 @792-801
+        ident Color @792-797
+    call print @806-811 @806-827
       arg
-        binary == @793-807
-          ident c @793-794
-          field Red @804-807 @798-807
-            ident Color @798-803
+        binary == @812-826
+          ident c @812-813
+          field Red @823-826 @817-826
+            ident Color @817-822
     assign =
-      ident c @813-814
-      field Blue @823-827 @817-827
-        ident Color @817-822
-    call print @832-837 @832-854
+      ident c @832-833
+      field Blue @842-846 @836-846
+        ident Color @836-841
+    call print @851-856 @851-873
       arg
-        binary != @838-853
-          ident c @838-839
-          field Blue @849-853 @843-853
-            ident Color @843-848
-    match @859-932
-      ident c @865-866
+        binary != @857-872
+          ident c @857-858
+          field Blue @868-872 @862-872
+            ident Color @862-867
+    match @878-951
+      ident c @884-885
       arm
-        pattern variant Red @877-880
-        call print @884-889 @884-896
+        pattern variant Red @896-899
+        call print @903-908 @903-915
           arg
-            str @890-895
+            str @909-914
               text "red"
       arm
-        pattern _ @905-906
-        call print @910-915 @910-926
+        pattern _ @924-925
+        call print @929-934 @929-945
           arg
-            str @916-925
+            str @935-944
               text "not red"
 === tests/run/generics.lu (exit 0)
-fn max @3-6
-  tparam T @7-8
-    type Ordered @10-17
-  param a read @19-23
-    type T @22-23
-  param b read @25-29
-    type T @28-29
+fn max @63-66
+  tparam T @67-68
+    type Ordered @70-77
+  param a read @79-83
+    type T @82-83
+  param b read @85-89
+    type T @88-89
   ret
-    type T @34-35
-  block @36-76
-    return @42-74
-      if @49-74
-        binary > @52-57
-          ident a @52-53
-          ident b @56-57
-        block @58-63
-          ident a @60-61
-        block @69-74
-          ident b @71-72
-fn first @81-86
-  tparam T @87-88
-  param items read @90-100
-    list @97-100
-      type T @99-100
+    type T @94-95
+  block @96-136
+    return @102-134
+      if @109-134
+        binary > @112-117
+          ident a @112-113
+          ident b @116-117
+        block @118-123
+          ident a @120-121
+        block @129-134
+          ident b @131-132
+fn first @141-146
+  tparam T @147-148
+  param items read @150-160
+    list @157-160
+      type T @159-160
   ret
-    optional @105-107
-      type T @106-107
-  block @108-191
-    if @114-161
-      method is_empty @123-131 @117-133
-        ident items @117-122
-      block @134-161
-        return @144-155
-          none @151-155
-    return @166-189
-      method clone @182-187 @173-189
-        index @173-181
-          ident items @173-178
-          int 0 @179-180
-struct Stack @200-205
-  tparam T @206-207
-  field items @215-225
-    list @222-225
-      type T @224-225
-fn push @250-254
+    optional @165-167
+      type T @166-167
+  block @168-251
+    if @174-221
+      method is_empty @183-191 @177-193
+        ident items @177-182
+      block @194-221
+        return @204-215
+          none @211-215
+    return @226-249
+      method clone @242-247 @233-249
+        index @233-241
+          ident items @233-238
+          int 0 @239-240
+struct Stack @260-265
+  tparam T @266-267
+  field items @275-285
+    list @282-285
+      type T @284-285
+fn push @310-314
   receiver
-    param s mut @233-248
-      app Stack @240-248
-        type T @246-247
-  param item own @255-266
-    type T @265-266
-  block @268-294
-    method push @282-286 @274-292
-      field items @276-281 @274-281
-        ident s @274-275
+    param s mut @293-308
+      app Stack @300-308
+        type T @306-307
+  param item own @315-326
+    type T @325-326
+  block @328-354
+    method push @342-346 @334-352
+      field items @336-341 @334-341
+        ident s @334-335
       arg
-        ident item @287-291
-fn pop @317-320
+        ident item @347-351
+fn pop @377-380
   receiver
-    param s mut @300-315
-      app Stack @307-315
-        type T @313-314
+    param s mut @360-375
+      app Stack @367-375
+        type T @373-374
   ret
-    optional @326-328
-      type T @327-328
-  block @329-357
-    return @335-355
-      method pop @350-353 @342-355
-        field items @344-349 @342-349
-          ident s @342-343
-fn size @376-380
+    optional @386-388
+      type T @387-388
+  block @389-417
+    return @395-415
+      method pop @410-413 @402-415
+        field items @404-409 @402-409
+          ident s @402-403
+fn size @436-440
   receiver
-    param s read @363-374
-      app Stack @366-374
-        type T @372-373
+    param s read @423-434
+      app Stack @426-434
+        type T @432-433
   ret
-    type int @386-389
-  block @390-418
-    return @396-416
-      method len @411-414 @403-416
-        field items @405-410 @403-410
-          ident s @403-404
-enum Tree @425-429
-  tparam T @430-431
-  variant Leaf @439-443
-  variant Node @448-493
-    field left @453-466
-      app Tree @459-466
-        type T @464-465
-    field value @468-476
-      type T @475-476
-    field right @478-492
-      app Tree @485-492
-        type T @490-491
-fn insert @500-506
-  tparam T @507-508
-    type Ordered @510-517
-  param t own @519-533
-    app Tree @526-533
-      type T @531-532
-  param v read @535-539
-    type T @538-539
+    type int @446-449
+  block @450-478
+    return @456-476
+      method len @471-474 @463-476
+        field items @465-470 @463-470
+          ident s @463-464
+enum Tree @485-489
+  tparam T @490-491
+  variant Leaf @499-503
+  variant Node @508-553
+    field left @513-526
+      app Tree @519-526
+        type T @524-525
+    field value @528-536
+      type T @535-536
+    field right @538-552
+      app Tree @545-552
+        type T @550-551
+fn insert @560-566
+  tparam T @567-568
+    type Ordered @570-577
+  param t own @579-593
+    app Tree @586-593
+      type T @591-592
+  param v read @595-599
+    type T @598-599
   ret
-    app Tree @544-551
-      type T @549-550
-  block @552-740
-    return @558-738
-      match @565-738
-        ident t @571-572
+    app Tree @604-611
+      type T @609-610
+  block @612-800
+    return @618-798
+      match @625-798
+        ident t @631-632
         arm
-          pattern variant Leaf @583-587
-          method Node @596-600 @591-625
-            ident Tree @591-595
+          pattern variant Leaf @643-647
+          method Node @656-660 @651-685
+            ident Tree @651-655
             arg
-              field Leaf @606-610 @601-610
-                ident Tree @601-605
+              field Leaf @666-670 @661-670
+                ident Tree @661-665
             arg
-              ident v @612-613
+              ident v @672-673
             arg
-              field Leaf @620-624 @615-624
-                ident Tree @615-619
+              field Leaf @680-684 @675-684
+                ident Tree @675-679
         arm
-          pattern variant Node() @634-647
-            binding l @639-640
-            binding x @642-643
-            binding r @645-646
-          if @651-732
-            binary < @654-659
-              ident v @654-655
-              ident x @658-659
-            block @660-693
-              method Node @667-671 @662-691
-                ident Tree @662-666
+          pattern variant Node() @694-707
+            binding l @699-700
+            binding x @702-703
+            binding r @705-706
+          if @711-792
+            binary < @714-719
+              ident v @714-715
+              ident x @718-719
+            block @720-753
+              method Node @727-731 @722-751
+                ident Tree @722-726
                 arg
-                  call insert @672-678 @672-684
+                  call insert @732-738 @732-744
                     arg
-                      ident l @679-680
+                      ident l @739-740
                     arg
-                      ident v @682-683
+                      ident v @742-743
                 arg
-                  ident x @686-687
+                  ident x @746-747
                 arg
-                  ident r @689-690
-            block @699-732
-              method Node @706-710 @701-730
-                ident Tree @701-705
+                  ident r @749-750
+            block @759-792
+              method Node @766-770 @761-790
+                ident Tree @761-765
                 arg
-                  ident l @711-712
+                  ident l @771-772
                 arg
-                  ident x @714-715
+                  ident x @774-775
                 arg
-                  call insert @717-723 @717-729
+                  call insert @777-783 @777-789
                     arg
-                      ident r @724-725
+                      ident r @784-785
                     arg
-                      ident v @727-728
-fn walk @745-749
-  tparam T @750-751
-  param t read @753-763
-    app Tree @756-763
-      type T @761-762
-  param out mut @765-777
-    list @774-777
-      type T @776-777
-  block @779-948
-    match @785-946
-      ident t @791-792
+                      ident v @787-788
+fn walk @805-809
+  tparam T @810-811
+  param t read @813-823
+    app Tree @816-823
+      type T @821-822
+  param out mut @825-837
+    list @834-837
+      type T @836-837
+  block @839-1008
+    match @845-1006
+      ident t @851-852
       arm
-        pattern variant Leaf @803-807
-        block @811-813
+        pattern variant Leaf @863-867
+        block @871-873
       arm
-        pattern variant Node() @822-835
-          binding l @827-828
-          binding x @830-831
-          binding r @833-834
-        block @839-940
-          call walk @853-857 @853-869
+        pattern variant Node() @882-895
+          binding l @887-888
+          binding x @890-891
+          binding r @893-894
+        block @899-1000
+          call walk @913-917 @913-929
             arg
-              ident l @858-859
+              ident l @918-919
             arg mut
-              ident out @865-868
-          method push @886-890 @882-901
-            ident out @882-885
+              ident out @925-928
+          method push @946-950 @942-961
+            ident out @942-945
             arg
-              method clone @893-898 @891-900
-                ident x @891-892
-          call walk @914-918 @914-930
+              method clone @953-958 @951-960
+                ident x @951-952
+          call walk @974-978 @974-990
             arg
-              ident r @919-920
+              ident r @979-980
             arg mut
-              ident out @926-929
-struct Pair @957-961
-  tparam A @962-963
-  tparam B @965-966
-  field first @974-982
-    type A @981-982
-  field second @987-996
-    type B @995-996
-fn swap @1003-1007
-  tparam A @1008-1009
-  tparam B @1011-1012
-  param p read @1014-1027
-    app Pair @1017-1027
-      type A @1022-1023
-      type B @1025-1026
+              ident out @986-989
+struct Pair @1017-1021
+  tparam A @1022-1023
+  tparam B @1025-1026
+  field first @1034-1042
+    type A @1041-1042
+  field second @1047-1056
+    type B @1055-1056
+fn swap @1063-1067
+  tparam A @1068-1069
+  tparam B @1071-1072
+  param p read @1074-1087
+    app Pair @1077-1087
+      type A @1082-1083
+      type B @1085-1086
   ret
-    app Pair @1032-1042
-      type B @1037-1038
-      type A @1040-1041
-  block @1043-1114
-    return @1049-1112
-      struct Pair @1056-1112
-        init first @1062-1085
-          method clone @1078-1083 @1069-1085
-            field second @1071-1077 @1069-1077
-              ident p @1069-1070
-        init second @1087-1110
-          method clone @1103-1108 @1095-1110
-            field first @1097-1102 @1095-1102
-              ident p @1095-1096
-fn main @1119-1123
-  block @1126-1895
-    call print @1132-1137 @1132-1148
+    app Pair @1092-1102
+      type B @1097-1098
+      type A @1100-1101
+  block @1103-1174
+    return @1109-1172
+      struct Pair @1116-1172
+        init first @1122-1145
+          method clone @1138-1143 @1129-1145
+            field second @1131-1137 @1129-1137
+              ident p @1129-1130
+        init second @1147-1170
+          method clone @1163-1168 @1155-1170
+            field first @1157-1162 @1155-1162
+              ident p @1155-1156
+fn main @1179-1183
+  block @1186-1955
+    call print @1192-1197 @1192-1208
       arg
-        call max @1138-1141 @1138-1147
+        call max @1198-1201 @1198-1207
           arg
-            int 3 @1142-1143
+            int 3 @1202-1203
           arg
-            int 7 @1145-1146
-    call print @1153-1158 @1153-1175
+            int 7 @1205-1206
+    call print @1213-1218 @1213-1235
       arg
-        call max @1159-1162 @1159-1174
-          type int @1163-1166
+        call max @1219-1222 @1219-1234
+          type int @1223-1226
           arg
-            int 10 @1168-1170
+            int 10 @1228-1230
           arg
-            int 2 @1172-1173
-    call print @1180-1185 @1180-1214
+            int 2 @1232-1233
+    call print @1240-1245 @1240-1274
       arg
-        binary ?? @1186-1213
-          call first @1186-1191 @1186-1203
+        binary ?? @1246-1273
+          call first @1246-1251 @1246-1263
             arg
-              list @1192-1202
-                str @1193-1196
+              list @1252-1262
+                str @1253-1256
                   text "a"
-                str @1198-1201
+                str @1258-1261
                   text "b"
-          str @1207-1213
+          str @1267-1273
             text "none"
-    let empty @1223-1228
-      list @1230-1235
-        type int @1232-1235
-      list @1238-1240
-    call print @1245-1250 @1245-1270
+    let empty @1283-1288
+      list @1290-1295
+        type int @1292-1295
+      list @1298-1300
+    call print @1305-1310 @1305-1330
       arg
-        binary ?? @1251-1269
-          call first @1251-1256 @1251-1263
+        binary ?? @1311-1329
+          call first @1311-1316 @1311-1323
             arg
-              ident empty @1257-1262
-          int -1 @1267-1269
-    var s @1280-1281
-      app Stack @1283-1293
-        type str @1289-1292
-      struct Stack @1296-1303
-    method push @1310-1314 @1308-1319
-      ident s @1308-1309
+              ident empty @1317-1322
+          int -1 @1327-1329
+    var s @1340-1341
+      app Stack @1343-1353
+        type str @1349-1352
+      struct Stack @1356-1363
+    method push @1370-1374 @1368-1379
+      ident s @1368-1369
       arg
-        str @1315-1318
+        str @1375-1378
           text "x"
-    method push @1326-1330 @1324-1335
-      ident s @1324-1325
+    method push @1386-1390 @1384-1395
+      ident s @1384-1385
       arg
-        str @1331-1334
+        str @1391-1394
           text "y"
-    call print @1340-1345 @1340-1355
+    call print @1400-1405 @1400-1415
       arg
-        method size @1348-1352 @1346-1354
-          ident s @1346-1347
-    call print @1360-1365 @1360-1381
+        method size @1408-1412 @1406-1414
+          ident s @1406-1407
+    call print @1420-1425 @1420-1441
       arg
-        binary ?? @1366-1380
-          method pop @1368-1371 @1366-1373
-            ident s @1366-1367
-          str @1377-1380
+        binary ?? @1426-1440
+          method pop @1428-1431 @1426-1433
+            ident s @1426-1427
+          str @1437-1440
             text "?"
-    var nums @1391-1395
-      struct Stack @1398-1410
-        type int @1404-1407
-    method push @1420-1424 @1415-1428
-      ident nums @1415-1419
+    var nums @1451-1455
+      struct Stack @1458-1470
+        type int @1464-1467
+    method push @1480-1484 @1475-1488
+      ident nums @1475-1479
       arg
-        int 42 @1425-1427
-    call print @1433-1438 @1433-1451
+        int 42 @1485-1487
+    call print @1493-1498 @1493-1511
       arg
-        method size @1444-1448 @1439-1450
-          ident nums @1439-1443
-    var t @1461-1462
-      app Tree @1464-1473
-        type int @1469-1472
-      field Leaf @1481-1485 @1476-1485
-        ident Tree @1476-1480
+        method size @1504-1508 @1499-1510
+          ident nums @1499-1503
+    var t @1521-1522
+      app Tree @1524-1533
+        type int @1529-1532
+      field Leaf @1541-1545 @1536-1545
+        ident Tree @1536-1540
     for
-      each v @1494-1495
-        list @1499-1517
-          int 5 @1500-1501
-          int 2 @1503-1504
-          int 8 @1506-1507
-          int 1 @1509-1510
-          int 9 @1512-1513
-          int 3 @1515-1516
-      block @1518-1550
+      each v @1554-1555
+        list @1559-1577
+          int 5 @1560-1561
+          int 2 @1563-1564
+          int 8 @1566-1567
+          int 1 @1569-1570
+          int 9 @1572-1573
+          int 3 @1575-1576
+      block @1578-1610
         assign =
-          ident t @1528-1529
-          call insert @1532-1538 @1532-1544
+          ident t @1588-1589
+          call insert @1592-1598 @1592-1604
             arg
-              ident t @1539-1540
+              ident t @1599-1600
             arg
-              ident v @1542-1543
-    var sorted @1559-1565
-      list @1567-1572
-        type int @1569-1572
-      list @1575-1577
-    call walk @1582-1586 @1582-1601
+              ident v @1602-1603
+    var sorted @1619-1625
+      list @1627-1632
+        type int @1629-1632
+      list @1635-1637
+    call walk @1642-1646 @1642-1661
       arg
-        ident t @1587-1588
+        ident t @1647-1648
       arg mut
-        ident sorted @1594-1600
-    var line @1610-1614
-      str @1617-1619
+        ident sorted @1654-1660
+    var line @1670-1674
+      str @1677-1679
         text ""
     for
-      each v @1628-1629
-        ident sorted @1633-1639
-      block @1640-1670
+      each v @1688-1689
+        ident sorted @1693-1699
+      block @1700-1730
         assign +=
-          ident line @1650-1654
-          str @1658-1664
-            ident v @1660-1661
+          ident line @1710-1714
+          str @1718-1724
+            ident v @1720-1721
             text " "
-    call print @1675-1680 @1675-1686
+    call print @1735-1740 @1735-1746
       arg
-        ident line @1681-1685
-    let p @1696-1697
-      call swap @1700-1704 @1700-1737
+        ident line @1741-1745
+    let p @1756-1757
+      call swap @1760-1764 @1760-1797
         arg
-          struct Pair @1705-1736
-            init first @1711-1719
-              int 1 @1718-1719
-            init second @1721-1734
-              str @1729-1734
+          struct Pair @1765-1796
+            init first @1771-1779
+              int 1 @1778-1779
+            init second @1781-1794
+              str @1789-1794
                 text "one"
-    call print @1742-1747 @1742-1771
+    call print @1802-1807 @1802-1831
       arg
-        str @1748-1770
-          field first @1752-1757 @1750-1757
-            ident p @1750-1751
+        str @1808-1830
+          field first @1812-1817 @1810-1817
+            ident p @1810-1811
           text " "
-          field second @1762-1768 @1760-1768
-            ident p @1760-1761
-    let leaf @1780-1784
-      field Leaf @1797-1801 @1787-1801
-        typepath Tree @1787-1796
-          type str @1792-1795
-    match @1806-1893
-      ident leaf @1812-1816
+          field second @1822-1828 @1820-1828
+            ident p @1820-1821
+    let leaf @1840-1844
+      field Leaf @1857-1861 @1847-1861
+        typepath Tree @1847-1856
+          type str @1852-1855
+    match @1866-1953
+      ident leaf @1872-1876
       arm
-        pattern variant Leaf @1827-1831
-        call print @1835-1840 @1835-1848
+        pattern variant Leaf @1887-1891
+        call print @1895-1900 @1895-1908
           arg
-            str @1841-1847
+            str @1901-1907
               text "leaf"
       arm
-        pattern variant Node() @1857-1870
-          binding _ @1862-1863
-          binding _ @1865-1866
-          binding _ @1868-1869
-        call print @1874-1879 @1874-1887
+        pattern variant Node() @1917-1930
+          binding _ @1922-1923
+          binding _ @1925-1926
+          binding _ @1928-1929
+        call print @1934-1939 @1934-1947
           arg
-            str @1880-1886
+            str @1940-1946
               text "node"

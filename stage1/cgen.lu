@@ -99,16 +99,11 @@ struct Gen {
 fn generate_c(program: Program, info: own Info, map: SourceMap, runtime: str, script: str) -> str {
     var g = Gen{ info: info, bufs: [[]], current_ret: Ty.Unit }
     g.plan_moves()
+    let tables = line_tables(map)
+    g.line_starts = tables.starts
+    g.bases = tables.bases
     var paths: []str = []
     for file in map.files {
-        var starts = [0]
-        for i in 0..file.src.len() {
-            if file.src.byte(i) == 10 {
-                starts.push(i + 1)
-            }
-        }
-        g.line_starts.push(starts)
-        g.bases.push(file.base)
         paths.push("\"{c_string(file.path)}\"")
     }
     g.program(program, paths, runtime, script)

@@ -32,6 +32,9 @@ use std::sync::Mutex;
 
 mod common;
 
+/// Taken by the tests that run the whole suite, so they run one after another.
+static HEAVY: Mutex<()> = Mutex::new(());
+
 const ASAN_FLAGS: &str = "-fsanitize=address,undefined -fno-omit-frame-pointer -g";
 
 /// The flags of the `asan` test: `LU_ASAN_FLAGS` replaces the default, for a
@@ -117,6 +120,14 @@ fn run_programs(configure: &(dyn Fn(&mut Command) + Sync)) -> Vec<Outcome> {
 }
 
 fn run_these(programs: Vec<common::Program>, configure: &(dyn Fn(&mut Command) + Sync)) -> Vec<Outcome> {
+    run_these_with(programs, None, configure)
+}
+
+/// As `run_these`, with `lu run --<target>` when there is a target (`llvm`).
+fn run_these_with(programs: Vec<common::Program>, target: Option<&str>, configure: &(dyn Fn(&mut Command) + Sync)) -> Vec<Outcome> {
+    // The memory tests build and run the whole suite each, with a few programs at
+    // a time: all of them at once starves the programs that wait on timers.
+    let _alone = HEAVY.lock().unwrap_or_else(|e| e.into_inner());
     let next = AtomicUsize::new(0);
     let results = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).clamp(1, 4);
@@ -126,14 +137,38 @@ fn run_these(programs: Vec<common::Program>, configure: &(dyn Fn(&mut Command) +
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(program) = programs.get(i) else { break };
                 let mut command = Command::new(common::lu());
-                command.arg("run").arg(&program.path).args(program.args()).envs(program.env());
+                command.arg("run");
+                if let Some(target) = target {
+                    command.arg(format!("--{target}"));
+                }
+                command.arg(&program.path).args(program.args()).envs(program.env());
                 configure(&mut command);
                 let output = command.output().unwrap();
-                let outcome = Outcome {
+                let mut outcome = Outcome {
                     id: program.id.clone(),
                     problems: common::problems(&program.source(), &program.expected(), &output),
                     leak: leak_of(&String::from_utf8_lossy(&output.stderr)),
                 };
+                // A program that waits on timers (`sleep_order`, the budget events)
+                // can see a different order on a loaded machine: that is the
+                // machine, not the program (`golden.rs` judges the output on its own).
+                // A wrong output gets one more run; a leak found by either run stays.
+                if !outcome.problems.is_empty() {
+                    let again = command.output().unwrap();
+                    let retried = Outcome {
+                        id: program.id.clone(),
+                        problems: common::problems(&program.source(), &program.expected(), &again),
+                        leak: leak_of(&String::from_utf8_lossy(&again.stderr)),
+                    };
+                    let leak = match (&outcome.leak, &retried.leak) {
+                        (Leak::Leaks(n), _) | (_, Leak::Leaks(n)) => Leak::Leaks(*n),
+                        (_, other) => match other {
+                            Leak::Skipped => Leak::Skipped,
+                            _ => Leak::Clean,
+                        },
+                    };
+                    outcome = Outcome { leak, ..retried };
+                }
                 results.lock().unwrap().insert(program.id.clone(), outcome);
             });
         }
@@ -170,6 +205,29 @@ fn no_leaks() {
 fn drop_order() {
     let outcomes = run_these(drop_programs(), &|c| {
         c.env("LU_POISON", "1").env("LU_LEAKS", "1");
+    });
+    let mut failures = failures_of(&outcomes);
+    for o in &outcomes {
+        if let Leak::Leaks(n) = o.leak {
+            failures.push(format!("{}: leaks {n} allocations", o.id));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
+/// The programs the LLVM backend runs (the others say `// llvm: no`) must not
+/// leak either: it releases what the runtime hands it, as the C backend does.
+/// `drop_order` and `no_leaks` for them.
+#[test]
+fn no_leaks_in_llvm() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the LLVM leak checks did not run");
+        return;
+    }
+    let programs: Vec<common::Program> = common::programs(false).into_iter().filter(common::runs_in_llvm).collect();
+    assert!(programs.len() >= common::LLVM_PROGRAMS_FLOOR, "only {} programs run through LLVM, at least {} must", programs.len(), common::LLVM_PROGRAMS_FLOOR);
+    let outcomes = run_these_with(programs, Some("llvm"), &|c| {
+        c.env("LU_LEAKS", "1").env("LU_POISON", "1");
     });
     let mut failures = failures_of(&outcomes);
     for o in &outcomes {

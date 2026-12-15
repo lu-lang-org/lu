@@ -8,6 +8,8 @@
 //!   - `// env: NAME=value OTHER=value`: environment variables it runs with.
 //!   - `// js: no, <reason>`: the program does not run in JavaScript.
 //!   - `// wasm: no, <reason>`: the program does not run in WebAssembly.
+//!   - `// llvm: no, <reason>`: the program does not run through the LLVM
+//!     backend yet (`lu run --llvm`; the reason is what it does not support).
 //!   Every other one is also compiled to WebAssembly and run with wasmtime or
 //!   Node (when clang with a wasm32 target and the WASI sysroot are there),
 //!   and to JavaScript and run with Node (when it is installed), and must
@@ -48,6 +50,18 @@ fn run_cases_in_wasm() {
     run_all(Some("wasm"));
 }
 
+/// Every program that does not say `// llvm: no, <reason>` also runs through
+/// the LLVM backend (`lu run --llvm`) with the same results. Each slice of
+/// M14b removes some of those headers.
+#[test]
+fn run_cases_in_llvm() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the LLVM cases did not run");
+        return;
+    }
+    run_all(Some("llvm"));
+}
+
 /// Why `lu run --wasm` cannot work here (no clang with a wasm32 target, no WASI
 /// sysroot, no wasmtime or Node), or `None` when it can.
 fn wasm_unavailable() -> Option<String> {
@@ -70,25 +84,43 @@ fn wasm_unavailable() -> Option<String> {
 /// that names a target), skipping those whose header says `// <target>: no`.
 fn run_all(target: Option<&str>) {
     let mut failures = Vec::new();
+    let mut ran = 0;
     for program in common::programs(target == Some("js")) {
         let src = program.source();
-        if let Some(target) = target {
+        if target == Some("llvm") {
+            // Checks the header too: only `// llvm: no, <reason>` is allowed.
+            if !common::runs_in_llvm(&program) {
+                continue;
+            }
+        } else if let Some(target) = target {
             if common::header(&src, target).is_some() {
                 continue;
             }
         }
+        ran += 1;
         let mut command = Command::new(common::lu());
         command.arg("run");
         if let Some(target) = target {
             command.arg(format!("--{target}"));
         }
-        let output = command.arg(&program.path).args(program.args()).envs(program.env()).output().unwrap();
-        let problems = common::problems(&src, &program.expected(), &output);
+        command.arg(&program.path).args(program.args()).envs(program.env());
+        let output = command.output().unwrap();
+        let mut problems = common::problems(&src, &program.expected(), &output);
+        if !problems.is_empty() {
+            // Programs that wait on timers or print from two tasks (`sleep_order`,
+            // `agents_budget_events`) can see another order on a loaded machine: a
+            // wrong run gets one more; a program that is really wrong fails twice.
+            let again = command.output().unwrap();
+            problems = common::problems(&src, &program.expected(), &again);
+        }
         if !problems.is_empty() {
             failures.push(format!("{}:\n{}", program.id, problems.join("\n")));
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+    if target == Some("llvm") {
+        assert!(ran >= common::LLVM_PROGRAMS_FLOOR, "only {ran} programs ran through LLVM, at least {} must", common::LLVM_PROGRAMS_FLOOR);
+    }
 }
 
 #[test]

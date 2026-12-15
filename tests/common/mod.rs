@@ -196,6 +196,50 @@ pub fn problems(src: &str, expected: &str, output: &Output) -> Vec<String> {
     problems
 }
 
+/// Why `lu run --llvm` cannot work here (no clang), or `None` when it can.
+/// `LU_LLVM_CC` names the clang, as for the compiler.
+pub fn llvm_unavailable() -> Option<String> {
+    static WHY: OnceLock<Option<String>> = OnceLock::new();
+    WHY.get_or_init(|| {
+        let hello = cases("run").into_iter().find(|p| name(p) == "hello.lu").unwrap();
+        let probe = std::env::temp_dir().join(format!("lu-llvm-probe-{}", std::process::id()));
+        let out = Command::new(lu()).arg("build").arg("--llvm").arg(&hello).arg("-o").arg(&probe).output().unwrap();
+        let _ = std::fs::remove_file(&probe);
+        let _ = std::fs::remove_dir_all(probe.with_extension("dSYM"));
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        if stderr.contains("no clang found for `--llvm`") {
+            return Some("no clang is installed".to_string());
+        }
+        // `LU_LLVM_CC` names something that is not a working clang: not a test failure.
+        if stderr.contains("`LU_LLVM_CC` is `") {
+            return Some(stderr.lines().next().unwrap_or("").trim_start_matches("error: ").to_string());
+        }
+        assert!(out.status.success(), "lu build --llvm failed:\n{stderr}");
+        None
+    })
+    .clone()
+}
+
+/// How many programs the LLVM harness must run at least (the ones with no
+/// `// llvm: no` header). A slice that makes more programs run raises it, so
+/// that a harness that silently runs nothing, or marks too much, is a failure.
+pub const LLVM_PROGRAMS_FLOOR: usize = 8;
+
+/// Whether a program of the golden suite also runs through the LLVM backend:
+/// it has no `// llvm: no, <reason>` header. The examples are left out (they are
+/// documentation, not test files, so they carry no such headers). The only
+/// value the header accepts is `no`, with a reason; anything else fails.
+pub fn runs_in_llvm(program: &Program) -> bool {
+    if program.id.starts_with("examples/") {
+        return false;
+    }
+    match header(&program.source(), "llvm") {
+        None => true,
+        Some(value) if value == "no" || value.starts_with("no, ") => false,
+        Some(value) => panic!("{}: `// llvm: {value}` is not allowed: the header is `// llvm: no, <reason>`", program.id),
+    }
+}
+
 /// The program that runs WebAssembly modules here: `wasmtime`, or Node.
 pub fn wasm_runners() -> Vec<&'static str> {
     ["wasmtime", "node"].into_iter().filter(|p| Command::new(p).arg("--version").output().is_ok()).collect()

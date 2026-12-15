@@ -1,0 +1,16 @@
+// The program of the line table test (`ll_line_tables` in `stage1.rs`):
+// `lu build --llvm` must map the machine code back to these lines.
+fn fib(n: int) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn main() {
+    var total = 0
+    for i in 0..20 {
+        total += fib(i)
+    }
+    print(total)
+}

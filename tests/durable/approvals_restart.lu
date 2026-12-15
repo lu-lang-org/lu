@@ -1,0 +1,57 @@
+// run: first
+// run: second
+// kill: 1 waiting: shop:refund:call-1
+// An agent with `approvals` waits in memory, and a restart does not lose the
+// question. Process 1 is killed while `refund` waits for a person. Process 2
+// opens the run: the call is in `pending()` again under the same id, the person
+// answers it, and the ask goes on. The refund runs once, in process 2.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    print("tool: refund {order}")
+    return "refunded {order}"
+}
+
+fn agent(script: own []ModelResponse, approvals: Approvals) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Refund the order.",
+        tools: [ai.tool(refund).needs_approval()],
+        approvals: approvals,
+    }
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script = [mock.text("refunded")]
+    if first {
+        script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    }
+    let approvals = ai.approvals()
+    let person = spawn {
+        if let call = <-approvals.requests {
+            print("waiting: {call.id}")
+            if first {
+                // No one answers: the process stays up until the harness kills it.
+                time.sleep(60s)
+            } else {
+                print("pending: {approvals.pending().len()}, the call is {approvals.pending()[0].id}")
+                print("the person says yes: {approvals.decide(call.id, true)}")
+            }
+        }
+        return 1
+    }
+    let run = durable.run(durable.files("runs"), "shop", "1")?
+    let said = run.ask("refund", agent(script, approvals), "Refund order 77.")?
+    person.wait()
+    print("answer: {said}")
+    run.finish()?
+}

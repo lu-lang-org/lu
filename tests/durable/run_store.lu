@@ -34,6 +34,12 @@ fn (m: Memory) post(id: str, record: str) -> ! {
     m.append(id, record)?
 }
 
+fn (m: Memory) read(id: str) -> []str! {
+    return m.runs.with(fn(runs: mut map[str][]str) -> []str {
+        return runs.get(id) ?? []
+    })
+}
+
 fn (m: Memory) close(id: str) {
     m.note("close {id}")
 }

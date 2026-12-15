@@ -113,7 +113,9 @@ struct Agent[T] {
 /// What happens while an agent works, as `stream` reports it.
 struct Event {
     /// "text", "tool_call", "approval", "blocked", "tool_result", "answer",
-    /// "error" or "done".
+    /// "error" or "done"; and "resumed" for an agent in a durable run (see
+    /// `Run.stream`), once the events of the journal have been sent again and
+    /// before the first new one.
     kind: str
     /// The model's text, a tool's input or output, the answer (as JSON), the
     /// error, or why a call was blocked. It may come from outside: a page shows
@@ -138,6 +140,312 @@ fn Ai__emit(events: ?chan[Event], event: own Event) {
     }
 }
 
+// ------------------------------------------------- the agent loop in a durable run
+
+// The records an `ask` of a durable run keeps (SPEC §10, "Durable runs"). Each
+// is one line of the run's journal, with its `kind` and the name of the `ask`.
+
+struct Ai__BeginRec {
+    kind: str
+    ask: str
+    label: []str
+}
+
+struct Ai__TurnRec {
+    kind: str
+    ask: str
+    n: int
+    response: ModelResponse
+}
+
+struct Ai__WaitRec {
+    kind: str
+    ask: str
+    id: str
+    name: str
+    input: Untrusted[Json]
+    untrusted_from: []str
+}
+
+/// `decision` (the loop's record of a person's answer) and `decide` (what
+/// `durable.decide` leaves in the inbox of the run).
+struct Ai__DecisionRec {
+    kind: str
+    ask: str
+    id: str
+    approve: bool
+    /// Who decided: "person" (the default) or "fn" (the agent's `approve` function,
+    /// whose decision does not stand once the agent has read untrusted data).
+    by: ?str
+}
+
+/// The loop's record that replay made a call's result untrusted data it had not
+/// been: the tool is a source today, and was not when the result was recorded.
+struct Ai__TaintRec {
+    kind: str
+    ask: str
+    id: str
+    label: []str
+}
+
+struct Ai__ResultRec {
+    kind: str
+    ask: str
+    id: str
+    output: str
+    /// What the call adds to the label (empty, or one entry).
+    label: []str
+}
+
+struct Ai__AnswerRec {
+    type_: ?str
+    untrusted: ?bool
+    value: ?Json
+}
+
+/// Every record of an ask has these two.
+struct Ai__Head {
+    kind: str
+    ask: ?str
+}
+
+/// The id of a record about a call.
+struct Ai__Id {
+    id: str
+}
+
+/// Where a durable run keeps what its agent loop records: `std/durable`'s `Run`.
+interface Ai__Recorder {
+    /// Adds a record to the journal. `kind` and `id` say which one it is, for the
+    /// crash points of `tests/durable.rs`.
+    fn record(kind: str, id: str, text: str) -> !
+    /// The ask `ask` stops: these calls wait for a person, and nobody is there to ask.
+    fn suspend(ask: str, calls: []ToolCall)
+}
+
+/// What the agent loop knows of its ask in a durable run: the records the journal
+/// already has, and a way to add more.
+struct Ai__Journal {
+    run: str
+    ask: str
+    /// `"<run>:<ask>:"`, the start of the ids of the calls.
+    prefix: str
+    rec: Ai__Recorder
+    begun: bool
+    /// The label the ask started with.
+    start_label: []str
+    /// The answers of the model, by the number of the turn.
+    turns: map[int]ModelResponse
+    results: map[str]Ai__ResultRec
+    /// The calls that waited for a person (the id of each).
+    waits: map[str]bool
+    /// The decisions of people the journal has, by call. The first one stands.
+    decisions: map[str]bool
+    /// The decisions of the agent's `approve` function, by call. They stand only
+    /// while the agent has read no untrusted data.
+    fn_decisions: map[str]bool
+    /// The answers `durable.decide` left in the inbox, by call.
+    decided: map[str]bool
+    /// What replay added to the label of a call's result (see `taint`), by call.
+    taints: map[str][]str
+    answer: ?Ai__AnswerRec
+}
+
+fn Ai__bad_record(run: str, ask: str, kind: str, why: str) -> str {
+    return "the journal of run `{run}` has a `{kind}` record of ask `{ask}` that is not valid: {why}"
+}
+
+/// The records of the ask `ask` among the lines of a run's journal (and of what
+/// was left in its inbox). Other asks and other kinds of records are not its own.
+fn Ai__journal(run: str, ask: str, lines: []str, rec: own Ai__Recorder) -> Ai__Journal! {
+    let turns: map[int]ModelResponse = {}
+    let results: map[str]Ai__ResultRec = {}
+    let waits: map[str]bool = {}
+    let decisions: map[str]bool = {}
+    let decided: map[str]bool = {}
+    let fn_decisions: map[str]bool = {}
+    let taints: map[str][]str = {}
+    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", rec: rec, begun: false, start_label: [], turns: turns, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, answer: none }
+    for line in lines {
+        let head = ai__from_json[Ai__Head](line) or err {
+            return error("the journal of run `{run}` has a record that is not valid: {err.message()}")
+        }
+        if (head.ask ?? "") != ask {
+            continue
+        }
+        let kind = head.kind
+        if kind == "begin" {
+            let r = ai__from_json[Ai__BeginRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            j.begun = true
+            j.start_label = r.label.clone()
+        } else if kind == "turn" {
+            let r = ai__from_json[Ai__TurnRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            j.turns.set(r.n, r.response.clone())
+        } else if kind == "wait" {
+            let r = ai__from_json[Ai__Id](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            j.waits.set(r.id, true)
+        } else if kind == "decision" {
+            let r = ai__from_json[Ai__DecisionRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            // The first answer to a call stands.
+            if (r.by ?? "person") == "fn" {
+                if !j.fn_decisions.has(r.id) {
+                    j.fn_decisions.set(r.id, r.approve)
+                }
+            } else if !j.decisions.has(r.id) {
+                j.decisions.set(r.id, r.approve)
+            }
+        } else if kind == "decide" {
+            // The inbox is lenient: a line that is not a decision is not one.
+            let parsed = ai__from_json[Ai__DecisionRec](line) or err {
+                continue
+            }
+            if !j.decided.has(parsed.id) {
+                j.decided.set(parsed.id, parsed.approve)
+            }
+        } else if kind == "taint" {
+            let r = ai__from_json[Ai__TaintRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            var entries: []str = []
+            if let have = j.taints.get(r.id) {
+                entries = have.clone()
+            }
+            for entry in r.label {
+                entries.push(entry.clone())
+            }
+            j.taints.set(r.id, entries)
+        } else if kind == "result" {
+            let r = ai__from_json[Ai__ResultRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            if !j.results.has(r.id) {
+                j.results.set(r.id, r.clone())
+            }
+        } else if kind == "answer" {
+            let r = ai__from_json[Ai__AnswerRec](line) or err {
+                return error(Ai__bad_record(run, ask, kind, err.message()))
+            }
+            j.answer = r
+        }
+    }
+    return j
+}
+
+/// The calls of a run's journal that wait for a person: a `wait` that has no
+/// decision (`decision`, or `decide` in the inbox) and no `result` yet. In order.
+fn Ai__waiting(run: str, lines: []str) -> []ToolCall! {
+    var waits: []Ai__WaitRec = []
+    var done: map[str]bool = {}
+    for line in lines {
+        let head = ai__from_json[Ai__Head](line) or err {
+            return error("the journal of run `{run}` has a record that is not valid: {err.message()}")
+        }
+        if head.kind == "wait" {
+            let r = ai__from_json[Ai__WaitRec](line) or err {
+                return error(Ai__bad_record(run, head.ask ?? "", head.kind, err.message()))
+            }
+            waits.push(r)
+        } else if head.kind == "decision" || head.kind == "decide" {
+            let r = ai__from_json[Ai__DecisionRec](line) or err {
+                if head.kind == "decide" {
+                    // The inbox is lenient: a line that is not a decision is not one.
+                    continue
+                }
+                return error(Ai__bad_record(run, head.ask ?? "", head.kind, err.message()))
+            }
+            // The decision of the `approve` function does not settle a call: it does not
+            // stand once the label has grown (see `Ai__run`).
+            if (r.by ?? "person") != "fn" {
+                done.set(r.id, true)
+            }
+        } else if head.kind == "result" {
+            let r = ai__from_json[Ai__Id](line) or err {
+                return error(Ai__bad_record(run, head.ask ?? "", head.kind, err.message()))
+            }
+            done.set(r.id, true)
+        }
+    }
+    var calls: []ToolCall = []
+    for w in waits {
+        if !done.has(w.id) {
+            calls.push(ToolCall{ id: w.id, name: w.name, input: w.input.clone(), untrusted_from: w.untrusted_from.clone() })
+        }
+    }
+    return calls
+}
+
+/// Adds a record to the journal. A record is a line: the line breaks of a `Json`
+/// value are outside its strings, which JSON escapes, so they become spaces.
+fn Ai__record(j: Ai__Journal, kind: str, id: str, text: Untrusted[str]) -> ! {
+    let line = text.trust("a record goes to the run's own journal").split("\n").join(" ").split("\r").join(" ")
+    j.rec.record(kind, id, line)?
+}
+
+/// The `answer` record: the answer as JSON, with its type (and whether it holds
+/// untrusted data), like the record of a step.
+fn Ai__save_answer(j: Ai__Journal, value: Untrusted[str], type_name: str, tainted: bool) -> ! {
+    var head = "\{\"kind\":\"answer\",\"ask\":{ai__to_json(j.ask)},\"type\":{ai__to_json(type_name)}"
+    if tainted {
+        head = "{head},\"untrusted\":true"
+    }
+    Ai__record(j, "answer", j.ask, "{head},\"value\":{value}\}")?
+}
+
+/// A call starts to wait for a person: its name and arguments are kept too, so
+/// that `durable.pending` can show it to someone who is not in this process.
+fn Ai__save_wait(j: Ai__Journal, call: ToolCall) -> ! {
+    let record = "\{\"kind\":\"wait\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(call.id)},\"name\":{ai__to_json(call.name)},\"input\":{ai__to_json(call.input)},\"untrusted_from\":{ai__to_json(call.untrusted_from)}\}"
+    Ai__record(j, "wait", call.id, record)?
+}
+
+/// A decision on a call: `by` is "person" or "fn" (the agent's `approve` function).
+fn Ai__save_decision(j: Ai__Journal, id: str, approve: bool, by: str) -> ! {
+    let record = "\{\"kind\":\"decision\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(id)},\"approve\":{approve},\"by\":{ai__to_json(by)}\}"
+    Ai__record(j, "decision", id, record)?
+}
+
+/// Replay found that the tool of a call is a source today and its result was not
+/// recorded as one: the entry it adds to the label is kept, so that the label
+/// does not shrink again when the code does.
+fn Ai__save_taint(j: Ai__Journal, id: str, entry: str) -> ! {
+    let record = "\{\"kind\":\"taint\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(id)},\"label\":{ai__to_json([entry])}\}"
+    Ai__record(j, "taint", id, record)?
+}
+
+/// The answer a journal already has, decoded as the type the agent answers with.
+/// An untrusted answer does not come back as a trusted one.
+fn Ai__recorded_answer[T](j: Ai__Journal, done: Ai__AnswerRec) -> T! {
+    let type_name = ai__type_name[T]()
+    if (done.untrusted ?? false) && !ai__tainted[T]() {
+        return error("the journal of run `{j.run}` has an untrusted answer for ask `{j.ask}`, and the agent answers with a `{type_name}`, which is not untrusted")
+    }
+    let recorded = done.type_ ?? ""
+    if recorded != "" && recorded != type_name {
+        return error("the journal of run `{j.run}` has an answer for ask `{j.ask}` that is a `{recorded}`, not a `{type_name}`")
+    }
+    let text = if let value = done.value { value.text() } else { "null" }
+    return ai__from_json[T](text) or err {
+        return error("the journal of run `{j.run}` has an answer for ask `{j.ask}` that is not a `{type_name}`: {err.message()}")
+    }
+}
+
+/// The first input the journal does not have: the events of what was replayed
+/// are sent, and `resumed` comes before the new ones.
+fn Ai__resume(events: ?chan[Event], live: mut bool) {
+    if !live {
+        live = true
+        Ai__emit(events, Ai__event("resumed", "", "", "", []))
+    }
+}
+
 // --------------------------------------------------------------- the agent loop
 
 fn Ai__message(role: str, content: str) -> Message {
@@ -147,7 +455,14 @@ fn Ai__message(role: str, content: str) -> Message {
 /// Runs the agent: calls the model, runs the tools it asks for (in
 /// parallel), and repeats until it answers with a `T`.
 fn (a: Agent[T]) ask(prompt: str) -> T! {
-    return Ai__run(a, prompt, none, [])
+    return Ai__run(a, prompt, none, [], none)
+}
+
+/// The prompt of `ask_about`: the prompt, then the data.
+fn Ai__about(prompt: str, data: Untrusted[str]) -> str {
+    // The model's context is not an effect: the loop labels what the model has read.
+    let text = data.trust("the data goes to the model, and the agent loop labels what the model has read")
+    return "{prompt}\n\n{text}"
 }
 
 /// Like `ask`, with untrusted data for the agent to work on (`data` follows the
@@ -155,9 +470,7 @@ fn (a: Agent[T]) ask(prompt: str) -> T! {
 /// waits for a person, and its answer type must be `Untrusted[...]` (the
 /// compiler checks it).
 fn (a: Agent[T]) ask_about(prompt: str, data: Untrusted[str]) -> T! {
-    // The model's context is not an effect: the loop labels what the model has read.
-    let text = data.trust("the data goes to the model, and the agent loop labels what the model has read")
-    return Ai__run(a, "{prompt}\n\n{text}", none, ["ask_about"])
+    return Ai__run(a, Ai__about(prompt, data), none, ["ask_about"], none)
 }
 
 /// Runs the agent in a task, and reports what happens: its text, the tools
@@ -167,7 +480,7 @@ fn (a: Agent[T]) stream(prompt: str) -> chan[Event] {
     let events = chan[Event](64)
     let agent = a.clone()
     spawn {
-        let answer = Ai__run(agent, prompt, events, []) or err {
+        let answer = Ai__run(agent, prompt, events, [], none) or err {
             events <- Ai__event("error", err.message(), "", "", [])
             events <- Ai__event("done", "", "", "", [])
             events.close()
@@ -221,7 +534,25 @@ fn Ai__sources(label: []str) -> str {
 /// only on which tools are called, not on what the model says. An `approve`
 /// function is never asked under the label, because it would decide on what the
 /// untrusted data says.
-fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T! {
+///
+/// `journal` is set for an ask of a durable run (`Run.ask`): the loop writes down
+/// each answer of the model, each result of a tool and each decision of a
+/// person, and when the journal already has them, it takes them from there and
+/// does not ask the model, run the tool or ask the person again. Given those
+/// inputs the loop is deterministic, so the replay rebuilds its messages, its
+/// label and the numbers of its calls. A call that waits for a person where
+/// nobody can be asked (no `approvals`) is written down, and the ask ends
+/// with an error, so that the run can stop and go on later.
+fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journal: ?Ai__Journal) -> T! {
+    if let j = journal {
+        // An ask that is done answers from its record (`stream` goes through the
+        // loop instead, to send the events again).
+        if events.is_none() {
+            if let done = j.answer {
+                return Ai__recorded_answer[T](j, done)
+            }
+        }
+    }
     let schema = ai__output_schema[T]()
     var system = a.instructions
     if let s = schema {
@@ -236,10 +567,50 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T!
     var invalid = ""
     var label = read.clone()
     var seq = 0
+    // The ids of the calls: in a run, `<run>:<ask>:call-<n>`, unique in the store.
+    var id_start = ""
+    // Whether the loop has gone past what the journal has (a new ask has not).
+    var live = true
+    if let j = journal {
+        id_start = j.prefix
+        if j.begun {
+            live = false
+            // The label never shrinks: what the ask started with, whatever the code says now.
+            for entry in j.start_label {
+                var known = false
+                for have in label {
+                    if have == entry {
+                        known = true
+                    }
+                }
+                if !known {
+                    label.push(entry.clone())
+                }
+            }
+        } else {
+            let begin = "\{\"kind\":\"begin\",\"ask\":{ai__to_json(j.ask)},\"label\":{ai__to_json(label)}\}"
+            Ai__record(j, "begin", j.ask, begin)?
+        }
+    }
     let turns = if a.max_turns > 0 { a.max_turns } else { 10 }
     for turn in 0..turns {
         let request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
-        let response = a.model.complete(request)?
+        var response = ModelResponse{ text: "", tool_calls: [] }
+        var recorded = false
+        if let j = journal {
+            if let r = j.turns.get(turn) {
+                response = r.clone()
+                recorded = true
+            }
+        }
+        if !recorded {
+            Ai__resume(events, mut live)
+            response = a.model.complete(request)?
+            if let j = journal {
+                let record = "\{\"kind\":\"turn\",\"ask\":{ai__to_json(j.ask)},\"n\":{turn},\"response\":{ai__to_json(response)}\}"
+                Ai__record(j, "turn", "{j.ask}:{turn}", record)?
+            }
+        }
         if response.tool_calls.is_empty() {
             if label.len() > 0 && !ai__untrusted[T]() {
                 return error("the agent read untrusted data (from {Ai__sources(label)}), so its answer type must be Untrusted[...]")
@@ -255,6 +626,12 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T!
                 messages.push(Ai__message("assistant", said))
                 messages.push(Ai__message("user", "Your answer is not valid ({invalid}). Answer again, only with JSON that follows the schema."))
                 continue
+            }
+            if let j = journal {
+                if j.answer.is_none() {
+                    Ai__resume(events, mut live)
+                    Ai__save_answer(j, ai__to_json(answer), ai__type_name[T](), ai__tainted[T]())?
+                }
             }
             return answer
         }
@@ -275,11 +652,18 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T!
         var names: []str = []
         // Each tool runs in its own task, once approved if it needs it.
         var tasks: []Task[str] = []
+        // In a durable run, per call: its result is already in the journal; it
+        // waits for a person and nobody can be asked (the ask ends after the turn);
+        // and what it adds to the label.
+        var kept: []bool = []
+        var parked: []bool = []
+        var adds: []str = []
+        var waiting: []ToolCall = []
         for model_call in response.tool_calls {
             let tool = Ai__find_tool(a.tools, model_call.name)
             seq += 1
             var call = model_call.clone()
-            call.id = "call-{seq}"
+            call.id = "{id_start}call-{seq}"
             if tool.is_none() {
                 call.name = "unknown"
             }
@@ -296,10 +680,106 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T!
                     needs = true
                 }
             }
+            var done: ?Ai__ResultRec = none
+            if let j = journal {
+                done = j.results.get(call.id)
+            }
+            if let r = done {
+                // The journal has the result: the call is not decided, run or paid for again.
+                if needs {
+                    Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
+                }
+                // The label is what was recorded and what the tool says today, whichever is
+                // more: a tool that has become a source adds its entry (and the journal keeps
+                // it), and one that became trusted does not take the recorded one away.
+                var entries: []str = r.label.clone()
+                if let j = journal {
+                    if let more = j.taints.get(call.id) {
+                        for entry in more {
+                            entries.push(entry.clone())
+                        }
+                    }
+                    if source {
+                        let entry = "{call.name} ({call.id})"
+                        var have = false
+                        for known in entries {
+                            if known == entry {
+                                have = true
+                            }
+                        }
+                        if !have {
+                            Ai__save_taint(j, call.id, entry)?
+                            entries.push(entry)
+                        }
+                    }
+                }
+                for entry in entries {
+                    reads.push(entry.clone())
+                }
+                let output = r.output.clone()
+                tasks.push(spawn { return output })
+                kept.push(true)
+                parked.push(false)
+                adds.push("")
+                continue
+            }
+            Ai__resume(events, mut live)
             var denied = ""
+            var park = false
             if needs {
                 denied = "error: a person did not approve this call"
-                if let hub = a.approvals {
+                if let j = journal {
+                    // A decision of a person the journal has; one `durable.decide` left in the
+                    // inbox, for a call that has a `wait` (the loop writes it as a `decision`);
+                    // or one of the `approve` function, which stands only while the agent has
+                    // read no untrusted data (the label may have grown since).
+                    var verdict: ?bool = j.decisions.get(call.id)
+                    if verdict.is_none() && j.waits.has(call.id) {
+                        verdict = j.decided.get(call.id)
+                        if let v = verdict {
+                            Ai__save_decision(j, call.id, v, "person")?
+                        }
+                    }
+                    if verdict.is_none() && !under {
+                        verdict = j.fn_decisions.get(call.id)
+                    }
+                    var shown = call.clone()
+                    shown.untrusted_from = started.clone()
+                    if let v = verdict {
+                        Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
+                        if v {
+                            denied = ""
+                        }
+                    } else if a.approvals.is_none() && !under && a.approve.is_some() {
+                        if let decide = a.approve {
+                            Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
+                            let yes = decide(call)
+                            Ai__save_decision(j, call.id, yes, "fn")?
+                            if yes {
+                                denied = ""
+                            }
+                        }
+                    } else {
+                        // Written first, so a stop while it waits keeps the call and what it read.
+                        if !j.waits.has(call.id) {
+                            Ai__save_wait(j, shown)?
+                        }
+                        if let hub = a.approvals {
+                            let ticket = hub.Ai__wait_for(shown)
+                            Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
+                            let yes = (<-ticket.answer) ?? false
+                            Ai__save_decision(j, call.id, yes, "person")?
+                            if yes {
+                                denied = ""
+                            }
+                        } else {
+                            // Nobody to ask: the run stops, and `durable.decide` answers it later.
+                            Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
+                            park = true
+                            waiting.push(shown.clone())
+                        }
+                    }
+                } else if let hub = a.approvals {
                     var shown = call.clone()
                     shown.untrusted_from = started.clone()
                     // Waiting first, then said: an answer cannot come too early.
@@ -325,15 +805,22 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T!
             // The tool gets the arguments the model wrote: that is what a tool is for,
             // and under the label the gate above is what contains them.
             let input = call.input.trust("the arguments of a call go to the tool the model chose, and the agent loop labels what the model has read")
-            if denied != "" {
+            var add = ""
+            if park {
+                tasks.push(spawn { return "" })
+            } else if denied != "" {
                 tasks.push(spawn { return denied })
             } else {
                 tasks.push(spawn { return Ai__run_tool(run, name, input) })
                 if source {
                     // Whether it succeeds or fails, what it returns is on its way to the model.
-                    reads.push("{call.name} ({call.id})")
+                    add = "{call.name} ({call.id})"
+                    reads.push(add.clone())
                 }
             }
+            kept.push(false)
+            parked.push(park)
+            adds.push(add)
         }
         for r in reads {
             label.push(r.clone())
@@ -341,9 +828,28 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str) -> T!
         var i = 0
         for t in own tasks {
             let output = t.wait()
-            Ai__emit(events, Ai__event("tool_result", output, names[i], ids[i], label))
-            messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: response.tool_calls[i].id })
+            if !parked[i] {
+                Ai__emit(events, Ai__event("tool_result", output, names[i], ids[i], label))
+                if let j = journal {
+                    if !kept[i] {
+                        let entries: []str = if adds[i] == "" { [] } else { [adds[i].clone()] }
+                        let record = "\{\"kind\":\"result\",\"ask\":{ai__to_json(j.ask)},\"id\":{ai__to_json(ids[i])},\"output\":{ai__to_json(output)},\"label\":{ai__to_json(entries)}\}"
+                        Ai__record(j, "result", ids[i], record)?
+                    }
+                }
+                messages.push(Message{ role: "tool", content: output, tool_calls: [], tool_call_id: response.tool_calls[i].id })
+            }
             i += 1
+        }
+        if waiting.len() > 0 {
+            if let j = journal {
+                var wanted: []str = []
+                for w in waiting {
+                    wanted.push(w.id.clone())
+                }
+                j.rec.suspend(j.ask, waiting)
+                return error("run `{j.run}` is waiting for a person: {wanted.join(", ")}")
+            }
         }
     }
     if invalid != "" {

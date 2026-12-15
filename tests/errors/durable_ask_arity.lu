@@ -1,0 +1,12 @@
+// error: `stream` takes 3 arguments (the name of the ask, the agent and the prompt), but 2 were given
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let agent: Agent[str] = Agent{ model: mock.model([mock.text("x")]), instructions: "x" }
+    for e in run.stream(agent, "hi") {
+        print(e.kind)
+    }
+}

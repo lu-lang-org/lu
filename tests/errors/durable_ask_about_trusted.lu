@@ -1,0 +1,12 @@
+// error: `ask_about` gives the agent untrusted data, so its type must be `Agent[Untrusted[str]]`
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let agent: Agent[str] = Agent{ model: mock.model([mock.text("x")]), instructions: "x" }
+    let data: Untrusted[str] = "from outside"
+    let said: str = run.ask_about("go", agent, "Summarize this.", data)?
+    print(said)
+}

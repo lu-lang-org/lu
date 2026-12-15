@@ -1,0 +1,31 @@
+// run: first
+// run: again
+// A run with many asks opens and replays in linear time: the journal is indexed by
+// ask when the run opens, and an ask reads only its own records. Process 1 makes
+// 120 asks and gives the run back, process 2 asks them all again without a model
+// call.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script: []ModelResponse = []
+    if first {
+        for i in 0..120 {
+            script.push(mock.text("answer {i}"))
+        }
+    }
+    let agent: Agent[str] = Agent{ model: mock.model(script), instructions: "Answer.", tools: [] }
+    let run = durable.run(durable.files("runs"), "many", "1")?
+    var total = 0
+    for i in 0..120 {
+        let said = run.ask("ask-{i}", agent, "go")?
+        if said == "answer {i}" {
+            total += 1
+        }
+    }
+    print("answers: {total}")
+    run.close()
+}

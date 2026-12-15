@@ -1,0 +1,59 @@
+// run: first
+// run: other
+// hold: 1 waiting: shop:refund:call-1
+// wasm: no, WebAssembly has one process and takes no file lock
+// Looking at a run does not take it. Process 1 holds the run (it waits for a
+// person through its own `approvals`) while process 2 looks at the store:
+// `durable.pending` lists the call and `durable.decide` leaves the answer, and
+// neither needs the lock, so neither can make a process that opens the run fail.
+// (The process that holds the run answers through its own `approvals`; the answer
+// in the inbox is for the next process that opens the run.)
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    return "refunded {order}"
+}
+
+fn agent(script: own []ModelResponse, approvals: Approvals) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Refund the order.",
+        tools: [ai.tool(refund).needs_approval()],
+        approvals: approvals,
+    }
+}
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    if os.args()[0] == "other" {
+        for call in durable.pending(store)? {
+            print("pending: {call.id}")
+        }
+        let decided = durable.decide(store, "shop:refund:call-1", true) or err {
+            print(err.message())
+            false
+        }
+        print("decided: {decided}")
+        return
+    }
+    let approvals = ai.approvals()
+    let person = spawn {
+        if let call = <-approvals.requests {
+            print("waiting: {call.id}")
+            time.sleep(60s)
+        }
+        return 1
+    }
+    let script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    let run = durable.run(store, "shop", "1")?
+    run.ask("refund", agent(script, approvals), "Refund order 77.")?
+    run.finish()?
+}

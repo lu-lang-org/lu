@@ -1,0 +1,55 @@
+// run: make
+// run: again
+// run: wrong
+// An ask that already has its answer returns it without a model call, and only
+// as the type it was recorded with. Process 1 makes two asks, one of a trusted
+// answer and one of an untrusted one, and gives the runs back. Process 2 asks
+// them again with models that have nothing to say (they would fail if asked).
+// Process 3 asks again with other types: an `int` for the `str`, and a `str`
+// for the untrusted answer, which does not become trusted.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+fn text_agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: mock.model(script), instructions: "Say hello." }
+}
+
+fn raw_agent(script: own []ModelResponse) -> Agent[Untrusted[str]] {
+    return Agent{ model: mock.model(script), instructions: "Say hello." }
+}
+
+fn count_agent(script: own []ModelResponse) -> Agent[int] {
+    return Agent{ model: mock.model(script), instructions: "Count." }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let store = durable.files("runs")
+    let plain = durable.run(store, "plain", "1")?
+    let raw = durable.run(store, "raw", "1")?
+    if mode == "make" {
+        let a = plain.ask("hello", text_agent([mock.text("hello")]), "Say hello.")?
+        let b = raw.ask("hello", raw_agent([mock.text("hello from outside")]), "Say hello.")?
+        print("plain: {a}")
+        print("raw: {b}")
+    } else if mode == "again" {
+        let a = plain.ask("hello", text_agent([]), "Say hello.")?
+        let b = raw.ask("hello", raw_agent([]), "Say hello.")?
+        print("plain: {a}")
+        print("raw: {b}")
+    } else {
+        let a = plain.ask("hello", count_agent([]), "Say hello.") or err {
+            print(err.message())
+            0
+        }
+        let b = raw.ask("hello", text_agent([]), "Say hello.") or err {
+            print(err.message())
+            ""
+        }
+        print("{a} {b}")
+    }
+    plain.close()
+    raw.close()
+}

@@ -1,0 +1,54 @@
+// run: first
+// run: second
+// crash: 1 after turn read:2
+// An agent in a run keeps what it cannot compute again. Process 1 stops right
+// after the model's third answer is on the disk. Process 2 is given a model
+// that only has the answer after that: if the loop asked it for turns 0 to 2
+// again, the answer would be wrong. It does not, and it does not run the tools
+// of turns 0 and 1 again (it runs the one of turn 2, which had not run). What
+// it prints is what an uninterrupted run prints from there.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Reads a page.
+fn read_page(
+    /// Which page to read.
+    n: int,
+) -> str {
+    print("tool: read_page {n}")
+    return "page {n}"
+}
+
+/// A model that says when it is asked.
+struct Counting {
+    inner: Model
+}
+
+fn (c: Counting) complete(request: ModelRequest) -> ModelResponse! {
+    print("model: asked with {request.messages.len()} messages")
+    return c.inner.complete(request)
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    let model = Counting{ inner: mock.model(script) }
+    return Agent{ model: model, instructions: "Read the pages.", tools: [ai.tool(read_page)] }
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    var script = [mock.text("three pages")]
+    if first {
+        script = [
+            mock.tool_call("read_page", "\{\"n\": 1\}"),
+            mock.tool_call("read_page", "\{\"n\": 2\}"),
+            mock.tool_call("read_page", "\{\"n\": 3\}"),
+            mock.text("three pages"),
+        ]
+    }
+    let run = durable.run(durable.files("runs"), "pages", "1")?
+    let said = run.ask("read", agent(script), "Read three pages.")?
+    print("answer: {said}")
+    run.finish()?
+}

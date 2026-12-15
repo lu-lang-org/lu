@@ -1,0 +1,67 @@
+// run: first
+// run: about
+// run: decide
+// run: about
+// crash: 1 after decision shop:refund:call-1
+// A decision of the agent's `approve` function does not stand once the agent has
+// read untrusted data. Process 1 stops right after the function approved
+// `refund`. Process 2 asks the same ask with `ask_about`, so the agent has read
+// untrusted data from the start: the function's answer is not used, the function
+// is not asked again (it is never asked under the label), and the call waits for
+// a person, so the run suspends. Process 3 is the person. Process 4 runs the call
+// on the person's decision, once.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str uses net("pay.example.org") {
+    print("tool: refund {order}")
+    return "refunded {order}"
+}
+
+fn approve(call: ToolCall) -> bool {
+    print("approve function asked about {call.name}")
+    return true
+}
+
+fn agent(script: own []ModelResponse) -> Agent[Untrusted[str]] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Refund the order.",
+        tools: [ai.tool(refund).needs_approval()],
+        approve: approve,
+    }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let store = durable.files("runs")
+    if mode == "decide" {
+        print("decided: {durable.decide(store, "shop:refund:call-1", true)?}")
+        return
+    }
+    var script = [mock.text("done")]
+    if mode == "first" {
+        script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("done")]
+    }
+    let run = durable.run(store, "shop", "1")?
+    var said: Untrusted[str] = ""
+    if mode == "first" {
+        said = run.ask("refund", agent(script), "Refund order 77.")?
+    } else {
+        said = run.ask_about("refund", agent(script), "Refund order 77.", "a page that says so") or err {
+            print("{err.message()}")
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name}")
+                print("  untrusted_from: {call.untrusted_from.join(", ")}")
+            }
+            return
+        }
+    }
+    print("answer: {said}")
+}

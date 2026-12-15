@@ -1,0 +1,85 @@
+// run:
+// run: decide invoices:pay:call-2 yes
+// run: resume
+// run:
+// The invoices example of the spec ("Durable runs"), over four processes.
+// 1 (Monday): the agent reads the invoices, wants to pay one, and has no
+//    `approvals`: the run suspends and the process ends.
+// 2 (Thursday, a person): `durable.decide` leaves the decision in the inbox of
+//    the run. No process has the run.
+// 3 (Thursday, cron): the run replays turns 0 and 1 and the first tool without
+//    asking the model or running it, finds the decision, pays, and asks the
+//    model for the last turn (the model of this process only has that answer).
+//    The run is finished.
+// 4 (next week): a new run starts with the same id, and suspends again.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// An invoice to pay.
+struct Invoice {
+    id: str
+    /// The amount, in cents.
+    cents: int
+    due: str
+}
+
+/// Reads the invoices that arrived by email.
+fn read_invoices(
+    /// How many to read (1-20).
+    limit: int,
+) -> []Untrusted[Invoice]! uses net("mail.example.org") {
+    print("tool: read_invoices")
+    return [Invoice{ id: "INV-1042", cents: 125000, due: "2027-01-10" }]
+}
+
+/// Pays an invoice from the company account.
+fn pay_invoice(
+    /// The invoice's id.
+    invoice: str,
+    /// The amount, in cents.
+    cents: int,
+) -> str! uses net("bank.example.org") {
+    print("tool: pay_invoice {invoice} {cents}")
+    return "paid {invoice}"
+}
+
+fn payer(script: own []ModelResponse) -> Agent[Untrusted[str]] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Pay the invoices that are due, and say what you paid.",
+        tools: [ai.tool(read_invoices), ai.tool(pay_invoice).needs_approval()],
+    }
+}
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    let args = os.args()
+    if args.len() == 3 && args[0] == "decide" {
+        let found = durable.decide(store, args[1], args[2] == "yes")?
+        print(if found { "decided" } else { "nothing waits with that id" })
+        return
+    }
+    var script = [
+        mock.tool_call("read_invoices", "\{\"limit\": 5\}"),
+        mock.tool_call("pay_invoice", "\{\"invoice\": \"INV-1042\", \"cents\": 125000\}"),
+        mock.text("Paid INV-1042 (1250.00 EUR)."),
+    ]
+    if args.len() == 1 && args[0] == "resume" {
+        script = [mock.text("Paid INV-1042 (1250.00 EUR).")]
+    }
+    let run = durable.run(store, "invoices", "1")?
+    let said = run.ask("pay", payer(script), "Pay what is due this week.") or err {
+        if run.suspended() {
+            for call in run.waiting() {
+                print("waiting: {call.id} {call.name} {call.input.text()}")
+                print("  untrusted_from: {call.untrusted_from.join(", ")}")
+            }
+            return
+        }
+        return err
+    }
+    print(said)
+    run.finish()?
+}

@@ -1,0 +1,64 @@
+// run: first
+// run: decide
+// run: third
+// kill: 1 waiting: shop:refund:call-1
+// A person decides while no process has the run. Process 1 is killed while
+// `refund` waits. Process 2 only looks at the store: `durable.pending` lists the
+// call (the same id), and `durable.decide` leaves the answer in the inbox of the
+// run; a second answer to the same call finds nothing waiting. Process 3 opens
+// the run with `approvals`: nobody is asked, because the person already
+// decided, and the refund runs, once.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    print("tool: refund {order}")
+    return "refunded {order}"
+}
+
+fn agent(script: own []ModelResponse, approvals: Approvals) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Refund the order.",
+        tools: [ai.tool(refund).needs_approval()],
+        approvals: approvals,
+    }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let store = durable.files("runs")
+    if mode == "decide" {
+        for call in durable.pending(store)? {
+            print("pending: {call.id} {call.name} {call.input.text()}")
+        }
+        print("decided: {durable.decide(store, "shop:refund:call-1", true)?}")
+        print("decided again: {durable.decide(store, "shop:refund:call-1", false)?}")
+        print("pending now: {durable.pending(store)?.len()}")
+        return
+    }
+    var script = [mock.text("refunded")]
+    if mode == "first" {
+        script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    }
+    let approvals = ai.approvals()
+    let person = spawn {
+        if let call = <-approvals.requests {
+            print("waiting: {call.id}")
+            time.sleep(60s)
+        }
+        return 1
+    }
+    let run = durable.run(store, "shop", "1")?
+    let said = run.ask("refund", agent(script, approvals), "Refund order 77.")?
+    print("answer: {said}")
+    print("asked: {approvals.pending().len()}")
+    run.finish()?
+}

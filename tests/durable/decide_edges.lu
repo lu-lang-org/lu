@@ -1,0 +1,75 @@
+// run: ask
+// run: decide
+// run: resume
+// run: after
+// A run with no `approvals` suspends, and a person's "no" is a decision like
+// any other. Process 1 suspends. Process 2 answers calls that nobody waits for
+// (a run that does not exist, a call that does not exist, another ask, an id
+// that is not an id of a call): each is `false` and leaves nothing behind. Then
+// it denies the call that does wait, and a second answer finds nothing waiting.
+// Process 3 opens the run: the tool is not run, and the model is told that a
+// person did not approve it, and the run finishes. Process 4 answers a call of
+// that run, now finished: `false`, and no inbox is left for a run that is gone.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    print("tool: refund {order}")
+    return "refunded {order}"
+}
+
+/// A model that says what it was last told.
+struct Spy {
+    inner: Model
+}
+
+fn (s: Spy) complete(request: ModelRequest) -> ModelResponse! {
+    let last = request.messages[request.messages.len() - 1].clone()
+    print("model sees {last.role}: {last.content}")
+    return s.inner.complete(request)
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    let model = Spy{ inner: mock.model(script) }
+    return Agent{ model: model, instructions: "Refund the order.", tools: [ai.tool(refund).needs_approval()] }
+}
+
+fn main() -> ! {
+    let mode = os.args()[0]
+    let store = durable.files("runs")
+    if mode == "decide" {
+        for id in ["call-1", "shop:refund:call-9", "shop:other:call-1", "nope:refund:call-1", "a:b:c:d", "../x:refund:call-1"] {
+            print("{id}: {durable.decide(store, id, true)?}")
+        }
+        print("no run was made: {fs.exists("runs/nope.jsonl")}")
+        print("inbox: {fs.exists("runs/shop.inbox.jsonl")}")
+        print("shop:refund:call-1: {durable.decide(store, "shop:refund:call-1", false)?}")
+        print("shop:refund:call-1 again: {durable.decide(store, "shop:refund:call-1", true)?}")
+        return
+    }
+    if mode == "after" {
+        print("after finish: {durable.decide(store, "shop:refund:call-1", true)?}")
+        print("inbox: {fs.exists("runs/shop.inbox.jsonl")}")
+        return
+    }
+    var script = [mock.text("not refunded")]
+    if mode == "ask" {
+        script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    }
+    let run = durable.run(store, "shop", "1")?
+    let said = run.ask("refund", agent(script), "Refund order 77.") or err {
+        print("{err.message()}")
+        print("suspended: {run.suspended()}")
+        return
+    }
+    print("answer: {said}")
+    print("suspended: {run.suspended()}")
+    run.finish()?
+}

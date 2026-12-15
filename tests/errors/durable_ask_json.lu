@@ -1,0 +1,11 @@
+// error: `ask` keeps its answer in the journal, so `chan[int]` must be a JSON type
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let agent: Agent[chan[int]] = Agent{ model: mock.model([mock.text("x")]), instructions: "x" }
+    let events = run.ask("go", agent, "hi")?
+    print("done")
+}

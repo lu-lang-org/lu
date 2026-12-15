@@ -1,7 +1,50 @@
+=== tests/durable/approvals_inbox.lu (exit 0)
+tool refund: nothing (pure)
+=== tests/durable/approvals_restart.lu (exit 0)
+tool refund: nothing (pure)
+=== tests/durable/approve_label.lu (exit 0)
+tool refund: net("pay.example.org"); a way out
+agent at tests/durable/approve_label.lu:33:12: a way out (refund, needs approval)
+=== tests/durable/ask_about.lu (exit 0)
+tool note: nothing (pure)
+tool send_email: net("smtp.example.org"); a way out
+agent at tests/durable/ask_about.lu:37:12: tools not known at compile time; checked when it runs
+=== tests/durable/ask_answer.lu (exit 0)
+=== tests/durable/ask_events.lu (exit 0)
+tool note: nothing (pure)
+=== tests/durable/ask_kill.lu (exit 0)
+tool slow: nothing (pure)
+=== tests/durable/ask_label.lu (exit 0)
+tool read_inbox: net("mail.example.org"); returns untrusted data
+tool send_email: net("smtp.example.org"); a way out
+agent at tests/durable/ask_label.lu:38:12: tools not known at compile time; checked when it runs
+=== tests/durable/ask_label_kept.lu (exit 0)
+tool send_email: net("smtp.example.org"); a way out
+agent at tests/durable/ask_label_kept.lu:42:12: tools not known at compile time; checked when it runs
+vouch at tests/durable/ask_label_kept.lu:34:12 in read_tool: Tool sets trusted and bounded
+=== tests/durable/ask_label_tightened.lu (exit 0)
+tool send_email: net("smtp.example.org"); a way out
+agent at tests/durable/ask_label_tightened.lu:44:12: tools not known at compile time; checked when it runs
+vouch at tests/durable/ask_label_tightened.lu:36:12 in read_tool: Tool sets trusted and bounded
+=== tests/durable/ask_many.lu (exit 0)
+=== tests/durable/ask_replay.lu (exit 0)
+tool read_page: nothing (pure)
+=== tests/durable/ask_waiting_many.lu (exit 0)
+tool refund: nothing (pure)
+=== tests/durable/decide_edges.lu (exit 0)
+tool refund: nothing (pure)
+=== tests/durable/decide_held.lu (exit 0)
+tool refund: nothing (pure)
 === tests/durable/harness_exit.lu (exit 0)
 === tests/durable/harness_hold.lu (exit 0)
 === tests/durable/harness_kill.lu (exit 0)
 === tests/durable/harness_runs.lu (exit 0)
+=== tests/durable/inbox_forged.lu (exit 0)
+tool refund: nothing (pure)
+=== tests/durable/invoices.lu (exit 0)
+tool read_invoices: net("mail.example.org"); returns untrusted data
+tool pay_invoice: net("bank.example.org"); a way out
+agent at tests/durable/invoices.lu:49:12: untrusted input (read_invoices), a way out (pay_invoice, needs approval)
 === tests/durable/journal_basic.lu (exit 0)
 === tests/durable/journal_caps.lu (exit 0)
 fn save: fs.write("./runs")
@@ -12,6 +55,8 @@ fn open_in_runs: fs.write("./runs")
 === tests/durable/journal_lock.lu (exit 0)
 === tests/durable/journal_post_torn.lu (exit 0)
 === tests/durable/journal_torn.lu (exit 0)
+=== tests/durable/pending_corrupt.lu (exit 0)
+tool refund: nothing (pure)
 === tests/durable/run_caps.lu (exit 0)
 fn pay: fs.write("./runs")
 fn elsewhere: fs.write("./other")

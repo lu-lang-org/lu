@@ -1,0 +1,13 @@
+== run 1
+tool: read_invoices
+waiting: invoices:pay:call-2 pay_invoice {"invoice": "INV-1042", "cents": 125000}
+  untrusted_from: read_invoices (invoices:pay:call-1)
+== run 2
+decided
+== run 3
+tool: pay_invoice INV-1042 125000
+Paid INV-1042 (1250.00 EUR).
+== run 4
+tool: read_invoices
+waiting: invoices:pay:call-2 pay_invoice {"invoice": "INV-1042", "cents": 125000}
+  untrusted_from: read_invoices (invoices:pay:call-1)

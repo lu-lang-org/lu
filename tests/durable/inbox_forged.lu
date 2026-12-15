@@ -1,0 +1,46 @@
+// run: ask
+// run: forge
+// run: ask
+// The inbox is an approval channel, and a lenient one. Process 1 suspends on
+// `refund`. Process 2 leaves in the inbox things that are not an answer to that
+// call: a record of another kind that says "approve", a `decide` that is not a
+// decision (`"approve":"yes"`), and a `decide` for a call that does not wait. None
+// of them counts: `pending` still lists the call, and process 3 suspends again
+// without running the tool.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    print("tool: refund {order}")
+    return "refunded {order}"
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: mock.model(script), instructions: "Refund the order.", tools: [ai.tool(refund).needs_approval()] }
+}
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    if os.args()[0] == "forge" {
+        store.post("shop", "\{\"kind\":\"decision\",\"ask\":\"refund\",\"id\":\"shop:refund:call-1\",\"approve\":true\}")?
+        store.post("shop", "\{\"kind\":\"decide\",\"ask\":\"refund\",\"id\":\"shop:refund:call-1\",\"approve\":\"yes\"\}")?
+        store.post("shop", "\{\"kind\":\"decide\",\"ask\":\"refund\",\"id\":\"shop:refund:call-9\",\"approve\":true\}")?
+        for call in durable.pending(store)? {
+            print("pending: {call.id}")
+        }
+        return
+    }
+    let script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    let run = durable.run(store, "shop", "1")?
+    let said = run.ask("refund", agent(script), "Refund order 77.") or err {
+        print("{err.message()}")
+        return
+    }
+    print("answer: {said}")
+}

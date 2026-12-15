@@ -4322,7 +4322,7 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
 /// to solve: `run.step(name, f)` is a call of the generic function
 /// `Durable__step[T](run, name, f)`, since a method cannot declare type parameters.
 fn (c: Checker) is_run_method(recv_ty: Ty, method: str) -> bool {
-    if method != "step" && method != "step_once" {
+    if method != "step" && method != "step_once" && method != "ask" && method != "ask_about" && method != "stream" {
         return false
     }
     // Only the `Run` of `std/durable`: a program's own type of that name is not it.
@@ -4370,11 +4370,69 @@ fn (c: Checker) returns_nothing(f: Expr) -> bool {
     }
 }
 
+/// `run.ask(name, agent, prompt)`, `run.ask_about(name, agent, prompt, data)` and
+/// `run.stream(name, agent, prompt)` (§10, "Durable runs"): the agent's answer is
+/// kept in the journal, so its type must be a JSON type, and `ask_about` needs an
+/// untrusted answer, as the method of the agent does.
+fn (c: mut Checker) check_run_ask(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
+    let wanted = if method == "ask_about" { 4 } else { 3 }
+    if args.len() != wanted {
+        let what = if method == "ask_about" { "the name of the ask, the agent, the prompt and the data" } else { "the name of the ask, the agent and the prompt" }
+        c.error("`{method}` takes {wanted} arguments ({what}), but {args.len()} were given", span)
+        for a in args {
+            c.check_value(a.e, none)
+        }
+        return Ty.Bad
+    }
+    let callee = "Durable__{method}"
+    if !c.info.fns.has(callee) {
+        c.error("`{method}` is not available here", span)
+        return Ty.Bad
+    }
+    c.info.lu_module_calls.set(e.id, callee)
+    var all: []Arg = [Arg{ mut_mark: false, e: receiver.clone() }]
+    for a in args {
+        all.push(a.clone())
+    }
+    let before = c.diags.len()
+    let ty = c.check_call(e, callee, span, [], all, none)
+    if c.diags.len() > before {
+        return ty
+    }
+    if let found = c.info.inst_args.get(e.id) {
+        if found.len() == 1 {
+            var visiting: []Ty = []
+            if c.schema_problem(found[0], mut visiting).is_some() {
+                c.error_help("`{method}` keeps its answer in the journal, so `{show(found[0])}` must be a JSON type", span, "an agent in a run answers with the data the rest of the run needs (`str`, lists, structs of those), not a handle")
+            } else if method == "ask_about" {
+                let answer = c.resolve_vars(found[0])
+                var concrete = true
+                match answer {
+                    Param(p) => {
+                        concrete = false
+                    }
+                    Var(v) => {
+                        concrete = false
+                    }
+                    _ => {}
+                }
+                if concrete && !is_untrusted(answer) && !is_bad(answer) {
+                    c.error_help("`ask_about` gives the agent untrusted data, so its type must be `Agent[Untrusted[{show(answer)}]]`", span, "an untrusted answer can still be shown; check what you act on with `.one_of`, `.validate` or `.trust`")
+                }
+            }
+        }
+    }
+    return ty
+}
+
 /// `run.step(name, f)` and `run.step_once(name, f)` (§10, "Durable runs"). The
 /// result of the function is kept in the journal, so it must be a JSON type,
 /// and the function runs again only when the step has no record, so it cannot
 /// change what lies outside it.
 fn (c: mut Checker) check_run_method(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
+    if method == "ask" || method == "ask_about" || method == "stream" {
+        return c.check_run_ask(e, receiver, method, span, args)
+    }
     if args.len() != 2 {
         let s = if args.len() == 1 { "" } else { "s" }
         c.error("`{method}` takes 2 arguments (the name of the step and its function), but {args.len()} were given", span)

@@ -1,0 +1,50 @@
+// run: ask
+// run: stream
+// run: again
+// crash: 1 after result events:go:call-1
+// `stream` in a run sends the events of what the journal has, then `resumed`,
+// then the new ones. Process 1 stops after the first tool's result is on the
+// disk. Process 2 streams the same ask: the events of the first turn come from
+// the journal (the model of this process only has the answers after it), then
+// `resumed`, then the live ones. Process 3 streams it again, when it is done:
+// all the events come from the journal, there is no `resumed`, and the model
+// has nothing to say (it would fail if asked).
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Writes a note.
+fn note(
+    /// The number of the note.
+    n: int,
+) -> str {
+    return "note {n}"
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: mock.model(script), instructions: "Take two notes.", tools: [ai.tool(note)] }
+}
+
+fn main() -> ! {
+    var script: []ModelResponse = []
+    if os.args()[0] == "ask" {
+        script = [
+            mock.tool_call("note", "\{\"n\": 1\}"),
+            mock.tool_call("note", "\{\"n\": 2\}"),
+            mock.text("two notes"),
+        ]
+    } else if os.args()[0] == "stream" {
+        script = [mock.tool_call("note", "\{\"n\": 2\}"), mock.text("two notes")]
+    }
+    let run = durable.run(durable.files("runs"), "events", "1")?
+    if os.args()[0] == "ask" {
+        let said = run.ask("go", agent(script), "Take two notes.")?
+        print("answer: {said}")
+        return
+    }
+    for e in run.stream("go", agent(script), "Take two notes.") {
+        print("{e.kind} {e.name} {e.id}: {e.text}")
+    }
+    run.close()
+}

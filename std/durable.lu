@@ -15,6 +15,7 @@
 
 import "std/sys"
 import "std/fs"
+import "std/ai"
 
 // ------------------------------------------------------------ the file layer
 
@@ -85,6 +86,10 @@ interface RunStore {
     fn append(id: str, record: str) -> !
     /// Leaves a record (a decision) for a run that this process does not have.
     fn post(id: str, record: str) -> !
+    /// Gives the records of a run as `open` does, without taking it: for looking
+    /// at a run that a process may have open (`durable.pending`, `durable.decide`).
+    /// A record that is being written may be missing. [] if there is no such run.
+    fn read(id: str) -> []str!
     /// Gives the run back. The end of the process does too.
     fn close(id: str)
     /// The ids of the runs in the store.
@@ -142,14 +147,52 @@ fn (s: Durable__Files) open(id: str) -> []str! {
             durable__journal_close(path)
             return error(err.message())
         }
-        // A last line without its newline was cut short, and a line that is not
-        // JSON is what a crash left in the middle: neither is a record.
-        let lines = text.split("\n")
-        for i in 0..lines.len() - 1 {
-            let valid = ai__json(lines[i]) or err {
-                continue
-            }
+        for line in Durable__answers(text) {
+            records.push(line)
+        }
+    }
+    return records
+}
+
+/// The records of an inbox: the `decide` records (a person's answers) and nothing
+/// else. A last line without its newline was cut short, and a line that is not
+/// JSON is what a crash left in the middle: neither is a record. Whoever can write
+/// the inbox can approve the calls that wait, so it is protected like the journal.
+fn Durable__answers(text: str) -> []str {
+    var records: []str = []
+    let lines = text.split("\n")
+    for i in 0..lines.len() - 1 {
+        let head = ai__from_json[Durable__Kind](lines[i]) or err {
+            continue
+        }
+        if head.kind == "decide" {
             records.push(lines[i])
+        }
+    }
+    return records
+}
+
+/// The records of a run without taking it: the journal (a last line without its
+/// newline, which a writer may be in the middle of, is not a record and is not cut
+/// off), and the answers of the inbox. [] for a run that is not there.
+fn (s: Durable__Files) read(id: str) -> []str! {
+    let path = s.path(id, ".jsonl")
+    var records: []str = []
+    if !fs.exists(path) {
+        return records
+    }
+    let text = fs.read_file(path)?
+    let lines = text.split("\n")
+    for i in 0..lines.len() - 1 {
+        records.push(lines[i])
+    }
+    if records.is_empty() {
+        return records
+    }
+    let inbox = s.path(id, ".inbox.jsonl")
+    if fs.exists(inbox) {
+        for line in Durable__answers(fs.read_file(inbox)?) {
+            records.push(line)
         }
     }
     return records
@@ -211,9 +254,10 @@ struct Durable__Header {
 }
 
 /// Every other record has a `kind`. The kinds this version does not know are
-/// ignored, whatever else they hold.
+/// ignored, whatever else they hold. A record of an agent's ask has its `ask`.
 struct Durable__Kind {
     kind: str
+    ask: ?str
 }
 
 /// A `step` record: the result of a step, with the type it had.
@@ -252,6 +296,15 @@ struct Durable__State {
     started: map[str]bool
     /// The names of the steps that ran in this process.
     ran: map[str]bool
+    /// The records of the journal, and what `post` left in the inbox, as they were
+    /// when the run opened: the asks read their own from here.
+    /// They are kept by ask, indexed once here: an ask reads only its own.
+    by_ask: map[str][]str
+    /// The names of the asks that ran in this process, in order.
+    asked: map[str]bool
+    ask_order: []str
+    /// The calls each ask stopped for (`suspended`, `waiting`), by ask.
+    waiting: map[str][]ToolCall
     /// "" while the run is open, then "finished" or "closed": a copy of the run
     /// that outlives it (a task's) writes nothing more, also when another run
     /// with the same id has begun.
@@ -303,7 +356,7 @@ fn durable__run(store: RunStore, id: str, version: str) -> Run! {
 /// The state of a run from the records of its journal. A new run writes its
 /// header.
 fn Durable__load(store: RunStore, id: str, version: str, lines: []str) -> Durable__State! {
-    var state = Durable__State{ store: store.clone(), id: id, version: version, done: {}, started: {}, ran: {}, ended: "" }
+    var state = Durable__State{ store: store.clone(), id: id, version: version, done: {}, started: {}, ran: {}, by_ask: {}, asked: {}, ask_order: [], waiting: {}, ended: "" }
     if lines.is_empty() {
         let header = "\{\"v\":{DURABLE__FORMAT},\"kind\":\"run\",\"id\":{ai__to_json(id)},\"version\":{ai__to_json(version)}\}"
         durable__crash_point("before", "run", id)
@@ -357,6 +410,14 @@ fn Durable__load(store: RunStore, id: str, version: str, lines: []str) -> Durabl
                 return error("the journal of run `{id}` is corrupt: step `{record.name}` was started twice")
             }
             state.started.set(record.name, true)
+        } else if let ask = head.ask {
+            // A record of an agent's ask (the loop reads and checks it when the ask runs).
+            var mine: []str = []
+            if let have = state.by_ask.remove(ask) {
+                mine = have
+            }
+            mine.push(lines[i].clone())
+            state.by_ask.set(ask, mine)
         }
     }
     return state
@@ -550,4 +611,191 @@ fn Durable__step_once_done(run: Run, name: str, f: fn() -> !) -> ! {
     Durable__start(run, name)?
     f()?
     Durable__save(run, name, "", false, "", false)?
+}
+
+// ------------------------------------------------------------------- agents
+
+/// What the agent loop of an ask writes to the journal of a run, and how it says
+/// that the ask stopped.
+struct Durable__Recorder {
+    run: Run
+}
+
+fn (r: Durable__Recorder) record(kind: str, id: str, text: str) -> ! {
+    Durable__write(r.run, kind, id, text)?
+}
+
+fn (r: Durable__Recorder) suspend(ask: str, calls: []ToolCall) {
+    var stopped: []ToolCall = []
+    for call in calls {
+        stopped.push(call.clone())
+    }
+    r.run.state.with(fn(s: mut Durable__State) {
+        s.waiting.set(ask, stopped.clone())
+    })
+}
+
+/// Whether the run stopped to wait for a person: an `ask` (or `ask_about`, or
+/// `stream`) of it ended because calls wait for a decision, and nobody was there
+/// to make it.
+fn (r: Run) suspended() -> bool {
+    return r.waiting().len() > 0
+}
+
+/// The calls the run waits for (see `suspended`), each with the id to give to
+/// `durable.decide`: those of every ask that ended waiting, in the order the asks
+/// began. Empty if it is not waiting.
+fn (r: Run) waiting() -> []ToolCall {
+    return r.state.with(fn(s: mut Durable__State) -> []ToolCall {
+        var calls: []ToolCall = []
+        for ask in s.ask_order {
+            if let stopped = s.waiting.get(ask) {
+                for call in stopped {
+                    calls.push(call.clone())
+                }
+            }
+        }
+        return calls
+    })
+}
+
+/// Claims the name of an ask for this process and reads its records from the
+/// journal. The name is part of the ids of its calls (`<run>:<ask>:call-<n>`), so
+/// it is written like a run id.
+fn Durable__journal(run: Run, name: str) -> Ai__Journal! {
+    if !Durable__valid_id(name) {
+        return error("`{name}` is not a valid name for an ask: use 1 to 128 letters, digits, `.`, `_` or `-`, and do not end it with `.inbox`")
+    }
+    let id = run.id
+    let lines = run.state.with(fn(s: mut Durable__State) -> []str! {
+        if s.ended != "" {
+            return error("run `{id}` is {s.ended}, so it has no more steps")
+        }
+        if s.asked.has(name) {
+            return error("ask `{name}` already ran in this run")
+        }
+        s.asked.set(name, true)
+        s.ask_order.push(name.clone())
+        s.waiting.remove(name)
+        var mine: []str = []
+        if let have = s.by_ask.get(name) {
+            mine = have.clone()
+        }
+        return mine
+    })?
+    let rec: Ai__Recorder = Durable__Recorder{ run: run }
+    return Ai__journal(id, name, lines, rec)
+}
+
+/// `run.ask(name, agent, prompt)`: `agent.ask(prompt)` with its journal in the
+/// run. The model's answers, the tools' results, the decisions of people and the
+/// label are recorded; when the run is opened again they are taken from there,
+/// and the agent goes on live from the first input the journal does not have.
+/// An ask that waits for a person where nobody can be asked (the agent has no
+/// `approvals`) ends with an error, and `run.suspended()` is true.
+fn Durable__ask[T](run: Run, name: str, a: Agent[T], prompt: str) -> T! {
+    let journal = Durable__journal(run, name)?
+    return Ai__run(a, prompt, none, [], journal)
+}
+
+/// `run.ask_about(name, agent, prompt, data)`: `agent.ask_about(prompt, data)`
+/// in the run.
+fn Durable__ask_about[T](run: Run, name: str, a: Agent[T], prompt: str, data: Untrusted[str]) -> T! {
+    let journal = Durable__journal(run, name)?
+    return Ai__run(a, Ai__about(prompt, data), none, ["ask_about"], journal)
+}
+
+/// `run.stream(name, agent, prompt)`: `agent.stream(prompt)` in the run. When the
+/// run is opened again it sends the events of the part the journal has, then
+/// `resumed`, then the new ones.
+fn Durable__stream[T](run: Run, name: str, a: Agent[T], prompt: str) -> chan[Event] {
+    let events = chan[Event](64)
+    let agent = a.clone()
+    spawn {
+        let journal = Durable__journal(run, name) or err {
+            events <- Ai__event("error", err.message(), "", "", [])
+            events <- Ai__event("done", "", "", "", [])
+            events.close()
+            return
+        }
+        let answer = Ai__run(agent, prompt, events, [], journal) or err {
+            events <- Ai__event("error", err.message(), "", "", [])
+            events <- Ai__event("done", "", "", "", [])
+            events.close()
+            return
+        }
+        events <- Ai__event("answer", ai__to_json(answer), "", "", [])
+        events <- Ai__event("done", "", "", "", [])
+        events.close()
+    }
+    return events
+}
+
+/// A person's decision on a call that waits in a run, from any process: it is
+/// left in the inbox of the run, and the next process that opens the run (and
+/// asks the same call) takes it. `id` is the id of the call (`invoices:pay:call-2`).
+/// It gives `false` if no call waits with that id: there is no such run, or call,
+/// or it was decided already. It reads the run without taking it (`RunStore.read`),
+/// so it never keeps a process from opening the run, and it fails only when the
+/// journal does not read. The run is looked for again right before the answer is
+/// left, so that a run that finished meanwhile is not given an inbox: the window
+/// that is left is the time between two directory listings, and an inbox without a
+/// run is thrown away when a run with that id starts.
+fn durable__decide(store: RunStore, id: str, approve: bool) -> bool! {
+    let parts = id.split(":")
+    if parts.len() != 3 || !Durable__valid_id(parts[0]) || !Durable__valid_id(parts[1]) || !parts[2].starts_with("call-") {
+        return false
+    }
+    let run = parts[0]
+    let mine = store.clone()
+    if !Durable__listed(mine, run)? {
+        return false
+    }
+    let lines = mine.read(run)?
+    let calls = Ai__waiting(run, lines)?
+    var waits = false
+    for call in calls {
+        if call.id == id {
+            waits = true
+        }
+    }
+    if !waits || !Durable__listed(mine, run)? {
+        return false
+    }
+    let record = "\{\"kind\":\"decide\",\"ask\":{ai__to_json(parts[1])},\"id\":{ai__to_json(id)},\"approve\":{approve}\}"
+    mine.post(run, record)?
+    return true
+}
+
+/// Whether the store has the run `id`.
+fn Durable__listed(store: RunStore, id: str) -> bool! {
+    for known in store.list()? {
+        if known == id {
+            return true
+        }
+    }
+    return false
+}
+
+/// The calls that wait for a person in the runs of a store, run by run, in the
+/// order they began to wait. It reads each run without taking it, so it also lists
+/// the calls of a run that a process has open (a decision for one of those is taken
+/// when the run is next opened: the process that holds it answers through its own
+/// `approvals`). A run whose journal does not read is left out, and the others are
+/// still listed.
+fn durable__pending(store: RunStore) -> []ToolCall! {
+    let mine = store.clone()
+    var calls: []ToolCall = []
+    for run in mine.list()? {
+        let lines = mine.read(run) or err {
+            continue
+        }
+        let waiting = Ai__waiting(run, lines) or err {
+            continue
+        }
+        for call in waiting {
+            calls.push(call.clone())
+        }
+    }
+    return calls
 }

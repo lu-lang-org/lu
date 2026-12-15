@@ -1,0 +1,51 @@
+// run:
+// Several asks of one run. `waiting()` has the calls of every ask that stopped
+// for a person, in the order the asks began, and an ask that goes on to finish
+// does not clear the others. A second ask that is waiting adds to the first.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    return "refunded {order}"
+}
+
+fn agent(order: str) -> Agent[str] {
+    let script = [mock.tool_call("refund", "\{\"order\": \"{order}\"\}"), mock.text("refunded")]
+    return Agent{ model: mock.model(script), instructions: "Refund.", tools: [ai.tool(refund).needs_approval()] }
+}
+
+fn plain() -> Agent[str] {
+    return Agent{ model: mock.model([mock.text("hello")]), instructions: "Say hello." }
+}
+
+fn show(run: Run) {
+    var ids: []str = []
+    for call in run.waiting() {
+        ids.push(call.id.clone())
+    }
+    print("suspended {run.suspended()}: {ids.join(" ")}")
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "shop", "1")?
+    show(run)
+    let one = run.ask("first", agent("A"), "go") or err { "first: {err.message()}" }
+    print(one)
+    show(run)
+    let two = run.ask("second", agent("B"), "go") or err { "second: {err.message()}" }
+    print(two)
+    show(run)
+    print("third: {run.ask("third", plain(), "go")?}")
+    show(run)
+    let a = spawn { return run.ask("fourth", agent("C"), "go") or err { "fourth: {err.message()}" } }
+    let b = spawn { return run.ask("fifth", agent("D"), "go") or err { "fifth: {err.message()}" } }
+    print(a.wait())
+    print(b.wait())
+    print("waiting: {run.waiting().len()}")
+    run.close()
+}

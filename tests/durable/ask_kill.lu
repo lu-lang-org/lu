@@ -1,0 +1,41 @@
+// run: first
+// run: second
+// kill: 1 tool: slow 1
+// A kill in the middle of the loop. Process 1 is killed (SIGKILL) while its tool
+// runs: the model's answer for that turn is on the disk, and the tool has no
+// result. Process 2 does not ask the model for that turn again (its model only
+// has the answer after it), and runs the tool again, since it has no result:
+// what a run does is at least once, and a tool that only reads does no harm
+// twice.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Does a slow job.
+fn slow(
+    /// Which job.
+    n: int,
+) -> str {
+    print("tool: slow {n}")
+    if os.args()[0] == "first" {
+        time.sleep(60s)
+    }
+    return "job {n} done"
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: mock.model(script), instructions: "Do the job.", tools: [ai.tool(slow)] }
+}
+
+fn main() -> ! {
+    var script = [mock.text("all done")]
+    if os.args()[0] == "first" {
+        script = [mock.tool_call("slow", "\{\"n\": 1\}"), mock.text("all done")]
+    }
+    let run = durable.run(durable.files("runs"), "job", "1")?
+    let said = run.ask("work", agent(script), "Do job 1.")?
+    print("answer: {said}")
+    run.finish()?
+}

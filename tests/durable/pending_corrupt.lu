@@ -1,0 +1,37 @@
+// run:
+// `durable.pending` reads the runs without taking them, and one run that does not
+// read does not stop it. The store has a run that waits (`shop`) and a journal that
+// is not valid (`bad`): `pending` lists the call of the first and leaves out the
+// second. A torn last line (a writer in the middle of a record) is not a record, and
+// the file is left as it is.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    return "refunded {order}"
+}
+
+fn main() -> ! {
+    let store = durable.files("runs")
+    let run = durable.run(store, "shop", "1")?
+    let script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    let agent: Agent[str] = Agent{ model: mock.model(script), instructions: "Refund.", tools: [ai.tool(refund).needs_approval()] }
+    let said = run.ask("refund", agent, "go") or err { err.message() }
+    print(said)
+    run.close()
+    durable.journal_open("runs/bad.jsonl", "bad")?
+    durable.journal_append("runs/bad.jsonl", "this is not a record")?
+    durable.journal_close("runs/bad.jsonl")
+    let before = fs.read_file("runs/shop.jsonl")?
+    fs.write_file("runs/shop.jsonl", "{before}\{\"kind\":\"wait\",\"ask\":\"refund\",\"id\":\"shop:refund:ca")?
+    for call in durable.pending(store)? {
+        print("pending: {call.id} {call.name}")
+    }
+    print("left as it was: {fs.read_file("runs/shop.jsonl")?.ends_with("ca")}")
+}

@@ -13,6 +13,27 @@ fn join(a: Span, b: Span) -> Span {
     return Span{ start: start, end: end }
 }
 
+/// Whether the body of a `scope` starts with `budget__enter(...)`: it is the
+/// `scope(b) { ... }` of a budget. The code generators leave the budget after the
+/// scope has waited for its tasks, so the time of the tasks counts (SPEC §10).
+fn opens_budget(body: Block) -> bool {
+    if body.stmts.is_empty() {
+        return false
+    }
+    match body.stmts[0] {
+        Expr(e) => {
+            match e.kind {
+                Call(callee, callee_span, type_args, args) => {
+                    return callee == "budget__enter"
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
 /// A name and where it is written.
 copy struct Binding {
     name: str

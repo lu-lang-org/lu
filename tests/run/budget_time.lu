@@ -1,0 +1,133 @@
+// Time budgets (SPEC §10, "Budgets"): `time` is a wall-clock deadline that
+// waits count against. Nothing is interrupted: the points that check the budget
+// (`budget.check()`, `budget.charge(...)`) fail once it is up. The limits are
+// tiny and the sleeps much longer, so the outcome is certain.
+import "std/time"
+
+fn check(label: str) {
+    budget.check() or err {
+        print("{label}: {err.message()}")
+        return
+    }
+    print("{label}: ok")
+}
+
+fn name(limit: Limit) -> str {
+    return match limit {
+        Tokens => "tokens"
+        Money => "money"
+        Time => "time"
+    }
+}
+
+fn seconds(left: ?Duration) -> str {
+    if let d = left {
+        return "{d}"
+    }
+    return "none"
+}
+
+fn main() {
+    // A deadline that passes during `time.sleep`.
+    scope(Limits{ time: 1ms }) {
+        check("before")
+        time.sleep(20)
+        check("after sleep")
+        budget.charge(1, 0) or err {
+            print("charge: {err.message()}")
+        }
+        print("left: {seconds(budget.left_time())}")
+    }
+
+    // ... during a wait for a channel that nobody sends to.
+    scope(Limits{ time: 30ms }) {
+        let never = chan[int]()
+        select {
+            v = <-never => print("received")
+            after(80) => print("gave up waiting")
+        }
+        check("after select")
+    }
+
+    // ... during `t.wait()`, in a task that inherited the deadline.
+    scope(Limits{ time: 10ms }) {
+        let slow = spawn {
+            time.sleep(60)
+            budget.check() or err {
+                return err.message()
+            }
+            return "finished in time"
+        }
+        print("task: {slow.wait()}")
+    }
+
+    // A loop of your own stops when it checks.
+    var rounds = 0
+    scope(Limits{ time: 25ms }) {
+        for {
+            budget.check() or err {
+                break
+            }
+            rounds += 1
+            time.sleep(5)
+        }
+    }
+    print("the loop stopped: {rounds > 0}")
+
+    // The first limit a budget runs out of is the one it reports.
+    let both = Budget(Limits{ tokens: 5, time: 15ms })
+    scope(both) {
+        budget.charge(10, 0) or err {
+            print("charge: {err.message()}")
+        }
+        time.sleep(40)
+        check("tokens, then time")
+    }
+    let late = both.spent()
+    if let limit = both.exceeded() {
+        print("both ran out of {name(limit)}")
+    }
+    print("spent at least 40ms: {late.time >= 40ms}")
+
+    let only_time = Budget(Limits{ time: 15ms })
+    scope(only_time) {
+        time.sleep(40)
+    }
+    if let limit = only_time.exceeded() {
+        print("only_time ran out of {name(limit)}")
+    }
+
+    // Without a time limit, time is not a problem; with one, it counts down.
+    scope(Limits{ tokens: 5 }) {
+        time.sleep(10)
+        check("no time limit")
+        print("left: {seconds(budget.left_time())}")
+    }
+    scope(Limits{ time: 1h }) {
+        let left = budget.left_time() ?? 0s
+        print("an hour, a moment ago: {left <= 1h && left > 59m}")
+    }
+
+    // The nearest deadline wins, and the error names it.
+    scope(Limits{ time: 1h }) {
+        scope(Limits{ time: 20ms }) {
+            let left = budget.left_time() ?? 0s
+            print("inner left at most 20ms: {left <= 20ms}")
+            time.sleep(40)
+            check("inner")
+        }
+        check("outer goes on")
+    }
+
+    // Only the time a scope runs counts: a budget used again later is not out of time
+    // because of what went by in between.
+    let spaced = Budget(Limits{ time: 300ms })
+    scope(spaced) {
+        time.sleep(20)
+    }
+    time.sleep(350)
+    scope(spaced) {
+        check("used again")
+    }
+    print("spaced ran out: {spaced.exceeded().is_some()}")
+}

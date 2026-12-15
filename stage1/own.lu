@@ -971,11 +971,26 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
     o.iterating = saved_iterating
 }
 
+/// Whether the checker boxes `e` as an interface value, and `e` is a copy type that
+/// owns something (a string, a handle): the box owns a copy of it.
+fn (o: Owner) boxed(e: Expr) -> bool {
+    if let co = o.info.coercions.get(e.id) {
+        let kind = coercion_kind(co)
+        if kind == "Dyn" || kind == "DynSome" || kind == "DynOk" || kind == "DynErr" {
+            let ty = o.info.ty(e)
+            return o.is_copy(ty) && needs_dup(o.info, ty)
+        }
+    }
+    return false
+}
+
 /// Arguments, moved into `own` parameters and borrowed by the others.
 fn (o: mut Owner) args(args: []Arg) {
     for a in args {
         let mode = o.info.arg_modes.get(a.e.id) ?? Mode.Read
-        o.expr(a.e, mode == Mode.Own)
+        // A value boxed as an interface value is a copy the box owns, even
+        // where the parameter only borrows it.
+        o.expr(a.e, mode == Mode.Own || o.boxed(a.e))
     }
 }
 

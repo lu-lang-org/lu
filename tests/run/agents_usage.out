@@ -1,0 +1,16 @@
+anthropic default: "anthropic, limit 4096" used 120 in, 30 out, cost -1
+anthropic limited: "anthropic, limit 50" used 120 in, 30 out, cost -1
+openai default: "openai, no limit" used 80 in, 20 out, cost -1
+openai limited: "openai, max_completion_tokens 50" used 80 in, 20 out, cost -1
+ollama limited: "ollama, max_tokens 50" without usage
+anthropic partial: "anthropic, partial" used 5 in, 0 out, cost -1
+openai empty usage: "openai, empty usage" without usage
+anthropic priced: "anthropic, limit 4096" used 120 in, 30 out, cost 1350
+mock 0: 8 in, 1 out, cost -1
+mock 1: 8 in, 10 out, cost -1
+mock 2: 1000 in, 200 out, cost -1
+100 in, 50 out at 3 and 7: 1
+1e6 in at 3 and 7: 3
+1e6+1 in at 3 and 7: 4
+nothing at 3 and 7: 0
+a huge call at 3 and 7: 4503599628

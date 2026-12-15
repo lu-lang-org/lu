@@ -1,0 +1,10 @@
+// error: `?` cannot leave a `scope`
+fn spend() -> ! {
+    budget.charge(1, 0)?
+}
+
+fn main() -> ! {
+    scope(Limits{ tokens: 10 }) {
+        spend()?
+    }
+}

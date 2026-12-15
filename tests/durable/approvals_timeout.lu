@@ -1,0 +1,69 @@
+// run: first
+// run: second
+// run: third
+// A wait for a person that ends with the time of a budget (SPEC §10, "Budgets")
+// leaves the call undecided. Process 1 asks under 80ms and nobody answers: the ask
+// fails with the budget's error, and the journal gets no decision and no result.
+// Process 2 opens the run with time to spare: the call is asked again, the person
+// approves, and the tool runs once. Process 3 replays the finished call: it is not
+// asked again (no request reaches `approvals.requests`) and the tool does not run.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Refunds an order.
+fn refund(
+    /// The order to refund.
+    order: str,
+) -> str {
+    print("tool: refund {order}")
+    return "refunded {order}"
+}
+
+fn agent(script: own []ModelResponse, approvals: Approvals) -> Agent[str] {
+    return Agent{
+        model: mock.model(script),
+        instructions: "Refund the order.",
+        tools: [ai.tool(refund).needs_approval()],
+        approvals: approvals,
+    }
+}
+
+fn main() -> ! {
+    let which = os.args()[0]
+    var script = [mock.text("refunded")]
+    if which == "first" {
+        script = [mock.tool_call("refund", "\{\"order\": \"77\"\}"), mock.text("refunded")]
+    }
+    let approvals = ai.approvals()
+    let patience = if which == "first" { 400ms } else { 1500ms }
+    let person = spawn {
+        select {
+            call = <-approvals.requests => {
+                if let c = call {
+                    print("asked: {c.id}")
+                    if which == "second" {
+                        print("the person says yes: {approvals.decide(c.id, true)}")
+                    }
+                }
+            }
+            after(patience) => {
+                print("nobody asked")
+            }
+        }
+    }
+    let run = durable.run(durable.files("runs"), "shop", "1")?
+    var limit = 5s
+    if which == "first" {
+        limit = 80ms
+    }
+    scope(Limits{ time: limit }) {
+        let said = run.ask("refund", agent(script, approvals), "Refund order 77.") or err { "ask failed: {err.message()}" }
+        print("answer: {said}")
+    }
+    person.wait()
+    print("pending: {approvals.pending().len()}")
+    run.close()
+}

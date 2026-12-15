@@ -929,12 +929,296 @@ static lu_str lu_nonce(void) {
     return s;
 }
 
+/* --------------------------------------------------------------- budgets */
+/*
+ * A budget (SPEC §10, "Budgets") bounds the code of a `scope(...)` and the
+ * tasks it starts. The budget is a block whose first part is an `Atomic[int]`
+ * (a count `rc` and a value), so that Lu holds it as that handle and its
+ * drop frees the block. A scope runs in a frame that holds one count of its
+ * budget; frames form a stack per task, like the capability frames: a task
+ * starts with its spawner's top (a closure runs under the budgets of where it
+ * is called, so it needs no frame of its own), and the WebAssembly scheduler
+ * saves and restores the top at every switch.
+ *
+ * What a budget has used is only touched with `lu_budget_lock` held, so the
+ * charges of tasks that run in parallel add up exactly, and a charge goes to
+ * every budget of the stack in one step. Nothing waits or yields with it held.
+ * A budget does not interrupt anything: the points that check it
+ * (`lu_budget_check`, `lu_budget_charge`) fail once it has run out.
+ */
+typedef struct {
+    int64_t value; /* unused */
+    int64_t rc;    /* handles (as `lu` generates it) */
+} lu_atomic;
+
+typedef struct {
+    lu_atomic base;
+    int64_t lim_tokens, lim_micro, lim_ms; /* 0: no limit */
+    int64_t used_tokens, used_micro;
+    int64_t res_tokens, res_micro; /* reserved by the model calls in flight */
+    int64_t exceeded;              /* 0, or the first limit it ran out of: 1 tokens, 2 money, 3 time */
+    int64_t active;                /* the scopes running within it */
+    int64_t since, acc;            /* time: when it became active, and what the earlier runs took */
+} lu_budget;
+
+typedef struct lu_bframe {
+    lu_budget *b;
+    struct lu_bframe *parent;
+    int64_t rc;
+} lu_bframe;
+
+static __thread lu_bframe *lu_budget_top = NULL;
+static __thread lu_bframe *lu_budget_base = NULL;
+static int lu_budget_spin = 0;
+static int64_t lu_now_ms(void);
+
+static void lu_budget_lock(void) {
+    while (__atomic_exchange_n(&lu_budget_spin, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void lu_budget_unlock(void) { __atomic_store_n(&lu_budget_spin, 0, __ATOMIC_RELEASE); }
+
+static lu_bframe *lu_bframe_retain(lu_bframe *f) {
+    if (f) __atomic_add_fetch(&f->rc, 1, __ATOMIC_RELAXED);
+    return f;
+}
+
+static void lu_bframe_release(lu_bframe *f) {
+    while (f) {
+        if (__atomic_sub_fetch(&f->rc, 1, __ATOMIC_ACQ_REL) != 0) return;
+        lu_bframe *parent = f->parent;
+        if (__atomic_sub_fetch(&f->b->base.rc, 1, __ATOMIC_ACQ_REL) == 0) lu_free(f->b);
+        lu_free(f);
+        f = parent;
+    }
+}
+
+/* The milliseconds the scopes within `b` have run, with the lock held. */
+static int64_t lu_budget_elapsed(lu_budget *b, int64_t now) {
+    int64_t running = b->active > 0 && now > b->since ? now - b->since : 0;
+    return b->acc + running;
+}
+
+/* With the lock held: the limit `b` has run out of (a time limit is noticed
+ * here), or 0. The first one it ran out of stays. */
+static int64_t lu_budget_state(lu_budget *b, int64_t now) {
+    if (b->exceeded == 0 && b->lim_ms > 0 && lu_budget_elapsed(b, now) >= b->lim_ms) b->exceeded = 3;
+    return b->exceeded;
+}
+
+/* Each distinct budget of the stack, innermost first (the same budget in two
+ * frames counts once). */
+static bool lu_budget_seen(lu_bframe *upto, lu_budget *b) {
+    for (lu_bframe *f = lu_budget_top; f != upto; f = f->parent) {
+        if (f->b == b) return true;
+    }
+    return false;
+}
+
+#define LU_BUDGETS_EACH(f) for (lu_bframe *f = lu_budget_top; f; f = f->parent) if (!lu_budget_seen(f, f->b))
+
+static int64_t lu_budget_add(int64_t a, int64_t n) {
+    int64_t sum;
+    if (__builtin_add_overflow(a, n, &sum)) return INT64_MAX;
+    return sum;
+}
+
+static lu_atomic *lu_budget_new(int64_t tokens, int64_t micro, int64_t ms) {
+    lu_budget *b = lu_alloc(sizeof *b);
+    memset(b, 0, sizeof *b);
+    b->base.rc = 1;
+    b->lim_tokens = tokens;
+    b->lim_micro = micro;
+    b->lim_ms = ms;
+    return &b->base;
+}
+
+/* Enters a scope that runs within `h`. */
+static void lu_budget_push(lu_atomic *h) {
+    lu_budget *b = (lu_budget *)h;
+    lu_bframe *f = lu_alloc(sizeof *f);
+    __atomic_add_fetch(&b->base.rc, 1, __ATOMIC_RELAXED);
+    f->b = b;
+    f->parent = lu_budget_top; /* the count the top had moves to the new frame */
+    f->rc = 1;
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    if (b->active++ == 0) b->since = now;
+    lu_budget_unlock();
+    lu_budget_top = f;
+}
+
+/* The end of a scope. The frame dies unless a task still holds it. */
+static void lu_budget_pop(void) {
+    lu_bframe *f = lu_budget_top;
+    if (!f) return;
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    if (--f->b->active == 0 && now > f->b->since) f->b->acc += now - f->b->since;
+    lu_budget_state(f->b, now); /* a time limit that ran out is now final */
+    lu_budget_unlock();
+    lu_budget_top = lu_bframe_retain(f->parent);
+    lu_bframe_release(f);
+}
+
+/* What a budget ran out of, as the error says it. */
+typedef struct {
+    int64_t code, used, limit;
+} lu_bfail;
+
+/* With the lock held: the first budget of the stack that has run out. */
+static lu_bfail lu_budget_failed(int64_t now) {
+    LU_BUDGETS_EACH(f) {
+        lu_budget *b = f->b;
+        int64_t code = lu_budget_state(b, now);
+        if (code == 1) return (lu_bfail){1, b->used_tokens, b->lim_tokens};
+        if (code == 2) return (lu_bfail){2, b->used_micro, b->lim_micro};
+        if (code == 3) return (lu_bfail){3, lu_budget_elapsed(b, now), b->lim_ms};
+    }
+    return (lu_bfail){0, 0, 0};
+}
+
+/* "" when nothing ran out. */
+static lu_str lu_budget_message(lu_bfail fail) {
+    if (fail.code == 0) return (lu_str){0};
+    char buf[160];
+    int n;
+    if (fail.code == 1) {
+        n = snprintf(buf, sizeof buf, "the budget ran out of tokens: used %lld of %lld", (long long)fail.used, (long long)fail.limit);
+    } else if (fail.code == 2) {
+        n = snprintf(buf, sizeof buf, "the budget ran out of money: used %lld of %lld micro-USD", (long long)fail.used, (long long)fail.limit);
+    } else {
+        lu_str d = lu_duration_to_str(fail.limit);
+        n = snprintf(buf, sizeof buf, "the budget ran out of time: %.*s", (int)d.len, (const char *)d.ptr);
+        lu_str_release(d);
+    }
+    lu_str s = lu_str_new(n);
+    memcpy((uint8_t *)s.ptr, buf, (size_t)n);
+    return s;
+}
+
+/* `budget.check()`: "" or the reason the task's budgets ran out. */
+static lu_str lu_budget_check(void) {
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    lu_bfail fail = lu_budget_failed(now);
+    lu_budget_unlock();
+    return lu_budget_message(fail);
+}
+
+/* Adds to what every budget of the stack has used, then checks them. */
+static lu_str lu_budget_charge(int64_t tokens, int64_t micro) {
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    LU_BUDGETS_EACH(f) {
+        lu_budget *b = f->b;
+        if (tokens > 0) {
+            b->used_tokens = lu_budget_add(b->used_tokens, tokens);
+            if (b->lim_tokens > 0 && b->used_tokens > b->lim_tokens && b->exceeded == 0) b->exceeded = 1;
+        }
+        if (micro > 0) {
+            b->used_micro = lu_budget_add(b->used_micro, micro);
+            if (b->lim_micro > 0 && b->used_micro > b->lim_micro && b->exceeded == 0) b->exceeded = 2;
+        }
+    }
+    lu_bfail fail = lu_budget_failed(now);
+    lu_budget_unlock();
+    return lu_budget_message(fail);
+}
+
+/* What is left of one limit (0 tokens, 1 money, 2 time in ms): the least over
+ * the stack, or -1 if no budget has that limit. */
+static int64_t lu_budget_left(int64_t kind) {
+    int64_t now = lu_now_ms();
+    int64_t least = -1;
+    lu_budget_lock();
+    LU_BUDGETS_EACH(f) {
+        lu_budget *b = f->b;
+        int64_t limit = kind == 0 ? b->lim_tokens : kind == 1 ? b->lim_micro : b->lim_ms;
+        if (limit <= 0) continue;
+        int64_t gone = kind == 0 ? lu_budget_add(b->used_tokens, b->res_tokens) : kind == 1 ? lu_budget_add(b->used_micro, b->res_micro) : lu_budget_elapsed(b, now);
+        int64_t left = gone >= limit ? 0 : limit - gone;
+        if (least < 0 || left < least) least = left;
+    }
+    lu_budget_unlock();
+    return least;
+}
+
+/* The milliseconds left of the time limit of the stack, or -1: what a request
+ * or a wait is given as its timeout. */
+static int64_t lu_budget_left_ms(void) { return lu_budget_top ? lu_budget_left(2) : -1; }
+
+/* Holds back `tokens` and `micro` of every budget of the stack for a call that
+ * has not answered yet; false (and nothing held) if one of them would go over. */
+static bool lu_budget_reserve(int64_t tokens, int64_t micro) {
+    bool ok = true;
+    lu_budget_lock();
+    LU_BUDGETS_EACH(f) {
+        lu_budget *b = f->b;
+        if (b->lim_tokens > 0 && lu_budget_add(lu_budget_add(b->used_tokens, b->res_tokens), tokens) > b->lim_tokens) ok = false;
+        if (b->lim_micro > 0 && lu_budget_add(lu_budget_add(b->used_micro, b->res_micro), micro) > b->lim_micro) ok = false;
+    }
+    if (ok) {
+        LU_BUDGETS_EACH(f) {
+            f->b->res_tokens = lu_budget_add(f->b->res_tokens, tokens);
+            f->b->res_micro = lu_budget_add(f->b->res_micro, micro);
+        }
+    }
+    lu_budget_unlock();
+    return ok;
+}
+
+/* The call answered: the real usage replaces what was held back. */
+static lu_str lu_budget_settle(int64_t held_tokens, int64_t held_micro, int64_t tokens, int64_t micro) {
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    LU_BUDGETS_EACH(f) {
+        lu_budget *b = f->b;
+        b->res_tokens = b->res_tokens > held_tokens ? b->res_tokens - held_tokens : 0;
+        b->res_micro = b->res_micro > held_micro ? b->res_micro - held_micro : 0;
+        if (tokens > 0) {
+            b->used_tokens = lu_budget_add(b->used_tokens, tokens);
+            if (b->lim_tokens > 0 && b->used_tokens > b->lim_tokens && b->exceeded == 0) b->exceeded = 1;
+        }
+        if (micro > 0) {
+            b->used_micro = lu_budget_add(b->used_micro, micro);
+            if (b->lim_micro > 0 && b->used_micro > b->lim_micro && b->exceeded == 0) b->exceeded = 2;
+        }
+    }
+    lu_bfail fail = lu_budget_failed(now);
+    lu_budget_unlock();
+    return lu_budget_message(fail);
+}
+
+/* What one budget has spent (0 tokens, 1 money, 2 time in ms). */
+static int64_t lu_budget_spent(lu_atomic *h, int64_t kind) {
+    lu_budget *b = (lu_budget *)h;
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    int64_t n = kind == 0 ? b->used_tokens : kind == 1 ? b->used_micro : lu_budget_elapsed(b, now);
+    lu_budget_unlock();
+    return n;
+}
+
+/* The first limit one budget ran out of: 0 none, 1 tokens, 2 money, 3 time. */
+static int64_t lu_budget_exceeded(lu_atomic *h) {
+    lu_budget *b = (lu_budget *)h;
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    int64_t code = lu_budget_state(b, now);
+    lu_budget_unlock();
+    return code;
+}
+
 static void lu_caps_thread_end(void) {
     lu_caps_release(lu_caps_base);
     lu_caps_base = NULL;
     lu_caps_top = NULL;
     lu_str_release(lu_task_key_cur);
     lu_task_key_cur = (lu_str){0};
+    lu_bframe_release(lu_budget_base);
+    lu_budget_base = NULL;
+    lu_budget_top = NULL;
 }
 
 static bool lu_ieq(const uint8_t *a, const uint8_t *b, int64_t n) {
@@ -1919,6 +2203,7 @@ typedef struct {
     void *arg;
     lu_caps *caps;
     lu_str key; /* the spawner's `durable.key()` */
+    lu_bframe *budget; /* and its budgets */
 } lu_task_boot;
 
 static void *lu_task_boot_run(void *p) {
@@ -1926,6 +2211,8 @@ static void *lu_task_boot_run(void *p) {
     lu_caps_base = boot->caps; /* the count taken by lu_task_start moves to the thread */
     lu_caps_top = lu_caps_base;
     lu_task_key_cur = boot->key; /* so does the count of the key */
+    lu_budget_base = boot->budget; /* and that of the budgets */
+    lu_budget_top = lu_budget_base;
     void *(*run)(void *) = boot->run;
     void *arg = boot->arg;
     lu_free(boot);
@@ -2022,6 +2309,7 @@ typedef struct {
     void *arg;
     lu_caps *caps_top, *caps_base; /* these are per thread natively */
     lu_str key;                    /* so is the key of `durable.key()` */
+    lu_bframe *budget_top, *budget_base; /* and the budgets */
 } lu_wtask;
 
 static lu_wtask **lu_wtasks = NULL;
@@ -2222,6 +2510,8 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_caps_top = t->caps_top;
         lu_caps_base = t->caps_base;
         lu_task_key_cur = t->key;
+        lu_budget_top = t->budget_top;
+        lu_budget_base = t->budget_base;
         lu_depth = t->depth;
         lu_stack_floor = t->floor;
         if (t->started) {
@@ -2236,6 +2526,8 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         t->caps_top = lu_caps_top;
         t->caps_base = lu_caps_base;
         t->key = lu_task_key_cur;
+        t->budget_top = lu_budget_top;
+        t->budget_base = lu_budget_base;
         t->depth = lu_depth;
         if (t->parked) {
             lu_asyncify_stop_unwind();
@@ -2304,6 +2596,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->arg = arg;
     boot->caps = lu_caps_retain(lu_caps_top);
     boot->key = lu_str_retain(lu_task_key_cur);
+    boot->budget = lu_bframe_retain(lu_budget_top);
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -2318,6 +2611,7 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->arg = arg;
     boot->caps = lu_caps_retain(lu_caps_top);
     boot->key = lu_str_retain(lu_task_key_cur);
+    boot->budget = lu_bframe_retain(lu_budget_top);
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -2708,11 +3002,6 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_unlock();
 }
 #endif
-
-typedef struct {
-    int64_t value;
-    int64_t rc; /* handles (as `lu` generates it) */
-} lu_atomic;
 
 static lu_atomic *lu_atomic_new(int64_t v) {
     lu_atomic *a = lu_alloc(sizeof *a);
@@ -3141,6 +3430,14 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     (void)err;
     lu_unavailable("http requests");
 #else
+    /* A budget that has run out stops the request before it starts, and the time
+     * it has left is the request's timeout (SPEC §10, "Budgets"). */
+    lu_str spent = lu_budget_check();
+    if (spent.len > 0) {
+        *err = (lu_error){spent};
+        return false;
+    }
+    int64_t left_ms = lu_budget_left_ms();
     lu_buf hb = {0};
     for (int64_t i = 0; i < nheaders; i++) {
         if (memchr(headers[i].ptr, '\n', (size_t)headers[i].len) || memchr(headers[i].ptr, '\r', (size_t)headers[i].len)) {
@@ -3165,7 +3462,14 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     /* -g: no {} or [] globs in the URL; only http and https; `--`: the URL
      * is never read as an option. */
     lu_buf cmd = {0};
-    lu_buf_cstr(&cmd, "curl -sS -g --proto =http,https --proto-redir =http,https -X ");
+    lu_buf_cstr(&cmd, "curl -sS -g --proto =http,https --proto-redir =http,https");
+    if (left_ms >= 0) {
+        char limit[48];
+        if (left_ms < 1) left_ms = 1; /* 0 would mean no timeout to curl */
+        snprintf(limit, sizeof limit, " --max-time %lld.%03lld", (long long)(left_ms / 1000), (long long)(left_ms % 1000));
+        lu_buf_cstr(&cmd, limit);
+    }
+    lu_buf_cstr(&cmd, " -X ");
     lu_buf_cstr(&cmd, method);
     lu_buf_cstr(&cmd, " -H ");
     lu_buf at = {0};
@@ -3205,6 +3509,21 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     lu_str code = {text.ptr + nl, text.len - nl, NULL};
     lu_str content = {text.ptr, nl > 0 ? nl - 1 : 0, NULL};
     if (status != 0) {
+        /* curl gave up at the time the budget had left (exit code 28): it is
+         * the budget that ran out, which may notice a moment after curl. */
+        if (left_ms >= 0 && WIFEXITED(status) && WEXITSTATUS(status) == 28) {
+            lu_str why = lu_budget_check();
+            for (int tries = 0; why.len == 0 && tries < 100; tries++) {
+                struct timespec nap = {0, 1000000};
+                nanosleep(&nap, NULL);
+                why = lu_budget_check();
+            }
+            if (why.len > 0) {
+                *err = (lu_error){why};
+                lu_buf_free(&res);
+                return false;
+            }
+        }
         lu_str shown = lu_str_trim(content);
         *err = lu_error_msg("request failed: ", shown);
         lu_str_release(shown);

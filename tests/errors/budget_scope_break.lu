@@ -1,0 +1,10 @@
+// error: `break` cannot leave a `scope`
+fn main() {
+    for i in 0..3 {
+        scope(Limits{ tokens: 10 }) {
+            if i == 1 {
+                break
+            }
+        }
+    }
+}

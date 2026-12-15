@@ -1,0 +1,165 @@
+// std/budget: budgets (SPEC §10, "Budgets"), written in Lu over the budget
+// primitives of `std/sys`.
+//
+// The compiler adds this file to programs that use `scope(...)`, name `Budget`,
+// `Limits`, `Spent` or `Limit`, or import `std/budget`. A function `budget__check`
+// is `budget.check`; `Budget__` names are internal. The parser turns
+// `scope(b) { ... }` into a `scope` whose body starts with `budget__enter(b)`; the
+// code generators pop the budget after the scope has waited for its tasks. The
+// parser turns `Budget(limits)` into `budget__new(limits)`.
+// The runtime keeps the stack of budgets of each task and does the counting.
+
+import "std/sys"
+
+/// What a budget allows. A zero field has no limit.
+copy struct Limits {
+    /// Model tokens, input and output together.
+    tokens: int
+    /// Money, in millionths of a US dollar: 500_000 is $0.50.
+    micro_usd: int
+    /// Wall-clock time the budget's scopes run: from when a scope starts until its
+    /// block and the tasks it started have ended. Time between scopes is not counted.
+    time: Duration
+}
+
+/// What a budget has spent.
+copy struct Spent {
+    tokens: int
+    micro_usd: int
+    time: Duration
+}
+
+/// The limit a budget ran out of.
+enum Limit {
+    Tokens
+    Money
+    Time
+}
+
+/// A budget: what the code of a `scope(...)` and the tasks it starts may spend. A
+/// copy of a `Budget` is the same budget, so code after the scope can read what
+/// was spent.
+copy struct Budget {
+    budget__lim: Limits
+    budget__cell: Atomic[int]
+}
+
+/// A budget with these limits (`Budget(limits)`).
+fn budget__new(limits: Limits) -> Budget {
+    if limits.tokens < 0 || limits.micro_usd < 0 || limits.time < 0ms {
+        panic("a limit cannot be negative: `0` means no limit")
+    }
+    return Budget{ budget__lim: limits, budget__cell: sys.budget_new(limits.tokens, limits.micro_usd, limits.time.ms()) }
+}
+
+/// The limits the budget was made with.
+fn (b: Budget) limits() -> Limits {
+    return b.budget__lim
+}
+
+/// What the code inside has spent so far.
+fn (b: Budget) spent() -> Spent {
+    return Spent{
+        tokens: sys.budget_spent(b.budget__cell, 0),
+        micro_usd: sys.budget_spent(b.budget__cell, 1),
+        time: sys.budget_spent(b.budget__cell, 2) * 1ms,
+    }
+}
+
+/// The first limit it ran out of, or `none`.
+fn (b: Budget) exceeded() -> ?Limit {
+    let code = sys.budget_exceeded(b.budget__cell)
+    if code == 1 {
+        return Limit.Tokens
+    }
+    if code == 2 {
+        return Limit.Money
+    }
+    if code == 3 {
+        return Limit.Time
+    }
+    return none
+}
+
+/// What `scope(...)` takes: a `Budget`, or a `Limits` for a budget of its own.
+interface Budget__Scoped {
+    fn budget__open() -> Budget
+}
+
+fn (b: Budget) budget__open() -> Budget {
+    return b
+}
+
+fn (l: Limits) budget__open() -> Budget {
+    return budget__new(l)
+}
+
+/// The start of `scope(b) { ... }`.
+fn budget__enter(scoped: Budget__Scoped) {
+    let b = scoped.budget__open()
+    sys.budget_push(b.budget__cell)
+}
+
+/// Fails if a budget that the task runs inside has run out, or its time is up.
+fn budget__check() -> ! {
+    let why = sys.budget_check()
+    if !why.is_empty() {
+        return error(why)
+    }
+}
+
+/// Charges every budget the task runs inside (for something that is not a model
+/// call, such as a paid search), and fails if one of them runs out.
+fn budget__charge(tokens: int, micro_usd: int) -> ! {
+    if tokens < 0 || micro_usd < 0 {
+        return error("a charge cannot be negative")
+    }
+    let why = sys.budget_charge(tokens, micro_usd)
+    if !why.is_empty() {
+        return error(why)
+    }
+}
+
+/// The least that is left of the token limits of the budgets the task runs
+/// inside, or `none` if none of them has one.
+fn budget__left_tokens() -> ?int {
+    let n = sys.budget_left(0)
+    if n < 0 {
+        return none
+    }
+    return n
+}
+
+/// Like `left_tokens`, for money (micro-USD).
+fn budget__left_money() -> ?int {
+    let n = sys.budget_left(1)
+    if n < 0 {
+        return none
+    }
+    return n
+}
+
+/// Like `left_tokens`, for time.
+fn budget__left_time() -> ?Duration {
+    let n = sys.budget_left(2)
+    if n < 0 {
+        return none
+    }
+    return n * 1ms
+}
+
+/// Holds back `tokens` and `micro_usd` on every budget the task runs inside, for a
+/// model call that has not answered. False (and nothing held) if one would go
+/// over its limit. Give the same numbers to `Budget__settle`.
+fn Budget__reserve(tokens: int, micro_usd: int) -> bool {
+    return sys.budget_reserve(tokens, micro_usd)
+}
+
+/// The call answered: releases what `Budget__reserve` held, charges the real
+/// `tokens` and `micro_usd`, and fails if a budget has run out.
+fn Budget__settle(held_tokens: int, held_micro_usd: int, tokens: int, micro_usd: int) -> ! {
+    let why = sys.budget_settle(held_tokens, held_micro_usd, tokens, micro_usd)
+    if !why.is_empty() {
+        return error(why)
+    }
+}

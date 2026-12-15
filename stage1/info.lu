@@ -520,6 +520,18 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.task_key" => FnSig{ params: [], ret: Ty.Str }
         // A text that no other call gives, for the header of a durable run.
         "sys.nonce" => FnSig{ params: [], ret: Ty.Str }
+        // Budgets (`std/budget`). A budget is a handle (`Atomic[int]` to the compiler);
+        // the limits are 0 for none, and a kind is 0 tokens, 1 money, 2 time.
+        "sys.budget_new" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int), param("ms", Ty.Int)], ret: Ty.Handle(HandleKind.Atomic, Ty.Int) }
+        "sys.budget_push" => FnSig{ params: [param("budget", Ty.Handle(HandleKind.Atomic, Ty.Int))], ret: Ty.Unit }
+        "sys.budget_pop" => FnSig{ params: [], ret: Ty.Unit }
+        "sys.budget_check" => FnSig{ params: [], ret: Ty.Str }
+        "sys.budget_charge" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Str }
+        "sys.budget_left" => FnSig{ params: [param("kind", Ty.Int)], ret: Ty.Int }
+        "sys.budget_reserve" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Bool }
+        "sys.budget_settle" => FnSig{ params: [param("held_tokens", Ty.Int), param("held_micro_usd", Ty.Int), param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Str }
+        "sys.budget_spent" => FnSig{ params: [param("budget", Ty.Handle(HandleKind.Atomic, Ty.Int)), param("kind", Ty.Int)], ret: Ty.Int }
+        "sys.budget_exceeded" => FnSig{ params: [param("budget", Ty.Handle(HandleKind.Atomic, Ty.Int))], ret: Ty.Int }
         _ => none
     }
 }

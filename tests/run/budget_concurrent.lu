@@ -1,0 +1,67 @@
+// Budgets count exactly when tasks charge at the same time: no charge is lost,
+// and exactly the charges after the limit fail.
+
+/// Charges `n` times one token and one micro-USD; how many charges failed.
+fn spend(n: int) -> int {
+    var failed = 0
+    for i in 0..n {
+        budget.charge(1, 1) or err {
+            failed += 1
+        }
+    }
+    return failed
+}
+
+fn main() {
+    // Eight tasks, room for all of it.
+    let roomy = Budget(Limits{ tokens: 100_000 })
+    var failed = 0
+    scope(roomy) {
+        var tasks: []Task[int] = []
+        for i in 0..8 {
+            tasks.push(spawn spend(1000))
+        }
+        for t in own tasks {
+            failed += t.wait()
+        }
+    }
+    var s = roomy.spent()
+    print("roomy: {s.tokens} tokens, {s.micro_usd} micro-USD, {failed} failed")
+
+    // Room for 5000 of the 8000: the last 3000 charges fail, whichever task makes them.
+    let tight = Budget(Limits{ tokens: 5000, micro_usd: 6000 })
+    failed = 0
+    scope(tight) {
+        var tasks: []Task[int] = []
+        for i in 0..8 {
+            tasks.push(spawn spend(1000))
+        }
+        for t in own tasks {
+            failed += t.wait()
+        }
+    }
+    s = tight.spent()
+    var ran_out = "nothing"
+    if let limit = tight.exceeded() {
+        ran_out = match limit {
+            Tokens => "tokens"
+            Money => "money"
+            Time => "time"
+        }
+    }
+    print("tight: {s.tokens} tokens, {s.micro_usd} micro-USD, {failed} failed, ran out of {ran_out}")
+
+    // Two budgets at once: both are charged by every task.
+    let a = Budget(Limits{ tokens: 100_000 })
+    let b = Budget(Limits{ tokens: 100_000 })
+    scope(a) {
+        scope(b) {
+            for i in 0..8 {
+                spawn spend(500)
+            }
+        }
+    }
+    let sa = a.spent()
+    let sb = b.spent()
+    print("nested: {sa.tokens} {sb.tokens}")
+}

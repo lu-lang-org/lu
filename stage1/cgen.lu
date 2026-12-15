@@ -2239,6 +2239,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             g.scopes.pop()
             g.task_scopes.pop()
             g.line("lu_scope_wait(&{sc});")
+            if opens_budget(body) {
+                g.line("lu_budget_pop();")
+            }
             g.end_scope(mark, body.stmts)
             return g.end_flat(saved)
         }
@@ -3713,7 +3716,7 @@ fn (g: mut Gen) bind_pattern(p: Pattern, enum_name: str, s: str) {
 fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) -> str {
     // Padded, since the default text of a call is built before it is chosen.
     var cs = args.clone()
-    for cs.len() < 3 {
+    for cs.len() < 4 {
         cs.push("")
     }
     let opt_str = c_type(Ty.Optional(Ty.Str))
@@ -3768,6 +3771,16 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "task_key_set" => "lu_task_key_set({cs[0]})"
         "task_key" => "lu_task_key()"
         "nonce" => "lu_nonce()"
+        "budget_new" => "lu_budget_new({cs[0]}, {cs[1]}, {cs[2]})"
+        "budget_push" => "lu_budget_push({cs[0]})"
+        "budget_pop" => "lu_budget_pop()"
+        "budget_check" => "lu_budget_check()"
+        "budget_charge" => "lu_budget_charge({cs[0]}, {cs[1]})"
+        "budget_left" => "lu_budget_left({cs[0]})"
+        "budget_reserve" => "lu_budget_reserve({cs[0]}, {cs[1]})"
+        "budget_settle" => "lu_budget_settle({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"
+        "budget_spent" => "lu_budget_spent({cs[0]}, {cs[1]})"
+        "budget_exceeded" => "lu_budget_exceeded({cs[0]})"
         "close" => "lu_sock_close({cs[0]})"
         "shutdown" => "lu_sock_shutdown({cs[0]})"
         "timeout" => "lu_sock_timeout({cs[0]}, {cs[1]})"

@@ -126,7 +126,7 @@ fn run_these(programs: Vec<common::Program>, configure: &(dyn Fn(&mut Command) +
                 let i = next.fetch_add(1, Ordering::SeqCst);
                 let Some(program) = programs.get(i) else { break };
                 let mut command = Command::new(common::lu());
-                command.arg("run").arg(&program.path).args(program.args());
+                command.arg("run").arg(&program.path).args(program.args()).envs(program.env());
                 configure(&mut command);
                 let output = command.output().unwrap();
                 let outcome = Outcome {
@@ -271,6 +271,7 @@ fn run_injected_batch(dir: &Path, library: &str, programs: Vec<(usize, common::P
                 let output = if built.status.success() {
                     Command::new(&exe)
                         .args(program.args())
+                        .envs(program.env())
                         .env("DYLD_INSERT_LIBRARIES", library)
                         .env("MALLOC_PROTECT_BEFORE", "0")
                         .output()

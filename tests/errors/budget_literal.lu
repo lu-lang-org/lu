@@ -1,0 +1,9 @@
+// error: a `Budget` cannot be written as a literal
+// A `Budget` holds a counter that only `Budget(limits)` makes: a literal would
+// forge one that the runtime reads past its end.
+fn main() {
+    let b = Budget{ budget__lim: Limits{ tokens: 5 }, budget__cell: Atomic(0) }
+    scope(b) {
+        print("never")
+    }
+}

@@ -1,0 +1,34 @@
+// The time of a budget counts while the tasks of its scope run (SPEC §10,
+// "Budgets"): the scope waits for them, and only then leaves the budget. A task
+// that nobody waits for is still inside the budget when its time is up.
+import "std/time"
+
+fn name(limit: ?Limit) -> str {
+    if let l = limit {
+        return match l {
+            Tokens => "tokens"
+            Money => "money"
+            Time => "time"
+        }
+    }
+    return "none"
+}
+
+fn main() {
+    let b = Budget(Limits{ time: 50ms })
+    scope(b) {
+        let t = spawn {
+            time.sleep(200)
+            budget.check() or err {
+                print("check failed: {err.message()}")
+                return
+            }
+            print("check passed after 200ms under a 50ms limit")
+        }
+    }
+    print("ran out of: {name(b.exceeded())}")
+    print("spent at least 200ms: {b.spent().time >= 190ms}")
+
+    // The budget is left after the tasks: code after the scope is not inside it.
+    print("left after the scope: {budget.left_time().is_none()}")
+}

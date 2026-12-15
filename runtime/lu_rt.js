@@ -367,9 +367,11 @@ function $keys(m) {
 // ------------------------------------------------------------------- scheduler
 
 class $Task {
-    constructor(gen, caps, key) {
+    constructor(gen, caps, key, budget) {
         this.gen = gen;
         this.caps = caps;
+        // The budgets the task runs within (`scope(...)`): a task starts with its spawner's.
+        this.budget = budget || null;
         // The key of the tool call the task runs (`durable.key()`): a task starts with its spawner's.
         this.key = key || "";
         this.done = false;
@@ -403,7 +405,7 @@ function $kick() {
 }
 
 function $spawn(body, scope) {
-    const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "");
+    const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "", $cur ? $cur.budget : null);
     if (scope) scope.push(t);
     $readyQ.push(t);
     return t;
@@ -742,6 +744,151 @@ function $atomic_add(a, n, site) {
     return a.v;
 }
 
+// --------------------------------------------------------------------- budgets
+// As in native code (SPEC §10, "Budgets"): a task has a stack of frames, one per
+// `scope(...)`, and starts with its spawner's. A budget does not interrupt anything:
+// the points that check it fail once it has run out. Tasks do not run in parallel
+// here, so nothing needs a lock.
+
+class $Budget {
+    constructor(tokens, micro, ms) {
+        this.v = 0;
+        this.lim_tokens = tokens;
+        this.lim_micro = micro;
+        this.lim_ms = ms;
+        this.used_tokens = 0;
+        this.used_micro = 0;
+        this.res_tokens = 0;
+        this.res_micro = 0;
+        this.exceeded = 0; // the first limit it ran out of: 1 tokens, 2 money, 3 time
+        this.active = 0;
+        this.since = 0;
+        this.acc = 0;
+    }
+}
+
+function $budget_new(tokens, micro, ms) {
+    return new $Budget(tokens, micro, ms);
+}
+
+function $budget_add(a, n) {
+    const sum = a + n;
+    return sum > $MAX ? $MAX : sum;
+}
+
+function $budget_elapsed(b, now) {
+    return b.acc + (b.active > 0 && now > b.since ? now - b.since : 0);
+}
+
+function $budget_state(b, now) {
+    if (b.exceeded === 0 && b.lim_ms > 0 && $budget_elapsed(b, now) >= b.lim_ms) b.exceeded = 3;
+    return b.exceeded;
+}
+
+// Each distinct budget of the task's stack, innermost first.
+function $budgets() {
+    const out = [];
+    for (let f = $cur ? $cur.budget : null; f; f = f.parent) {
+        if (!out.includes(f.b)) out.push(f.b);
+    }
+    return out;
+}
+
+function $budget_push(b) {
+    const now = Date.now();
+    if (b.active++ === 0) b.since = now;
+    $cur.budget = { b, parent: $cur.budget };
+}
+
+function $budget_pop() {
+    const f = $cur.budget;
+    if (!f) return;
+    const now = Date.now();
+    if (--f.b.active === 0 && now > f.b.since) f.b.acc += now - f.b.since;
+    $budget_state(f.b, now);
+    $cur.budget = f.parent;
+}
+
+function $budget_message(code, b, now) {
+    if (code === 1) return `the budget ran out of tokens: used ${b.used_tokens} of ${b.lim_tokens}`;
+    if (code === 2) return `the budget ran out of money: used ${b.used_micro} of ${b.lim_micro} micro-USD`;
+    if (code === 3) return `the budget ran out of time: ${$duration_str(b.lim_ms)}`;
+    return "";
+}
+
+// "" when no budget of the task has run out, else why.
+function $budget_failed(now) {
+    for (const b of $budgets()) {
+        const code = $budget_state(b, now);
+        if (code !== 0) return $budget_message(code, b, now);
+    }
+    return "";
+}
+
+function $budget_check() {
+    return $budget_failed(Date.now());
+}
+
+function $budget_use(b, tokens, micro) {
+    if (tokens > 0) {
+        b.used_tokens = $budget_add(b.used_tokens, tokens);
+        if (b.lim_tokens > 0 && b.used_tokens > b.lim_tokens && b.exceeded === 0) b.exceeded = 1;
+    }
+    if (micro > 0) {
+        b.used_micro = $budget_add(b.used_micro, micro);
+        if (b.lim_micro > 0 && b.used_micro > b.lim_micro && b.exceeded === 0) b.exceeded = 2;
+    }
+}
+
+function $budget_charge(tokens, micro) {
+    for (const b of $budgets()) $budget_use(b, tokens, micro);
+    return $budget_failed(Date.now());
+}
+
+// What is left of a limit (0 tokens, 1 money, 2 time in ms): the least over the stack, or -1.
+function $budget_left(kind) {
+    const now = Date.now();
+    let least = -1;
+    for (const b of $budgets()) {
+        const limit = kind === 0 ? b.lim_tokens : kind === 1 ? b.lim_micro : b.lim_ms;
+        if (limit <= 0) continue;
+        const gone = kind === 0 ? b.used_tokens + b.res_tokens : kind === 1 ? b.used_micro + b.res_micro : $budget_elapsed(b, now);
+        const left = gone >= limit ? 0 : limit - gone;
+        if (least < 0 || left < least) least = left;
+    }
+    return least;
+}
+
+function $budget_reserve(tokens, micro) {
+    const all = $budgets();
+    for (const b of all) {
+        if (b.lim_tokens > 0 && b.used_tokens + b.res_tokens + tokens > b.lim_tokens) return false;
+        if (b.lim_micro > 0 && b.used_micro + b.res_micro + micro > b.lim_micro) return false;
+    }
+    for (const b of all) {
+        b.res_tokens = $budget_add(b.res_tokens, tokens);
+        b.res_micro = $budget_add(b.res_micro, micro);
+    }
+    return true;
+}
+
+function $budget_settle(heldTokens, heldMicro, tokens, micro) {
+    for (const b of $budgets()) {
+        b.res_tokens = b.res_tokens > heldTokens ? b.res_tokens - heldTokens : 0;
+        b.res_micro = b.res_micro > heldMicro ? b.res_micro - heldMicro : 0;
+        $budget_use(b, tokens, micro);
+    }
+    return $budget_failed(Date.now());
+}
+
+function $budget_spent(b, kind) {
+    return kind === 0 ? b.used_tokens : kind === 1 ? b.used_micro : $budget_elapsed(b, Date.now());
+}
+
+function $budget_exceeded(b) {
+    return $budget_state(b, Date.now());
+}
+
 // ---------------------------------------------------------------- capabilities
 // As in native code: a task has a stack of frames; a closure carries the
 // frames it was created under (`link`).
@@ -973,9 +1120,15 @@ function* $http(method, url, lines, body) {
     if (denied) return $fail($caps_error(denied, "connect to", url, '`net("<host>")`'));
     const headers = $headers(lines);
     if (headers.error) return $fail($error(headers.error));
+    // A budget that has run out stops the request before it starts, and the time
+    // it has left is the request's timeout (SPEC §10, "Budgets").
+    const spent = $budget_check();
+    if (spent) return $fail($error(spent));
     // As in native code: redirects are not followed (a capability allows
     // the first host only), and a body is form data unless it says otherwise.
     const init = { method, headers: headers.h, redirect: "manual" };
+    const left = $budget_left(2);
+    if (left >= 0) init.signal = AbortSignal.timeout(Math.max(left, 1));
     if (body !== null) {
         init.body = body;
         if (!headers.h.has("content-type")) headers.h.set("content-type", "application/x-www-form-urlencoded");
@@ -983,7 +1136,7 @@ function* $http(method, url, lines, body) {
     const r = yield* $await(
         fetch($abs_url(url), init).then(async (res) => ({ status: res.status, redirect: res.type === "opaqueredirect", text: await res.text() }))
     );
-    if (r.error) return $fail($error("request failed: " + $reason(r.error)));
+    if (r.error) return $fail($error($budget_check() || "request failed: " + $reason(r.error)));
     const { status, text } = r.v;
     if (r.v.redirect) return $fail($error(`HTTP redirect from ${url}`));
     if (status < 200 || status > 299) return $fail($error(`HTTP ${status} from ${url}: ${text}`));
@@ -996,8 +1149,13 @@ function* $events(url) {
     if (!/^https?:\/\//.test($abs_url(url))) return $fail($error(`only http:// and https:// addresses are supported: \`${url}\``));
     const denied = $deny("net", $abs_url(url));
     if (denied) return $fail($caps_error(denied, "connect to", $host_port(url), '`net("<host>")`'));
-    const r = yield* $await(fetch($abs_url(url), { headers: { accept: "text/event-stream" }, redirect: "manual" }));
-    if (r.error) return $fail($error("request failed: " + $reason(r.error)));
+    const spent = $budget_check();
+    if (spent) return $fail($error(spent));
+    const init = { headers: { accept: "text/event-stream" }, redirect: "manual" };
+    const left = $budget_left(2);
+    if (left >= 0) init.signal = AbortSignal.timeout(Math.max(left, 1));
+    const r = yield* $await(fetch($abs_url(url), init));
+    if (r.error) return $fail($error($budget_check() || "request failed: " + $reason(r.error)));
     const res = r.v;
     if (res.type === "opaqueredirect") return $fail($error(`HTTP redirect from ${url}`));
     if (res.status < 200 || res.status > 299) return $fail($error(`HTTP ${res.status} from ${url}`));

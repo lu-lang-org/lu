@@ -58,12 +58,34 @@ struct ModelRequest {
     tools: []ToolSpec
     /// The JSON Schema the final answer must follow; `none` for plain text.
     output_schema: ?Json
+    /// The most tokens the answer may have; 0 is the provider's default. A model
+    /// that cannot limit its answer ignores it.
+    max_tokens: int
+}
+
+/// What one model call used (SPEC §10, "Budgets").
+copy struct Usage {
+    input_tokens: int
+    output_tokens: int
+    /// What it cost in micro-USD (millionths of a US dollar), when the model knows:
+    /// a provider does not say; `ai.priced` works it out.
+    micro_usd: ?int
+}
+
+/// What a model costs, in micro-USD for each million tokens: `Price{ input: 5_000_000,
+/// output: 25_000_000 }` is $5 and $25 (`ai.priced`).
+copy struct Price {
+    input: int
+    output: int
 }
 
 /// What a model answers: text, or tools to call.
 struct ModelResponse {
     text: str
     tool_calls: []ToolCall
+    /// What the call used. `none` when the model does not say, which a budget that
+    /// limits tokens or money refuses.
+    usage: ?Usage
 }
 
 /// A language model. A provider is any type with this method.
@@ -771,7 +793,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
     }
     let turns = if a.max_turns > 0 { a.max_turns } else { 10 }
     for turn in 0..turns {
-        let request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema }
+        let request = ModelRequest{ system: system, messages: messages.clone(), tools: specs.clone(), output_schema: schema, max_tokens: 0 }
         var response = ModelResponse{ text: "", tool_calls: [] }
         var recorded = false
         if let j = journal {
@@ -836,6 +858,8 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
         var parked: []bool = []
         var adds: []str = []
         var waiting: []ToolCall = []
+        // The error of a budget whose time ran out while a call waited for a person.
+        var expired = ""
         for model_call in response.tool_calls {
             let tool = Ai__find_tool(a.tools, model_call.name)
             seq += 1
@@ -944,10 +968,17 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                         if let hub = a.approvals {
                             let ticket = hub.Ai__wait_for(shown)
                             Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
-                            let yes = (<-ticket.answer) ?? false
-                            Ai__save_decision(j, call.id, yes, "person", 0)?
-                            if yes {
-                                denied = ""
+                            // When the time of a budget ran out first, nobody decided: the call
+                            // stays undecided (no decision, no result), and the ask fails with the
+                            // budget's error. A resume asks the person again.
+                            if let yes = hub.Ai__answer(ticket) {
+                                Ai__save_decision(j, call.id, yes, "person", 0)?
+                                if yes {
+                                    denied = ""
+                                }
+                            } else {
+                                park = true
+                                expired = Ai__expired()
                             }
                         } else {
                             // Nobody to ask: the run stops, and `durable.decide` answers it later.
@@ -962,7 +993,7 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                     // Waiting first, then said: an answer cannot come too early.
                     let ticket = hub.Ai__wait_for(shown)
                     Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
-                    if (<-ticket.answer) ?? false {
+                    if hub.Ai__answer(ticket) ?? false {
                         denied = ""
                     }
                 } else if under {
@@ -1036,12 +1067,17 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                                 if let hub = a.approvals {
                                     let ticket = hub.Ai__wait_for(shown)
                                     Ai__emit(events, Ai__event("approval", call.input.text(), real, ticket.id, started))
-                                    let yes = (<-ticket.answer) ?? false
-                                    Ai__save_decision(j, call.id, yes, "person", tries)?
-                                    if !yes {
-                                        denied = Ai__not_again(real)
-                                    } else if tool.is_none() {
-                                        denied = Ai__gone(real)
+                                    // As above: when the time ran out first, nothing is recorded.
+                                    if let yes = hub.Ai__answer(ticket) {
+                                        Ai__save_decision(j, call.id, yes, "person", tries)?
+                                        if !yes {
+                                            denied = Ai__not_again(real)
+                                        } else if tool.is_none() {
+                                            denied = Ai__gone(real)
+                                        }
+                                    } else {
+                                        park = true
+                                        expired = Ai__expired()
                                     }
                                 } else {
                                     // Nobody to ask: the run stops, and `durable.decide` answers it later.
@@ -1114,6 +1150,9 @@ fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journ
                 return error("run `{j.run}` is waiting for a person: {wanted.join(", ")}")
             }
         }
+        if expired != "" {
+            return error(expired)
+        }
     }
     if invalid != "" {
         return error("the answer of the model is not valid: {invalid}")
@@ -1137,9 +1176,14 @@ fn Ai__find_tool(tools: []Tool, name: str) -> ?Tool {
 /// program that reads `requests` or `pending`. Copies share the same waits.
 copy struct Approvals {
     waiting: Mutex[map[str]Ai__Waiting]
+    /// The ids of calls whose wait ended without a decision (a budget's time
+    /// ran out). No later call gets one of them, so a request that stayed in
+    /// `requests` can never be mistaken for a newer call.
+    retired: Mutex[map[str]bool]
     /// The calls that start waiting, as they arrive (only while someone has
     /// room for them: a full channel does not stop the agent). Their `id` is
-    /// the one to `decide`.
+    /// the one to `decide`. A call whose wait ended without a decision stays
+    /// here: `decide` answers `false` for it.
     requests: chan[ToolCall]
     count: Atomic[int]
 }
@@ -1156,7 +1200,8 @@ struct Ai__Ticket {
 
 fn ai__approvals() -> Approvals {
     let waiting: map[str]Ai__Waiting = {}
-    return Approvals{ waiting: Mutex(waiting), requests: chan[ToolCall](64), count: Atomic(0) }
+    let retired: map[str]bool = {}
+    return Approvals{ waiting: Mutex(waiting), retired: Mutex(retired), requests:chan[ToolCall](64), count: Atomic(0) }
 }
 
 /// Registers a call that waits for a decision, under an id no other waiting
@@ -1164,10 +1209,22 @@ fn ai__approvals() -> Approvals {
 fn (h: Approvals) Ai__wait_for(call: ToolCall) -> Ai__Ticket {
     let answer = chan[bool](1)
     let count = h.count
+    let retired = h.retired
     let id = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> str {
         var id = call.id
-        if id == "" || m.has(id) {
+        var taken = id == "" || m.has(id)
+        if !taken {
+            let probe = id
+            taken = retired.with(fn(r: mut map[str]bool) -> bool {
+                return r.has(probe)
+            })
+        }
+        for taken {
             id = "{call.id}-{count.add(1)}"
+            let probe = id
+            taken = m.has(id) || retired.with(fn(r: mut map[str]bool) -> bool {
+                return r.has(probe)
+            })
         }
         var waiting = call.clone()
         waiting.id = id
@@ -1181,6 +1238,51 @@ fn (h: Approvals) Ai__wait_for(call: ToolCall) -> Ai__Ticket {
         after(0) => {}
     }
     return Ai__Ticket{ id: id, answer: answer }
+}
+
+/// A person's answer to a waiting call. The wait ends when a time limit of the
+/// budgets the task runs inside is up (SPEC §10, "Budgets"): the call is then
+/// not decided (`none`), and no longer waits.
+fn (h: Approvals) Ai__answer(ticket: Ai__Ticket) -> ?bool {
+    let left = sys.budget_left(2)
+    if left < 0 {
+        return (<-ticket.answer) ?? false
+    }
+    var yes: ?bool = none
+    select {
+        v = <-ticket.answer => {
+            yes = v ?? false
+        }
+        after(left) => {}
+    }
+    if yes.is_none() {
+        let id = ticket.id
+        let retired = h.retired
+        let gone = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> bool {
+            let found = m.remove(id).is_some()
+            if found {
+                retired.with(fn(r: mut map[str]bool) -> bool {
+                    r.set(id, true)
+                    return true
+                })
+            }
+            return found
+        })
+        if !gone {
+            // `decide` took the call just now: its answer is in the channel.
+            return (<-ticket.answer) ?? false
+        }
+    }
+    return yes
+}
+
+/// The error of the budget whose time ran out while a call waited for a person.
+fn Ai__expired() -> str {
+    let why = sys.budget_check()
+    if why.is_empty() {
+        return "the budget ran out of time"
+    }
+    return why
 }
 
 /// Approves (or denies) the call `id`; `false` if no call with that id waits.
@@ -1230,13 +1332,72 @@ fn ai__model(spec: str) -> Model {
     }
     if provider == "openai" {
         let base = os.env("OPENAI_BASE_URL") ?? "https://api.openai.com/v1"
-        return Ai__OpenAI{ name: name, base: base, key_var: "OPENAI_API_KEY" }
+        return Ai__OpenAI{ name: name, base: base, key_var: "OPENAI_API_KEY", local: false }
     }
     if provider == "ollama" {
         let base = os.env("OLLAMA_BASE_URL") ?? "http://localhost:11434/v1"
-        return Ai__OpenAI{ name: name, base: base, key_var: "" }
+        return Ai__OpenAI{ name: name, base: base, key_var: "", local: true }
     }
     return Ai__NoModel{ reason: "unknown model `{spec}`: use \"anthropic/...\", \"openai/...\" or \"ollama/...\"" }
+}
+
+/// A model whose usage says what each call cost (SPEC §10, "Budgets"): the
+/// `micro_usd` of its usage is worked out from `price`, in micro-USD for each
+/// million tokens, and rounded up to the next micro-USD once per call. Providers do
+/// not say what a call cost, and Lu keeps no table of prices: they change faster
+/// than the language does. A usage that already has a cost keeps it, and a reply
+/// without usage stays without.
+fn ai__priced(model: own Model, price: Price) -> Model {
+    if price.input < 0 || price.output < 0 {
+        return Ai__NoModel{ reason: "ai.priced: a price cannot be negative" }
+    }
+    return Ai__Priced{ inner: model, price: price }
+}
+
+struct Ai__Priced {
+    inner: Model
+    price: Price
+}
+
+fn (m: Ai__Priced) complete(request: ModelRequest) -> ModelResponse! {
+    var reply = m.inner.complete(request)?
+    if let u = reply.usage {
+        if u.micro_usd.is_none() {
+            reply.usage = Usage{ input_tokens: u.input_tokens, output_tokens: u.output_tokens, micro_usd: Ai__cost(u, m.price) }
+        }
+    }
+    return reply
+}
+
+/// The most that `Ai__cost` works with, in micro-USD times a million: 2^52, which
+/// even JavaScript's numbers hold exactly. A call can cost no more than about
+/// $4,500; a bigger price or usage is clamped instead of overflowing.
+const AI__COST_CAP = 4_503_599_627_370_496
+
+fn Ai__mul_capped(tokens: int, price: int) -> int {
+    if tokens <= 0 || price <= 0 {
+        return 0
+    }
+    if tokens > AI__COST_CAP / price {
+        return AI__COST_CAP
+    }
+    return tokens * price
+}
+
+/// What a call cost, in micro-USD: the tokens times their prices, added, divided by a
+/// million and rounded up once.
+fn Ai__cost(u: Usage, price: Price) -> int {
+    let input = Ai__mul_capped(u.input_tokens, price.input)
+    let output = Ai__mul_capped(u.output_tokens, price.output)
+    var total = AI__COST_CAP
+    if output <= AI__COST_CAP - input {
+        total = input + output
+    }
+    let whole = total / 1_000_000
+    if total % 1_000_000 > 0 {
+        return whole + 1
+    }
+    return whole
 }
 
 /// A model that cannot be used, and says why when asked.
@@ -1287,8 +1448,15 @@ struct Ai__ARequest {
     tools: ?[]Ai__ATool
 }
 
+/// Both fields can be missing: a reply with a partial `usage` still decodes.
+struct Ai__AUsage {
+    input_tokens: ?int
+    output_tokens: ?int
+}
+
 struct Ai__AReply {
     content: []Ai__ABlock
+    usage: ?Ai__AUsage
 }
 
 fn Ai__ablock(kind: str) -> Ai__ABlock {
@@ -1333,7 +1501,8 @@ fn Ai__anthropic_request(model: str, request: ModelRequest) -> Ai__ARequest {
         tools.push(Ai__ATool{ name: t.name, description: t.description, input_schema: t.schema })
     }
     let listed: ?[]Ai__ATool = if tools.is_empty() { none } else { tools }
-    return Ai__ARequest{ model: model, max_tokens: 4096, system: request.system, messages: messages, tools: listed }
+    let limit = if request.max_tokens > 0 { request.max_tokens } else { 4096 }
+    return Ai__ARequest{ model: model, max_tokens: limit, system: request.system, messages: messages, tools: listed }
 }
 
 fn Ai__anthropic_reply(text: str) -> ModelResponse! {
@@ -1346,6 +1515,12 @@ fn Ai__anthropic_reply(text: str) -> ModelResponse! {
         if block.type_ == "tool_use" {
             let input = block.input ?? Ai__empty_object()
             out.tool_calls.push(ToolCall{ id: block.id ?? "", name: block.name ?? "", input: input })
+        }
+    }
+    if let u = reply.usage {
+        // A usage with neither number says nothing: the model did not report.
+        if u.input_tokens.is_some() || u.output_tokens.is_some() {
+            out.usage = Usage{ input_tokens: u.input_tokens ?? 0, output_tokens: u.output_tokens ?? 0, micro_usd: none }
         }
     }
     return out
@@ -1370,6 +1545,9 @@ struct Ai__OpenAI {
     base: str
     /// The environment variable with the API key; "" for none.
     key_var: str
+    /// A local server (Ollama), which takes `max_tokens` where OpenAI takes
+    /// `max_completion_tokens`.
+    local: bool
 }
 
 struct Ai__OFunctionCall {
@@ -1405,17 +1583,26 @@ struct Ai__ORequest {
     model: str
     messages: []Ai__OMessage
     tools: ?[]Ai__OTool
+    max_completion_tokens: ?int
+    max_tokens: ?int
 }
 
 struct Ai__OChoice {
     message: Ai__OMessage
 }
 
-struct Ai__OReply {
-    choices: []Ai__OChoice
+/// Both fields can be missing, as for Anthropic.
+struct Ai__OUsage {
+    prompt_tokens: ?int
+    completion_tokens: ?int
 }
 
-fn Ai__openai_request(model: str, request: ModelRequest) -> Ai__ORequest {
+struct Ai__OReply {
+    choices: []Ai__OChoice
+    usage: ?Ai__OUsage
+}
+
+fn Ai__openai_request(model: str, request: ModelRequest, local: bool) -> Ai__ORequest {
     var messages = [Ai__OMessage{ role: "system", content: request.system, tool_calls: none, tool_call_id: none }]
     for m in request.messages {
         var calls: []Ai__OToolCall = []
@@ -1434,7 +1621,17 @@ fn Ai__openai_request(model: str, request: ModelRequest) -> Ai__ORequest {
         tools.push(Ai__OTool{ type_: "function", function: function })
     }
     let listed: ?[]Ai__OTool = if tools.is_empty() { none } else { tools }
-    return Ai__ORequest{ model: model, messages: messages, tools: listed }
+    // The limit goes in the field the server knows: OpenAI's newer models refuse
+    // `max_tokens`, and a local server may not know the new name.
+    var out = Ai__ORequest{ model: model, messages: messages, tools: listed }
+    if request.max_tokens > 0 {
+        if local {
+            out.max_tokens = request.max_tokens
+        } else {
+            out.max_completion_tokens = request.max_tokens
+        }
+    }
+    return out
 }
 
 fn Ai__openai_reply(text: str) -> ModelResponse! {
@@ -1450,6 +1647,11 @@ fn Ai__openai_reply(text: str) -> ModelResponse! {
         let input = ai__json(arguments) or (ai__json(ai__to_json("not JSON: {arguments}")) or Ai__empty_object())
         out.tool_calls.push(ToolCall{ id: call.id, name: call.function.name, input: input })
     }
+    if let u = reply.usage {
+        if u.prompt_tokens.is_some() || u.completion_tokens.is_some() {
+            out.usage = Usage{ input_tokens: u.prompt_tokens ?? 0, output_tokens: u.completion_tokens ?? 0, micro_usd: none }
+        }
+    }
     return out
 }
 
@@ -1462,7 +1664,7 @@ fn (m: Ai__OpenAI) complete(request: ModelRequest) -> ModelResponse! {
         }
         headers.push("authorization: Bearer {key}")
     }
-    let body = ai__to_json(Ai__openai_request(m.name, request))
+    let body = ai__to_json(Ai__openai_request(m.name, request, m.local))
     let text = http.post("{m.base}/chat/completions", headers, body)?
     return Ai__openai_reply(text)
 }
@@ -1476,10 +1678,52 @@ struct Mock__Model {
 
 fn (m: Mock__Model) complete(request: ModelRequest) -> ModelResponse! {
     let next = m.replies.with(fn(rs: mut []ModelResponse) -> ?ModelResponse { return rs.pop() })
-    if let r = next {
+    if let found = next {
+        var r = found
+        // Every reply reports its usage: the numbers it was given (`mock.usage`), or an
+        // estimate that is the same on every run.
+        if r.usage.is_none() {
+            let input = Mock__tokens(Mock__request_bytes(request))
+            let output = Mock__tokens(Mock__reply_bytes(r))
+            r.usage = Usage{ input_tokens: input, output_tokens: output, micro_usd: none }
+        }
         return r
     }
     return error("the mock model has no more replies")
+}
+
+/// The tokens of the mock's estimate for `bytes` bytes: one for every 4, and at least 1.
+fn Mock__tokens(bytes: int) -> int {
+    let n = bytes / 4
+    if n < 1 {
+        return 1
+    }
+    return n
+}
+
+/// The bytes of a request: the system text, the messages and the calls in them, and
+/// the tools.
+fn Mock__request_bytes(request: ModelRequest) -> int {
+    var n = request.system.len()
+    for m in request.messages {
+        n += m.content.len()
+        for c in m.tool_calls {
+            n += c.name.len() + c.input.trust("the mock counts bytes").text().len()
+        }
+    }
+    for t in request.tools {
+        n += t.name.len() + t.description.len() + t.schema.text().len()
+    }
+    return n
+}
+
+/// The bytes of a reply: its text and the calls it makes.
+fn Mock__reply_bytes(reply: ModelResponse) -> int {
+    var n = reply.text.len()
+    for c in reply.tool_calls {
+        n += c.name.len() + c.input.trust("the mock counts bytes").text().len()
+    }
+    return n
 }
 
 /// A model answering with `replies`, one per call.
@@ -1491,6 +1735,14 @@ fn mock__model(replies: own []ModelResponse) -> Model {
         i -= 1
     }
     return Mock__Model{ replies: Mutex(reversed) }
+}
+
+/// `reply`, reporting exactly `input` and `output` tokens (and no cost), in place of
+/// the estimate the mock gives a reply.
+fn mock__usage(reply: own ModelResponse, input: int, output: int) -> ModelResponse {
+    var out = reply
+    out.usage = Usage{ input_tokens: input, output_tokens: output, micro_usd: none }
+    return out
 }
 
 /// A reply with text.

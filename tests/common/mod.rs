@@ -104,6 +104,13 @@ impl Program {
     pub fn args(&self) -> Vec<String> {
         header(&self.source(), "args").map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default()
     }
+
+    /// The environment variables the header asks for: `// env: NAME=value OTHER=value`.
+    pub fn env(&self) -> Vec<(String, String)> {
+        header(&self.source(), "env")
+            .map(|e| e.split_whitespace().filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
+            .unwrap_or_default()
+    }
 }
 
 /// Every program that runs natively: `run`, then `modules`, then

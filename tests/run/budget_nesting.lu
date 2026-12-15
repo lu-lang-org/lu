@@ -1,0 +1,183 @@
+// Budgets (SPEC §10, "Budgets"): `scope(...)`, nesting (what is left is the
+// least over every level), tasks that inherit the budget, a budget shared by
+// several scopes, and closures, which run under the budgets of where they are
+// called. Everything is charged by hand with `budget.charge`, one task at a
+// time, so the totals are exact.
+
+fn show(left: ?int) -> str {
+    if let n = left {
+        return "{n}"
+    }
+    return "none"
+}
+
+fn why(b: Budget) -> str {
+    if let limit = b.exceeded() {
+        return match limit {
+            Tokens => "tokens"
+            Money => "money"
+            Time => "time"
+        }
+    }
+    return "nothing"
+}
+
+fn report(name: str, b: Budget) {
+    let s = b.spent()
+    print("{name}: {s.tokens} tokens, {s.micro_usd} micro-USD, ran out of {why(b)}")
+}
+
+fn charge(tokens: int) {
+    budget.charge(tokens, 0) or err {
+        print("  charge {tokens}: {err.message()}")
+    }
+}
+
+/// A detached task: the scope that calls this does not wait for it.
+fn start(go: chan[int], done: chan[bool]) {
+    spawn {
+        let n = <-go ?? 0
+        charge(n)
+        done <- true
+    }
+}
+
+fn main() {
+    // Outside every budget there is nothing to ask.
+    print("outside: {show(budget.left_tokens())} {show(budget.left_money())}")
+    budget.check() or err {
+        print("unexpected: {err.message()}")
+    }
+
+    // One budget, and what the code after the scope can read.
+    let outer = Budget(Limits{ tokens: 100, micro_usd: 1_000 })
+    let lim = outer.limits()
+    print("limits: {lim.tokens} {lim.micro_usd} {lim.time}")
+    scope(outer) {
+        print("inside: {show(budget.left_tokens())} {show(budget.left_money())}")
+        charge(30)
+        print("after 30: {show(budget.left_tokens())}")
+    }
+    report("outer", outer)
+
+    // An inner budget with more than the outer one has: the outer limit wins.
+    let roomy = Budget(Limits{ tokens: 500 })
+    scope(outer) {
+        scope(roomy) {
+            print("roomy: {show(budget.left_tokens())}")
+            charge(50)
+            print("roomy: {show(budget.left_tokens())}")
+        }
+        print("back in outer: {show(budget.left_tokens())}")
+    }
+    report("outer", outer)
+    report("roomy", roomy)
+
+    // An inner budget with less: it runs out alone, and the outer one goes on.
+    let tight = Budget(Limits{ tokens: 10 })
+    scope(outer) {
+        scope(tight) {
+            print("tight: {show(budget.left_tokens())}")
+            charge(4)
+            charge(12)
+            charge(1)
+        }
+        print("outer goes on: {show(budget.left_tokens())}")
+        budget.check() or err {
+            print("unexpected: {err.message()}")
+        }
+    }
+    report("tight", tight)
+    report("outer", outer)
+
+    // The outer budget runs out inside an inner one: the error is the outer's.
+    scope(outer) {
+        scope(roomy) {
+            charge(100)
+            budget.check() or err {
+                print("check: {err.message()}")
+            }
+        }
+    }
+    report("outer", outer)
+    report("roomy", roomy)
+
+    // A `Limits` is a budget of its own, and the same budget twice counts once.
+    let same = Budget(Limits{ tokens: 20 })
+    scope(Limits{ tokens: 25 }) {
+        scope(same) {
+            scope(same) {
+                charge(8)
+                print("same: {show(budget.left_tokens())}")
+            }
+        }
+    }
+    report("same", same)
+    let limits = Limits{ tokens: 7 }
+    scope(limits) {
+        print("limits: {show(budget.left_tokens())}")
+    }
+    scope(limits) {
+        print("limits again: {show(budget.left_tokens())}")
+    }
+
+    // A budget shared by two scopes, one after the other, adds up.
+    let shared = Budget(Limits{ tokens: 40 })
+    scope(shared) {
+        charge(15)
+    }
+    scope(shared) {
+        print("shared: {show(budget.left_tokens())}")
+        charge(15)
+    }
+    report("shared", shared)
+
+    // A task runs inside the budgets of the code that spawned it, at any depth.
+    let team = Budget(Limits{ tokens: 100 })
+    scope(team) {
+        let first = spawn {
+            charge(10)
+            let inner = spawn {
+                charge(5)
+                return show(budget.left_tokens())
+            }
+            return inner.wait()
+        }
+        print("first task sees: {first.wait()}")
+        let second = spawn {
+            charge(20)
+            return show(budget.left_tokens())
+        }
+        print("second task sees: {second.wait()}")
+        print("scope sees: {show(budget.left_tokens())}")
+    }
+    report("team", team)
+
+    // A task that outlives the code that started it keeps the budget it started under.
+    let late = Budget(Limits{ tokens: 50 })
+    let go = chan[int](1)
+    let done = chan[bool](1)
+    scope(late) {
+        start(go, done)
+    }
+    go <- 7
+    let finished = <-done ?? false
+    print("detached task finished: {finished}")
+    report("late", late)
+
+    // A closure runs under the budgets of where it is called, not where it was made.
+    let spend = fn(n: int) {
+        charge(n)
+    }
+    let closure_budget = Budget(Limits{ tokens: 30 })
+    spend(3)
+    print("closure outside: {show(budget.left_tokens())}")
+    scope(closure_budget) {
+        spend(4)
+        let inside = fn() -> str {
+            return show(budget.left_tokens())
+        }
+        print("closure inside: {inside()}")
+    }
+    report("closure", closure_budget)
+}

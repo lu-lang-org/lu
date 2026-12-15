@@ -344,12 +344,22 @@ fn http__events(url: str) -> chan[str]! {
     if !url.starts_with("http://") {
         return error("only http:// addresses are supported: `{url}`")
     }
+    // A budget that has run out stops the request before it starts, and the time it
+    // has left ends the wait for the server (SPEC §10, "Budgets").
+    let spent = sys.budget_check()
+    if !spent.is_empty() {
+        return error(spent)
+    }
+    let left = sys.budget_left(2)
     let rest = url.slice(7, url.len())
     let slash = rest.find("/") ?? rest.len()
     let host = rest.slice(0, slash)
     let addr = if host.contains(":") { host } else { "{host}:80" }
     let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
     let socket = sys.connect(addr)?
+    if left >= 0 {
+        sys.timeout(socket, if left < 1 { 1 } else { left })
+    }
     let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
     sys.write(socket, request) or err {
         sys.close(socket)
@@ -381,6 +391,10 @@ fn Http__read_events(socket: int, chunked: bool, events: chan[str]) {
     var name = ""
     var data: ?str = none
     for {
+        // The stream ends when the budget of the task that asked for it runs out.
+        if !sys.budget_check().is_empty() {
+            return
+        }
         let next = Http__next_line(socket, chunked, mut buffer) or err { return }
         var line = next ?? ""
         if next.is_none() {

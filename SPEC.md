@@ -1178,9 +1178,9 @@ fn route(req: Request, approvals: Approvals) -> Response {
 |---|---|
 | `decide(id, approve)` | answers the call `id`; `false` if no call with that id waits |
 | `pending()` | the calls waiting for a decision |
-| `requests` | a `chan[ToolCall]` that also receives each call as it starts waiting (it holds 64; past that, calls are only in `pending`) |
+| `requests` | a `chan[ToolCall]` that also receives each call as it starts waiting (it holds 64; past that, calls are only in `pending`). A request stays in it after its call stopped waiting (a budget's time ran out first, see "Budgets"): `decide` answers `false` for it, so a loop that reads `requests` goes on to the next one when `decide` is `false` |
 
-The id to decide is the one in the `approval` event, in `pending` and in `requests`: the loop's own id for the call (`call-1`, `call-2`...: numbered in each run, never the model's id), or `"<id>-<n>"` when another waiting call already has it (two agents sharing one `Approvals` both have a `call-1`). The `input` of the calls `Approvals` gives is `Untrusted[Json]`: a person's UI can show it, and code that acts on it has to vouch for it. `Approvals` is a copy type: every copy shares the same waits.
+The id to decide is the one in the `approval` event, in `pending` and in `requests`: the loop's own id for the call (`call-1`, `call-2`...: numbered in each run, never the model's id), or `"<id>-<n>"` when another call already has it, waiting or ended without a decision (two agents sharing one `Approvals` both have a `call-1`, and the call that comes after a timed-out one never gets its id: an old request cannot be taken for a new call). The `input` of the calls `Approvals` gives is `Untrusted[Json]`: a person's UI can show it, and code that acts on it has to vouch for it. `Approvals` is a copy type: every copy shares the same waits.
 
 ### Capabilities
 
@@ -1976,7 +1976,7 @@ What a durable run does not do, so that nobody counts on it:
 
 ### Budgets
 
-**Draft (M17, in progress).** Only `Duration` exists (see "Durations"); the rest of this section is not implemented yet. §18 tracks it.
+**Draft (M17, in progress).** Implemented so far: `Duration` (S1); `scope(...)`, `Budget`, `Limits`, the per-task budget stack, the time deadline at the points that check it, and `std/budget` (S2-S3); `Usage`, `Price`, `ModelRequest.max_tokens`, `ModelResponse.usage`, provider usage, `ai.priced` and the mock's usage (S4). Not yet: charging a model call and the agent's `limits` (S5), the `usage` event and durable replay (S6-S7). §18 tracks it.
 
 An agent that loops, or a fan-out of agents, can spend without bound: tokens, money and time. A **budget** bounds a block of code and everything that runs inside it: the agents it asks (and the agents that their tools ask), the tasks it spawns, and their tool calls and requests.
 
@@ -2005,7 +2005,8 @@ struct Limits {
     tokens: int
     /// Money, in millionths of a US dollar: 500_000 is $0.50.
     micro_usd: int
-    /// Wall-clock time from when the scope starts.
+    /// Wall-clock time the budget's scopes run: from when a scope starts until its
+    /// block and the tasks it started have ended. Time between scopes is not counted.
     time: Duration
 }
 
@@ -2030,6 +2031,15 @@ enum Limit { Tokens, Money, Time }
 
 `Budget`, `Limits`, `Spent` and `Limit` are reserved type names. The compiler adds `std/budget` to every program that uses `scope(...)` or names these types, as it adds `std/ai` to programs with tools.
 
+What the implementation settles:
+
+- `Limits`, `Spent` and `Budget` are copy types. A negative limit is an error: at compile time in a `Limits{ ... }` literal, and a panic in `Budget(limits)` otherwise. `0` means no limit.
+- `scope(x) { body }` is syntax for entering `x`'s budget, running `body` and leaving it. `return`, `break`, `continue` and `?` cannot leave a `scope`, so leaving is always paired. `x` that is neither a `Budget` nor a `Limits` is an error.
+- Each task has its own top of a stack of budgets. A spawned task starts with its parent's top, and the Wasm scheduler switches the top with the task, as it does for capabilities. A budget that appears twice in the stack counts once.
+- A charge goes to every budget in the stack under one lock, so it is atomic across them and across tasks. A charge is always counted, even when it takes the budget past its limit; it then fails with the error of the first limit passed, which stays.
+- Time counts while a scope of that budget is running: from the start of the scope until the scope has waited for its tasks, so a task that nobody waits for is still inside the budget when its time is up. A budget used again later is not charged for what went by between its scopes. A time limit is passed when the elapsed time reaches it. (The scope pops the budget after its implicit join of tasks, not at the end of its block.)
+- `std/budget` has `budget.check()`, `budget.charge(tokens, micro_usd)` (negative numbers are an error), `budget.left_tokens()`, `budget.left_money()` and `budget.left_time()`.
+
 Money is an integer because Lu has no floating point yet, and money should not be rounded. Even one token of the cheapest model costs a fraction of a micro-dollar, so a call's cost is rounded up once per call, to the next micro-dollar.
 
 #### What counts
@@ -2038,7 +2048,7 @@ Money is an integer because Lu has no floating point yet, and money should not b
 |---|---|---|
 | `tokens` | when a model answers | the usage the model reports |
 | `micro_usd` | when a model answers | the cost in that usage, or its tokens times the model's price |
-| `time` | continuously: it is a deadline | the wall clock, from the start of the scope. Waits count, including waits for a person. |
+| `time` | continuously: it is a deadline | the wall clock while a scope of the budget runs, the tasks of the scope included. Waits count, including waits for a person. |
 
 Code that pays for something else (a paid search API, say) charges for it with `budget.charge(tokens, micro_usd)`.
 
@@ -2047,7 +2057,7 @@ Code that pays for something else (a paid search API, say) charges for it with `
 - **Tasks.** A task runs inside the budgets of the code that spawned it, at any depth: the tasks of the scope, the tasks they spawn, a detached task, and the tasks the agent loop starts for tool calls. Like capabilities, budgets follow tasks, not values. Unlike capabilities, a closure runs under the budgets of the place where it is called.
 - **Nesting.** A charge goes to every budget the task runs inside, innermost first. So what is left inside a scope is the least of what each of those budgets has left: the inner budget's own limit, or what is left of an outer one. An inner budget never gives more than its outer budget has.
 - **Agents.** `Agent` gets a field `limits: ?Limits`. With it, each `ask` (and `stream`) runs within a budget of those limits, inside the caller's budgets. A tool that asks another agent charges the same budgets, so a budget around the outer agent also bounds the agents its tools ask.
-- **Concurrency.** Each budget counts with atomics, so charges from tasks running in parallel add up exactly. Before each model call, the loop reserves its largest possible output on every budget and asks the model for no more than the least that is left (`max_tokens`). When the answer arrives, the real usage replaces the reservation. So output never goes past a limit. Tokens can go past a limit only by the input of the calls that were already in flight when it ran out.
+- **Concurrency.** Each budget counts under one lock (all the budgets a charge goes to change together), so charges from tasks running in parallel add up exactly. Before each model call, the loop reserves its largest possible output on every budget and asks the model for no more than the least that is left (`max_tokens`). When the answer arrives, the real usage replaces the reservation. So output never goes past a limit. Tokens can go past a limit only by the input of the calls that were already in flight when it ran out.
 
 #### When a budget runs out
 
@@ -2057,7 +2067,7 @@ Lu cannot stop a task from the outside (§16), so a budget stops work at the **p
 - a tool call, before it starts;
 - `http.get`, `http.post` and `http.events`, which also take the time that is left as their timeout (`curl --max-time` natively, an `AbortSignal` in JavaScript);
 - `budget.check()` and `budget.charge(...)`;
-- a wait for a person in the agent loop, which ends when the time runs out.
+- a wait for a person in the agent loop, which ends when the time runs out: nobody decided, so no decision is recorded. Without a durable run the call is denied. In a durable run the call stays undecided: it has no decision and no result, the ask fails with the budget's error, and a resume with more time asks the person again. (`http.get`, `http.post` and `http.events` are implemented; natively the time left is `--max-time`, and the error is the budget's, not "request failed".)
 
 Once a budget has run out, each of these points fails at once, in every task inside it. The error names the limit and the budget that ran out:
 
@@ -2081,19 +2091,22 @@ A budget does not stop code that never reaches one of those points: a loop of pu
 
 ```lu
 /// What one model call used.
-struct Usage {
+copy struct Usage {
     input_tokens: int
     output_tokens: int
-    /// What it cost, when the provider reports it.
+    /// What it cost, when the model knows (`ai.priced`): a provider does not say.
     micro_usd: ?int
 }
+
+/// What a model costs, in micro-USD for each million tokens.
+copy struct Price { input: int, output: int }
 
 struct ModelRequest { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json, max_tokens: int }   // 0: the provider's default
 struct ModelResponse { text: str, tool_calls: []ToolCall, usage: ?Usage }
 ```
 
-- The providers fill `usage` from the reply: `usage.input_tokens` and `usage.output_tokens` from Anthropic, and `usage.prompt_tokens` and `usage.completion_tokens` from OpenAI and Ollama. They send `max_tokens` as the provider's own field (`max_tokens`, `max_completion_tokens`).
-- **Prices.** Providers do not report what a call cost. `ai.priced(model, Price{ input: 5_000_000, output: 25_000_000 })` gives a model whose usage includes `micro_usd`, computed from prices in micro-dollars per million tokens. Lu keeps no table of prices: they change faster than the language does.
+- The providers fill `usage` from the reply: `usage.input_tokens` and `usage.output_tokens` from Anthropic, and `usage.prompt_tokens` and `usage.completion_tokens` from OpenAI and Ollama. They send `max_tokens` as the provider's own field: `max_tokens` to Anthropic (4096 when it is 0) and to Ollama, `max_completion_tokens` to OpenAI (nothing when it is 0, for those two). A struct literal can leave out a field whose type has a zero value, so existing `ModelRequest` literals (`max_tokens` is 0) and `ModelResponse` literals (`usage` is `none`) still compile. A `usage` that is partial (one number missing, read as 0) or empty (read as `none`) still decodes.
+- **Prices.** Providers do not report what a call cost. `ai.priced(model, Price{ input: 5_000_000, output: 25_000_000 })` gives a model whose usage includes `micro_usd`, computed from prices in micro-dollars per million tokens. Lu keeps no table of prices: they change faster than the language does. The cost is `(input_tokens * price.input + output_tokens * price.output)` divided by a million and rounded up once per call; a call that would cost more than about $4,500 is clamped to that, instead of overflowing. A usage that already has a `micro_usd` keeps it, and a reply without usage stays without. A negative price makes the model fail every call.
 - **Measuring is required under a limit.** Under a budget that limits tokens or money, a response without `usage` fails with `the budget limits tokens, but the model did not report its usage`. Under a money limit, a usage without `micro_usd` fails with ``the budget limits money, but the model has no price: wrap it with `ai.priced(model, Price{ ... })` ``. A budget that cannot measure is not a budget. Without such limits, `usage` is optional, and existing models work unchanged.
 - **The mock** reports usage on every reply. By default it reports an estimate that is the same on every run: a token for every 4 bytes of the request and of the reply, and at least 1. `mock.usage(reply, input, output)` gives a reply that reports exactly those numbers.
 - `stream` sends a `usage` event after each answer of the model. Its `text` is the `Usage` as JSON.
@@ -2189,8 +2202,10 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 struct ToolCall { id: str, name: str, input: Untrusted[Json], untrusted_from: []str, in_doubt: bool }
 struct Message { role: str, content: str, tool_calls: []ToolCall, tool_call_id: str }   // "user", "assistant", "tool"
 struct ToolSpec { name: str, description: str, schema: Json }
-struct ModelRequest { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json }
-struct ModelResponse { text: str, tool_calls: []ToolCall }
+struct ModelRequest { system: str, messages: []Message, tools: []ToolSpec, output_schema: ?Json, max_tokens: int }   // 0: the provider's default
+copy struct Usage { input_tokens: int, output_tokens: int, micro_usd: ?int }
+copy struct Price { input: int, output: int }   // micro-USD for each million tokens; see `ai.priced`
+struct ModelResponse { text: str, tool_calls: []ToolCall, usage: ?Usage }
 interface Model { fn complete(request: ModelRequest) -> ModelResponse! }
 struct Tool { spec: ToolSpec, run: fn(Json) -> Untrusted[str]!, approval: bool, trusted: bool, contained: bool, bounded: bool, private: bool, idempotent: bool }
 struct Agent[T] { model: Model, instructions: str, tools: []Tool, max_turns: int, approvals: ?Approvals, approve: ?fn(ToolCall) -> bool }

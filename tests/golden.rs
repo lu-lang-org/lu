@@ -5,6 +5,7 @@
 //!   - `// panic: <text>`: the program panics (exit code 101) with `<text>` on stderr.
 //!   - `// exit: <code> <text>`: the program exits with `<code>` and `<text>` on stderr.
 //!   - `// args: a b c`: arguments passed to the program.
+//!   - `// env: NAME=value OTHER=value`: environment variables it runs with.
 //!   - `// js: no, <reason>`: the program does not run in JavaScript.
 //!   - `// wasm: no, <reason>`: the program does not run in WebAssembly.
 //!   Every other one is also compiled to WebAssembly and run with wasmtime or
@@ -81,7 +82,7 @@ fn run_all(target: Option<&str>) {
         if let Some(target) = target {
             command.arg(format!("--{target}"));
         }
-        let output = command.arg(&program.path).args(program.args()).output().unwrap();
+        let output = command.arg(&program.path).args(program.args()).envs(program.env()).output().unwrap();
         let problems = common::problems(&src, &program.expected(), &output);
         if !problems.is_empty() {
             failures.push(format!("{}:\n{}", program.id, problems.join("\n")));

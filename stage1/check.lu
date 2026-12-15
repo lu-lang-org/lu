@@ -243,6 +243,8 @@ fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
     } else if name == "Error" || name == "Json" || name == "Duration" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
+    } else if span.start < c.std_from && is_budget_name(name) {
+        c.error_help("`{name}` is a reserved type name", span, "rename it: budgets use this name (§10, \"Budgets\")")
     } else if name == "Eq" || name == "Ordered" || name == "Hash" || name == "Clone" {
         c.error("`{name}` is a built-in bound and cannot be redefined", span)
     } else if names.has(name) {
@@ -317,13 +319,13 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget"
                 if known || std_only {
                     // Imports apply to the whole module, so several files may import the same module.
                     let parts = path.split("/")
                     c.imports.set(parts[parts.len() - 1], true)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui` and `std/durable`")
+                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui`, `std/durable` and `std/budget`")
                 }
             }
             Interface(i) => {
@@ -4176,6 +4178,29 @@ fn shown_fn(name: str) -> str {
     return name
 }
 
+/// The operand of `scope(...)`: a `Budget`, or a `Limits` for a budget of its own.
+/// Either is boxed as `Budget__Scoped`, which opens it (`std/budget`).
+fn (c: mut Checker) check_budget_enter(operand: Expr) -> Ty {
+    let ty = c.check_value(operand, none)
+    if is_bad(ty) {
+        return Ty.Unit
+    }
+    var fits_scope = false
+    match ty {
+        Struct(name, args) => {
+            fits_scope = name == "Budget" || name == "Limits"
+        }
+        _ => {}
+    }
+    if !fits_scope {
+        c.error_help("`scope(...)` takes a `Budget` or `Limits`, found `{show(ty)}`", operand.span, "write `scope(Limits\{ tokens: 50_000 \}) \{ ... \}`")
+        return Ty.Unit
+    }
+    c.info.arg_modes.set(operand.id, Mode.Read)
+    c.set_coercion(operand.id, Coercion.Dyn(Ty.Iface("Budget__Scoped", [])))
+    return Ty.Unit
+}
+
 fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_args: []TypeExpr, args: []Arg, expected: ?Ty) -> Ty {
     // Capability frames, around calls of limited functions (see `tools.lu`).
     if callee == "ai__caps_push" || callee == "ai__caps_pop" {
@@ -4186,6 +4211,10 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
         c.check_args("`{callee}`", callee_span, params, [], args)
         return Ty.Unit
+    }
+    // The start of `scope(b) { ... }` (see `scope_expr` in the parser).
+    if callee == "budget__enter" && args.len() == 1 {
+        return c.check_budget_enter(args[0].e)
     }
     if let op = json_op_from_name(callee) {
         if c.lookup(callee).is_none() && !c.info.fns.has(callee) {
@@ -5048,7 +5077,9 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
     if args.len() != params.len() {
         let s = if params.len() == 1 { "" } else { "s" }
         let verb = if args.len() == 1 { "was" } else { "were" }
-        c.error("{callee} takes {params.len()} argument{s}, but {args.len()} {verb} given", span)
+        // `Budget(limits)` is written that way; the parser calls it `budget__new`.
+        let shown = if callee == "`budget__new`" { "`Budget`" } else { callee }
+        c.error("{shown} takes {params.len()} argument{s}, but {args.len()} {verb} given", span)
     }
     // Arguments typed by their context (`[]`, `none`...) go last.
     var order: []int = []
@@ -5159,8 +5190,46 @@ fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
     return ret
 }
 
+/// A negative limit written in a `Limits` literal (SPEC §10, "Budgets").
+fn (c: mut Checker) check_limits_literal(fields: []FieldInit) {
+    for f in fields {
+        var negative = false
+        match f.value.kind {
+            Int(n) => {
+                negative = n < 0
+            }
+            Duration(ms) => {
+                negative = ms < 0
+            }
+            Unary(op, inner) => {
+                if op == "-" {
+                    match inner.kind {
+                        Int(n) => {
+                            negative = n > 0
+                        }
+                        Duration(ms) => {
+                            negative = ms > 0
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        if negative {
+            c.error_help("a limit cannot be negative", f.value.span, "`0` means no limit")
+        }
+    }
+}
+
 fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, fields: []FieldInit, expected: ?Ty) -> Ty {
     let span = e.span
+    if name == "Limits" {
+        c.check_limits_literal(fields)
+    }
+    if name == "Budget" && span.start < c.std_from {
+        c.error_help("a `Budget` cannot be written as a literal", span, "make one with `Budget(Limits\{ ... \})`")
+    }
     if !c.info.structs.has(name) {
         for f in fields {
             c.check_value(f.value, none)

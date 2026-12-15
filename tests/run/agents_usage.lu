@@ -1,0 +1,117 @@
+// js: no, serves HTTP
+// wasm: no, serves HTTP
+// env: ANTHROPIC_BASE_URL=http://127.0.0.1:18938 ANTHROPIC_API_KEY=test OPENAI_BASE_URL=http://127.0.0.1:18938/openai OPENAI_API_KEY=test OLLAMA_BASE_URL=http://127.0.0.1:18938/ollama
+// What a model says it used (SPEC §10, "Budgets", "Usage from models"): the
+// providers' replies are read for their usage, and the limit on the answer goes out
+// in the field each provider knows. A local server plays recorded replies.
+import "std/ai"
+import "std/ai/mock"
+import "std/http"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    let body = req.body
+    if req.path == "/ready" {
+        return http.text(200, "ready")
+    }
+    if req.path == "/v1/messages" && body.contains("\"max_tokens\":7,") {
+        // A usage with only one of its numbers.
+        return http.text(200, "\{\"content\": [\{\"type\": \"text\", \"text\": \"anthropic, partial\"\}], \"usage\": \{\"input_tokens\": 5\}\}")
+    }
+    if req.path == "/openai/chat/completions" && body.contains("\"max_completion_tokens\":7") {
+        // A usage with none of its numbers.
+        return http.text(200, "\{\"choices\": [\{\"message\": \{\"role\": \"assistant\", \"content\": \"openai, empty usage\"\}\}], \"usage\": \{\}\}")
+    }
+    if req.path == "/v1/messages" {
+        let limit = if body.contains("\"max_tokens\":50,") { "50" } else if body.contains("\"max_tokens\":4096,") { "4096" } else { "other" }
+        return http.text(200, "\{\"content\": [\{\"type\": \"text\", \"text\": \"anthropic, limit {limit}\"\}], \"usage\": \{\"input_tokens\": 120, \"output_tokens\": 30, \"cache_read_input_tokens\": 7\}\}")
+    }
+    if req.path == "/openai/chat/completions" {
+        let cap = if body.contains("\"max_completion_tokens\":50") && !body.contains("\"max_tokens\"") { "max_completion_tokens 50" } else if !body.contains("tokens") { "no limit" } else { "other" }
+        return http.text(200, "\{\"choices\": [\{\"message\": \{\"role\": \"assistant\", \"content\": \"openai, {cap}\"\}\}], \"usage\": \{\"prompt_tokens\": 80, \"completion_tokens\": 20, \"total_tokens\": 100\}\}")
+    }
+    if req.path == "/ollama/chat/completions" {
+        let cap = if body.contains("\"max_tokens\":50") && !body.contains("max_completion_tokens") { "max_tokens 50" } else { "other" }
+        return http.text(200, "\{\"choices\": [\{\"message\": \{\"role\": \"assistant\", \"content\": \"ollama, {cap}\"\}\}]\}")
+    }
+    return http.text(404, "no page at {req.path}")
+}
+
+fn request(limit: int) -> ModelRequest {
+    return ModelRequest{ system: "be brief", messages: [Message{ role: "user", content: "hi", tool_calls: [], tool_call_id: "" }], tools: [], output_schema: none, max_tokens: limit }
+}
+
+fn show(label: str, model: Model, limit: int) {
+    let reply = model.complete(request(limit)) or err {
+        print("{label}: error {err.message()}")
+        return
+    }
+    if let u = reply.usage {
+        print("{label}: \"{reply.text}\" used {u.input_tokens} in, {u.output_tokens} out, cost {u.micro_usd ?? -1}")
+    } else {
+        print("{label}: \"{reply.text}\" without usage")
+    }
+}
+
+fn wait_for_server() {
+    for attempt in 0..500 {
+        http.get("http://127.0.0.1:18938/ready", []) or err {
+            time.sleep(10)
+            continue
+        }
+        return
+    }
+}
+
+fn main() -> ! {
+    let server = spawn {
+        http.serve_n("127.0.0.1:18938", 9, handle) or err { print("serve failed: {err.message()}") }
+    }
+    wait_for_server()
+
+    show("anthropic default", ai.model("anthropic/test"), 0)
+    show("anthropic limited", ai.model("anthropic/test"), 50)
+    show("openai default", ai.model("openai/test"), 0)
+    show("openai limited", ai.model("openai/test"), 50)
+    show("ollama limited", ai.model("ollama/test"), 50)
+    // A usage that is partial or empty still decodes.
+    show("anthropic partial", ai.model("anthropic/test"), 7)
+    show("openai empty usage", ai.model("openai/test"), 7)
+
+    // A provider does not say what a call cost: `ai.priced` does, from the prices
+    // the program gives (here $5 and $25 for each million tokens).
+    let price = Price{ input: 5_000_000, output: 25_000_000 }
+    show("anthropic priced", ai.priced(ai.model("anthropic/test"), price), 0)
+    server.wait()
+
+    // The mock reports an estimate that is the same on every run: a token for every
+    // 4 bytes of the request and of the reply, and at least one.
+    let mock_model = mock.model([
+        mock.text("ok"),
+        mock.text("a reply that is exactly 40 bytes long!!!!"),
+        mock.usage(mock.text("scripted"), 1000, 200),
+    ])
+    let big = ModelRequest{ system: "You are brief.", messages: [Message{ role: "user", content: "hello there friend", tool_calls: [], tool_call_id: "" }], tools: [], output_schema: none, max_tokens: 0 }
+    for n in 0..3 {
+        let reply = mock_model.complete(big) or err { panic(err.message()) }
+        if let u = reply.usage {
+            print("mock {n}: {u.input_tokens} in, {u.output_tokens} out, cost {u.micro_usd ?? -1}")
+        }
+    }
+
+    // The cost is worked out once for the whole call and rounded up to the next
+    // micro-USD: tokens times price, divided by a million.
+    let small = ai.priced(mock.model([
+        mock.usage(mock.text("a"), 100, 50),
+        mock.usage(mock.text("b"), 1_000_000, 0),
+        mock.usage(mock.text("c"), 1_000_001, 0),
+        mock.usage(mock.text("d"), 0, 0),
+        mock.usage(mock.text("e"), 1_125_899_906_842_624, 1_125_899_906_842_624),
+    ]), Price{ input: 3, output: 7 })
+    for label in ["100 in, 50 out", "1e6 in", "1e6+1 in", "nothing", "a huge call"] {
+        let reply = small.complete(big) or err { panic(err.message()) }
+        if let u = reply.usage {
+            print("{label} at 3 and 7: {u.micro_usd ?? -1}")
+        }
+    }
+}

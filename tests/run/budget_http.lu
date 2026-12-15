@@ -1,0 +1,54 @@
+// js: no, serves HTTP
+// wasm: no, serves HTTP
+// A request under a budget (SPEC §10, "Budgets"): the time the budget has left is
+// the request's timeout, and a budget that has run out stops the request before it
+// starts. The server answers `/slow` after 400ms, so a limit of 60ms always wins.
+import "std/http"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    if req.path == "/slow" {
+        time.sleep(400)
+    }
+    return http.text(200, "answer from {req.path}")
+}
+
+fn first(url: str) -> str {
+    for attempt in 0..500 {
+        let body = http.get(url, []) or err {
+            time.sleep(10)
+            continue
+        }
+        return body
+    }
+    return "the server never listened"
+}
+
+fn main() -> ! {
+    let server = spawn {
+        http.serve_n("127.0.0.1:18937", 3, handle) or err { print("serve failed: {err.message()}") }
+    }
+    print(first("http://127.0.0.1:18937/fast"))
+
+    // Within the time, the request works as usual.
+    scope(Limits{ time: 30s }) {
+        print(http.get("http://127.0.0.1:18937/fast", []) or err { err.message() })
+    }
+
+    // The server takes longer than the budget has: the request ends with its time.
+    let b = Budget(Limits{ time: 60ms })
+    scope(b) {
+        print(http.get("http://127.0.0.1:18937/slow", []) or err { err.message() })
+    }
+    print("ran out of time: {b.exceeded().is_some()}")
+
+    // A budget that has run out does not start the request at all (the server would
+    // have to answer a fourth connection, and it stops after three).
+    scope(Limits{ time: 1ms }) {
+        time.sleep(10)
+        print(http.get("http://127.0.0.1:18937/fast", []) or err { err.message() })
+        print(http.post("http://127.0.0.1:18937/fast", [], "x") or err { err.message() })
+    }
+    server.wait()
+    print("server ended")
+}

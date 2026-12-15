@@ -1,0 +1,56 @@
+// A wait for a person ends when the time of the budget is up (SPEC §10, "Budgets"):
+// the call is denied, and it does not wait any more.
+import "std/ai"
+
+/// Does something that needs a person's approval.
+fn danger(
+    /// What to do.
+    what: str,
+) -> str {
+    return "did {what}"
+}
+
+// Calls `danger` on the first turn, then answers with what the tool said.
+struct Scripted {
+    id: str
+}
+
+fn (m: Scripted) complete(request: ModelRequest) -> ModelResponse! {
+    if request.messages.len() == 1 {
+        let input = json("\{\"what\": \"x\"\}")?
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: m.id, name: "danger", input: input }] }
+    }
+    return ModelResponse{ text: "finished: {request.messages[request.messages.len() - 1].content}", tool_calls: [] }
+}
+
+fn main() -> ! {
+    let approvals = ai.approvals()
+    let agent: Agent[str] = Agent{ model: Scripted{ id: "c1" }, instructions: "x", tools: [ai.tool(danger).needs_approval()], approvals: approvals }
+
+    // Nobody answers, and the budget has 80ms.
+    scope(Limits{ time: 80ms }) {
+        let answer = agent.ask("go") or err { "error {err.message()}" }
+        print(answer)
+    }
+    print("still waiting: {approvals.pending().len()}")
+
+    // Without a time limit the wait is as long as the person takes.
+    // The request of the first ask is still in `requests`, but that call is gone: `decide`
+    // answers `false` for it, and its id is never given to the second call.
+    let stale = Atomic(0)
+    let person = spawn {
+        for {
+            if let request = <-approvals.requests {
+                if approvals.decide(request.id, true) {
+                    return
+                }
+                stale.add(1)
+            }
+        }
+    }
+    scope(Limits{ tokens: 1_000 }) {
+        print(agent.ask("go") or err { "error {err.message()}" })
+    }
+    person.wait()
+    print("stale requests skipped: {stale.get()}")
+}

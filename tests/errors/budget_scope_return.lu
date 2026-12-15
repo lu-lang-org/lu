@@ -1,0 +1,11 @@
+// error: cannot `return` from inside a `scope`
+fn spend() -> int {
+    scope(Limits{ tokens: 10 }) {
+        return 5
+    }
+    return 7
+}
+
+fn main() {
+    print(spend())
+}

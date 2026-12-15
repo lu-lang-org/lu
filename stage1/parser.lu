@@ -81,10 +81,33 @@ fn parse_at(src: str, base: int, next_id: int) -> Parsed {
         return Parsed{ result: ParseResult{ error: d }, next_id: next_id }
     }
     var p = Parser{ docs: doc_comments(src, base, lexed.tokens), tokens: lexed.tokens, next_id: next_id }
-    let program = p.program() or err {
+    var program = p.program() or err {
         return Parsed{ result: ParseResult{ error: p.diag }, next_id: p.next_id }
     }
+    // A file that uses budgets imports `std/budget` without saying so.
+    if let at = budget_use(p.tokens) {
+        program.items.push(Item.Import("std/budget", at))
+    }
     return Parsed{ result: ParseResult{ program: program }, next_id: p.next_id }
+}
+
+/// Where a file first uses budgets (SPEC §10, "Budgets"): `scope(...)`, or the
+/// name of a type that `std/budget` declares.
+fn budget_use(tokens: []Token) -> ?Span {
+    for i in 0..tokens.len() {
+        if tokens[i].kind == Kind.Scope && i + 1 < tokens.len() && tokens[i + 1].kind == Kind.LParen {
+            return Span{ start: tokens[i].start, end: tokens[i].end }
+        }
+        if tokens[i].kind == Kind.Ident && is_budget_name(tokens[i].text) {
+            return Span{ start: tokens[i].start, end: tokens[i].end }
+        }
+    }
+    return none
+}
+
+/// The types `std/budget` declares, which no program can declare itself.
+fn is_budget_name(name: str) -> bool {
+    return name == "Budget" || name == "Limits" || name == "Spent" || name == "Limit"
 }
 
 /// The `///` comment lines right before each token (no other line between),
@@ -742,10 +765,7 @@ fn (p: mut Parser) stmt() -> Stmt! {
         return p.unsupported("`defer`", p.span())
     } else if k == Kind.Scope {
         // Like `if`, these statements end at their closing brace.
-        let start = p.bump()
-        let body = p.block()?
-        let span = join(start, body.span)
-        return Stmt.Expr(p.node(ExprKind.Scope(body), span))
+        return Stmt.Expr(p.scope_expr()?)
     } else if k == Kind.Select {
         return Stmt.Expr(p.select_expr()?)
     } else if k == Kind.Unsafe {
@@ -1105,7 +1125,42 @@ fn (p: mut Parser) primary() -> Expr! {
 
 fn (p: mut Parser) call(callee: str, callee_span: Span, type_args: own []TypeExpr) -> Expr! {
     let a = p.args()?
-    return p.node(ExprKind.Call(callee, callee_span, type_args, a.args), join(callee_span, a.end))
+    // `Budget(limits)` is `budget__new(limits)` (`std/budget`): `Budget` is the
+    // name of the type, so the function that makes one has another.
+    var name = callee
+    if callee == "Budget" {
+        name = "budget__new"
+    }
+    return p.node(ExprKind.Call(name, callee_span, type_args, a.args), join(callee_span, a.end))
+}
+
+/// `scope { ... }`, and `scope(budget) { ... }`: a scope that runs within a budget.
+fn (p: mut Parser) scope_expr() -> Expr! {
+    let start = p.bump()
+    if p.eat(Kind.LParen) {
+        let operand = p.expr()?
+        p.expect(Kind.RParen, "to close the budget of `scope(...)`")?
+        let body = p.block()?
+        let span = join(start, body.span)
+        return p.budget_scope(operand, body, span)
+    }
+    let body = p.block()?
+    let span = join(start, body.span)
+    return p.node(ExprKind.Scope(body), span)
+}
+
+/// The statement `scope(b) { ... }` (SPEC §10, "Budgets") as a `scope` whose body
+/// starts with `budget__enter(b)`. The code generators leave the budget (pop it)
+/// after the scope has waited for its tasks: a scope cannot be left early, so the
+/// end is always reached. `b` is the operand, parsed.
+fn (p: mut Parser) budget_scope(operand: own Expr, body: own Block, span: Span) -> Expr {
+    let operand_span = operand.span
+    let enter = p.node(ExprKind.Call("budget__enter", operand_span, [], [Arg{ e: operand }]), operand_span)
+    var stmts: []Stmt = [Stmt.Expr(enter)]
+    for s in own body.stmts {
+        stmts.push(s)
+    }
+    return p.node(ExprKind.Scope(Block{ stmts: stmts, span: body.span }), span)
 }
 
 /// `[T, U: Bound]` after a declaration name, if present.

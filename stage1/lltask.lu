@@ -321,10 +321,10 @@ fn (g: mut LGen) scope_expr(e: Expr, body: Block) -> str {
     g.ins("store %lu_scope zeroinitializer, ptr {sc}")
     g.task_scopes.push(sc)
     // The locals of the body die after the tasks are done with them.
-    g.scopes.push({})
+    g.enter_scope()
     let mark = g.cleanups.len()
     g.stmts(body.stmts)
-    g.scopes.pop()
+    g.leave_scope()
     g.task_scopes.pop()
     g.at = e.span.end - 1
     g.call_rt("scope_wait", "ptr {sc}")
@@ -497,7 +497,7 @@ fn (g: mut LGen) select_expr(e: Expr, arms: []SelectArm) -> str {
         let next = g.label("other")
         g.term("br i1 {is_it}, label %{body}, label %{next}")
         g.open(body)
-        g.scopes.push({})
+        g.enter_scope()
         let mark = g.cleanups.len()
         match chosen[i].kind {
             Recv(binding, channel) => {
@@ -526,7 +526,7 @@ fn (g: mut LGen) select_expr(e: Expr, arms: []SelectArm) -> str {
         }
         g.arm_body(chosen[i].body, "", Ty.Unit)
         g.end_scope(mark)
-        g.scopes.pop()
+        g.leave_scope()
         g.jump(end_l)
         g.open(next)
     }
@@ -579,7 +579,7 @@ fn (g: mut LGen) each_chan(name: str, name_span: Span, iter: Expr, body: Block) 
     let more = g.val("icmp ne i64 {ok}, 0")
     g.term("br i1 {more}, label %{inside}, label %{done}")
     g.open(inside)
-    g.scopes.push({})
+    g.enter_scope()
     g.declare(name, LLocal{ addr: x, ty: item.clone() })
     let mark = g.cleanups.len()
     g.loops.push(LoopCtx{ brk: done, cont: head, mark: mark })
@@ -587,7 +587,7 @@ fn (g: mut LGen) each_chan(name: str, name_span: Span, iter: Expr, body: Block) 
     g.block(body)
     g.end_scope(mark)
     g.loops.pop()
-    g.scopes.pop()
+    g.leave_scope()
     g.jump(head)
     g.open(done)
 }

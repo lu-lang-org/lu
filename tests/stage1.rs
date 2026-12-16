@@ -379,6 +379,58 @@ fn ll_line_tables() {
     }
 }
 
+/// The variables of a program built with `lu build --llvm` (at -O0, where
+/// every one is kept) are in the debugger under their Lu names: `lldb` stops on
+/// a line, lists the parameters and locals, and prints their values.
+#[test]
+fn ll_variables_in_lldb() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the variables were not checked");
+        return;
+    }
+    let Some(lldb) = llvm_tool("lldb") else {
+        eprintln!("note: no `lldb`; the variables were not checked");
+        return;
+    };
+    let dir = scratch("ll-variables");
+    let exe = dir.join("variables");
+    let source = tests().join("llvm").join("variables.lu");
+    let built = Command::new(lu()).arg("build").arg("--llvm").arg(&source).arg("-o").arg(&exe).env("LU_CFLAGS", "-O0").current_dir(&dir).output().unwrap();
+    assert!(built.status.success(), "lu build --llvm failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    // The line of `return` in `describe`, where all its locals exist.
+    let line = std::fs::read_to_string(&source).unwrap().lines().position(|l| l.contains("return years")).unwrap() + 1;
+    let mut cmd = Command::new(&lldb);
+    cmd.arg("-b").arg("-o").arg(format!("b variables.lu:{line}")).args(["-o", "run", "-o", "frame variable", "-o", "p years", "-o", "p person.home.y", "-o", "parray 3 scores.data", "-o", "kill", "-o", "quit"]).arg(&exe);
+    let child = cmd.current_dir(&dir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    // A debugger that hangs must not block the suite: kill it after two minutes.
+    let pid = child.id();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let finished = done.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        if !finished.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = Command::new("kill").arg("-9").arg(pid.to_string()).status();
+        }
+    });
+    let out = child.wait_with_output().unwrap();
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+    if !text.contains("stop reason = breakpoint") {
+        // A sandbox or a missing permission can forbid debugging: not a failure of the backend.
+        assert!(!text.contains("variables.lu:"), "lldb did not stop at variables.lu:{line}:\n{text}");
+        eprintln!("note: lldb could not run the program; the variables were not checked:\n{text}");
+        return;
+    }
+    // Names and values, not types or addresses (those depend on the debugger).
+    for wanted in [
+        "person = ", "name = ", "\"hello, lu\"", "len = 9", "age = 41", "x = 5", "y = 6", "active = true", "wait = 5000", "years = 42",
+        "tag = Rect", "w = 3", "h = 4", "some = true", "value = 7", "scores = ", "table = ", "[0] = 10", "[1] = 20", "[2] = 30",
+    ] {
+        assert!(text.contains(wanted), "lldb shows no `{wanted}`:\n{text}");
+    }
+}
+
 /// The ownership pass over the expanded program: `lu moves` prints what each
 /// expression moves, copies (and so duplicates) and hands to a task, and the
 /// output matches `tests/moves/*.out`. Rewrite them with `LU_UPDATE_MOVES=1`.

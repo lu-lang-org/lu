@@ -1,0 +1,36 @@
+// The program of the debugger variables test (`ll_variables_in_lldb` in
+// `stage1.rs`): built with `lu build --llvm` at -O0, `lldb` stops on the line
+// of `return` and must show these variables by their Lu names.
+struct Point {
+    x: int
+    y: int
+}
+
+struct Person {
+    name: str
+    age: int
+    home: Point
+    tags: []str
+    active: bool
+}
+
+enum Shape {
+    Circle(r: int)
+    Rect(w: int, h: int)
+    Dot
+}
+
+fn describe(person: Person, wait: Duration) -> int {
+    let years = person.age + 1
+    let shape = Shape.Rect(3, 4)
+    let maybe: ?int = 7
+    let scores = [10, 20, 30]
+    let table: map[str]int = {"a": 1}
+    return years + scores.len()
+}
+
+fn main() {
+    let greeting = "hello, lu"
+    let person = Person{ name: greeting, age: 41, home: Point{ x: 5, y: 6 }, tags: ["a", "b"], active: true }
+    print(describe(person, 5s))
+}

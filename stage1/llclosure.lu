@@ -207,7 +207,7 @@ fn (g: mut LGen) closure_function(r: ClosureReq) {
     let at = position(g.lt, r.e.span.start)
     let file = g.file_ids[at.file]
     let linkage = r.name.slice(1, r.name.len())
-    g.sp = g.meta.add("distinct !DISubprogram(name: \"closure\", linkageName: \"{linkage}\", scope: !{file}, file: !{file}, line: {at.line}, type: !{g.sub_ty}, scopeLine: {at.line}, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
+    g.sp = g.meta.add("distinct !DISubprogram(name: \"closure\", linkageName: \"{linkage}\", scope: !{file}, file: !{file}, line: {at.line}, type: !{g.sub_ty}, scopeLine: {at.line}, spFlags: DISPFlagDefinition, unit: !{g.cu})")
     g.begin_fn(ret)
     var ir_params: []str = []
     if g.ret_ptr {

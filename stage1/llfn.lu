@@ -21,16 +21,16 @@ fn (g: mut LGen) stmts(stmts: []Stmt) {
 
 /// A block in a scope of its own.
 fn (g: mut LGen) block(b: Block) {
-    g.scopes.push({})
+    g.enter_scope()
     let mark = g.cleanups.len()
     g.stmts(b.stmts)
     g.end_scope(mark)
-    g.scopes.pop()
+    g.leave_scope()
 }
 
 /// A block whose last expression, if it is one, is stored at `slot`.
 fn (g: mut LGen) value_block(b: Block, slot: str, t: Ty) {
-    g.scopes.push({})
+    g.enter_scope()
     let mark = g.cleanups.len()
     let n = b.stmts.len()
     for i in 0..n {
@@ -57,7 +57,7 @@ fn (g: mut LGen) value_block(b: Block, slot: str, t: Ty) {
         }
     }
     g.end_scope(mark)
-    g.scopes.pop()
+    g.leave_scope()
 }
 
 fn (g: mut LGen) stmt(s: Stmt) {
@@ -374,12 +374,12 @@ fn (g: mut LGen) for_stmt(kind: ForKind, body: Block) {
             let more = g.val("icmp slt i64 {current}, {limit}")
             g.term("br i1 {more}, label %{inside}, label %{done}")
             g.open(inside)
-            g.scopes.push({})
+            g.enter_scope()
             g.declare(name, LLocal{ addr: i, ty: Ty.Int })
             g.loops.push(LoopCtx{ brk: done, cont: step, mark: g.cleanups.len() })
             g.block(body)
             g.loops.pop()
-            g.scopes.pop()
+            g.leave_scope()
             g.enter(step)
             g.at = name_span.start
             let again = g.load(i, "i64")
@@ -446,7 +446,7 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
     let data_p = g.gep_list(list, 0)
     let data = g.val("load ptr, ptr {data_p}")
     let cell = g.gep_item(item, data, at)
-    g.scopes.push({})
+    g.enter_scope()
     g.declare(name, LLocal{ addr: cell, ty: item.clone() })
     let mark = g.cleanups.len()
     g.loops.push(LoopCtx{ brk: done, cont: step, mark: mark })
@@ -457,7 +457,7 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
     g.block(body)
     g.end_scope(mark)
     g.loops.pop()
-    g.scopes.pop()
+    g.leave_scope()
     g.enter(step)
     g.at = name_span.start
     let again = g.load(idx, "i64")

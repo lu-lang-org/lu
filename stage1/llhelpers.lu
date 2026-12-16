@@ -47,6 +47,8 @@ fn (g: mut LGen) begin_helper(name: str, shown: str) {
     g.allocas = []
     g.body = []
     g.scopes = []
+    g.blk = -1
+    g.blks = []
     g.loops = []
     g.tries = []
     g.task_scopes = []
@@ -56,7 +58,7 @@ fn (g: mut LGen) begin_helper(name: str, shown: str) {
     g.terminated = false
     g.at = -1
     let file = g.file_ids[0]
-    g.sp = g.meta.add("distinct !DISubprogram(name: \"{ll_escape(shown)}\", linkageName: \"{name.slice(1, name.len())}\", scope: !{file}, file: !{file}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
+    g.sp = g.meta.add("distinct !DISubprogram(name: \"{ll_escape(shown)}\", linkageName: \"{name.slice(1, name.len())}\", scope: !{file}, file: !{file}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition, unit: !{g.cu})")
 }
 
 fn (g: mut LGen) end_helper(name: str, params: str) {

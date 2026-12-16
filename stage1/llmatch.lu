@@ -319,12 +319,12 @@ fn (g: mut LGen) match_into(e: Expr, slot: str, t: Ty) {
                 } else {
                     wild = true
                 }
-                g.scopes.push({})
+                g.enter_scope()
                 let mark = g.cleanups.len()
                 g.bind_arm(arm.pattern, ename, scrutinee, sv, st, owns)
                 g.arm_body(arm.body, slot, t)
                 g.end_scope(mark)
-                g.scopes.pop()
+                g.leave_scope()
                 g.jump(end_l)
                 if wild {
                     break
@@ -494,7 +494,7 @@ fn (g: mut LGen) if_let(e: Expr, slot: str, t: Ty) {
             // What the condition made dies when the branch ends, or in the other branch.
             let held = g.cleanups.clone()
             g.open(then_l)
-            g.scopes.push({})
+            g.enter_scope()
             var vp = g.gep_at(opt_ty, ov, 1)
             var taken = false
             if let b = binding {
@@ -527,7 +527,7 @@ fn (g: mut LGen) if_let(e: Expr, slot: str, t: Ty) {
                 g.block(then)
             }
             g.end_scope(base)
-            g.scopes.pop()
+            g.leave_scope()
             g.jump(end_l)
             g.cleanups = held
             g.open(else_l)
@@ -756,7 +756,7 @@ fn (g: mut LGen) or_into_at(e: Expr, slot: str, t: Ty, good_slot: str, taken: st
             g.jump(end_l)
             g.open(bad)
             let ep = g.gep_at(rt, r, res_err_idx(inner))
-            g.scopes.push({})
+            g.enter_scope()
             let mark = g.cleanups.len()
             match handler {
                 Value(fallback) => {
@@ -791,7 +791,7 @@ fn (g: mut LGen) or_into_at(e: Expr, slot: str, t: Ty, good_slot: str, taken: st
                 }
             }
             g.end_scope(mark)
-            g.scopes.pop()
+            g.leave_scope()
             g.jump(end_l)
             g.open(end_l)
         }
@@ -873,7 +873,7 @@ fn (g: mut LGen) try_into(e: Expr, slot: str, t: Ty) {
             g.tries.pop()
             g.jump(end_l)
             g.open(label)
-            g.scopes.push({})
+            g.enter_scope()
             let mark = g.cleanups.len()
             if binding.name != "_" {
                 g.declare(binding.name, LLocal{ addr: es, ty: err_ty.clone() })
@@ -887,7 +887,7 @@ fn (g: mut LGen) try_into(e: Expr, slot: str, t: Ty) {
                 g.block(handler)
             }
             g.end_scope(mark)
-            g.scopes.pop()
+            g.leave_scope()
             g.jump(end_l)
             g.open(end_l)
         }

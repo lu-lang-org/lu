@@ -105,6 +105,13 @@ struct LGen {
     cu: int
     sub_ty: int
     file_ids: []int
+    /// The debug type of each Lu type (by `type_key`), the lexical block the
+    /// code is in (-1: the subprogram), the block each open scope started
+    /// in, and the number of the parameter being declared (0: a local).
+    di: map[str]int
+    blk: int
+    blks: []int
+    arg_no: int
     /// The subprogram of the function being generated, and the source offset
     /// the next instructions are attributed to (-1: none, a generated helper).
     sp: int
@@ -167,14 +174,14 @@ const MAP_T = "%lu_map"
 /// debug information. `emit-ll` leaves it empty so that its output does not
 /// depend on where it runs.
 fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, script: str, dir: str) -> LlOut {
-    var g = LGen{ plan: plan_moves(info), info: info, lt: line_tables(map), ret: Ty.Unit, at: -1 }
+    var g = LGen{ plan: plan_moves(info), info: info, lt: line_tables(map), ret: Ty.Unit, at: -1, blk: -1 }
     var paths: []str = []
     for file in map.files {
         paths.push(file.path)
         g.paths.push(file.path)
         g.file_ids.push(g.meta.add("!DIFile(filename: \"{ll_escape(file.path)}\", directory: \"{ll_escape(dir)}\")"))
     }
-    g.cu = g.meta.add("distinct !DICompileUnit(language: DW_LANG_C99, file: !{g.file_ids[0]}, producer: \"lu\", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)")
+    g.cu = g.meta.add("distinct !DICompileUnit(language: DW_LANG_C99, file: !{g.file_ids[0]}, producer: \"lu\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
     let nothing = g.meta.add("!\{null\}")
     g.sub_ty = g.meta.add("!DISubroutineType(types: !{nothing})")
     let version = g.meta.add("!\{i32 2, !\"Debug Info Version\", i32 3\}")
@@ -235,6 +242,8 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     for name in ["sadd", "ssub", "smul"] {
         ir.push("declare {OVF} @llvm.{name}.with.overflow.i64(i64, i64)\n")
     }
+    // The call form of the debug intrinsic: clang 21 and LLVM 19 and later all read it.
+    ir.push("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n")
     for f in rt_table() {
         if g.used.has(f.name) && !rt_inline(f.name) {
             ir.push(rt_decl(f))
@@ -251,7 +260,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push(g.funcs.join(""))
     // The entry point is a function of its own for the debugger: without a
     // subprogram here, what the optimizer inlines into it loses its lines.
-    let entry = g.meta.add("distinct !DISubprogram(name: \"lu_ll_main\", scope: !{g.file_ids[0]}, file: !{g.file_ids[0]}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
+    let entry = g.meta.add("distinct !DISubprogram(name: \"lu_ll_main\", scope: !{g.file_ids[0]}, file: !{g.file_ids[0]}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition, unit: !{g.cu})")
     let entry_at = g.meta.add("!DILocation(line: 0, scope: !{entry})")
     ir.push("define i32 @lu_ll_main() #1 !dbg !{entry} \{\n")
     // A `main` with a `uses` clause runs within its capabilities.
@@ -318,11 +327,12 @@ fn (g: mut LGen) loc() -> int {
         line = p.line
         col = p.col
     }
-    let key = "{line}:{col}:{g.sp}"
+    let sc = g.di_scope()
+    let key = "{line}:{col}:{sc}"
     if let id = g.meta.locs.get(key) {
         return id
     }
-    let id = g.meta.add("!DILocation(line: {line}, column: {col}, scope: !{g.sp})")
+    let id = g.meta.add("!DILocation(line: {line}, column: {col}, scope: !{sc})")
     g.meta.locs.set(key, id)
     return id
 }
@@ -428,7 +438,8 @@ fn (g: mut LGen) lit(text: str) -> str {
     if text.len() == 0 {
         g.globals.push("{name} = private unnamed_addr constant %lu_str \{ ptr null, i64 0, ptr null \}\n")
     } else {
-        g.globals.push("@.s.{n} = private unnamed_addr constant [{text.len()} x i8] c\"{ll_escape(text)}\"\n")
+        // A NUL after the bytes, so that a debugger shows the literal and no more.
+        g.globals.push("@.s.{n} = private unnamed_addr constant [{text.len() + 1} x i8] c\"{ll_escape(text)}\\00\"\n")
         g.globals.push("{name} = private unnamed_addr constant %lu_str \{ ptr @.s.{n}, i64 {text.len()}, ptr null \}\n")
     }
     return name
@@ -858,6 +869,7 @@ fn (g: mut LGen) spill(v: str, t: Ty) -> str {
 }
 
 fn (g: mut LGen) declare(name: str, local: own LLocal) {
+    g.debug_var(name, local.addr, local.ty)
     let last = g.scopes.len() - 1
     g.scopes[last].set(name, local)
 }
@@ -959,12 +971,13 @@ fn (g: mut LGen) function(f: FnDecl) {
     if let receiver = f.receiver {
         shown = "{type_name(g.receiver_ty(receiver)) ?? ""}.{f.name}"
     }
-    g.sp = g.meta.add("distinct !DISubprogram(name: \"{ll_escape(shown)}\", linkageName: \"{name}\", scope: !{file}, file: !{file}, line: {at.line}, type: !{g.sub_ty}, scopeLine: {at.line}, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
+    g.sp = g.meta.add("distinct !DISubprogram(name: \"{ll_escape(shown)}\", linkageName: \"{name}\", scope: !{file}, file: !{file}, line: {at.line}, type: !{g.sub_ty}, scopeLine: {at.line}, spFlags: DISPFlagDefinition, unit: !{g.cu})")
     g.begin_fn(ret)
     var ir_params: []str = []
     if g.ret_ptr {
         ir_params.push("ptr %ret")
     }
+    g.at = f.name_span.start
     g.declare_params(params, mut ir_params)
     g.stmts(f.body.stmts)
     g.finish_fn(name, ir_params, f.body.span.end - 1)
@@ -976,6 +989,8 @@ fn (g: mut LGen) begin_fn(ret: Ty) {
     g.body = []
     g.scopes = []
     g.scopes.push({})
+    g.blk = -1
+    g.blks = []
     g.loops = []
     g.tries = []
     g.task_scopes = []
@@ -991,6 +1006,7 @@ fn (g: mut LGen) begin_fn(ret: Ty) {
 fn (g: mut LGen) declare_params(params: []ParamSig, ir_params: mut []str) {
     for i in 0..params.len() {
         let p = params[i].clone()
+        g.arg_no = i + 1
         if p.mode == Mode.Mut {
             ir_params.push("ptr %p{i}")
             g.declare(p.name, LLocal{ addr: "%p{i}", ty: p.ty.clone(), ptr: true })
@@ -1008,6 +1024,7 @@ fn (g: mut LGen) declare_params(params: []ParamSig, ir_params: mut []str) {
             }
         }
     }
+    g.arg_no = 0
 }
 
 /// Ends the function being made, whose body is generated: what it owns is

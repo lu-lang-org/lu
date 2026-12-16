@@ -1,9 +1,12 @@
 // LLVM backend (M14b): source positions and debug metadata.
 //
-// The IR carries line tables (`emissionKind: LineTablesOnly`): one `DIFile` per
-// source file, one `DISubprogram` per function and a `DILocation` on each
-// instruction, so a debugger shows `.lu` lines. Metadata nodes are numbered
-// in order of creation and written at the end of the module.
+// The IR carries debug information (`emissionKind: FullDebug`): one `DIFile`
+// per source file, one `DISubprogram` per function and a `DILocation` on each
+// instruction, so a debugger shows `.lu` lines, and the variables (below). The
+// unit is not marked as optimized, whatever `-O` the IR is built with: the
+// information describes the source, and the debugger says when a value is gone.
+// Metadata nodes are numbered in order of creation and written at the end of
+// the module.
 
 /// Where each line starts in each source file, and where each file starts in
 /// the global offsets.
@@ -108,5 +111,308 @@ fn (m: mut Meta) add(def: str) -> int {
     let id = m.next
     m.next += 1
     m.lines.push("!{id} = {def}\n")
+    return id
+}
+
+/// A number for a node that is defined later with `put`: what a type needs
+/// to refer to itself.
+fn (m: mut Meta) reserve() -> int {
+    let id = m.next
+    m.next += 1
+    return id
+}
+
+fn (m: mut Meta) put(id: int, def: str) {
+    m.lines.push("!{id} = {def}\n")
+}
+
+// ----------------------------------------------------- variables and types
+//
+// Every local and parameter gets an `llvm.dbg.declare` (the call form, which
+// clang 21 and LLVM 19 and later all read; the `#dbg_declare` records are
+// newer syntax) and a `DILocalVariable` in the `DISubprogram`, or in the
+// `DILexicalBlock` of the scope it lives in. The Lu types are DWARF types, so
+// that `lldb` shows `x = 3`, a struct with its fields, a list as `data`,
+// `len` and `cap`, and a `str` as `text` (the characters, up to the first
+// NUL byte: the length is `len`) and `len`. Types are made once each.
+
+/// The innermost debug scope: a lexical block or the subprogram.
+fn (g: LGen) di_scope() -> int {
+    return if g.blk >= 0 { g.blk } else { g.sp }
+}
+
+/// Opens a scope of locals. Its lexical block is made when it first gets a variable.
+fn (g: mut LGen) enter_scope() {
+    g.scopes.push({})
+    g.blks.push(g.blk)
+}
+
+fn (g: mut LGen) leave_scope() {
+    g.scopes.pop()
+    g.blk = g.blks[g.blks.len() - 1]
+    g.blks.pop()
+}
+
+/// A local variable of the type at an address: the debugger finds it there.
+fn (g: mut LGen) debug_var(name: str, addr: str, t: Ty) {
+    if g.at < 0 || g.terminated || name == "_" || name == "" {
+        return
+    }
+    let ty = g.di_type(t)
+    if ty < 0 {
+        return
+    }
+    let p = position(g.lt, g.at)
+    let file = g.file_ids[p.file]
+    if g.blks.len() > 0 && g.blk == g.blks[g.blks.len() - 1] {
+        g.blk = g.meta.add("distinct !DILexicalBlock(scope: !{g.di_scope()}, file: !{file}, line: {p.line}, column: {p.col})")
+    }
+    var arg = ""
+    if g.arg_no > 0 {
+        arg = ", arg: {g.arg_no}"
+    }
+    let v = g.meta.add("!DILocalVariable(name: \"{ll_escape(name)}\", scope: !{g.di_scope()}{arg}, file: !{file}, line: {p.line}, type: !{ty})")
+    if addr.starts_with("%") && !addr.starts_with("%a") {
+        // A pointer in a register (a parameter, the address of a field): at
+        // -O0 the debugger needs it in memory, and follows it from there.
+        let spill = g.alloca("ptr", 8)
+        g.ins("store ptr {addr}, ptr {spill}")
+        g.ins("call void @llvm.dbg.declare(metadata ptr {spill}, metadata !{v}, metadata !DIExpression(DW_OP_deref))")
+    } else {
+        g.ins("call void @llvm.dbg.declare(metadata ptr {addr}, metadata !{v}, metadata !DIExpression())")
+    }
+}
+
+/// The debug type of a Lu type, or -1 for a type with no memory.
+fn (g: mut LGen) di_type(t0: Ty) -> int {
+    let t = untrusted_inner(t0)
+    if ll_mem(t) == "" {
+        return -1
+    }
+    let key = type_key(t)
+    if let id = g.di.get(key) {
+        return id
+    }
+    return match t {
+        Int => g.di_basic(key, "int", 64, "DW_ATE_signed")
+        Duration => g.di_basic(key, "Duration", 64, "DW_ATE_signed")
+        Bool => g.di_basic(key, "bool", 8, "DW_ATE_boolean")
+        Str => g.di_text(key, "str")
+        Json => g.di_text(key, "Json")
+        ErrorT => g.di_error(key)
+        Struct(name, args) => g.di_struct(key, name)
+        Enum(name, args) => g.di_enum(key, name)
+        List(item) => g.di_list(key, t, item)
+        Map(k, v) => g.di_map(key, t, k, v)
+        Optional(inner) => g.di_parts(key, t, ["some", "value"], [Ty.Bool, inner.clone()])
+        Result(value, err) => if is_unit(value) {
+            g.di_parts(key, t, ["ok", "error"], [Ty.Bool, err.clone()])
+        } else {
+            g.di_parts(key, t, ["ok", "value", "error"], [Ty.Bool, value.clone(), err.clone()])
+        }
+        Fn(params, ret) => g.di_pair(key, t, "env", "code")
+        Iface(name, args) => g.di_pair(key, t, "value", "methods")
+        Handle(kind, inner) => g.di_voidptr(key, show(t))
+        _ => -1
+    }
+}
+
+fn (g: mut LGen) di_basic(key: str, name: str, bits: int, enc: str) -> int {
+    let id = g.meta.add("!DIBasicType(name: \"{name}\", size: {bits}, encoding: {enc})")
+    g.di.set(key, id)
+    return id
+}
+
+/// A pointer to a type, or to nothing (-1).
+fn (g: mut LGen) di_pointer(to: int, name: str) -> int {
+    let base = if to >= 0 { "!{to}" } else { "null" }
+    let shown = if name == "" { "" } else { "name: \"{ll_escape(name)}\", " }
+    return g.meta.add("!DIDerivedType(tag: DW_TAG_pointer_type, {shown}baseType: {base}, size: 64)")
+}
+
+fn (g: mut LGen) di_voidptr(key: str, name: str) -> int {
+    let id = g.di_pointer(-1, name)
+    g.di.set(key, id)
+    return id
+}
+
+fn (g: mut LGen) di_member(owner: int, name: str, ty: int, offset: int, size: int) -> int {
+    return g.meta.add("!DIDerivedType(tag: DW_TAG_member, name: \"{ll_escape(name)}\", scope: !{owner}, baseType: !{ty}, size: {size * 8}, offset: {offset * 8})")
+}
+
+/// Defines the node `id` as a struct, union or enumeration of these members.
+fn (g: mut LGen) di_composite(id: int, tag: str, name: str, size: int, members: []int) {
+    var refs: []str = []
+    for m in members {
+        refs.push("!{m}")
+    }
+    g.meta.put(id, "!DICompositeType(tag: {tag}, name: \"{ll_escape(name)}\", size: {size * 8}, elements: !\{{refs.join(", ")}\})")
+}
+
+/// A `str` and a `Json`: the characters (`text` shows them, up to a NUL byte;
+/// `len` says how many there are) and the count that owns them.
+fn (g: mut LGen) di_text(key: str, name: str) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let ch = g.meta.add("!DIBasicType(name: \"char\", size: 8, encoding: DW_ATE_signed_char)")
+    let text = g.di_pointer(ch, "")
+    let int_ty = g.di_type(Ty.Int)
+    let owner = g.di_pointer(-1, "")
+    var members: []int = []
+    members.push(g.di_member(id, "text", text, 0, 8))
+    members.push(g.di_member(id, "len", int_ty, 8, 8))
+    members.push(g.di_member(id, "owner", owner, 16, 8))
+    g.di_composite(id, "DW_TAG_structure_type", name, 24, members)
+    return id
+}
+
+fn (g: mut LGen) di_error(key: str) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let text = g.di_type(Ty.Str)
+    let member = g.di_member(id, "message", text, 0, 24)
+    g.di_composite(id, "DW_TAG_structure_type", "Error", 24, [member])
+    return id
+}
+
+/// Fields one after the other, as the C compiler lays them out.
+fn (g: mut LGen) di_fields(id: int, names: []str, types: []Ty) -> []int {
+    var members: []int = []
+    var offset = 0
+    for i in 0..types.len() {
+        let l = g.lay(types[i])
+        offset = round_up(offset, l.align)
+        let ft = g.di_type(types[i])
+        if ft >= 0 {
+            members.push(g.di_member(id, names[i], ft, offset, l.size))
+        }
+        offset += l.size
+    }
+    return members
+}
+
+fn (g: mut LGen) di_struct(key: str, name: str) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    var names: []str = []
+    var types: []Ty = []
+    if let s = g.info.structs.get(name) {
+        for f in s.fields {
+            names.push(f.name)
+            types.push(f.ty.clone())
+        }
+    }
+    let members = g.di_fields(id, names, types)
+    g.di_composite(id, "DW_TAG_structure_type", name, g.struct_layout(name).size, members)
+    return id
+}
+
+/// `?T` and `T!E`: a flag, then the value and the error.
+fn (g: mut LGen) di_parts(key: str, t: Ty, names: []str, types: []Ty) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let members = g.di_fields(id, names, types)
+    g.di_composite(id, "DW_TAG_structure_type", show(t), g.lay(t).size, members)
+    return id
+}
+
+/// A function value and an interface value: two pointers.
+fn (g: mut LGen) di_pair(key: str, t: Ty, first: str, second: str) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let p = g.di_pointer(-1, "")
+    let a = g.di_member(id, first, p, 0, 8)
+    let b = g.di_member(id, second, p, 8, 8)
+    g.di_composite(id, "DW_TAG_structure_type", show(t), 16, [a, b])
+    return id
+}
+
+/// A list: where the items are, how many there are and how many fit.
+fn (g: mut LGen) di_list(key: str, t: Ty, item: Ty) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let item_ty = g.di_type(item)
+    let int_ty = g.di_type(Ty.Int)
+    let data = g.di_pointer(item_ty, "")
+    var members: []int = []
+    members.push(g.di_member(id, "data", data, 0, 8))
+    members.push(g.di_member(id, "len", int_ty, 8, 8))
+    members.push(g.di_member(id, "cap", int_ty, 16, 8))
+    g.di_composite(id, "DW_TAG_structure_type", show(t), 24, members)
+    return id
+}
+
+/// A map: the keys and values (slots, of which `alive` says which are in use).
+fn (g: mut LGen) di_map(key: str, t: Ty, k: Ty, v: Ty) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let int_ty = g.di_type(Ty.Int)
+    let key_ty = g.di_type(k)
+    let value_ty = g.di_type(v)
+    let bool_ty = g.di_type(Ty.Bool)
+    let keys = g.di_pointer(key_ty, "")
+    let values = g.di_pointer(value_ty, "")
+    let alive = g.di_pointer(bool_ty, "")
+    var members: []int = []
+    members.push(g.di_member(id, "keys", keys, 0, 8))
+    members.push(g.di_member(id, "values", values, 8, 8))
+    members.push(g.di_member(id, "alive", alive, 16, 8))
+    members.push(g.di_member(id, "slots_used", int_ty, 24, 8))
+    members.push(g.di_member(id, "cap", int_ty, 32, 8))
+    members.push(g.di_member(id, "len", int_ty, 40, 8))
+    g.di_composite(id, "DW_TAG_structure_type", show(t), 64, members)
+    return id
+}
+
+/// An enum: its tag (by variant name) and the payload, a union of the fields
+/// of each variant. A boxed field is a pointer to its value.
+fn (g: mut LGen) di_enum(key: str, name: str) -> int {
+    let id = g.meta.reserve()
+    g.di.set(key, id)
+    let utag = g.meta.add("!DIBasicType(name: \"u32\", size: 32, encoding: DW_ATE_unsigned)")
+    var tags: []str = []
+    let moved = g.meta.add("!DIEnumerator(name: \"<moved>\", value: 0, isUnsigned: true)")
+    tags.push("!{moved}")
+    var payload: []int = []
+    let union_id = g.meta.reserve()
+    if let e = g.info.enums.get(name) {
+        for i in 0..e.variants.len() {
+            let v = e.variants[i].clone()
+            let tag = g.meta.add("!DIEnumerator(name: \"{ll_escape(v.name)}\", value: {i + 1}, isUnsigned: true)")
+            tags.push("!{tag}")
+            if v.fields.len() == 0 {
+                continue
+            }
+            let vid = g.meta.reserve()
+            var members: []int = []
+            var offset = 0
+            for j in 0..v.fields.len() {
+                var l = Layout{ size: 8, align: 8 }
+                if !v.boxed[j] {
+                    l = g.lay(v.fields[j].ty)
+                }
+                offset = round_up(offset, l.align)
+                var ft = g.di_type(v.fields[j].ty)
+                if ft >= 0 && v.boxed[j] {
+                    ft = g.di_pointer(ft, "")
+                }
+                if ft >= 0 {
+                    members.push(g.di_member(vid, v.fields[j].name, ft, offset, l.size))
+                }
+                offset += l.size
+            }
+            g.di_composite(vid, "DW_TAG_structure_type", "{name}.{v.name}", g.variant_layout(v).size, members)
+            payload.push(g.di_member(union_id, v.name, vid, 0, g.variant_layout(v).size))
+        }
+    }
+    let tag_ty = g.meta.add("!DICompositeType(tag: DW_TAG_enumeration_type, name: \"{ll_escape(name)}.tag\", baseType: !{utag}, size: 32, elements: !\{{tags.join(", ")}\})")
+    var members: []int = []
+    members.push(g.di_member(id, "tag", tag_ty, 0, 4))
+    let words = g.enum_words(name)
+    if words > 0 {
+        g.di_composite(union_id, "DW_TAG_union_type", "{name}.payload", words * 8, payload)
+        members.push(g.di_member(id, "payload", union_id, 8, words * 8))
+    }
+    g.di_composite(id, "DW_TAG_structure_type", name, g.enum_layout(name).size, members)
     return id
 }

@@ -540,12 +540,28 @@ fn (g: mut LGen) coerced(e: Expr) -> bool {
             OkSome(target) => {
                 return false
             }
-            _ => {
-                g.at = e.span.start
-                g.fail("a value converted to another type")
-                return true
+            Dyn(target) => {
+                return false
+            }
+            DynSome(target) => {
+                return false
+            }
+            DynOk(target) => {
+                return false
+            }
+            DynErr(target) => {
+                return false
             }
         }
+    }
+    return false
+}
+
+/// Whether the context converts the value of `e` into an interface value (or
+/// an optional or a result of one).
+fn (g: LGen) dyn_coerced(e: Expr) -> bool {
+    if let c = g.info.coercions.get(e.id) {
+        return coercion_iface(c).is_some()
     }
     return false
 }
@@ -600,6 +616,11 @@ fn (g: mut LGen) own_value(e: Expr, v: str, t: Ty) -> str {
 fn (g: mut LGen) borrow(e: Expr) -> str {
     if g.coerced(e) {
         return "0"
+    }
+    if g.dyn_coerced(e) {
+        // A box is a new value that nobody takes: it dies with the statement.
+        let boxed = g.ev(e)
+        return g.hold(boxed, g.vty(e))
     }
     if !g.wrapping(e) && !is_place_expr(g.info, e) && g.temp_frames.len() > 0 && qq_mixed(g.info, e) {
         match e.kind {
@@ -774,8 +795,12 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         }
         Ident(name) => {
             if g.info.fn_refs.has(e.id) {
-                g.fail("a function used as a value")
-                return "0"
+                let sig = g.info.fns.get(name)
+                if sig.is_none() || !g.ty_ok(g.ety(e)) {
+                    g.fail("a function used as a value")
+                    return "null"
+                }
+                return g.fn_ref(name)
             }
             let t = g.ety(e)
             if !g.ty_ok(t) {
@@ -818,6 +843,9 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         }
         Call(callee, callee_span, type_args, args) => {
             return g.call(e, callee, args)
+        }
+        Closure(c) => {
+            return g.closure_value(e, c)
         }
         MethodCall(receiver, method, method_span, args) => {
             return g.method_call(e, receiver, method, args)
@@ -1214,9 +1242,15 @@ fn (g: mut LGen) emit_call(e: Expr, name: str, ret: Ty, modes: []Mode, tys: []Ty
 }
 
 fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
-    if g.info.fn_calls.has(e.id) || g.info.json_calls.has(e.id) {
+    if let fn_ty = g.info.fn_calls.get(e.id) {
+        if let local = g.lookup(callee) {
+            return g.value_call(e, erase_untrusted(fn_ty), local.addr, args)
+        }
         g.fail("a call of `{callee}`")
         return ""
+    }
+    if g.info.json_calls.has(e.id) {
+        return g.json_call(e, args)
     }
     let site = site_of(position(g.lt, e.span.start))
     if callee == "print" {
@@ -1284,8 +1318,11 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
 }
 
 fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) -> str {
-    if g.info.field_calls.has(e.id) || g.info.lu_module_calls.has(e.id) {
-        g.fail("a call of a function value")
+    if g.info.field_calls.has(e.id) {
+        return g.field_call(e, receiver, method, args)
+    }
+    if g.info.lu_module_calls.has(e.id) {
+        g.fail("a call of a function of a standard module")
         return ""
     }
     if let r = g.info.variant_refs.get(e.id) {
@@ -1295,10 +1332,25 @@ fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) 
         return g.module_call(e, receiver, method, args)
     }
     if method == "trust" && g.info.is_trusted_receiver(receiver) {
-        g.fail("`trust`")
-        return ""
+        return g.trust_call(e, receiver, args)
     }
     let recv_ty = g.ety(receiver)
+    if method == "map" || method == "filter" || method == "find" || method == "any" || method == "all" {
+        match recv_ty {
+            List(item) => {
+                return g.list_loop(e, receiver, method, erase_untrusted(item), args)
+            }
+            _ => {}
+        }
+    }
+    if method != "clone" {
+        match recv_ty {
+            Iface(iface, targs) => {
+                return g.dynamic_call(e, iface, receiver, method, args)
+            }
+            _ => {}
+        }
+    }
     if let tn = type_name(recv_ty) {
         if let m = g.info.method(tn, method) {
             if !(is_struct(recv_ty) || is_enum_ty(recv_ty)) || m.type_params.len() > 0 {
@@ -1485,6 +1537,13 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
         Duration => {
             if method == "ms" {
                 return recv
+            }
+        }
+        Json => {
+            if method == "text" {
+                let out = g.new_slot(Ty.Str)
+                g.call_rt("str_retain", "ptr {out}, ptr {recv}")
+                return out
             }
         }
         Map(key, value) => {

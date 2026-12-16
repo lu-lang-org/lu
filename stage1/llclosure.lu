@@ -1,0 +1,545 @@
+// LLVM backend (M14b): function values, closures and interface values.
+//
+// - A function value is `{ ptr env, ptr call }` (`%lu_fn`); `call` takes its
+//   result's address (when the result is in memory), then the environment, then
+//   the arguments, as a function of the program does. A named function used as
+//   a value has no environment and an adapter that drops it (`fn_ref`).
+// - A closure's environment starts with a count and the function that destroys
+//   what it captured (the header the runtime's `lu_env_retain` and
+//   `lu_env_release` know), followed by the captured variables. One that does
+//   not escape lives in the frame of the function that made it, with a count
+//   of 0 that is never counted, and points to the variables. One that escapes
+//   is on the heap, with a count of 1, and holds copies. A copy of the value
+//   counts the environment once more and a drop counts it once less, so the
+//   all-zero function value (no environment) drops as nothing.
+// - An interface value is `{ ptr box, ptr table }`: the box holds a copy of the
+//   struct or enum on the heap; the table is a constant array of pointers, one
+//   per method of the interface (the methods of the type itself: the box is
+//   what a method takes as its receiver), then a function that copies the
+//   box and one that destroys it. The all-zero value has no box.
+
+/// The name of a helper that is not made for a type: the first request makes it.
+fn (g: mut LGen) request_named(kind: str, name: str, t: Ty) -> str {
+    if !g.helpers_done.has(name) {
+        g.helpers_done.set(name, true)
+        g.pending.push(HelperReq{ kind: kind, ty: t.clone(), name: name })
+    }
+    return name
+}
+
+// ------------------------------------------------------------ named functions
+
+/// A function of the program used as a value: a constant with no environment.
+fn (g: mut LGen) fn_ref(name: str) -> str {
+    let thunk = g.request_named("fnref", "@lu_ref_{name}", Ty.Unit)
+    let value = "@lu_refv_{name}"
+    if !g.helpers_done.has(value) {
+        g.helpers_done.set(value, true)
+        g.globals.push("{value} = private unnamed_addr constant %lu_fn \{ ptr null, ptr {thunk} \}\n")
+    }
+    return value
+}
+
+/// The adapter of a function used as a value: it ignores the environment.
+fn (g: mut LGen) fnref_helper(thunk: str) {
+    let fname = thunk.slice(8, thunk.len())
+    let sig = g.info.fns.get(fname) ?? FnSig{ ret: Ty.Unit }
+    let ret = erase_untrusted(sig.ret)
+    var params: []str = []
+    var args: []str = []
+    if ll_aggregate(ret) {
+        params.push("ptr %ret")
+        args.push("ptr %ret")
+    }
+    params.push("ptr %env")
+    for i in 0..sig.params.len() {
+        let p = sig.params[i].clone()
+        var ty = "ptr"
+        if p.mode != Mode.Mut && ll_scalar(p.ty) != "" {
+            ty = ll_scalar(p.ty)
+        }
+        params.push("{ty} %p{i}")
+        args.push("{ty} %p{i}")
+    }
+    let call = "@lu_fn_{fname}({args.join(", ")})"
+    if ll_scalar(ret) != "" {
+        let v = g.val("call {ll_scalar(ret)} {call}")
+        g.term("ret {ll_scalar(ret)} {v}")
+        g.end_helper_ty(thunk, ll_scalar(ret), params.join(", "))
+    } else {
+        g.ins("call void {call}")
+        g.term("ret void")
+        g.end_helper_ty(thunk, "void", params.join(", "))
+    }
+}
+
+// ----------------------------------------------------------------- closures
+
+/// A closure literal: its environment, and the function value that holds it.
+/// The function of the closure is made after the one it is in (`closure_function`).
+fn (g: mut LGen) closure_value(e: Expr, c: Closure) -> str {
+    let info = g.info.closures.get(e.id) ?? ClosureInfo{ ret: Ty.Unit }
+    let fn_ty = g.ety(e)
+    if !g.ty_ok(fn_ty) {
+        return "null"
+    }
+    if info.task {
+        g.fail("a `spawn`")
+        return "null"
+    }
+    // The environment is told apart by what it holds: a key type with a
+    // parameter for each capture, a `mut` one when the closure points to the variable.
+    var caps: []FnParam = []
+    var words: []Ty = [Ty.Int, Ty.Int]
+    for i in 0..info.captures.len() {
+        let ct = erase_untrusted(info.captures[i].ty)
+        if !g.ty_ok(ct) {
+            return "null"
+        }
+        if info.by_ref[i] {
+            caps.push(FnParam{ mode: Mode.Mut, ty: ct })
+            words.push(Ty.Int)
+        } else {
+            caps.push(FnParam{ mode: Mode.Read, ty: ct.clone() })
+            words.push(ct)
+        }
+    }
+    let key = Ty.Fn(caps.clone(), Ty.Unit)
+    let env_ty = "%lu_env_{type_key(key)}"
+    if !g.helpers_done.has(env_ty) {
+        g.helpers_done.set(env_ty, true)
+        var fields = ["i64", "ptr"]
+        for p in caps {
+            fields.push(if p.mode == Mode.Mut { "ptr" } else { ll_mem(p.ty) })
+        }
+        g.globals.push("{env_ty} = type \{ {fields.join(", ")} \}\n")
+    }
+    g.counter += 1
+    let name = "@lu_clo_{g.counter}"
+    g.closures.push(ClosureReq{ name: name, env: env_ty, e: e.clone(), closure: c.clone(), info: info.clone() })
+    g.at = e.span.start
+    let slot = g.new_slot(fn_ty)
+    var env = ""
+    if info.escaping {
+        // On the heap, with a count of one that the function value owns.
+        env = g.call_rt_val("alloc", "ptr", "i64 {g.parts_layout(words).size}")
+        let count = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 0")
+        g.ins("store i64 1, ptr {count}")
+        let drop = g.request("envdrop", key)
+        let drop_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 1")
+        g.ins("store ptr {drop}, ptr {drop_p}")
+    } else {
+        // In the frame, never counted.
+        env = g.alloca(env_ty, 8)
+        let count = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 0")
+        g.ins("store i64 0, ptr {count}")
+        let drop_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 1")
+        g.ins("store ptr null, ptr {drop_p}")
+    }
+    for i in 0..info.captures.len() {
+        let cap = info.captures[i].clone()
+        let ct = erase_untrusted(cap.ty)
+        let local = g.lookup(cap.name)
+        if local.is_none() {
+            g.fail("the captured variable `{cap.name}`")
+            return "null"
+        }
+        let from = (local ?? LLocal{ addr: "null", ty: Ty.Int }).addr
+        let p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 {i + 2}")
+        if info.by_ref[i] {
+            g.ins("store ptr {from}, ptr {p}")
+        } else {
+            // An escaping closure holds copies, which it destroys with the environment.
+            g.clone_into(p, from, ct)
+        }
+    }
+    g.at = e.span.start
+    let env_p = g.gep_at(fn_ty, slot, 0)
+    g.ins("store ptr {env}, ptr {env_p}")
+    let call_p = g.gep_at(fn_ty, slot, 1)
+    g.ins("store ptr {name}, ptr {call_p}")
+    return slot
+}
+
+/// The function of a closure: the captured variables are in the environment,
+/// and are the places the body reads and writes.
+fn (g: mut LGen) closure_function(r: ClosureReq) {
+    let info = r.info.clone()
+    g.at = r.e.span.start
+    let ret = erase_untrusted(info.ret.clone())
+    if !g.ty_ok(ret) {
+        return
+    }
+    for p in info.params {
+        if !g.ty_ok(p.ty) {
+            return
+        }
+    }
+    let at = position(g.lt, r.e.span.start)
+    let file = g.file_ids[at.file]
+    let linkage = r.name.slice(1, r.name.len())
+    g.sp = g.meta.add("distinct !DISubprogram(name: \"closure\", linkageName: \"{linkage}\", scope: !{file}, file: !{file}, line: {at.line}, type: !{g.sub_ty}, scopeLine: {at.line}, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
+    g.begin_fn(ret)
+    var ir_params: []str = []
+    if g.ret_ptr {
+        ir_params.push("ptr %ret")
+    }
+    ir_params.push("ptr %env")
+    for i in 0..info.captures.len() {
+        let cap = info.captures[i].clone()
+        let ct = erase_untrusted(cap.ty)
+        let slot = g.val("getelementptr inbounds {r.env}, ptr %env, i32 0, i32 {i + 2}")
+        if info.by_ref[i] {
+            let target = g.val("load ptr, ptr {slot}")
+            g.declare(cap.name, LLocal{ addr: target, ty: ct, ptr: true })
+        } else {
+            g.declare(cap.name, LLocal{ addr: slot, ty: ct })
+        }
+    }
+    g.scopes.push({})
+    g.declare_params(info.params, mut ir_params)
+    g.stmts(r.closure.body.stmts)
+    g.finish_fn(linkage, ir_params, r.closure.body.span.end - 1)
+}
+
+/// What the environment of an escaping closure does when its count reaches
+/// zero: the captured copies are destroyed. `t` is the key type of the environment.
+fn (g: mut LGen) envdrop_helper(t: Ty) {
+    match t {
+        Fn(params, ret) => {
+            for i in 0..params.len() {
+                if params[i].mode == Mode.Read && needs_drop(g.info, params[i].ty) {
+                    let p = g.val("getelementptr inbounds %lu_env_{type_key(t)}, ptr %e, i32 0, i32 {i + 2}")
+                    g.drop_at(p, params[i].ty)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ----------------------------------------------------------------- calls
+
+/// A call of the function at `target`, with the result's address first when it
+/// is in memory, then `lead`, then the operands: the value of the call.
+fn (g: mut LGen) call_ptr(target: str, ret: Ty, lead: []str, ops: []Op) -> str {
+    let r = erase_untrusted(ret)
+    var all: []str = []
+    var slot = ""
+    if has_value(r) && ll_scalar(r) == "" {
+        slot = g.new_slot(r)
+        all.push("ptr {slot}")
+    }
+    for l in lead {
+        all.push(l)
+    }
+    if ops.len() > 0 {
+        all.push(ops_text(ops))
+    }
+    if !has_value(r) {
+        g.ins("call void {target}({all.join(", ")})")
+        return ""
+    }
+    if ll_scalar(r) != "" {
+        return g.val("call {ll_scalar(r)} {target}({all.join(", ")})")
+    }
+    g.ins("call void {target}({all.join(", ")})")
+    return slot
+}
+
+/// A call of the function value in memory at `fv`. The call keeps the value it
+/// started with alive: an argument may assign the variable it came from, which
+/// drops the old environment.
+fn (g: mut LGen) value_call(e: Expr, fn_ty: Ty, fv: str, args: []Arg) -> str {
+    var params: []FnParam = []
+    var ret = Ty.Unit
+    match fn_ty {
+        Fn(ps, r) => {
+            params = ps.clone()
+            ret = r.clone()
+        }
+        _ => {
+            g.fail("a call of a value that is not a function")
+            return ""
+        }
+    }
+    if !g.ty_ok(fn_ty) {
+        return ""
+    }
+    g.at = e.span.start
+    let twin = g.dup(fv, fn_ty)
+    let held = g.hold(twin, fn_ty)
+    let env_p = g.gep_at(fn_ty, held, 0)
+    let env = g.val("load ptr, ptr {env_p}")
+    let call_p = g.gep_at(fn_ty, held, 1)
+    let target = g.val("load ptr, ptr {call_p}")
+    var modes: []Mode = []
+    var tys: []Ty = []
+    var exprs: []Expr = []
+    for i in 0..params.len() {
+        modes.push(params[i].mode)
+        tys.push(params[i].ty.clone())
+        exprs.push(args[i].e.clone())
+    }
+    let ops = g.operands(modes, tys, exprs)
+    g.at = e.span.start
+    return g.call_ptr(target, ret, ["ptr {env}"], ops)
+}
+
+/// `p.on_click(x)`: a call of the function value in a field.
+fn (g: mut LGen) field_call(e: Expr, receiver: Expr, method: str, args: []Arg) -> str {
+    let rty = g.ety(receiver)
+    let tn = type_name(rty) ?? ""
+    let fn_ty = erase_untrusted(g.info.field_type(tn, method) ?? Ty.Bad)
+    if !is_struct(rty) || !is_fn(fn_ty) {
+        g.fail("a call of a function value")
+        return ""
+    }
+    let base = g.place_of(receiver)
+    g.at = e.span.start
+    let p = g.gep_field(tn, base, g.field_index(tn, method))
+    return g.value_call(e, fn_ty, p, args)
+}
+
+// ---------------------------------------------------------- list functions
+
+/// `xs.map(f)`, `filter`, `find`, `any` and `all`: a loop calling `f` on each item.
+fn (g: mut LGen) list_loop(e: Expr, receiver: Expr, method: str, item: Ty, args: []Arg) -> str {
+    let result = g.ety(e)
+    var out_item = Ty.Bool
+    if method == "map" {
+        match result {
+            List(x) => {
+                out_item = erase_untrusted(x)
+            }
+            _ => {}
+        }
+    }
+    let list_ty = Ty.List(item.clone())
+    let fn_ty = Ty.Fn([FnParam{ mode: Mode.Read, ty: item.clone() }], out_item.clone())
+    if !g.ty_ok(list_ty) || !g.ty_ok(fn_ty) || !g.ty_ok(result) {
+        return ""
+    }
+    let ops = g.operands([Mode.Read, Mode.Read], [list_ty.clone(), fn_ty.clone()], [receiver.clone(), args[0].e.clone()])
+    g.at = e.span.start
+    let list = ops[0].v
+    let fv = ops[1].v
+    let env_p = g.gep_at(fn_ty, fv, 0)
+    let env = g.val("load ptr, ptr {env_p}")
+    let call_p = g.gep_at(fn_ty, fv, 1)
+    let target = g.val("load ptr, ptr {call_p}")
+    let len_p = g.gep_list(list, 1)
+    let len = g.load(len_p, "i64")
+    let data_p = g.gep_list(list, 0)
+    let data = g.val("load ptr, ptr {data_p}")
+    var out = ""
+    var flag = ""
+    if method == "map" || method == "filter" || method == "find" {
+        out = g.new_slot(result)
+        g.clear(out, result)
+    } else {
+        flag = g.alloca_ty(Ty.Bool)
+        g.store(flag, "i8", if method == "any" { "false" } else { "true" })
+    }
+    let n = g.counter_begin("0", len)
+    g.at = e.span.start
+    let cell = g.gep_item(item, data, n.i)
+    let arg = g.load_v(cell, item)
+    var lead = ["ptr {env}"]
+    var ops_one: []Op = [Op{ ty: if ll_scalar(item) != "" { ll_scalar(item) } else { "ptr" }, v: arg }]
+    var r = ""
+    if ll_aggregate(out_item) {
+        // The result is written in memory: a place of the loop, whose bytes the list takes.
+        let rslot = g.alloca_ty(out_item)
+        g.ins("call void {target}(ptr {rslot}, ptr {env}, {ops_text(ops_one)})")
+        r = rslot
+    } else {
+        r = g.val("call {ll_scalar(out_item)} {target}(ptr {env}, {ops_text(ops_one)})")
+    }
+    if method == "map" {
+        let cellv = g.spill(r, out_item)
+        g.call_rt("list_push", "ptr {out}, ptr {cellv}, i64 {g.lay(out_item).size}")
+    } else if method == "filter" {
+        let keep = g.label("keep")
+        let next = g.label("skip")
+        g.term("br i1 {r}, label %{keep}, label %{next}")
+        g.open(keep)
+        let twin = g.alloca_ty(item)
+        g.clone_into(twin, cell, item)
+        g.call_rt("list_push", "ptr {out}, ptr {twin}, i64 {g.lay(item).size}")
+        g.enter(next)
+    } else if method == "find" {
+        let hit = g.label("hit")
+        let next = g.label("miss")
+        g.term("br i1 {r}, label %{hit}, label %{next}")
+        g.open(hit)
+        let some = g.gep_at(result, out, 0)
+        g.ins("store i8 1, ptr {some}")
+        let vp = g.gep_at(result, out, 1)
+        g.clone_into(vp, cell, item)
+        g.term("br label %{n.done}")
+        g.open(next)
+    } else if method == "any" {
+        let hit = g.label("hit")
+        let next = g.label("miss")
+        g.term("br i1 {r}, label %{hit}, label %{next}")
+        g.open(hit)
+        g.store(flag, "i8", "true")
+        g.term("br label %{n.done}")
+        g.open(next)
+    } else {
+        let miss = g.label("miss")
+        let next = g.label("fine")
+        g.term("br i1 {r}, label %{next}, label %{miss}")
+        g.open(miss)
+        g.store(flag, "i8", "false")
+        g.term("br label %{n.done}")
+        g.open(next)
+    }
+    g.counter_end(n)
+    g.at = e.span.start
+    if flag != "" {
+        return g.load(flag, "i8")
+    }
+    return out
+}
+
+// -------------------------------------------------------------- interfaces
+
+/// How many methods an interface has: its table has two more entries (`clone`, `drop`).
+fn (g: LGen) iface_methods(name: str) -> int {
+    if let i = g.info.interfaces.get(name) {
+        return i.methods.len()
+    }
+    return 0
+}
+
+/// The method table of the interface value at `base`.
+fn (g: mut LGen) iface_table(base: str) -> str {
+    let p = g.val("getelementptr inbounds %lu_iface, ptr {base}, i32 0, i32 1")
+    return g.val("load ptr, ptr {p}")
+}
+
+/// The function pointer at position `idx` of a method table.
+fn (g: mut LGen) vt_entry(vt: str, idx: int) -> str {
+    let p = g.val("getelementptr inbounds ptr, ptr {vt}, i64 {idx}")
+    return g.val("load ptr, ptr {p}")
+}
+
+/// The method table of `source` as the interface `iface`: a constant.
+fn (g: mut LGen) vtable(iface: Ty, source: Ty) -> str {
+    let name = "@{vtable_name(iface, source)}"
+    if g.helpers_done.has(name) {
+        return name
+    }
+    g.helpers_done.set(name, true)
+    var iname = ""
+    match iface {
+        Iface(n, args) => {
+            iname = n
+        }
+        _ => {}
+    }
+    let tname = type_name(source) ?? ""
+    var entries: []str = []
+    if let info = g.info.interfaces.get(iname) {
+        for im in info.methods {
+            entries.push("ptr @{method_name(tname, im.name)}")
+        }
+    }
+    entries.push("ptr {g.request("dynclone", source)}")
+    entries.push("ptr {g.request("dyndrop", source)}")
+    g.globals.push("{name} = private unnamed_addr constant [{entries.len()} x ptr] [{entries.join(", ")}]\n")
+    return name
+}
+
+/// A struct or enum value (at `v`, whose bytes are taken) as the interface
+/// `iface`: a copy on the heap, and the table of its type.
+fn (g: mut LGen) box_value(e: Expr, v: str, iface: Ty) -> str {
+    let from = g.ety(e)
+    if !g.ty_ok(from) {
+        return "null"
+    }
+    let table = g.vtable(iface, from)
+    g.at = e.span.start
+    let bx = g.call_rt_val("alloc", "ptr", "i64 {g.lay(from).size}")
+    g.store_v(bx, from, v)
+    let slot = g.new_slot(iface)
+    let data_p = g.gep_at(iface, slot, 0)
+    g.ins("store ptr {bx}, ptr {data_p}")
+    let vt_p = g.gep_at(iface, slot, 1)
+    g.ins("store ptr {table}, ptr {vt_p}")
+    return slot
+}
+
+/// The copy of a box, for the table: a new box with a deep copy of the value.
+fn (g: mut LGen) dynclone_helper(t: Ty) {
+    let bx = g.call_rt_val("alloc", "ptr", "i64 {g.lay(t).size}")
+    g.clone_into(bx, "%self", t)
+    g.term("ret ptr {bx}")
+}
+
+/// A method call through an interface value: the function in its table is
+/// called with the box as the receiver.
+fn (g: mut LGen) dynamic_call(e: Expr, iface: str, receiver: Expr, method: str, args: []Arg) -> str {
+    var idx = -1
+    var sig = MethodSig{ recv_mode: Mode.Read, ret: Ty.Unit }
+    if let info = g.info.interfaces.get(iface) {
+        for i in 0..info.methods.len() {
+            if info.methods[i].name == method {
+                idx = i
+                sig = info.methods[i].sig.clone()
+            }
+        }
+    }
+    if idx < 0 || !g.ty_ok(sig.ret) {
+        g.fail("the method `{method}`")
+        return ""
+    }
+    let iface_ty = Ty.Iface(iface, [])
+    let r = g.borrow(receiver)
+    // The box and the table are taken now: an argument may change the place.
+    g.at = e.span.start
+    let data_p = g.gep_at(iface_ty, r, 0)
+    let data = g.val("load ptr, ptr {data_p}")
+    let vt = g.iface_table(r)
+    var modes: []Mode = []
+    var tys: []Ty = []
+    var exprs: []Expr = []
+    for i in 0..sig.params.len() {
+        if !g.ty_ok(sig.params[i].ty) {
+            return ""
+        }
+        modes.push(sig.params[i].mode)
+        tys.push(sig.params[i].ty.clone())
+        exprs.push(args[i].e.clone())
+    }
+    let ops = g.operands(modes, tys, exprs)
+    g.at = e.span.start
+    let target = g.vt_entry(vt, idx)
+    return g.call_ptr(target, sig.ret, ["ptr {data}"], ops)
+}
+
+// -------------------------------------------------------------------- trust
+
+/// `u.trust("why")`: the same value, owned by the caller.
+fn (g: mut LGen) trust_call(e: Expr, receiver: Expr, args: []Arg) -> str {
+    // A copy type is passed on as it is: no copy, no temporary.
+    if (g.info.arg_modes.get(receiver.id) ?? Mode.Read) == Mode.Own {
+        return g.ev(receiver)
+    }
+    let t = g.vty(receiver)
+    if !g.ty_ok(t) {
+        return ""
+    }
+    let from = g.borrow(receiver)
+    // The reason is evaluated for what it does, and dies with the statement.
+    let why = g.borrow(args[0].e)
+    g.at = e.span.start
+    if ll_scalar(t) != "" {
+        return from
+    }
+    let out = g.new_slot(t)
+    g.clone_into(out, from, t)
+    return out
+}

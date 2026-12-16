@@ -128,8 +128,15 @@ fn (g: mut LGen) drop_at(addr: str, t: Ty) {
         return
     }
     // An error is a string, at offset 0.
-    if is_str(u) || is_error_type(u) {
+    if is_str(u) || is_error_type(u) || is_json(u) {
         g.call_rt("str_release", "ptr {addr}")
+        return
+    }
+    if is_fn(u) {
+        // A function value gives up a count of its environment (none: nothing).
+        let env_p = g.gep_at(u, addr, 0)
+        let env = g.val("load ptr, ptr {env_p}")
+        g.call_rt("env_release", "ptr {env}")
         return
     }
     let name = g.request("drop", u)
@@ -163,11 +170,19 @@ fn (g: mut LGen) dup(src: str, t: Ty) -> str {
 /// A deep copy of the value at `src` written at `dst`, which owns nothing.
 fn (g: mut LGen) clone_into(dst: str, src: str, t: Ty) {
     let u = erase_untrusted(t)
-    if is_str(u) || is_error_type(u) {
+    if is_str(u) || is_error_type(u) || is_json(u) {
         g.call_rt("str_retain", "ptr {dst}, ptr {src}")
         return
     }
-    if is_struct(u) || is_list(u) || is_map(u) {
+    if is_fn(u) {
+        // The copy counts the environment once more.
+        g.copy_agg(dst, src, u)
+        let env_p = g.gep_at(u, dst, 0)
+        let env = g.val("load ptr, ptr {env_p}")
+        g.call_rt("env_retain", "ptr {env}")
+        return
+    }
+    if is_struct(u) || is_list(u) || is_map(u) || is_iface(u) {
         let name = g.request("clone", u)
         g.ins("call void {name}(ptr {dst}, ptr {src})")
         return

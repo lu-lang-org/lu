@@ -176,6 +176,40 @@ fn (g: mut LGen) wrap(e: Expr, v: str) -> str {
                 g.store_v(p, from, v)
                 return slot
             }
+            Dyn(target) => {
+                return g.box_value(e, v, erase_untrusted(target))
+            }
+            DynSome(target) => {
+                let t = erase_untrusted(target)
+                let b = g.box_value(e, v, optional_inner(t))
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let flag = g.gep_at(t, slot, 0)
+                g.ins("store i8 1, ptr {flag}")
+                let p = g.gep_at(t, slot, 1)
+                g.copy_agg(p, b, optional_inner(t))
+                return slot
+            }
+            DynOk(target) => {
+                let t = erase_untrusted(target)
+                let b = g.box_value(e, v, result_value(t))
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let flag = g.gep_at(t, slot, 0)
+                g.ins("store i8 1, ptr {flag}")
+                let p = g.gep_at(t, slot, 1)
+                g.copy_agg(p, b, result_value(t))
+                return slot
+            }
+            DynErr(target) => {
+                let t = erase_untrusted(target)
+                let b = g.box_value(e, v, result_err(t))
+                let slot = g.new_slot(t)
+                g.clear(slot, t)
+                let p = g.gep_at(t, slot, res_err_idx(result_value(t)))
+                g.copy_agg(p, b, result_err(t))
+                return slot
+            }
             _ => {}
         }
     }

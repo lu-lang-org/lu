@@ -77,6 +77,8 @@ fn rt_table() -> []RtFn {
         rt_fn("now_ms", "lu_time_now_ms", RtTy.I64, [], false),
         rt_fn("alloc", "lu_alloc", RtTy.Ptr, [RtTy.I64], false),
         rt_fn("free", "lu_free", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("env_retain", "lu_env_retain", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("env_release", "lu_env_release", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("memdup", "lu_hl_memdup", RtTy.Ptr, [RtTy.Ptr, RtTy.I64], false),
         rt_fn("list_push", "lu_hl_list_push", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.I64], false),
         rt_fn("map_find", "lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
@@ -90,7 +92,26 @@ fn rt_table() -> []RtFn {
         rt_fn("fs_list_dir", "lu_hl_fs_list_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("os_env", "lu_os_env", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("os_run", "lu_os_run", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
-        rt_fn("io_read_line", "lu_io_read_line", RtTy.Bool, [RtTy.Ptr], false)
+        rt_fn("io_read_line", "lu_io_read_line", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("buf_raw", "lu_buf_raw", RtTy.Void, [RtTy.Ptr, RtTy.Str], false),
+        rt_fn("buf_str", "lu_hl_buf_str", RtTy.Str, [RtTy.Ptr], false),
+        rt_fn("jenc_s", "lu_jenc_s", RtTy.Void, [RtTy.Ptr, RtTy.Str], false),
+        rt_fn("jenc_i", "lu_jenc_i", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("jenc_b", "lu_jenc_b", RtTy.Void, [RtTy.Ptr, RtTy.Bool], false),
+        rt_fn("jp_new", "lu_hl_jp_new", RtTy.Void, [RtTy.Ptr, RtTy.Str], false),
+        rt_fn("jp_skip", "lu_jp_skip", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("jp_end", "lu_jp_end", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("jp_expect", "lu_jp_expect", RtTy.Bool, [RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("jp_eat", "lu_jp_eat", RtTy.Bool, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("jp_fail", "lu_jp_fail", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jp_wrap", "lu_jp_wrap", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr, RtTy.Str], false),
+        rt_fn("jp_null", "lu_jp_null", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("jdec_s", "lu_jdec_s", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_i", "lu_jdec_i", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_b", "lu_jdec_b", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_raw", "lu_jdec_raw", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jp_error", "lu_hl_jp_error", RtTy.Str, [RtTy.Ptr], false),
+        rt_fn("json_unfence", "lu_json_unfence", RtTy.Str, [RtTy.Str], false)
     ]
 }
 
@@ -261,6 +282,13 @@ fn shim_helpers() -> []str {
     c.push("    lu_free(names);\n")
     c.push("    return ok;\n")
     c.push("\}\n")
+
+    // The JSON buffer is laid out as a list, and a parser is a block of 64 bytes to the IR.
+    c.push("_Static_assert(sizeof(lu_buf) == 24 && _Alignof(lu_buf) == 8 && offsetof(lu_buf, ptr) == 0 && offsetof(lu_buf, len) == 8, \"lu_buf does not have the layout of %lu_list\");\n")
+    c.push("_Static_assert(sizeof(lu_jp) <= 64 && _Alignof(lu_jp) <= 8, \"program.ll gives a parser 64 bytes\");\n")
+    c.push("static lu_str lu_hl_buf_str(void *b) \{ return lu_buf_str(b); \}\n")
+    c.push("static void lu_hl_jp_new(void *p, lu_str text) \{ *(lu_jp *)p = lu_jp_new(text); \}\n")
+    c.push("static lu_str lu_hl_jp_error(void *p) \{ return lu_jp_error(p).message; \}\n")
 
     c.push("static lu_ll_list lu_hl_os_args(void) \{\n")
     c.push("    lu_ll_list out = \{0\};\n")

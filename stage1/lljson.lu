@@ -1,0 +1,732 @@
+// LLVM backend (M14b): the JSON built-ins, the twin of `json.lu`.
+//
+// An encoder (`@lu_jenc_<key>(ptr buf, ptr value)`) and a decoder
+// (`@lu_jdec_<key>(ptr parser, ptr out) -> i1`) are made for every type a
+// built-in converts, and the types inside it, on demand. The building blocks
+// (the buffer, the parser, the numbers and the strings) are the runtime's,
+// reached through the wrappers of `llrt.lu`: a buffer is `{ ptr, i64, i64 }`
+// (the layout of a list) and a parser is an opaque block of 64 bytes, which
+// the shim checks.
+//
+// A decoder that fails leaves nothing alive (what it read so far is dropped)
+// and the error is in the parser; one that succeeds writes the value at `out`.
+
+/// The memory of a parser: `lu_jp`, whose size the shim checks.
+const JP_T = "[64 x i8]"
+
+/// Writes the text to the buffer `buf`.
+fn (g: mut LGen) jput(buf: str, text: str) {
+    let lit = g.lit(text)
+    g.call_rt("buf_raw", "ptr {buf}, ptr {lit}")
+}
+
+/// Encodes the value at `vp` (of type `t`) to the buffer `buf`.
+fn (g: mut LGen) jenc_call(buf: str, vp: str, t: Ty) {
+    let u = erase_untrusted(t)
+    if is_int(u) || is_duration(u) {
+        let v = g.load(vp, "i64")
+        g.call_rt("jenc_i", "ptr {buf}, i64 {v}")
+    } else if is_bool(u) {
+        let v = g.load(vp, "i8")
+        let wide = g.val("zext i1 {v} to i64")
+        g.call_rt("jenc_b", "ptr {buf}, i64 {wide}")
+    } else if is_str(u) {
+        g.call_rt("jenc_s", "ptr {buf}, ptr {vp}")
+    } else if is_json(u) {
+        g.call_rt("buf_raw", "ptr {buf}, ptr {vp}")
+    } else {
+        let name = g.request("jenc", u)
+        g.ins("call void {name}(ptr {buf}, ptr {vp})")
+    }
+}
+
+/// Decodes a value of type `t` at the parser `p`, to `out`: whether it worked.
+fn (g: mut LGen) jdec_call(p: str, out: str, t: Ty) -> str {
+    let u = erase_untrusted(t)
+    var name = ""
+    if is_int(u) || is_duration(u) {
+        name = "jdec_i"
+    } else if is_bool(u) {
+        name = "jdec_b"
+    } else if is_str(u) {
+        name = "jdec_s"
+    } else if is_json(u) {
+        name = "jdec_raw"
+    }
+    if name != "" {
+        let ok = g.call_rt_val(name, "i64", "ptr {p}, ptr {out}")
+        return g.val("icmp ne i64 {ok}, 0")
+    }
+    let decoder = g.request("jdec", u)
+    return g.val("call i1 {decoder}(ptr {p}, ptr {out})")
+}
+
+/// A call of a function of the parser: whether it worked.
+fn (g: mut LGen) jp(name: str, args: str) -> str {
+    let ok = g.call_rt_val(name, "i64", args)
+    return g.val("icmp ne i64 {ok}, 0")
+}
+
+/// Goes on when `ok`, else runs `bad` (which leaves) in a block of its own.
+fn (g: mut LGen) jp_expect(p: str, c: int, msg: str) -> str {
+    let text = g.cstr(msg)
+    return g.jp("jp_expect", "ptr {p}, i64 {c}, ptr {text}")
+}
+
+// ---------------------------------------------------------------- built-ins
+
+/// The JSON built-ins (see `JsonOp`).
+fn (g: mut LGen) json_call(e: Expr, args: []Arg) -> str {
+    let call = g.info.json_calls.get(e.id) ?? JsonCall{ op: JsonOp.Encode, ty: Ty.Bad }
+    let op = call.op
+    let ty = erase_untrusted(call.ty.clone())
+    g.at = e.span.start
+    if op == JsonOp.IsUntrusted || op == JsonOp.Tainted {
+        return if is_untrusted(call.ty) { "true" } else { "false" }
+    }
+    if op == JsonOp.TypeName {
+        let name = g.lit(show(call.ty))
+        return g.snapshot(name, Ty.Str)
+    }
+    if op == JsonOp.CheckSchema {
+        return ""
+    }
+    var visiting: []str = []
+    if op == JsonOp.Schema {
+        let schema = g.lit(json_schema(g.info, ty, mut visiting))
+        return g.snapshot(schema, Ty.Str)
+    }
+    if op == JsonOp.OutputSchema {
+        let t = Ty.Optional(Ty.Json)
+        let out = g.new_slot(t)
+        g.clear(out, t)
+        if !same(ty, Ty.Str) {
+            let flag = g.gep_at(t, out, 0)
+            g.ins("store i8 1, ptr {flag}")
+            let vp = g.gep_at(t, out, 1)
+            let schema = g.lit(json_schema(g.info, ty, mut visiting))
+            g.copy_agg(vp, schema, Ty.Str)
+        }
+        return out
+    }
+    if !g.ty_ok(ty) {
+        return ""
+    }
+    // The built-ins only read their argument: a temporary dies with the statement.
+    let arg = g.borrow(args[0].e)
+    g.at = e.span.start
+    if op == JsonOp.Encode {
+        let buf = g.alloca(LIST_T, 8)
+        g.ins("store {LIST_T} zeroinitializer, ptr {buf}")
+        let vp = g.spill(arg, ty)
+        g.jenc_call(buf, vp, ty)
+        let out = g.new_slot(Ty.Str)
+        g.call_rt("buf_str", "ptr {out}, ptr {buf}")
+        return out
+    }
+    if op == JsonOp.Parse {
+        let t = fallible(Ty.Json)
+        let out = g.new_slot(t)
+        g.clear(out, t)
+        let parser = g.alloca(JP_T, 8)
+        g.call_rt("jp_new", "ptr {parser}, ptr {arg}")
+        let skipped = g.jp("jp_skip", "ptr {parser}")
+        let more = g.label("json")
+        let good = g.label("jsonok")
+        let bad = g.label("notjson")
+        let done = g.label("endjson")
+        g.term("br i1 {skipped}, label %{more}, label %{bad}")
+        // `lu_jp_skip(..) && lu_jp_end(..)`
+        g.open(more)
+        let ended = g.jp("jp_end", "ptr {parser}")
+        g.term("br i1 {ended}, label %{good}, label %{bad}")
+        g.open(bad)
+        let ep = g.gep_at(t, out, 2)
+        g.call_rt("jp_error", "ptr {ep}, ptr {parser}")
+        g.term("br label %{done}")
+        // The value is another owned reference to the text.
+        g.open(good)
+        let flag = g.gep_at(t, out, 0)
+        g.ins("store i8 1, ptr {flag}")
+        let vp = g.gep_at(t, out, 1)
+        g.call_rt("str_retain", "ptr {vp}, ptr {arg}")
+        g.enter(done)
+        return out
+    }
+    var text = arg
+    var unfenced = false
+    if op == JsonOp.Output {
+        if same(ty, Ty.Str) {
+            let t = fallible(Ty.Str)
+            let out = g.new_slot(t)
+            g.clear(out, t)
+            let flag = g.gep_at(t, out, 0)
+            g.ins("store i8 1, ptr {flag}")
+            let vp = g.gep_at(t, out, 1)
+            g.call_rt("str_retain", "ptr {vp}, ptr {arg}")
+            return out
+        }
+        text = g.new_slot(Ty.Str)
+        g.call_rt("json_unfence", "ptr {text}, ptr {arg}")
+        unfenced = true
+    }
+    return g.json_decode(ty, text, unfenced)
+}
+
+/// Decodes `text` as a `ty`: checked as JSON first, then decoded. `owned`: the
+/// text is a new string, which dies when the decoding is done (the values
+/// decoded do not point into it).
+fn (g: mut LGen) json_decode(ty: Ty, text: str, owned: bool) -> str {
+    let rt = fallible(ty.clone())
+    let out = g.new_slot(rt)
+    g.clear(out, rt)
+    let v = g.alloca_ty(ty)
+    let check = g.alloca(JP_T, 8)
+    let parser = g.alloca(JP_T, 8)
+    g.call_rt("jp_new", "ptr {check}, ptr {text}")
+    g.call_rt("jp_new", "ptr {parser}, ptr {text}")
+    let ep = g.gep_at(rt, out, res_err_idx(ty))
+    let skipped = g.jp("jp_skip", "ptr {check}")
+    let more = g.label("shape")
+    let bad_text = g.label("badjson")
+    let decode = g.label("decode")
+    let bad_value = g.label("badvalue")
+    let extra = g.label("extra")
+    let good = g.label("decoded")
+    let done = g.label("enddecode")
+    g.term("br i1 {skipped}, label %{more}, label %{bad_text}")
+    g.open(more)
+    let ended = g.jp("jp_end", "ptr {check}")
+    g.term("br i1 {ended}, label %{decode}, label %{bad_text}")
+    // The text is not JSON: the error is the checker's.
+    g.open(bad_text)
+    g.call_rt("jp_error", "ptr {ep}, ptr {check}")
+    g.term("br label %{done}")
+    g.open(decode)
+    let ok = g.jdec_call(parser, v, ty)
+    g.term("br i1 {ok}, label %{extra}, label %{bad_value}")
+    g.open(extra)
+    let stop = g.jp("jp_end", "ptr {parser}")
+    let trailing = g.label("trailing")
+    g.term("br i1 {stop}, label %{good}, label %{trailing}")
+    // A decoder that succeeded before the end of the text built a value nobody
+    // takes; one that failed built nothing.
+    g.open(trailing)
+    g.drop_at(v, ty)
+    g.enter(bad_value)
+    g.call_rt("jp_error", "ptr {ep}, ptr {parser}")
+    g.term("br label %{done}")
+    g.open(good)
+    let flag = g.gep_at(rt, out, 0)
+    g.ins("store i8 1, ptr {flag}")
+    let vp = g.gep_at(rt, out, 1)
+    g.copy_agg(vp, v, ty)
+    g.term("br label %{done}")
+    g.open(done)
+    if owned {
+        g.call_rt("str_release", "ptr {text}")
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ encoders
+
+/// The encoder of a type `t` that is not a built-in.
+fn (g: mut LGen) jenc_helper(t: Ty) {
+    match t {
+        List(item) => {
+            g.jput("%b", "[")
+            let len_p = g.gep_list("%v", 1)
+            let len = g.load(len_p, "i64")
+            let data_p = g.gep_list("%v", 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let n = g.counter_begin("0", len)
+            let later = g.val("icmp sgt i64 {n.i}, 0")
+            let comma = g.label("comma")
+            let each = g.label("item")
+            g.term("br i1 {later}, label %{comma}, label %{each}")
+            g.open(comma)
+            g.jput("%b", ",")
+            g.enter(each)
+            let cell = g.gep_item(item, data, n.i)
+            g.jenc_call("%b", cell, item)
+            g.counter_end(n)
+            g.jput("%b", "]")
+        }
+        Optional(inner) => {
+            let flag_p = g.gep_at(t, "%v", 0)
+            let some = g.load(flag_p, "i8")
+            let run = g.label("some")
+            let absent = g.label("none")
+            let done = g.label("done")
+            g.term("br i1 {some}, label %{run}, label %{absent}")
+            g.open(run)
+            let vp = g.gep_at(t, "%v", 1)
+            g.jenc_call("%b", vp, inner)
+            g.term("br label %{done}")
+            g.open(absent)
+            g.jput("%b", "null")
+            g.enter(done)
+        }
+        Map(key, value) => {
+            if !is_str(erase_untrusted(key)) {
+                g.fail("a map with keys that are not strings in JSON")
+                return
+            }
+            let first = g.alloca("i8", 1)
+            g.store(first, "i8", "true")
+            g.jput("%b", "\{")
+            let used_p = g.gep_map("%v", 3)
+            let used = g.load(used_p, "i64")
+            let keys_p = g.gep_map("%v", 0)
+            let keys = g.val("load ptr, ptr {keys_p}")
+            let vals_p = g.gep_map("%v", 1)
+            let vals = g.val("load ptr, ptr {vals_p}")
+            let alive_p = g.gep_map("%v", 2)
+            let alive = g.val("load ptr, ptr {alive_p}")
+            let n = g.counter_begin("0", used)
+            let flag_p = g.val("getelementptr inbounds i8, ptr {alive}, i64 {n.i}")
+            let flag = g.val("load i8, ptr {flag_p}")
+            let live = g.val("icmp ne i8 {flag}, 0")
+            let each = g.label("entry")
+            let next = g.label("next")
+            g.term("br i1 {live}, label %{each}, label %{next}")
+            g.open(each)
+            let is_first = g.load(first, "i8")
+            let comma = g.label("comma")
+            let entry = g.label("pair")
+            g.term("br i1 {is_first}, label %{entry}, label %{comma}")
+            g.open(comma)
+            g.jput("%b", ",")
+            g.enter(entry)
+            g.store(first, "i8", "false")
+            let kp = g.gep_item(key, keys, n.i)
+            g.jenc_call("%b", kp, key)
+            g.jput("%b", ":")
+            let vp = g.gep_item(value, vals, n.i)
+            g.jenc_call("%b", vp, value)
+            g.enter(next)
+            g.counter_end(n)
+            g.jput("%b", "\}")
+        }
+        Enum(name, args) => {
+            let tag_p = g.gep_at(t, "%v", 0)
+            let tag = g.val("load i32, ptr {tag_p}")
+            let done = g.label("done")
+            if let e = g.info.enums.get(name) {
+                for i in 0..e.variants.len() {
+                    let is_it = g.val("icmp eq i32 {tag}, {i + 1}")
+                    let body = g.label("variant")
+                    let next = g.label("other")
+                    g.term("br i1 {is_it}, label %{body}, label %{next}")
+                    g.open(body)
+                    g.jput("%b", json_text(e.variants[i].name))
+                    g.term("br label %{done}")
+                    g.open(next)
+                }
+            }
+            g.enter(done)
+        }
+        Struct(name, args) => {
+            g.jenc_struct(name, t)
+        }
+        _ => {
+            g.fail("the type `{show(t)}` in JSON")
+        }
+    }
+}
+
+fn (g: mut LGen) jenc_struct(name: str, t: Ty) {
+    let first = g.alloca("i8", 1)
+    g.store(first, "i8", "true")
+    g.jput("%b", "\{")
+    if let s = g.info.structs.get(name) {
+        for i in 0..s.fields.len() {
+            let f = s.fields[i].clone()
+            let fty = erase_untrusted(f.ty)
+            let done = g.label("fielddone")
+            let p = g.gep_field(name, "%v", i)
+            match fty {
+                Optional(x) => {
+                    // A `none` field is left out.
+                    let flag_p = g.gep_at(fty, p, 0)
+                    let some = g.load(flag_p, "i8")
+                    let run = g.label("present")
+                    g.term("br i1 {some}, label %{run}, label %{done}")
+                    g.open(run)
+                }
+                _ => {}
+            }
+            let is_first = g.load(first, "i8")
+            let comma = g.label("comma")
+            let entry = g.label("pair")
+            g.term("br i1 {is_first}, label %{entry}, label %{comma}")
+            g.open(comma)
+            g.jput("%b", ",")
+            g.enter(entry)
+            g.store(first, "i8", "false")
+            g.jput("%b", "{json_text(json_key(f.name))}:")
+            g.jenc_call("%b", p, fty)
+            g.enter(done)
+        }
+    }
+    g.jput("%b", "\}")
+}
+
+// ------------------------------------------------------------------ decoders
+
+/// Whether a decoder gives up on `ok` being false: a block that returns false.
+fn (g: mut LGen) jfail_unless(ok: str) {
+    let bad = g.label("jfail")
+    let fine = g.label("jfine")
+    g.term("br i1 {ok}, label %{fine}, label %{bad}")
+    g.open(bad)
+    g.term("ret i1 false")
+    g.open(fine)
+}
+
+/// The decoder of a type `t` that is not a built-in.
+fn (g: mut LGen) jdec_helper(t: Ty) {
+    match t {
+        List(item) => {
+            g.jdec_list(t, item)
+        }
+        Optional(inner) => {
+            let null = g.jp("jp_null", "ptr %p")
+            let is_none = g.label("none")
+            let value = g.label("value")
+            g.term("br i1 {null}, label %{is_none}, label %{value}")
+            g.open(is_none)
+            g.clear("%out", t)
+            g.term("ret i1 true")
+            g.open(value)
+            let x = g.alloca_ty(inner)
+            let ok = g.jdec_call("%p", x, inner)
+            g.jfail_unless(ok)
+            g.clear("%out", t)
+            let flag = g.gep_at(t, "%out", 0)
+            g.ins("store i8 1, ptr {flag}")
+            let vp = g.gep_at(t, "%out", 1)
+            g.copy_agg(vp, x, inner)
+            g.term("ret i1 true")
+        }
+        Map(key, value) => {
+            g.jdec_map(t, key, value)
+        }
+        Enum(name, args) => {
+            g.jdec_enum(name, t)
+        }
+        Struct(name, args) => {
+            g.jdec_struct(name, t)
+        }
+        _ => {
+            g.fail("the type `{show(t)}` in JSON")
+        }
+    }
+}
+
+fn (g: mut LGen) jdec_list(t: Ty, item: Ty) {
+    let r = g.alloca_ty(t)
+    g.clear(r, t)
+    let open = g.jp_expect("%p", 91, "expected a list")
+    g.jfail_unless(open)
+    let empty = g.jp("jp_eat", "ptr %p, i64 93")
+    let head = g.label("items")
+    let done = g.label("listdone")
+    g.term("br i1 {empty}, label %{done}, label %{head}")
+    g.open(head)
+    let x = g.alloca_ty(item)
+    let ok = g.jdec_call("%p", x, item)
+    let keep = g.label("keep")
+    let lost = g.label("lost")
+    g.term("br i1 {ok}, label %{keep}, label %{lost}")
+    g.open(lost)
+    // A failed decoder leaves nothing alive: the items read so far die.
+    g.drop_at(r, t)
+    let nothing = g.lit("")
+    let what = g.cstr("a list item")
+    let wrapped = g.jp("jp_wrap", "ptr %p, ptr {what}, ptr {nothing}")
+    g.term("ret i1 false")
+    g.open(keep)
+    g.call_rt("list_push", "ptr {r}, ptr {x}, i64 {g.lay(item).size}")
+    let closed = g.jp("jp_eat", "ptr %p, i64 93")
+    let more = g.label("more")
+    g.term("br i1 {closed}, label %{done}, label %{more}")
+    g.open(more)
+    let sep = g.jp_expect("%p", 44, "expected `,` or `]`")
+    let again = g.label("again")
+    let stop = g.label("stop")
+    g.term("br i1 {sep}, label %{again}, label %{stop}")
+    g.open(stop)
+    g.drop_at(r, t)
+    g.term("ret i1 false")
+    g.open(again)
+    g.term("br label %{head}")
+    g.open(done)
+    g.copy_agg("%out", r, t)
+    g.term("ret i1 true")
+}
+
+fn (g: mut LGen) jdec_map(t: Ty, key: Ty, value: Ty) {
+    if !is_str(erase_untrusted(key)) {
+        g.fail("a map with keys that are not strings in JSON")
+        return
+    }
+    let r = g.alloca_ty(t)
+    g.clear(r, t)
+    let open = g.jp_expect("%p", 123, "expected an object")
+    g.jfail_unless(open)
+    let empty = g.jp("jp_eat", "ptr %p, i64 125")
+    let head = g.label("entries")
+    let done = g.label("mapdone")
+    g.term("br i1 {empty}, label %{done}, label %{head}")
+    g.open(head)
+    let k = g.alloca_ty(Ty.Str)
+    let x = g.alloca_ty(value)
+    let got_key = g.jp("jdec_s", "ptr %p, ptr {k}")
+    let have_key = g.label("haskey")
+    let no_key = g.label("nokey")
+    g.term("br i1 {got_key}, label %{have_key}, label %{no_key}")
+    g.open(no_key)
+    g.drop_at(r, t)
+    g.term("ret i1 false")
+    g.open(have_key)
+    let colon = g.jp_expect("%p", 58, "expected `:`")
+    let have_colon = g.label("colon")
+    let no_colon = g.label("nocolon")
+    g.term("br i1 {colon}, label %{have_colon}, label %{no_colon}")
+    g.open(no_colon)
+    g.call_rt("str_release", "ptr {k}")
+    g.drop_at(r, t)
+    g.term("ret i1 false")
+    g.open(have_colon)
+    let got = g.jdec_call("%p", x, value)
+    let have_value = g.label("hasvalue")
+    let no_value = g.label("novalue")
+    g.term("br i1 {got}, label %{have_value}, label %{no_value}")
+    g.open(no_value)
+    let what = g.cstr("key")
+    let wrapped = g.jp("jp_wrap", "ptr %p, ptr {what}, ptr {k}")
+    g.call_rt("str_release", "ptr {k}")
+    g.drop_at(r, t)
+    g.term("ret i1 false")
+    g.open(have_value)
+    let set = g.request("mapset", t)
+    g.ins("call void {set}(ptr {r}, ptr {k}, ptr {x})")
+    let closed = g.jp("jp_eat", "ptr %p, i64 125")
+    let more = g.label("more")
+    g.term("br i1 {closed}, label %{done}, label %{more}")
+    g.open(more)
+    let sep = g.jp_expect("%p", 44, "expected `,` or `\}`")
+    let again = g.label("again")
+    let stop = g.label("stop")
+    g.term("br i1 {sep}, label %{again}, label %{stop}")
+    g.open(stop)
+    g.drop_at(r, t)
+    g.term("ret i1 false")
+    g.open(again)
+    g.term("br label %{head}")
+    g.open(done)
+    g.copy_agg("%out", r, t)
+    g.term("ret i1 true")
+}
+
+/// An enum is its variant's name, as a string.
+fn (g: mut LGen) jdec_enum(name: str, t: Ty) {
+    let s = g.alloca_ty(Ty.Str)
+    let ok = g.call_rt_val("jdec_s", "i64", "ptr %p, ptr {s}")
+    let fine = g.val("icmp ne i64 {ok}, 0")
+    g.jfail_unless(fine)
+    var names: []str = []
+    if let e = g.info.enums.get(name) {
+        for i in 0..e.variants.len() {
+            let lit = g.lit(e.variants[i].name)
+            let same_name = g.call_rt_val("str_eq", "i64", "ptr {s}, ptr {lit}")
+            let is_it = g.val("icmp ne i64 {same_name}, 0")
+            let body = g.label("variant")
+            let next = g.label("other")
+            g.term("br i1 {is_it}, label %{body}, label %{next}")
+            g.open(body)
+            g.call_rt("str_release", "ptr {s}")
+            g.clear("%out", t)
+            let tag = g.gep_at(t, "%out", 0)
+            g.ins("store i32 {i + 1}, ptr {tag}")
+            g.term("ret i1 true")
+            g.open(next)
+            names.push("`{e.variants[i].name}`")
+        }
+    }
+    g.call_rt("str_release", "ptr {s}")
+    let message = g.cstr("expected one of {names.join(", ")}")
+    let failed = g.jp("jp_fail", "ptr %p, ptr {message}")
+    g.term("ret i1 false")
+}
+
+/// Drops the fields of `r` that were read (`seen`, an array of flags).
+fn (g: mut LGen) jclean(name: str, r: str, seen: str, count: int) {
+    if let s = g.info.structs.get(name) {
+        for i in 0..s.fields.len() {
+            let f = s.fields[i].clone()
+            if needs_drop(g.info, erase_untrusted(f.ty)) {
+                let flag_p = g.val("getelementptr inbounds [{count} x i8], ptr {seen}, i64 0, i64 {i}")
+                let flag = g.val("load i8, ptr {flag_p}")
+                let was = g.val("icmp ne i8 {flag}, 0")
+                let drop = g.label("dropread")
+                let skip = g.label("unread")
+                g.term("br i1 {was}, label %{drop}, label %{skip}")
+                g.open(drop)
+                let p = g.gep_field(name, r, i)
+                g.drop_at(p, f.ty)
+                g.enter(skip)
+            }
+        }
+    }
+}
+
+fn (g: mut LGen) jdec_struct(name: str, t: Ty) {
+    var count = 1
+    if let s = g.info.structs.get(name) {
+        if s.fields.len() > 1 {
+            count = s.fields.len()
+        }
+    }
+    let r = g.alloca_ty(t)
+    g.clear(r, t)
+    let seen = g.alloca("[{count} x i8]", 1)
+    g.ins("store [{count} x i8] zeroinitializer, ptr {seen}")
+    let open = g.jp_expect("%p", 123, "expected an object")
+    g.jfail_unless(open)
+    let empty = g.jp("jp_eat", "ptr %p, i64 125")
+    let head = g.label("fields")
+    let tail = g.label("fieldsdone")
+    g.term("br i1 {empty}, label %{tail}, label %{head}")
+    g.open(head)
+    let k = g.alloca_ty(Ty.Str)
+    let got_key = g.jp("jdec_s", "ptr %p, ptr {k}")
+    let have_key = g.label("haskey")
+    let no_key = g.label("nokey")
+    g.term("br i1 {got_key}, label %{have_key}, label %{no_key}")
+    g.open(no_key)
+    g.jclean(name, r, seen, count)
+    g.term("ret i1 false")
+    g.open(have_key)
+    let colon = g.jp_expect("%p", 58, "expected `:`")
+    let have_colon = g.label("colon")
+    let no_colon = g.label("nocolon")
+    g.term("br i1 {colon}, label %{have_colon}, label %{no_colon}")
+    g.open(no_colon)
+    g.call_rt("str_release", "ptr {k}")
+    g.jclean(name, r, seen, count)
+    g.term("ret i1 false")
+    g.open(have_colon)
+    let joined = g.label("fieldread")
+    if let s = g.info.structs.get(name) {
+        for i in 0..s.fields.len() {
+            let f = s.fields[i].clone()
+            let fty = erase_untrusted(f.ty)
+            let key = json_key(f.name)
+            let lit = g.lit(key)
+            let same_key = g.call_rt_val("str_eq", "i64", "ptr {k}, ptr {lit}")
+            let is_it = g.val("icmp ne i64 {same_key}, 0")
+            let body = g.label("field")
+            let next = g.label("otherkey")
+            g.term("br i1 {is_it}, label %{body}, label %{next}")
+            g.open(body)
+            // Decoded on the side: a failure leaves the field untouched, and a
+            // key that comes twice replaces (and so destroys) the first value.
+            let x = g.alloca_ty(fty)
+            let got = g.jdec_call("%p", x, fty)
+            let have = g.label("hasfield")
+            let lost = g.label("nofield")
+            g.term("br i1 {got}, label %{have}, label %{lost}")
+            g.open(lost)
+            let what = g.cstr("field")
+            let wrapped = g.jp("jp_wrap", "ptr %p, ptr {what}, ptr {lit}")
+            g.call_rt("str_release", "ptr {k}")
+            g.jclean(name, r, seen, count)
+            g.term("ret i1 false")
+            g.open(have)
+            let p = g.gep_field(name, r, i)
+            let flag_p = g.val("getelementptr inbounds [{count} x i8], ptr {seen}, i64 0, i64 {i}")
+            if needs_drop(g.info, fty) {
+                let flag = g.val("load i8, ptr {flag_p}")
+                let was = g.val("icmp ne i8 {flag}, 0")
+                let drop = g.label("replace")
+                let put = g.label("put")
+                g.term("br i1 {was}, label %{drop}, label %{put}")
+                g.open(drop)
+                g.drop_at(p, fty)
+                g.enter(put)
+            }
+            g.copy_agg(p, x, fty)
+            g.ins("store i8 1, ptr {flag_p}")
+            g.term("br label %{joined}")
+            g.open(next)
+        }
+    }
+    // A key that is not a field: its value is skipped.
+    let skipped = g.jp("jp_skip", "ptr %p")
+    let skip_ok = g.label("skipped")
+    let skip_bad = g.label("skipfail")
+    g.term("br i1 {skipped}, label %{skip_ok}, label %{skip_bad}")
+    g.open(skip_bad)
+    g.call_rt("str_release", "ptr {k}")
+    g.jclean(name, r, seen, count)
+    g.term("ret i1 false")
+    g.open(skip_ok)
+    g.enter(joined)
+    g.call_rt("str_release", "ptr {k}")
+    let closed = g.jp("jp_eat", "ptr %p, i64 125")
+    let more = g.label("more")
+    g.term("br i1 {closed}, label %{tail}, label %{more}")
+    g.open(more)
+    let sep = g.jp_expect("%p", 44, "expected `,` or `\}`")
+    let again = g.label("again")
+    let stop = g.label("stop")
+    g.term("br i1 {sep}, label %{again}, label %{stop}")
+    g.open(stop)
+    g.jclean(name, r, seen, count)
+    g.term("ret i1 false")
+    g.open(again)
+    g.term("br label %{head}")
+    g.open(tail)
+    // The fields that may not be missing.
+    if let s = g.info.structs.get(name) {
+        for i in 0..s.fields.len() {
+            let f = s.fields[i].clone()
+            var may_miss = false
+            match erase_untrusted(f.ty) {
+                Optional(x) => {
+                    may_miss = true
+                }
+                List(x) => {
+                    may_miss = true
+                }
+                Map(x, y) => {
+                    may_miss = true
+                }
+                _ => {}
+            }
+            if !may_miss {
+                let flag_p = g.val("getelementptr inbounds [{count} x i8], ptr {seen}, i64 0, i64 {i}")
+                let flag = g.val("load i8, ptr {flag_p}")
+                let was = g.val("icmp ne i8 {flag}, 0")
+                let have = g.label("present")
+                let lost = g.label("missing")
+                g.term("br i1 {was}, label %{have}, label %{lost}")
+                g.open(lost)
+                g.jclean(name, r, seen, count)
+                let message = g.cstr("missing field `{json_key(f.name)}`")
+                let failed = g.jp("jp_fail", "ptr %p, ptr {message}")
+                g.term("ret i1 false")
+                g.open(have)
+            }
+        }
+    }
+    if g.has_drop(name) {
+        let live = g.gep_field(name, r, g.live_index(name))
+        g.ins("store i8 1, ptr {live}")
+    }
+    g.copy_agg("%out", r, t)
+    g.term("ret i1 true")
+}

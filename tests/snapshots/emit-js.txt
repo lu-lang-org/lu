@@ -110941,12 +110941,12 @@ $main(function* () { return (yield* f_main()); }, true);
 function* f_main() {
     const l_base_1 = 10;
     const l_ys_3 = (yield* f_apply([1, 2, 3], $closure(function* (l_x_2) {
-        return $add(l_x_2, l_base_1, "tests/run/closures.lu:52");
+        return $add(l_x_2, l_base_1, "tests/run/closures.lu:51");
     })));
-    $print((String($at(l_ys_3, 0, "tests/run/closures.lu:53")) + " " + String($at(l_ys_3, 1, "tests/run/closures.lu:53")) + " " + String($at(l_ys_3, 2, "tests/run/closures.lu:53"))));
+    $print((String($at(l_ys_3, 0, "tests/run/closures.lu:52")) + " " + String($at(l_ys_3, 1, "tests/run/closures.lu:52")) + " " + String($at(l_ys_3, 2, "tests/run/closures.lu:52"))));
     let l_total_4 = 0;
     (yield* f_each([1, 2, 3, 4], $closure(function* (l_n_5) {
-        l_total_4 = $add(l_total_4, l_n_5, "tests/run/closures.lu:56");
+        l_total_4 = $add(l_total_4, l_n_5, "tests/run/closures.lu:55");
     })));
     $print(String(l_total_4));
     const l_add5_6 = f_adder(5);
@@ -110954,7 +110954,7 @@ function* f_main() {
     $print(String((yield* t7(1))));
     $print(String((yield* f_twice(l_add5_6, 0))));
     $print(String((yield* f_twice(g_double, 3))));
-    $print(String($at((yield* f_apply([4], g_double)), 0, "tests/run/closures.lu:63")));
+    $print(String($at((yield* f_apply([4], g_double)), 0, "tests/run/closures.lu:62")));
     const l_users_8 = [({ name: "Ana", age: 30 }), ({ name: "Eva", age: 17 }), ({ name: "Bob", age: 45 })];
     const l_names_10 = (yield* $lmap(l_users_8, $closure(function* (l_u_9) {
         return l_u_9.name;
@@ -110983,7 +110983,7 @@ function* f_main() {
     const l_lens_22 = (yield* f_map2__si(l_names_10, $closure(function* (l_n_21) {
         return $len(l_n_21);
     })));
-    $print(String($add($add($at(l_lens_22, 0, "tests/run/closures.lu:75"), $at(l_lens_22, 1, "tests/run/closures.lu:75"), "tests/run/closures.lu:75"), $at(l_lens_22, 2, "tests/run/closures.lu:75"), "tests/run/closures.lu:75")));
+    $print(String($add($add($at(l_lens_22, 0, "tests/run/closures.lu:74"), $at(l_lens_22, 1, "tests/run/closures.lu:74"), "tests/run/closures.lu:74"), $at(l_lens_22, 2, "tests/run/closures.lu:74"), "tests/run/closures.lu:74")));
     const l_b_24 = ({ label: "ok", on_click: $closure(function* (l_who_23) {
         return ("clicked by " + l_who_23);
     }) });
@@ -110992,7 +110992,7 @@ function* f_main() {
     let l_n_26 = 3;
     const t27 = { v: l_n_26 };
     (yield* f_bump(t27, $closure(function* (l_x_28) {
-        return $mul(l_x_28, l_x_28, "tests/run/closures.lu:81");
+        return $mul(l_x_28, l_x_28, "tests/run/closures.lu:80");
     })));
     l_n_26 = t27.v;
     $print(String(l_n_26));
@@ -111008,7 +111008,7 @@ function* f_main() {
     let l_counter_35 = 0;
     const t36 = l_counter_35;
     const l_inc_37 = $closure(function* () {
-        return $add(t36, 1, "tests/run/closures.lu:92");
+        return $add(t36, 1, "tests/run/closures.lu:91");
     });
     l_counter_35 = 100;
     const t38 = l_inc_37;
@@ -111039,7 +111039,7 @@ function* f_each(l_xs_47, l_f_48) {
 function f_adder(l_base_53) {
     const t54 = l_base_53;
     return $closure(function* (l_x_55) {
-        return $add(l_x_55, t54, "tests/run/closures.lu:31");
+        return $add(l_x_55, t54, "tests/run/closures.lu:30");
     });
 }
 
@@ -111050,7 +111050,7 @@ function* f_twice(l_f_56, l_x_57) {
 }
 
 function f_double(l_x_60) {
-    return $mul(l_x_60, 2, "tests/run/closures.lu:35");
+    return $mul(l_x_60, 2, "tests/run/closures.lu:34");
 }
 
 function* f_map2__si(l_xs_61, l_f_62) {
@@ -111089,8 +111089,8 @@ function* f_main() {
     f_fill(t3, 21);
     l_b_2 = t3.v;
     $print(String((f_clobber() > 0)));
-    const l_f1_4 = $at(l_fs_1, 1, "tests/run/closures_escape.lu:40");
-    const l_f2_5 = $at(l_b_2.items, 0, "tests/run/closures_escape.lu:41");
+    const l_f1_4 = $at(l_fs_1, 1, "tests/run/closures_escape.lu:39");
+    const l_f2_5 = $at(l_b_2.items, 0, "tests/run/closures_escape.lu:40");
     const t6 = l_f1_4;
     $print(String((yield* t6())));
     const t7 = l_f2_5;
@@ -111103,7 +111103,7 @@ function f_mk(l_n_8) {
     });
     const t9 = l_n_8;
     return f_both__F0i(t10, $closure(function* () {
-        return $add(t9, 1, "tests/run/closures_escape.lu:28");
+        return $add(t9, 1, "tests/run/closures_escape.lu:27");
     }));
 }
 
@@ -111111,7 +111111,7 @@ function f_fill(l_b_11, l_n_12) {
     const t14 = l_b_11;
     const t13 = l_n_12;
     m_8Bag__F0i_add_copy(t14, $closure(function* () {
-        return $mul(t13, 2, "tests/run/closures_escape.lu:32");
+        return $mul(t13, 2, "tests/run/closures_escape.lu:31");
     }));
 }
 
@@ -111120,11 +111120,11 @@ function f_clobber() {
     let l_i_16 = 0;
     let l_s_17 = 0;
     while ((l_i_16 < 16)) {
-        const t19 = $add(99999, l_i_16, "tests/run/closures_escape.lu:20");
+        const t19 = $add(99999, l_i_16, "tests/run/closures_escape.lu:19");
         const t18 = l_i_16;
-        $set_at(l_junk_15, t18, t19, "tests/run/closures_escape.lu:20");
-        l_s_17 = $add(l_s_17, $at(l_junk_15, l_i_16, "tests/run/closures_escape.lu:21"), "tests/run/closures_escape.lu:21");
-        l_i_16 = $add(l_i_16, 1, "tests/run/closures_escape.lu:22");
+        $set_at(l_junk_15, t18, t19, "tests/run/closures_escape.lu:19");
+        l_s_17 = $add(l_s_17, $at(l_junk_15, l_i_16, "tests/run/closures_escape.lu:20"), "tests/run/closures_escape.lu:20");
+        l_i_16 = $add(l_i_16, 1, "tests/run/closures_escape.lu:21");
     }
     return l_s_17;
 }
@@ -111149,7 +111149,7 @@ $main(function* () { return (yield* f_main()); }, false);
 
 function* f_main() {
     const l_b_2 = f_keep__F1rii($closure(function* (l_x_1) {
-        return $mul(l_x_1, 3, "tests/run/closures_more.lu:55");
+        return $mul(l_x_1, 3, "tests/run/closures_more.lu:54");
     }));
     const l_triple_3 = l_b_2.value;
     const t4 = l_triple_3;
@@ -111157,7 +111157,7 @@ function* f_main() {
     let l_count_5 = 0;
     (yield* f_each([1, 2], $closure(function* (l_x_6) {
         (yield* f_each([10, 20], $closure(function* (l_y_7) {
-            l_count_5 = $add(l_count_5, $mul(l_x_6, l_y_7, "tests/run/closures_more.lu:62"), "tests/run/closures_more.lu:62");
+            l_count_5 = $add(l_count_5, $mul(l_x_6, l_y_7, "tests/run/closures_more.lu:61"), "tests/run/closures_more.lu:61");
         })));
     })));
     $print(String(l_count_5));
@@ -111199,7 +111199,7 @@ function* f_main() {
     l_handlers_15 = t17.v;
     const t20 = { v: l_handlers_15 };
     f_register(t20, $closure(function* (l_s_21) {
-        return $repeat(l_s_21, 2, "tests/run/closures_more.lu:74");
+        return $repeat(l_s_21, 2, "tests/run/closures_more.lu:73");
     }));
     l_handlers_15 = t20.v;
     const t22 = l_handlers_15;
@@ -111209,9 +111209,9 @@ function* f_main() {
         $print((yield* t25("lu")));
     }
     const l_inc_then_double_28 = f_compose($closure(function* (l_x_26) {
-        return $add(l_x_26, 1, "tests/run/closures_more.lu:79");
+        return $add(l_x_26, 1, "tests/run/closures_more.lu:78");
     }), $closure(function* (l_x_27) {
-        return $mul(l_x_27, 2, "tests/run/closures_more.lu:79");
+        return $mul(l_x_27, 2, "tests/run/closures_more.lu:78");
     }));
     const t29 = l_inc_then_double_28;
     $print(String((yield* t29(4))));
@@ -111224,7 +111224,7 @@ function* f_main() {
     let l_seen_33 = 0;
     const t35 = l_v_32;
     const l_n_36 = (yield* t35.vt.visit(t35, $closure(function* (l_x_34) {
-        l_seen_33 = $add(l_seen_33, l_x_34, "tests/run/closures_more.lu:88");
+        l_seen_33 = $add(l_seen_33, l_x_34, "tests/run/closures_more.lu:87");
     })));
     $print((String(l_n_36) + " " + String(l_seen_33)));
     const l_maybe_38 = $closure(function* (l_x_37) {
@@ -111275,7 +111275,7 @@ function* f_run(l_f_57) {
         return t59;
     }
     const l_v_60 = t59.v;
-    return $ok($add(l_v_60, 1, "tests/run/closures_more.lu:18"));
+    return $ok($add(l_v_60, 1, "tests/run/closures_more.lu:17"));
 }
 
 function f_parse(l_s_61) {
@@ -111301,7 +111301,7 @@ function f_compose(l_f_66, l_g_67) {
 
 function* f_sum_into(l_total_71, l_xs_72) {
     (yield* f_each(l_xs_72, $closure(function* (l_x_73) {
-        l_total_71.v = $add(l_total_71.v, l_x_73, "tests/run/closures_more.lu:37");
+        l_total_71.v = $add(l_total_71.v, l_x_73, "tests/run/closures_more.lu:36");
     })));
 }
 
@@ -111335,7 +111335,7 @@ $main(function* () { return (yield* f_main()); }, true);
 function* f_main() {
     let l_total_1 = 0;
     (yield* f_each([1, 2, 3], $closure(function* (l_x_2) {
-        l_total_1 = $add(l_total_1, l_x_2, "tests/run/closures_plain.lu:58");
+        l_total_1 = $add(l_total_1, l_x_2, "tests/run/closures_plain.lu:57");
     })));
     $print(("total " + String(l_total_1)));
     const l_add5_3 = f_adder(5);
@@ -111359,13 +111359,13 @@ function* f_main() {
     }
     const l_xs_15 = [1, 2, 3, 4, 5, 6];
     const l_doubled_17 = (yield* $lmap(l_xs_15, $closure(function* (l_x_16) {
-        return $mul(l_x_16, 2, "tests/run/closures_plain.lu:80");
+        return $mul(l_x_16, 2, "tests/run/closures_plain.lu:79");
     })));
     const l_names_19 = (yield* $lmap(l_xs_15, $closure(function* (l_x_18) {
         return ("n" + String(l_x_18));
     })));
     const l_evens_21 = (yield* $lfilter(l_xs_15, $closure(function* (l_x_20) {
-        return ($rem(l_x_20, 2, "tests/run/closures_plain.lu:82") === 0);
+        return ($rem(l_x_20, 2, "tests/run/closures_plain.lu:81") === 0);
     }), (x) => x));
     const l_limit_22 = 4;
     const t24 = l_xs_15;
@@ -111373,7 +111373,7 @@ function* f_main() {
         return (l_x_23 > l_limit_22);
     })));
     const l_big_26 = (t25 < 0 ? null : t24[t25]);
-    $print(("doubled " + String(l_doubled_17.length) + " " + String($at(l_doubled_17, 5, "tests/run/closures_plain.lu:85")) + " names " + l_names_19.join(",") + " evens " + String(l_evens_21.length)));
+    $print(("doubled " + String(l_doubled_17.length) + " " + String($at(l_doubled_17, 5, "tests/run/closures_plain.lu:84")) + " names " + l_names_19.join(",") + " evens " + String(l_evens_21.length)));
     const t27 = l_big_26;
     $print(("big " + String((t27 !== null ? t27 : 0)) + " any " + String((yield* $lany(l_xs_15, $closure(function* (l_x_28) {
         return (l_x_28 > 5);
@@ -111383,7 +111383,7 @@ function* f_main() {
     const l_lengths_31 = (yield* $lmap(["a", "bb", "ccc"], $closure(function* (l_s_30) {
         return $len(l_s_30);
     })));
-    $print(("lengths " + String($at(l_lengths_31, 0, "tests/run/closures_plain.lu:88")) + String($at(l_lengths_31, 1, "tests/run/closures_plain.lu:88")) + String($at(l_lengths_31, 2, "tests/run/closures_plain.lu:88"))));
+    $print(("lengths " + String($at(l_lengths_31, 0, "tests/run/closures_plain.lu:87")) + String($at(l_lengths_31, 1, "tests/run/closures_plain.lu:87")) + String($at(l_lengths_31, 2, "tests/run/closures_plain.lu:87"))));
     let l_c_32 = ({ count: 1 });
     const l_inc_34 = $closure(function* (l_k_33) {
         f_bump(l_k_33, 2);
@@ -111402,10 +111402,10 @@ function* f_main() {
     const l_outer_46 = $closure(function* (l_x_41) {
         const t42 = t40;
         const l_inner_44 = $closure(function* (l_y_43) {
-            return $add(l_y_43, t42, "tests/run/closures_plain.lu:103");
+            return $add(l_y_43, t42, "tests/run/closures_plain.lu:102");
         });
         const t45 = l_inner_44;
-        return $add((yield* t45(l_x_41)), 1, "tests/run/closures_plain.lu:105");
+        return $add((yield* t45(l_x_41)), 1, "tests/run/closures_plain.lu:104");
     });
     const t47 = l_outer_46;
     $print(("outer " + String((yield* t47(1)))));
@@ -111455,7 +111455,7 @@ function* f_each(l_xs_60, l_f_61) {
 function f_adder(l_n_66) {
     const t67 = l_n_66;
     return $closure(function* (l_x_68) {
-        return $add(l_x_68, t67, "tests/run/closures_plain.lu:26");
+        return $add(l_x_68, t67, "tests/run/closures_plain.lu:25");
     });
 }
 
@@ -111470,7 +111470,7 @@ function f_keep(l_f_73) {
 }
 
 function f_square(l_x_74) {
-    return $mul(l_x_74, l_x_74, "tests/run/closures_plain.lu:35");
+    return $mul(l_x_74, l_x_74, "tests/run/closures_plain.lu:34");
 }
 
 function f_shout(l_s_75) {
@@ -111478,7 +111478,7 @@ function f_shout(l_s_75) {
 }
 
 function f_bump(l_c_76, l_by_77) {
-    l_c_76.v.count = $add(l_c_76.v.count, l_by_77, "tests/run/closures_plain.lu:43");
+    l_c_76.v.count = $add(l_c_76.v.count, l_by_77, "tests/run/closures_plain.lu:42");
 }
 
 function* f_parse_all(l_items_78, l_f_79) {
@@ -111492,7 +111492,7 @@ function* f_parse_all(l_items_78, l_f_79) {
         if (!t85.ok) {
             return t85;
         }
-        l_total_80 = $add(t86, t85.v, "tests/run/closures_plain.lu:49");
+        l_total_80 = $add(t86, t85.v, "tests/run/closures_plain.lu:48");
     }
     return $ok(l_total_80);
 }
@@ -114036,7 +114036,7 @@ function f_store(l_on_disk_2) {
 
 function m_4Disk_load(l_d_3) {
     let t4;
-    const t5 = $panic("`fs.read_file` is not available in the browser", "tests/run/iface_reach.lu:15");
+    const t5 = $panic("`fs.read_file` is not available in the browser", "tests/run/iface_reach.lu:14");
     if (t5.ok) {
         t4 = t5.v;
     } else {
@@ -114130,7 +114130,7 @@ function f_total__T6Square(l_shapes_24) {
     const t26 = l_shapes_24;
     for (let t27 = 0; t27 < t26.length; t27++) {
         const l_s_28 = t26[t27];
-        l_sum_25 = $add(l_sum_25, m_6Square_area(l_s_28), "tests/run/interfaces.lu:68");
+        l_sum_25 = $add(l_sum_25, m_6Square_area(l_s_28), "tests/run/interfaces.lu:67");
     }
     return l_sum_25;
 }
@@ -114140,7 +114140,7 @@ function f_total__T3Dot(l_shapes_29) {
     const t31 = l_shapes_29;
     for (let t32 = 0; t32 < t31.length; t32++) {
         const l_s_33 = t31[t32];
-        l_sum_30 = $add(l_sum_30, m_3Dot_area(l_s_33), "tests/run/interfaces.lu:68");
+        l_sum_30 = $add(l_sum_30, m_3Dot_area(l_s_33), "tests/run/interfaces.lu:67");
     }
     return l_sum_30;
 }
@@ -114157,7 +114157,7 @@ function* f_describe(l_shapes_34) {
 }
 
 function m_6Square_area(l_s_41) {
-    return $mul(l_s_41.side, l_s_41.side, "tests/run/interfaces.lu:17");
+    return $mul(l_s_41.side, l_s_41.side, "tests/run/interfaces.lu:16");
 }
 
 function m_6Square_name(l_s_42) {
@@ -114165,7 +114165,7 @@ function m_6Square_name(l_s_42) {
 }
 
 function m_4Rect_area(l_r_43) {
-    return $mul(l_r_43.w, l_r_43.h, "tests/run/interfaces.lu:30");
+    return $mul(l_r_43.w, l_r_43.h, "tests/run/interfaces.lu:29");
 }
 
 function m_4Rect_name(l_r_44) {
@@ -114180,7 +114180,7 @@ function m_3Dot_area(l_d_45) {
     } else if (t47 === 1) {
         t46 = 4;
     } else {
-        $panic("unreachable match", "tests/run/interfaces.lu:43");
+        $panic("unreachable match", "tests/run/interfaces.lu:42");
     }
     return t46;
 }
@@ -114190,7 +114190,7 @@ function m_3Dot_name(l_d_48) {
 }
 
 function* f_biggest(l_shapes_49) {
-    let l_best_50 = c_T5Shape($at(l_shapes_49, 0, "tests/run/interfaces.lu:80"));
+    let l_best_50 = c_T5Shape($at(l_shapes_49, 0, "tests/run/interfaces.lu:79"));
     const t51 = l_shapes_49;
     for (let t52 = 0; t52 < t51.length; t52++) {
         const l_s_53 = t51[t52];
@@ -114205,7 +114205,7 @@ function* f_biggest(l_shapes_49) {
 }
 
 function m_6Clicks_bump(l_c_57, l_by_58) {
-    l_c_57.v.n = $add(l_c_57.v.n, l_by_58, "tests/run/interfaces.lu:58");
+    l_c_57.v.n = $add(l_c_57.v.n, l_by_58, "tests/run/interfaces.lu:57");
 }
 
 function m_6Clicks_value(l_c_59) {
@@ -114230,24 +114230,24 @@ function m_9Memory__s_get(l_m_68, l_id_69) {
     if (((l_id_69 < 0) || (l_id_69 >= l_m_68.items.length))) {
         return null;
     }
-    return $at(l_m_68.items, l_id_69, "tests/run/interfaces.lu:106");
+    return $at(l_m_68.items, l_id_69, "tests/run/interfaces.lu:105");
 }
 
 function m_9Memory__i_get(l_m_70, l_id_71) {
     if (((l_id_71 < 0) || (l_id_71 >= l_m_70.items.length))) {
         return null;
     }
-    return $at(l_m_70.items, l_id_71, "tests/run/interfaces.lu:106");
+    return $at(l_m_70.items, l_id_71, "tests/run/interfaces.lu:105");
 }
 
 function m_9Memory__i_save(l_m_72, l_item_73) {
     l_m_72.v.items.push(l_item_73);
-    return $sub(l_m_72.v.items.length, 1, "tests/run/interfaces.lu:111");
+    return $sub(l_m_72.v.items.length, 1, "tests/run/interfaces.lu:110");
 }
 
 function m_9Memory__s_save(l_m_74, l_item_75) {
     l_m_74.v.items.push(l_item_75);
-    return $sub(l_m_74.v.items.length, 1, "tests/run/interfaces.lu:111");
+    return $sub(l_m_74.v.items.length, 1, "tests/run/interfaces.lu:110");
 }
 
 function c_T5Shape(v) { return { d: v.vt.clone(v.d), vt: v.vt }; }
@@ -114298,9 +114298,9 @@ function* f_main() {
     const t3 = l_w_1;
     const t5 = (yield* t3.vt.register(t3));
     const t4 = l_w_1;
-    const t7 = $add(t5, (yield* t4.vt.errno(t4)), "tests/run/interfaces_edges.lu:41");
+    const t7 = $add(t5, (yield* t4.vt.errno(t4)), "tests/run/interfaces_edges.lu:40");
     const t6 = l_v_2;
-    $print(String($add(t7, (yield* t6.vt.switch(t6, 1)), "tests/run/interfaces_edges.lu:41")));
+    $print(String($add(t7, (yield* t6.vt.switch(t6, 1)), "tests/run/interfaces_edges.lu:40")));
     const t8 = f_find(3);
     const t9 = (t8 !== null ? t8 : ({ d: 1, vt: vt_5Shape_T3Dot }));
     $print(String((yield* t9.vt.area(t9))));
@@ -114339,11 +114339,11 @@ function m_1K_register(l_k_22) {
 }
 
 function m_1K_errno(l_k_23) {
-    return $mul(l_k_23.n, 2, "tests/run/interfaces_edges.lu:12");
+    return $mul(l_k_23.n, 2, "tests/run/interfaces_edges.lu:11");
 }
 
 function m_1K_switch(l_k_24, l_case_25) {
-    return $add(l_k_24.n, l_case_25, "tests/run/interfaces_edges.lu:13");
+    return $add(l_k_24.n, l_case_25, "tests/run/interfaces_edges.lu:12");
 }
 
 function f_find(l_side_26) {
@@ -114361,7 +114361,7 @@ function m_3Dot_area(l_d_27) {
     } else if (t29 === 1) {
         t28 = 9;
     } else {
-        $panic("unreachable match", "tests/run/interfaces_edges.lu:20");
+        $panic("unreachable match", "tests/run/interfaces_edges.lu:19");
     }
     return t28;
 }
@@ -114374,7 +114374,7 @@ function f_make(l_side_30) {
 }
 
 function m_2Sq_area(l_s_31) {
-    return $mul(l_s_31.side, l_s_31.side, "tests/run/interfaces_edges.lu:17");
+    return $mul(l_s_31.side, l_s_31.side, "tests/run/interfaces_edges.lu:16");
 }
 
 function c_T5Weird(v) { return { d: v.vt.clone(v.d), vt: v.vt }; }
@@ -114455,7 +114455,7 @@ function* f_main() {
 }
 
 function m_2Sq_area(l_s_23) {
-    return $mul(l_s_23.side, l_s_23.side, "tests/run/interfaces_generic_self.lu:6");
+    return $mul(l_s_23.side, l_s_23.side, "tests/run/interfaces_generic_self.lu:5");
 }
 
 function f_lift__T5Shape(l_x_24) {
@@ -114475,7 +114475,7 @@ function f_maybe__T2Sq(l_x_27) {
 }
 
 function m_4Rect_area(l_r_28) {
-    return $mul(l_r_28.w, l_r_28.h, "tests/run/interfaces_generic_self.lu:8");
+    return $mul(l_r_28.w, l_r_28.h, "tests/run/interfaces_generic_self.lu:7");
 }
 
 function f_good__T5Shape(l_x_29) {
@@ -114617,7 +114617,7 @@ function f_main() {
         t6 = l_err_8.message;
     }
     $print(t6);
-    const l_deep_9 = $repeat("[", 100000, "tests/run/json_edges.lu:38");
+    const l_deep_9 = $repeat("[", 100000, "tests/run/json_edges.lu:37");
     f_check(l_deep_9);
     let t10;
     const t11 = $jdecode("{\"color\": \"Fuchsia\"}", jd_T5Paint);
@@ -115351,12 +115351,12 @@ function* f_main() {
     const l_c_5 = 0;
     const l_d_6 = l_c_5;
     const l_double_8 = $closure(function* (l_x_7) {
-        return $mul(l_x_7, 2, "tests/run/ownership.lu:50");
+        return $mul(l_x_7, 2, "tests/run/ownership.lu:49");
     });
     const l_f_9 = l_double_8;
     const t11 = l_name_1;
     const t12 = l_greeting_2;
-    const t13 = $add(l_p_3.x, l_q_4.y, "tests/run/ownership.lu:52");
+    const t13 = $add(l_p_3.x, l_q_4.y, "tests/run/ownership.lu:51");
     const t14 = (l_c_5 === l_d_6);
     const t10 = l_f_9;
     $print((t11 + " " + t12 + " " + String(t13) + " " + String(t14) + " " + String((yield* t10(2)))));
@@ -115403,7 +115403,7 @@ function* f_main() {
     $print(String(l_all_25.length));
     const l_a_29 = [1, 2];
     const l_b_30 = c_Li(l_a_29);
-    $print(String($add(f_take(l_a_29), l_b_30.length, "tests/run/ownership.lu:112")));
+    $print(String($add(f_take(l_a_29), l_b_30.length, "tests/run/ownership.lu:111")));
 }
 
 function f_take(l_xs_31) {
@@ -115425,9 +115425,9 @@ function f_sum(l_t_34) {
         const l_l_37 = t36.left;
         const l_v_38 = t36.value;
         const l_r_39 = t36.right;
-        t35 = $add($add(f_sum(l_l_37), l_v_38, "tests/run/ownership.lu:32"), f_sum(l_r_39), "tests/run/ownership.lu:32");
+        t35 = $add($add(f_sum(l_l_37), l_v_38, "tests/run/ownership.lu:31"), f_sum(l_r_39), "tests/run/ownership.lu:31");
     } else {
-        $panic("unreachable match", "tests/run/ownership.lu:30");
+        $panic("unreachable match", "tests/run/ownership.lu:29");
     }
     return t35;
 }
@@ -116144,7 +116144,7 @@ function* f_main() {
         t9 = t10.v;
     } else {
         const l_err_11 = t10.e;
-        $panic("no", "tests/run/typed_errors_edges.lu:122");
+        $panic("no", "tests/run/typed_errors_edges.lu:121");
     }
     $print(String((yield* t9.vt.area(t9))));
     let t12;
@@ -116184,7 +116184,7 @@ function* f_main() {
             const l_why_28 = t26.why;
             t25 = $len(l_why_28);
         } else {
-            $panic("unreachable match", "tests/run/typed_errors_edges.lu:127");
+            $panic("unreachable match", "tests/run/typed_errors_edges.lu:126");
         }
         t22 = t25;
     }
@@ -116219,7 +116219,7 @@ function f_through(l_bad_38) {
         return $fail($error(m_6Box__i_message(t39.e)));
     }
     const l_a_40 = t39.v;
-    return $ok($add(l_a_40, 1, "tests/run/typed_errors_edges.lu:58"));
+    return $ok($add(l_a_40, 1, "tests/run/typed_errors_edges.lu:57"));
 }
 
 function f_sum__T2PE(l_x_41, l_y_42) {
@@ -116238,7 +116238,7 @@ function f_sum__T2PE(l_x_41, l_y_42) {
             break c44;
         }
         const l_b_49 = t48.v;
-        t43 = $add(l_a_47, l_b_49, "tests/run/typed_errors_edges.lu:67");
+        t43 = $add(l_a_47, l_b_49, "tests/run/typed_errors_edges.lu:66");
     }
     if (t45 !== undefined) {
         const l_err_50 = t45;
@@ -116308,7 +116308,7 @@ function m_2PE_message(l_e_60) {
     } else if (t62.$t === 1) {
         t61 = "worse";
     } else {
-        $panic("unreachable match", "tests/run/typed_errors_edges.lu:25");
+        $panic("unreachable match", "tests/run/typed_errors_edges.lu:24");
     }
     return t61;
 }
@@ -116364,7 +116364,7 @@ function* f_main() {
         t5 = t6.v;
     } else {
         const l_err_7 = t6.e;
-        t5 = $mul(l_err_7, 100, "tests/run/typed_errors_generic.lu:33");
+        t5 = $mul(l_err_7, 100, "tests/run/typed_errors_generic.lu:32");
     }
     const l_failed_8 = t5;
     $print(String(l_failed_8));
@@ -116405,7 +116405,7 @@ function* f_main() {
         t17 = [l_err_19.code];
     }
     const l_pair_20 = t17;
-    $print(String($add($at(l_pair_20, 0, "tests/run/typed_errors_generic.lu:46"), $at(l_pair_20, 1, "tests/run/typed_errors_generic.lu:46"), "tests/run/typed_errors_generic.lu:46")));
+    $print(String($add($at(l_pair_20, 0, "tests/run/typed_errors_generic.lu:45"), $at(l_pair_20, 1, "tests/run/typed_errors_generic.lu:45"), "tests/run/typed_errors_generic.lu:45")));
 }
 
 function f_pick__ii(l_a_21, l_b_22, l_ok_23) {
@@ -119699,7 +119699,7 @@ function f_show(l_p_43) {
     } else if (t45 === 1) {
         t44 = "high";
     } else {
-        $panic("unreachable match", "tests/run/untrusted_check.lu:34");
+        $panic("unreachable match", "tests/run/untrusted_check.lu:33");
     }
     return t44;
 }
@@ -119778,7 +119778,7 @@ function* f_main() {
         return $len(l_w_2);
     })));
     $print(String(l_lengths_3.length));
-    $print(String($at(l_lengths_3, 3, "tests/run/untrusted_higher_order.lu:24")));
+    $print(String($at(l_lengths_3, 3, "tests/run/untrusted_higher_order.lu:23")));
     $print(String((yield* $lfilter(l_words_1, g_long_enough, (x) => x)).length));
     $print((yield* $lmap(l_words_1, g_shout)).join(","));
     $print(String((yield* $lany(l_words_1, $closure(function* (l_w_4) {
@@ -119796,7 +119796,7 @@ function* f_main() {
         let l_count_11 = 0;
         const t12 = $len(l_w_10);
         for (let l_i_13 = 0; l_i_13 < t12; l_i_13++) {
-            l_count_11 = $add(l_count_11, 1, "tests/run/untrusted_higher_order.lu:36");
+            l_count_11 = $add(l_count_11, 1, "tests/run/untrusted_higher_order.lu:35");
         }
         if ((l_count_11 > l_min_9)) {
             return true;
@@ -122928,7 +122928,7 @@ function f_main() {
     }
     const l_d_5 = t2;
     $print(String(l_d_5.n));
-    $print($at(l_d_5.xs, 0, "tests/run/untrusted_json.lu:12"));
+    $print($at(l_d_5.xs, 0, "tests/run/untrusted_json.lu:11"));
     $print(je_T1D(l_d_5));
     let t6;
     const t7 = $jdecode("[1,2]", jd_Li);
@@ -127912,40 +127912,40 @@ function f_sum_to(l_n_23) {
     if ((l_n_23 <= 0)) {
         return 0;
     }
-    return $add(l_n_23, f_sum_to($sub(l_n_23, 1, "tests/run/untrusted_pure.lu:27")), "tests/run/untrusted_pure.lu:27");
+    return $add(l_n_23, f_sum_to($sub(l_n_23, 1, "tests/run/untrusted_pure.lu:26")), "tests/run/untrusted_pure.lu:26");
 }
 
 function f_even(l_n_24) {
     if ((l_n_24 === 0)) {
         return true;
     }
-    return f_odd($sub(l_n_24, 1, "tests/run/untrusted_pure.lu:34"));
+    return f_odd($sub(l_n_24, 1, "tests/run/untrusted_pure.lu:33"));
 }
 
 function f_odd(l_n_25) {
     if ((l_n_25 === 0)) {
         return false;
     }
-    return f_even($sub(l_n_25, 1, "tests/run/untrusted_pure.lu:41"));
+    return f_even($sub(l_n_25, 1, "tests/run/untrusted_pure.lu:40"));
 }
 
 function f_count_vowels(l_text_26) {
     let l_total_27 = 0;
     const t28 = $len(l_text_26);
     for (let l_i_29 = 0; l_i_29 < t28; l_i_29++) {
-        const l_c_30 = $slice(l_text_26, l_i_29, $add(l_i_29, 1, "tests/run/untrusted_pure.lu:54"), "tests/run/untrusted_pure.lu:54");
+        const l_c_30 = $slice(l_text_26, l_i_29, $add(l_i_29, 1, "tests/run/untrusted_pure.lu:53"), "tests/run/untrusted_pure.lu:53");
         if ((((((l_c_30 === "a") || (l_c_30 === "e")) || (l_c_30 === "i")) || (l_c_30 === "o")) || (l_c_30 === "u"))) {
-            l_total_27 = $add(l_total_27, 1, "tests/run/untrusted_pure.lu:56");
+            l_total_27 = $add(l_total_27, 1, "tests/run/untrusted_pure.lu:55");
         }
     }
     return l_total_27;
 }
 
 function f_half(l_n_31) {
-    if (($rem(l_n_31, 2, "tests/run/untrusted_pure.lu:64") !== 0)) {
+    if (($rem(l_n_31, 2, "tests/run/untrusted_pure.lu:63") !== 0)) {
         return $fail($error("odd number"));
     }
-    return $ok($div(l_n_31, 2, "tests/run/untrusted_pure.lu:67"));
+    return $ok($div(l_n_31, 2, "tests/run/untrusted_pure.lu:66"));
 }
 
 function f_describe(l_name_32, l_n_33) {
@@ -127961,7 +127961,7 @@ function f_total(l_xs_35) {
     const t37 = l_xs_35;
     for (let t38 = 0; t38 < t37.length; t38++) {
         const l_x_39 = t37[t38];
-        l_sum_36 = $add(l_sum_36, l_x_39, "tests/run/untrusted_pure.lu:84");
+        l_sum_36 = $add(l_sum_36, l_x_39, "tests/run/untrusted_pure.lu:83");
     }
     return l_sum_36;
 }
@@ -127982,7 +127982,7 @@ function m_8Stack__i_peek(l_s_44) {
     if ((l_s_44.items.length === 0)) {
         return null;
     }
-    return $at(l_s_44.items, $sub(l_s_44.items.length, 1, "tests/run/untrusted_pure.lu:105"), "tests/run/untrusted_pure.lu:105");
+    return $at(l_s_44.items, $sub(l_s_44.items.length, 1, "tests/run/untrusted_pure.lu:104"), "tests/run/untrusted_pure.lu:104");
 }
 
 function f_size_name(l_n_45) {
@@ -131006,9 +131006,9 @@ function* f_main() {
 }
 
 function* m_3Run_step(l_r_5, l_name_6, l_f_7) {
-    l_r_5.v.n = $add(l_r_5.v.n, 1, "tests/run/user_run_step.lu:9");
+    l_r_5.v.n = $add(l_r_5.v.n, 1, "tests/run/user_run_step.lu:8");
     const t8 = l_f_7;
-    return $add((yield* t8()), l_r_5.v.n, "tests/run/user_run_step.lu:10");
+    return $add((yield* t8()), l_r_5.v.n, "tests/run/user_run_step.lu:9");
 }
 
 

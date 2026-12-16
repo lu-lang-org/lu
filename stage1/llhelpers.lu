@@ -59,36 +59,70 @@ fn (g: mut LGen) begin_helper(name: str, shown: str) {
 }
 
 fn (g: mut LGen) end_helper(name: str, params: str) {
+    g.end_helper_ty(name, "void", params)
+}
+
+/// The end of a helper that gives a pointer.
+fn (g: mut LGen) end_helper_ty(name: str, ret: str, params: str) {
     if !g.terminated {
         g.term("ret void")
     }
-    g.funcs.push("define internal void {name}({params}) #1 !dbg !{g.sp} \{\nentry:\n")
+    g.funcs.push("define internal {ret} {name}({params}) #1 !dbg !{g.sp} \{\nentry:\n")
     g.funcs.push(g.allocas.join(""))
     g.funcs.push(g.body.join(""))
     g.funcs.push("\}\n\n")
 }
 
-/// Makes what was asked for, and what that asks for.
+/// Makes what was asked for, and what that asks for: functions of types, and
+/// the functions of the closures, which ask for each other.
 fn (g: mut LGen) helpers() {
     var i = 0
-    for i < g.pending.len() {
-        let req = g.pending[i].clone()
-        i += 1
+    var j = 0
+    for i < g.pending.len() || j < g.closures.len() {
         if g.failure != "" {
             return
         }
-        g.helper(req)
+        if i < g.pending.len() {
+            let req = g.pending[i].clone()
+            i += 1
+            g.helper(req)
+        } else {
+            let req = g.closures[j].clone()
+            j += 1
+            g.closure_function(req)
+        }
     }
 }
 
 fn (g: mut LGen) helper(req: HelperReq) {
     let t = req.ty.clone()
-    let name = "@lu_{req.kind}_{type_key(t)}"
+    var name = "@lu_{req.kind}_{type_key(t)}"
+    if req.name != "" {
+        name = req.name
+    }
     let shown = "{req.kind} {show(t)}"
     g.begin_helper(name, shown)
     if req.kind == "drop" {
         g.drop_helper(t)
         g.end_helper(name, "ptr %p")
+    } else if req.kind == "jenc" {
+        g.jenc_helper(t)
+        g.end_helper(name, "ptr %b, ptr %v")
+    } else if req.kind == "jdec" {
+        g.jdec_helper(t)
+        g.end_helper_ty(name, "i1", "ptr %p, ptr %out")
+    } else if req.kind == "envdrop" {
+        g.envdrop_helper(t)
+        g.end_helper(name, "ptr %e")
+    } else if req.kind == "dyndrop" {
+        g.drop_at("%self", t)
+        g.call_rt("free", "ptr %self")
+        g.end_helper(name, "ptr %self")
+    } else if req.kind == "dynclone" {
+        g.dynclone_helper(t)
+        g.end_helper_ty(name, "ptr", "ptr %self")
+    } else if req.kind == "fnref" {
+        g.fnref_helper(req.name)
     } else if req.kind == "clone" {
         g.clone_helper(t)
         g.end_helper(name, "ptr %out, ptr %src")
@@ -179,6 +213,20 @@ fn (g: mut LGen) drop_helper(t: Ty) {
         }
         Enum(name, args) => {
             g.drop_enum(name)
+        }
+        Iface(name, args) => {
+            // An interface value owns its box: the last entry of the table destroys it.
+            let data_p = g.gep_at(t, "%p", 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let boxed = g.val("icmp ne ptr {data}, null")
+            let run = g.label("boxed")
+            let done = g.label("nobox")
+            g.term("br i1 {boxed}, label %{run}, label %{done}")
+            g.open(run)
+            let vt = g.iface_table("%p")
+            let f = g.vt_entry(vt, g.iface_methods(name) + 1)
+            g.ins("call void {f}(ptr {data})")
+            g.enter(done)
         }
         Optional(inner) => {
             let flag_p = g.gep_at(t, "%p", 0)
@@ -344,6 +392,25 @@ fn (g: mut LGen) clone_helper(t: Ty) {
         }
         Enum(name, args) => {
             g.clone_enum(name)
+        }
+        Iface(name, args) => {
+            // The table has an entry that makes a copy of the box.
+            g.ins("store %lu_iface zeroinitializer, ptr %out")
+            let data_p = g.gep_at(t, "%src", 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let boxed = g.val("icmp ne ptr {data}, null")
+            let run = g.label("boxed")
+            let done = g.label("nobox")
+            g.term("br i1 {boxed}, label %{run}, label %{done}")
+            g.open(run)
+            let vt = g.iface_table("%src")
+            let f = g.vt_entry(vt, g.iface_methods(name))
+            let twin = g.val("call ptr {f}(ptr {data})")
+            let to_data = g.gep_at(t, "%out", 0)
+            g.ins("store ptr {twin}, ptr {to_data}")
+            let to_vt = g.gep_at(t, "%out", 1)
+            g.ins("store ptr {vt}, ptr {to_vt}")
+            g.enter(done)
         }
         Optional(inner) => {
             let from_flag = g.gep_at(t, "%src", 0)

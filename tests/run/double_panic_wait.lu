@@ -1,0 +1,33 @@
+// exit: 101 while unwinding from
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// A `drop` that waits for a task that panicked, while its own task unwinds,
+// is a second panic during unwinding: the program stops and says both, even
+// though the outer `join` would otherwise have caught the first one.
+struct Waiter {
+    name: str
+}
+
+fn (w: mut Waiter) drop() {
+    print("drop {w.name} starts")
+    let t = spawn {
+        panic("inner task in drop")
+        return 1
+    }
+    let r = t.wait()
+    print("drop {w.name} continues")
+}
+
+fn main() {
+    let t = spawn {
+        let w = Waiter{ name: "w" }
+        let zero = 1 - 1
+        return 1 / zero
+    }
+    let r = t.join() or err {
+        print("outer caught")
+        0
+    }
+    print("END {r}")
+}

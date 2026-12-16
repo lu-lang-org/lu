@@ -648,6 +648,11 @@ fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret
         return ""
     }
     if kind == HandleKind.Task {
+        if method == "join" {
+            // A panic in a task is still the abort of the whole program here.
+            g.fail("task-local panics (`join`)")
+            return ""
+        }
         // `wait()` takes the result and gives up the handle.
         let done_p = g.blk_field(recv_ty, blk, 1)
         g.call_rt("task_join", "ptr {done_p}")

@@ -409,7 +409,8 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    return generate_c(c.program, c.info.clone(), c.map, runtime, script)
+    // `LU_UNWIND=1` makes a panic in a task unwind in any program (see `unwind.lu`).
+    return generate_c(c.program, c.info.clone(), c.map, runtime, script, (os.env("LU_UNWIND") ?? "") == "1")
 }
 
 /// The native side as LLVM IR and the C file it is linked with (`--llvm`).

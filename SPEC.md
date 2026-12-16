@@ -527,7 +527,7 @@ fn (x: mut T) drop() { ... }
 
 #### What is not dropped
 
-- **Panics abort the program** (§8): no unwinding, no drops.
+- **A panic in `main` aborts the program** (§8): no drops run. A panic inside a task of a program built by the C backend unwinds that task instead: the drops of everything it owns run, innermost first (§8). Other backends still abort on every panic.
 - `os.exit` runs no drops.
 - Tasks still running when `main` returns are not dropped, and neither are the values they own.
 
@@ -856,7 +856,15 @@ Otherwise `err` has the general `Error` type, and every typed error is converted
 
 ### Panics
 
-`panic(msg)` is for bugs, not for expected failures. A panic **aborts the program** with a message and a non-zero exit code, whichever task it happens in. There is no unwinding: no `drop` runs and nothing can catch it (§6, "Destruction"). Panics local to a task are an open question (§16).
+`panic(msg)` is for bugs, not for expected failures. A panic in `main` **aborts the program** with a message and exit code 101; no `drop` runs. In the C backend a panic in a spawned task is local to it (the JavaScript, WebAssembly and LLVM backends still abort the whole program):
+
+- The task unwinds: what it owns is dropped (§6, "Destruction"), innermost frame first and the newest local first in each. A `drop` that panics while the task is already unwinding aborts the program, with both messages.
+- `t.join()` gives `T!`: the result, or an `Error` "task panicked: <message> (at <file>:<line>)". `t.wait()` panics in the waiter instead, with the same message and a note of where it waited.
+- A `scope` waits for all its tasks, even after one panicked, and then panics with the first panic nobody saw (in spawn order) and reports the others on stderr.
+- A task nobody waits for or joins prints `panic in task: <message>` when its handle is dropped, and `main` then exits with 101 at its normal end.
+- A `Mutex` whose `with` closure panicked is poisoned: later uses panic with "the Mutex is poisoned: a task panicked while holding it".
+
+Catching a panic anywhere else is not possible. (The full account of the design is still to be written: §16.)
 
 ---
 
@@ -2530,7 +2538,7 @@ Being honest about the cost of "no lifetimes":
 | Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. A `str` slice shares its buffer instead. |
 | Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
 | Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; break them with `Weak[T]`. |
-| Panics | Unwinding runs `drop` | A panic aborts: no drops run. |
+| Panics | Unwinding runs `drop` | A panic in a task unwinds it (C backend); in `main` it aborts and no drops run. |
 
 ---
 
@@ -2590,7 +2598,7 @@ fn main() -> ! {
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
 - Cancellation of tasks inside `scope` (cooperative tokens?).
-- **Destruction:** panics local to a task (catching them at `spawn` / `scope`, which needs unwinding and drops); how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run; a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
+- **Destruction:** panics local to a task in the JavaScript, WebAssembly and LLVM backends (the C backend has them, §8); how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run; a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
 

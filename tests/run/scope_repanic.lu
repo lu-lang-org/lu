@@ -1,0 +1,30 @@
+// panic: first task
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// A `scope` waits for all its tasks, even after one panicked, and then panics
+// with the first panic nobody saw (in spawn order); the others are reported.
+import "std/time"
+
+fn main() {
+    // `join` is what makes the LLVM backend refuse this program (see the header).
+    let probe = spawn {
+        return 1
+    }
+    print(probe.join() or err { 0 })
+    scope {
+        spawn {
+            time.sleep(30)
+            print("slow task done")
+        }
+        spawn {
+            panic("first task")
+        }
+        spawn {
+            time.sleep(10)
+            panic("second task")
+        }
+        print("scope body done")
+    }
+    print("unreachable")
+}

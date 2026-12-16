@@ -1,0 +1,40 @@
+// Indexing a list that was made on the spot (`make()[1]`, `s.split(",")[0]`)
+// keeps the item and drops the list, with its other items, at the end of the
+// statement.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn names() -> []str {
+    return ["alpha " + "one", "beta " + "two", "gamma " + "three"]
+}
+
+fn guards() -> []Guard {
+    return [Guard{ name: "g0" }, Guard{ name: "g1" }, Guard{ name: "g2" }]
+}
+
+fn first_word(text: str) -> str {
+    return text.split(" ")[0]
+}
+
+fn size(g: Guard) -> int {
+    return g.name.len()
+}
+
+fn main() {
+    let second = names()[1]
+    print(second)
+    print(first_word("hello wide world"))
+    let parts = "a,b,c".split(",")
+    print(parts[2])
+    print("-- guards")
+    print(size(guards()[1]))
+    print("after")
+    let n = names()[0].len() + names()[2].len()
+    print(n)
+    print("-- end")
+}

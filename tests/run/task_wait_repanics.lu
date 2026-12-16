@@ -1,0 +1,40 @@
+// panic: boom in worker
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// A panic in a task unwinds the task (its locals are dropped, innermost first)
+// and `wait` panics in turn in the waiter, which here is `main`.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn inner() -> int {
+    let g = Guard{ name: "inner" }
+    if g.name.len() > 0 {
+        panic("boom in worker")
+    }
+    print("unreachable {g.name}")
+    return 1
+}
+
+fn main() {
+    let outer = Guard{ name: "main" }
+    // `join` is what makes the LLVM backend refuse this program (see the header).
+    let probe = spawn {
+        return 1
+    }
+    print(probe.join() or err { 0 })
+    let t = spawn {
+        let g = Guard{ name: "task" }
+        let v = inner()
+        print("unreachable {v} {g.name}")
+        return v
+    }
+    print("waiting")
+    let n = t.wait()
+    print("unreachable {n} {outer.name}")
+}

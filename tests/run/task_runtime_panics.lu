@@ -1,0 +1,102 @@
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// Every runtime panic in a task unwinds it, wherever it happens: index, slice,
+// division, overflow, list methods with a closure, interface calls, a failing
+// assignment target, a closed channel, a function value. Each worker owns a
+// value that must be dropped on the way out, and `join` gives the panic back
+// as an error.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+interface Shape {
+    fn area() -> int
+}
+
+struct Sq {
+    side: int
+}
+
+fn (s: Sq) area() -> int {
+    return 100 / s.side
+}
+
+fn at(xs: []int, i: int) -> int {
+    return xs[i]
+}
+
+fn zero() -> int {
+    return 0
+}
+
+fn show(name: str, r: int!) {
+    let v = r or err {
+        // The file name in "(at file:line)" depends on how the program was run.
+        let parts = err.message().split(" (at ")
+        print("{name}: {parts[0]}")
+        return
+    }
+    print("{name}: ok {v}")
+}
+
+fn main() {
+    let a = spawn {
+        let g = Guard{ name: "index" }
+        return at([1, 2, 3], 7)
+    }
+    show("index", a.join())
+    let b = spawn {
+        let g = Guard{ name: "division" }
+        return 10 / zero()
+    }
+    show("division", b.join())
+    let c = spawn {
+        let g = Guard{ name: "map" }
+        let ys = [1, 2, 3].map(fn(x: int) -> int { return x / (x - 2) })
+        return ys.len()
+    }
+    show("map", c.join())
+    let d = spawn {
+        let g = Guard{ name: "iface" }
+        let s: Shape = Sq{ side: 0 }
+        return s.area()
+    }
+    show("iface", d.join())
+    let e = spawn {
+        let g = Guard{ name: "assign" }
+        var zs = [1, 2]
+        zs[5] = 9
+        return zs.len()
+    }
+    show("assign", e.join())
+    let f = spawn {
+        let g = Guard{ name: "slice" }
+        let s = "hello"
+        return s.slice(3, 99).len()
+    }
+    show("slice", f.join())
+    let h = spawn {
+        let g = Guard{ name: "overflow" }
+        var n = 9223372036854775807
+        n += zero() + 1
+        return n
+    }
+    show("overflow", h.join())
+    let k = spawn {
+        let g = Guard{ name: "closed" }
+        let c = chan[int](1)
+        c.close()
+        c <- 1
+        return 0
+    }
+    show("closed", k.join())
+    let ok = spawn {
+        return 42
+    }
+    show("fine", ok.join())
+}

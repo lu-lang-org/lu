@@ -1,0 +1,96 @@
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// A task that panics inside `Mutex.with` poisons the Mutex: the lock is
+// released (nobody deadlocks) and every later use panics, while a task that
+// only panics near it leaves it alone. `join` catches the panics, `scope` in
+// a task re-panics into that task, and channels and nested scopes still work
+// after a panic.
+import "std/time"
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn cut(msg: str) -> str {
+    let parts = msg.split(" (at ")
+    return parts[0]
+}
+
+fn main() {
+    let m = Mutex(10)
+    let m2 = m.clone()
+    let t = spawn {
+        let g = Guard{ name: "holder" }
+        m2.with(fn(v: mut int) {
+            v += 1
+            let zero = v - v
+            print(10 / zero)
+        })
+        return 0
+    }
+    let r = t.join() or err {
+        print(cut(err.message()))
+        0
+    }
+    print(r)
+    // the lock is free, but the value may be half changed
+    let m3 = m.clone()
+    let u = spawn {
+        return m3.get()
+    }
+    let got = u.join() or err {
+        print(cut(err.message()))
+        -1
+    }
+    print(got)
+
+    // a task that fails around a healthy Mutex does not poison it
+    let ok = Mutex(5)
+    let ok2 = ok.clone()
+    let w = spawn {
+        let g = Guard{ name: "bystander" }
+        ok2.set(6)
+        let xs: []int = []
+        return xs[0]
+    }
+    let nothing = w.join() or err {
+        print(cut(err.message()))
+        -2
+    }
+    print(ok.get())
+
+    // a scope inside a task: the panic of its inner task is the task's own
+    let outer = spawn {
+        let g = Guard{ name: "outer" }
+        scope {
+            spawn {
+                let h = Guard{ name: "inner" }
+                time.sleep(5)
+                panic("inner failed")
+            }
+        }
+        return 1
+    }
+    let res = outer.join() or err {
+        print(cut(err.message()))
+        -3
+    }
+    print(res)
+
+    // a channel and a nested scope after the panics
+    let c = chan[int](2)
+    scope {
+        spawn {
+            c <- 1
+            c <- 2
+        }
+    }
+    let first = <-c ?? 0
+    let second = <-c ?? 0
+    print(first * 10 + second)
+}

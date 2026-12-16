@@ -1,0 +1,26 @@
+// exit: 101 while unwinding from
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// A `drop` that panics while its task unwinds from another panic cannot be
+// recovered from: the program stops, and says both.
+struct Bomb {
+    name: str
+}
+
+fn (b: mut Bomb) drop() {
+    panic("drop of {b.name} failed")
+}
+
+fn main() {
+    // `join` is what makes the LLVM backend refuse this program (see the header).
+    let probe = spawn {
+        return 1
+    }
+    print(probe.join() or err { 0 })
+    let t = spawn {
+        let b = Bomb{ name: "bomb" }
+        panic("first panic")
+    }
+    t.wait()
+}

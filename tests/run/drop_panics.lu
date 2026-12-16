@@ -1,0 +1,111 @@
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// A `drop` that panics ends the task at once, on every path that runs a drop
+// and not only while another panic unwinds: the end of a block, of an `if`
+// branch, of a loop iteration, a `break`, an assignment over a value, and a
+// value that dies at once (`let _ = ...`). Nothing after the drop runs; the
+// task's other locals are dropped, and `join` reports the panic.
+struct Bomb {
+    n: int
+}
+
+fn (b: mut Bomb) drop() {
+    print("bomb {b.n} drops")
+    if b.n > 0 {
+        panic("bomb {b.n} went off")
+    }
+}
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn say(s: str) -> int {
+    print("RAN {s}")
+    return 1
+}
+
+fn block() -> int {
+    let g = Guard{ name: "block" }
+    if true {
+        let b = Bomb{ n: 1 }
+        say("in block")
+    }
+    say("AFTER BLOCK")
+    return 1
+}
+
+fn overwrite() -> int {
+    let g = Guard{ name: "overwrite" }
+    var b = Bomb{ n: 2 }
+    b = Bomb{ n: 0 }
+    say("AFTER ASSIGN")
+    return 1
+}
+
+fn looping() -> int {
+    let g = Guard{ name: "loop" }
+    for i in 0..3 {
+        let b = Bomb{ n: 3 }
+        say("body")
+    }
+    say("AFTER LOOP")
+    return 1
+}
+
+fn branch() -> int {
+    let g = Guard{ name: "branch" }
+    if say("cond") == 1 {
+        let b = Bomb{ n: 4 }
+    }
+    say("AFTER IF")
+    return 1
+}
+
+fn at_once() -> int {
+    let g = Guard{ name: "at once" }
+    let _ = Bomb{ n: 5 }
+    say("AFTER TEMP")
+    return 1
+}
+
+fn jump() -> int {
+    let g = Guard{ name: "jump" }
+    for i in 0..3 {
+        let h = Guard{ name: "inner {i}" }
+        let b = Bomb{ n: 6 }
+        if i == 0 {
+            break
+        }
+    }
+    say("AFTER BREAK")
+    return 1
+}
+
+fn run(name: str, f: own fn() -> int) {
+    print("== {name}")
+    let t = spawn {
+        return f()
+    }
+    let r = t.join() or err {
+        let parts = err.message().split(" (at ")
+        print("{name}: {parts[0]}")
+        return
+    }
+    print("{name}: ok {r}")
+}
+
+fn main() {
+    run("block", block)
+    run("overwrite", overwrite)
+    run("loop", looping)
+    run("branch", branch)
+    run("at once", at_once)
+    run("jump", jump)
+    print("END")
+}

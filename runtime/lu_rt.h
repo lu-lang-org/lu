@@ -79,20 +79,75 @@ typedef struct {
  * leak report (LU_LEAKS=1) is then skipped, as the program never got to free. */
 static int lu_abnormal_exit = 0;
 
-__attribute__((noreturn)) static void lu_panic_raw(const uint8_t *msg, int64_t len, int64_t line) {
+/*
+ * Panics. A panic in `main` (and in a program that does not unwind) prints
+ * its message and ends the process with code 101: `lu_panic*` never return.
+ * A program that spawns is generated with LU_UNWIND (see SPEC §8, "Panics"):
+ * a panic in a spawned task is then *recorded* and `lu_panic*` returns; the
+ * generated code checks LU_PANICKING() after every call that can panic and
+ * leaves its function at once, running the drops of what it owns, until the
+ * task's body returns to the task boundary (`lu_run_*`), which stores the
+ * record in the task. Every runtime function that panics therefore returns
+ * a harmless value right after the call (`runtime_panic_sites_are_audited`
+ * checks that each site does). Without LU_UNWIND none of this exists and
+ * the functions stay `noreturn`.
+ */
+#ifdef LU_UNWIND
+#define LU_NORETURN
+/* What a panicked task carries: the message, the site and, for a panic that
+ * a `wait()` passed on, where it was waited for (a text with its own lines). */
+typedef struct {
+    lu_str msg;
+    int64_t site;
+    lu_str note;
+} lu_panic_rec;
+/* Set while this task unwinds: the generated code checks it. */
+static __thread lu_panic_rec *lu_pan_cur = NULL;
+/* A task started by a program that unwinds: its panics are recorded. */
+static __thread bool lu_catchable = false;
+/* How many threads unwind now. Read-mostly: only a panic and a task boundary
+ * write it, so the check after a call is one plain load of a shared line, and
+ * the thread-local pointer is read only while someone unwinds. */
+static int64_t lu_pan_any = 0;
+/* Panics nobody observed (the handle of the task was gone): the process
+ * ends with 101 even if `main` returns. */
+static int64_t lu_unobserved = 0;
+#define LU_PANICKING() __builtin_expect(__atomic_load_n(&lu_pan_any, __ATOMIC_RELAXED) != 0 && lu_pan_cur != NULL, 0)
+static void lu_pan_record(const uint8_t *msg, int64_t len, int64_t line);
+#else
+#define LU_NORETURN __attribute__((noreturn))
+#endif
+
+/* The panic of the runtime itself and of `main`: ends the process. */
+__attribute__((noreturn)) static void lu_panic_abort_site(const uint8_t *msg, int64_t len, int64_t line, const char *note) {
     lu_abnormal_exit = 1;
     fflush(stdout);
     static const char *files[] = LU_FILES;
     fprintf(stderr, "panic: %.*s\n  at %s:%lld\n", (int)len, (const char *)msg, files[line >> 32],
             (long long)(line & 0xffffffff));
+    if (note && *note) fprintf(stderr, "  %s\n", note);
     exit(LU_PANIC_EXIT);
 }
 
-__attribute__((noreturn)) static void lu_panic(const char *msg, int64_t line) {
+__attribute__((noreturn)) static void lu_panic_abort(const char *msg, int64_t line) {
+    lu_panic_abort_site((const uint8_t *)msg, (int64_t)strlen(msg), line, NULL);
+}
+
+LU_NORETURN static void lu_panic_raw(const uint8_t *msg, int64_t len, int64_t line) {
+#ifdef LU_UNWIND
+    if (lu_catchable) {
+        lu_pan_record(msg, len, line);
+        return;
+    }
+#endif
+    lu_panic_abort_site(msg, len, line, NULL);
+}
+
+LU_NORETURN static void lu_panic(const char *msg, int64_t line) {
     lu_panic_raw((const uint8_t *)msg, (int64_t)strlen(msg), line);
 }
 
-__attribute__((noreturn)) static void lu_panic_str(lu_str msg, int64_t line) {
+LU_NORETURN static void lu_panic_str(lu_str msg, int64_t line) {
     lu_panic_raw(msg.ptr, msg.len, line);
 }
 
@@ -377,36 +432,36 @@ __attribute__((constructor)) static void lu_leaks_init(void) {
 
 static inline int64_t lu_add(int64_t a, int64_t b, int64_t line) {
     int64_t r;
-    if (__builtin_add_overflow(a, b, &r)) lu_panic("integer overflow", line);
+    if (__builtin_add_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; }
     return r;
 }
 
 static inline int64_t lu_sub(int64_t a, int64_t b, int64_t line) {
     int64_t r;
-    if (__builtin_sub_overflow(a, b, &r)) lu_panic("integer overflow", line);
+    if (__builtin_sub_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; }
     return r;
 }
 
 static inline int64_t lu_mul(int64_t a, int64_t b, int64_t line) {
     int64_t r;
-    if (__builtin_mul_overflow(a, b, &r)) lu_panic("integer overflow", line);
+    if (__builtin_mul_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; }
     return r;
 }
 
 static inline int64_t lu_div(int64_t a, int64_t b, int64_t line) {
-    if (b == 0) lu_panic("division by zero", line);
-    if (a == INT64_MIN && b == -1) lu_panic("integer overflow", line);
+    if (b == 0) { lu_panic("division by zero", line); return 0; }
+    if (a == INT64_MIN && b == -1) { lu_panic("integer overflow", line); return 0; }
     return a / b;
 }
 
 static inline int64_t lu_rem(int64_t a, int64_t b, int64_t line) {
-    if (b == 0) lu_panic("division by zero", line);
+    if (b == 0) { lu_panic("division by zero", line); return 0; }
     if (b == -1) return 0; /* INT64_MIN % -1 is undefined in C */
     return a % b;
 }
 
 static inline int64_t lu_neg(int64_t a, int64_t line) {
-    if (a == INT64_MIN) lu_panic("integer overflow", line);
+    if (a == INT64_MIN) { lu_panic("integer overflow", line); return 0; }
     return -a;
 }
 
@@ -467,6 +522,143 @@ static void lu_str_release(lu_str s) {
     }
     lu_free(s.buf);
 }
+
+#ifdef LU_UNWIND
+/* ------------------------------------------------- panics that unwind */
+/*
+ * The record of a panic lives in `lu_pan_cur` from the panic until the task's
+ * body has returned (every frame on the way leaves at once, see above), then
+ * in the task block. While a frame runs its drops on the way out the record
+ * is set aside (`lu_pan_hold`), so the code of a `drop` method runs as normal
+ * code (its calls are not cut short) and a panic inside it, which finds the
+ * record held, aborts: "panic while unwinding".
+ */
+static __thread lu_panic_rec *lu_pan_hold = NULL;
+
+static lu_str lu_pan_copy(const uint8_t *p, int64_t n) {
+    lu_str s = lu_str_new(n);
+    if (n > 0) memcpy((uint8_t *)s.ptr, p, (size_t)n);
+    return s;
+}
+
+static void lu_pan_suspend(void) {
+    lu_pan_hold = lu_pan_cur;
+    lu_pan_cur = NULL;
+}
+
+static void lu_pan_resume(void) {
+    lu_pan_cur = lu_pan_hold;
+    lu_pan_hold = NULL;
+}
+
+static void lu_pan_free(lu_panic_rec *p) {
+    if (!p) return;
+    lu_str_release(p->msg);
+    lu_str_release(p->note);
+    lu_free(p);
+}
+
+static void lu_pan_print(const char *head, lu_panic_rec *p) {
+    static const char *files[] = LU_FILES;
+    fprintf(stderr, "%s: %.*s\n  at %s:%lld\n", head, (int)p->msg.len, (const char *)p->msg.ptr, files[p->site >> 32],
+            (long long)(p->site & 0xffffffff));
+    if (p->note.len > 0) fprintf(stderr, "  %.*s\n", (int)p->note.len, (const char *)p->note.ptr);
+}
+
+/* Records a panic of this (catchable) task. A second one while the first is
+ * unwinding aborts the program with both. */
+static void lu_pan_abort_double(const uint8_t *msg, int64_t len, int64_t line) {
+    /* The drops of an unwinding task ran into another panic. */
+    static const char *files[] = LU_FILES;
+    lu_panic_rec *first = lu_pan_hold;
+    lu_abnormal_exit = 1;
+    fflush(stdout);
+    fprintf(stderr, "panic: %.*s\n  at %s:%lld\n  while unwinding from: %.*s\n    at %s:%lld\n", (int)len, (const char *)msg,
+            files[line >> 32], (long long)(line & 0xffffffff), (int)first->msg.len, (const char *)first->msg.ptr,
+            files[first->site >> 32], (long long)(first->site & 0xffffffff));
+    exit(LU_PANIC_EXIT);
+}
+
+static void lu_pan_record(const uint8_t *msg, int64_t len, int64_t line) {
+    if (lu_pan_hold) lu_pan_abort_double(msg, len, line);
+    /* A panic that nobody has acted on yet (code that ran on with a value the
+     * first one made up, as a `drop` does): the first one is the panic. */
+    if (lu_pan_cur) return;
+    lu_panic_rec *p = lu_alloc(sizeof *p);
+    p->msg = lu_pan_copy(msg, len);
+    p->site = line;
+    p->note = (lu_str){0};
+    lu_pan_cur = p;
+    __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
+}
+
+/* The record of the panic this task ends with, which is no longer unwinding. */
+static lu_panic_rec *lu_pan_take(void) {
+    lu_panic_rec *p = lu_pan_cur;
+    lu_pan_cur = NULL;
+    if (p) __atomic_fetch_sub(&lu_pan_any, 1, __ATOMIC_RELAXED);
+    return p;
+}
+
+/* A panic nobody can observe any more: said on stderr, and the process will
+ * end with 101. Takes the record. */
+static void lu_pan_report(lu_panic_rec *p) {
+    if (!p) return;
+    fflush(stdout);
+    lu_pan_print("panic in task", p);
+    fflush(stderr);
+    __atomic_fetch_add(&lu_unobserved, 1, __ATOMIC_RELAXED);
+    lu_pan_free(p);
+}
+
+/* `wait()` on a task that panicked: the waiter panics with the same message
+ * and site, and a note of where it waited. Takes the record. */
+static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
+    static const char *files[] = LU_FILES;
+    /* A `wait` (or a scope) inside a `drop` that runs while the task unwinds: the same as any panic there. */
+    if (lu_pan_hold) lu_pan_abort_double((const uint8_t *)p->msg.ptr, p->msg.len, p->site);
+    char at[512];
+    int n = snprintf(at, sizeof at, in_scope ? "in a task of the scope that ended at %s:%lld" : "in a task waited for at %s:%lld",
+                     files[line >> 32], (long long)(line & 0xffffffff));
+    lu_str note = lu_str_new(p->note.len > 0 ? p->note.len + 3 + n : n);
+    uint8_t *w = (uint8_t *)note.ptr;
+    if (p->note.len > 0) {
+        memcpy(w, p->note.ptr, (size_t)p->note.len);
+        w += p->note.len;
+        memcpy(w, "\n  ", 3);
+        w += 3;
+    }
+    memcpy(w, at, (size_t)n);
+    lu_str_release(p->note);
+    p->note = note;
+    if (!lu_catchable) {
+        lu_abnormal_exit = 1;
+        fflush(stdout);
+        lu_pan_print("panic", p);
+        exit(LU_PANIC_EXIT);
+    }
+    lu_pan_cur = p;
+    __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
+}
+
+/* The error `join()` gives for a task that panicked: "task panicked: <msg>
+ * (at <file>:<line>)". Takes the record. */
+static lu_str lu_pan_message(lu_panic_rec *p) {
+    static const char *files[] = LU_FILES;
+    char at[512];
+    int n = snprintf(at, sizeof at, " (at %s:%lld)", files[p->site >> 32], (long long)(p->site & 0xffffffff));
+    static const char head[] = "task panicked: ";
+    lu_str s = lu_str_new((int64_t)(sizeof head - 1) + p->msg.len + n);
+    uint8_t *w = (uint8_t *)s.ptr;
+    memcpy(w, head, sizeof head - 1);
+    w += sizeof head - 1;
+    memcpy(w, p->msg.ptr, (size_t)p->msg.len);
+    w += p->msg.len;
+    memcpy(w, at, (size_t)n);
+    lu_pan_free(p);
+    return s;
+}
+#endif
 
 /* The header of a closure environment (as `lu` generates it). A heap environment starts
  * with one count; a copy of the function value retains it and a drop releases
@@ -568,7 +760,7 @@ static lu_str lu_bool_to_str(bool v) {
     return v ? LU_STR("true", 4) : LU_STR("false", 5);
 }
 
-__attribute__((noreturn)) static void lu_index_panic(int64_t index, int64_t len, int64_t line) {
+LU_NORETURN static void lu_index_panic(int64_t index, int64_t len, int64_t line) {
     char msg[96];
     snprintf(msg, sizeof msg, "index out of bounds: the index is %lld but the length is %lld",
              (long long)index, (long long)len);
@@ -576,7 +768,7 @@ __attribute__((noreturn)) static void lu_index_panic(int64_t index, int64_t len,
 }
 
 static int64_t lu_str_byte(lu_str s, int64_t i, int64_t line) {
-    if (i < 0 || i >= s.len) lu_index_panic(i, s.len, line);
+    if (i < 0 || i >= s.len) { lu_index_panic(i, s.len, line); return 0; }
     return s.ptr[i];
 }
 
@@ -591,9 +783,12 @@ static lu_str lu_str_slice(lu_str s, int64_t start, int64_t end, int64_t line) {
         snprintf(msg, sizeof msg, "slice %lld..%lld out of bounds for a string of length %lld",
                  (long long)start, (long long)end, (long long)s.len);
         lu_panic(msg, line);
+        return (lu_str){0};
     }
-    if (!lu_is_char_boundary(s, start) || !lu_is_char_boundary(s, end))
+    if (!lu_is_char_boundary(s, start) || !lu_is_char_boundary(s, end)) {
         lu_panic("slice does not fall on a character boundary", line);
+        return (lu_str){0};
+    }
     return lu_str_retain((lu_str){s.ptr + start, end - start, s.buf});
 }
 
@@ -630,10 +825,10 @@ static lu_str lu_str_trim(lu_str s) {
 }
 
 static lu_str lu_str_repeat(lu_str s, int64_t n, int64_t line) {
-    if (n < 0) lu_panic("repeat count is negative", line);
+    if (n < 0) { lu_panic("repeat count is negative", line); return (lu_str){0}; }
     if (s.len == 0) return lu_str_retain(s);
     int64_t total;
-    if (__builtin_mul_overflow(s.len, n, &total)) lu_panic("integer overflow", line);
+    if (__builtin_mul_overflow(s.len, n, &total)) { lu_panic("integer overflow", line); return (lu_str){0}; }
     lu_str r = lu_str_new(total);
     for (int64_t i = 0; i < n; i++) memcpy((uint8_t *)r.ptr + i * s.len, s.ptr, (size_t)s.len);
     return r;
@@ -667,8 +862,10 @@ static bool lu_str_parse_int(lu_str s, int64_t *out) {
 
 /* UTF-8 encoding of one Unicode code point. */
 static lu_str lu_chr(int64_t code, int64_t line) {
-    if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF))
+    if (code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
         lu_panic("chr: not a Unicode code point", line);
+        return (lu_str){0};
+    }
     lu_str r = lu_str_new(4);
     uint8_t *buf = (uint8_t *)r.ptr;
     int64_t n;
@@ -1059,6 +1256,12 @@ static void lu_budget_pop(void) {
     lu_budget_unlock();
     lu_budget_top = lu_bframe_retain(f->parent);
     lu_bframe_release(f);
+}
+
+/* Back to the frames `saved`: the scopes entered since end (a task that
+ * panicked left its `scope(budget)`s without popping them). */
+static void lu_budget_leave(lu_bframe *saved) {
+    while (lu_budget_top != saved && lu_budget_top) lu_budget_pop();
 }
 
 /* What a budget ran out of, as the error says it. */
@@ -2366,6 +2569,10 @@ typedef struct {
     lu_caps *caps_top, *caps_base; /* these are per thread natively */
     lu_str key;                    /* so is the key of `durable.key()` */
     lu_bframe *budget_top, *budget_base; /* and the budgets */
+#ifdef LU_UNWIND
+    lu_panic_rec *pan_cur, *pan_hold; /* and the panic it unwinds with */
+    bool catchable;
+#endif
 } lu_wtask;
 
 static lu_wtask **lu_wtasks = NULL;
@@ -2568,6 +2775,11 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_task_key_cur = t->key;
         lu_budget_top = t->budget_top;
         lu_budget_base = t->budget_base;
+#ifdef LU_UNWIND
+        lu_pan_cur = t->pan_cur;
+        lu_pan_hold = t->pan_hold;
+        lu_catchable = t->catchable;
+#endif
         lu_depth = t->depth;
         lu_stack_floor = t->floor;
         if (t->started) {
@@ -2584,6 +2796,13 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         t->key = lu_task_key_cur;
         t->budget_top = lu_budget_top;
         t->budget_base = lu_budget_base;
+#ifdef LU_UNWIND
+        t->pan_cur = lu_pan_cur;
+        t->pan_hold = lu_pan_hold;
+        t->catchable = lu_catchable;
+        lu_pan_cur = lu_pan_hold = NULL;
+        lu_catchable = false; /* the loop itself is not a task */
+#endif
         t->depth = lu_depth;
         if (t->parked) {
             lu_asyncify_stop_unwind();
@@ -2730,6 +2949,11 @@ typedef struct {
     int64_t len, cap;
     void **task;
     void (**release)(void *);
+#ifdef LU_UNWIND
+    /* Takes the panic record of a task of the scope (NULL: it did not panic, or
+     * somebody observed it). */
+    lu_panic_rec *(**take)(void *);
+#endif
 } lu_scope;
 
 static void lu_scope_add2(lu_scope *s, bool *done, void *task, void (*release)(void *)) {
@@ -2738,22 +2962,53 @@ static void lu_scope_add2(lu_scope *s, bool *done, void *task, void (*release)(v
         s->done = lu_realloc(s->done, cap * (int64_t)sizeof(bool *));
         s->task = lu_realloc(s->task, cap * (int64_t)sizeof(void *));
         s->release = lu_realloc(s->release, cap * (int64_t)sizeof(void (*)(void *)));
+#ifdef LU_UNWIND
+        s->take = lu_realloc(s->take, cap * (int64_t)sizeof(void *));
+#endif
         s->cap = cap;
     }
     s->done[s->len] = done;
     s->task[s->len] = task;
     s->release[s->len] = release;
+#ifdef LU_UNWIND
+    s->take[s->len] = NULL;
+#endif
     s->len++;
 }
 
 static void lu_scope_add(lu_scope *s, bool *done) { lu_scope_add2(s, done, NULL, NULL); }
 
-static void lu_scope_wait(lu_scope *s) {
+#ifdef LU_UNWIND
+/* `lu_scope_add2` for a program that unwinds: `take` gives the panic of the task. */
+static void lu_scope_add3(lu_scope *s, bool *done, void *task, void (*release)(void *), lu_panic_rec *(*take)(void *)) {
+    lu_scope_add2(s, done, task, release);
+    s->take[s->len - 1] = take;
+}
+#endif
+
+/* Joins every task of the scope. With `first`, the record of the first one
+ * (in the order they were spawned) that panicked and nobody observed is given
+ * to the caller, who panics with it; the other panics (and all of them when
+ * `first` is NULL: the scope is leaving because its own code panicked) are
+ * reported on stderr. */
+static void lu_scope_join(lu_scope *s
+#ifdef LU_UNWIND
+                          , lu_panic_rec **first
+#endif
+) {
     lu_lock();
     for (int64_t i = 0; i < s->len; i++) {
         while (!*s->done[i]) lu_wait();
     }
     lu_unlock();
+#ifdef LU_UNWIND
+    for (int64_t i = 0; i < s->len; i++) {
+        lu_panic_rec *p = s->take[i] ? s->take[i](s->task[i]) : NULL;
+        if (!p) continue;
+        if (first && !*first) *first = p;
+        else lu_pan_report(p);
+    }
+#endif
     for (int64_t i = 0; i < s->len; i++) {
         if (s->release[i]) s->release[i](s->task[i]);
     }
@@ -2763,8 +3018,26 @@ static void lu_scope_wait(lu_scope *s) {
     s->done = NULL;
     s->task = NULL;
     s->release = NULL;
+#ifdef LU_UNWIND
+    lu_free(s->take);
+    s->take = NULL;
+#endif
     s->len = s->cap = 0;
 }
+
+#ifdef LU_UNWIND
+static void lu_scope_wait(lu_scope *s) { lu_scope_join(s, NULL); }
+
+/* The end of a scope that ran to its end: the first panic of its tasks that
+ * nobody observed, or NULL. */
+static lu_panic_rec *lu_scope_wait_panic(lu_scope *s) {
+    lu_panic_rec *first = NULL;
+    lu_scope_join(s, &first);
+    return first;
+}
+#else
+static void lu_scope_wait(lu_scope *s) { lu_scope_join(s); }
+#endif
 
 /* ------------------------------------------------------------- channels */
 
@@ -2781,7 +3054,7 @@ typedef struct {
 } lu_chan;
 
 static lu_chan *lu_chan_new(int64_t cap, size_t size, int64_t line) {
-    if (cap < 0) lu_panic("channel capacity is negative", line);
+    if (cap < 0) { lu_panic("channel capacity is negative", line); return NULL; }
     lu_chan *c = lu_alloc(sizeof *c);
     memset(c, 0, sizeof *c);
     c->cap = cap;
@@ -2794,7 +3067,7 @@ static lu_chan *lu_chan_new(int64_t cap, size_t size, int64_t line) {
 /* Like lu_chan_new, for a channel whose values are destroyed with it. */
 static lu_chan *lu_chan_new2(int64_t cap, size_t size, void (*drop_item)(void *), int64_t line) {
     lu_chan *c = lu_chan_new(cap, size, line);
-    c->drop_item = drop_item;
+    if (c) c->drop_item = drop_item;
     return c;
 }
 
@@ -2872,7 +3145,10 @@ static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
     for (;;) {
         if (c->closed) {
             lu_unlock();
+            /* The channel owns the value once `send` is called. */
+            if (c->drop_item) c->drop_item((void *)value);
             lu_panic("send on a closed channel", line);
+            return;
         }
         if (lu_chan_can_send(c)) break;
         lu_wait();
@@ -2901,6 +3177,7 @@ static void lu_chan_close(lu_chan *c, int64_t line) {
     if (c->closed) {
         lu_unlock();
         lu_panic("close of a closed channel", line);
+        return;
     }
     c->closed = true;
     lu_notify();
@@ -2941,8 +3218,13 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
                 lu_chan *c = cases[i].chan;
                 if (cases[i].send) {
                     if (c->closed) {
+                        for (int64_t j = 0; j < n; j++) {
+                            if (!cases[j].send) cases[j].chan->receivers--;
+                        }
                         lu_unlock();
+                        /* No case ran: the values to send are still the caller's, who drops them. */
                         lu_panic("send on a closed channel", line);
+                        return -1;
                     }
                     /* This select's own receive cases are not receivers for it. */
                     int64_t own = 0;
@@ -3008,6 +3290,10 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
 
 /* --------------------------------------------------- mutexes and atomics */
 
+/* The panic of every use of a Mutex whose `with` closure unwound: its value may
+ * be half changed, so the next user is told instead of reading it. */
+#define LU_POISONED "the Mutex is poisoned: a task panicked while holding it"
+
 /* A Mutex waits like a channel (on `lu_cv`), so a deadlock through it is
  * reported too. */
 #ifdef LU_WASM
@@ -3015,22 +3301,26 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
 typedef struct {
     int64_t owner;
     bool held;
+    bool poisoned; /* a task panicked while it held the lock (see `lu_mutex_poison`) */
 } lu_lock_t;
 
-static void lu_mutex_init(lu_lock_t *l) { l->held = false; }
+static void lu_mutex_init(lu_lock_t *l) { l->held = false; l->poisoned = false; }
 
 static void lu_mutex_destroy(lu_lock_t *l) { (void)l; }
 
-static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
+/* False (the lock is not held) when the call panicked. */
+static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
     LU_POLL();
     while (l->held) {
-        if (l->owner == lu_task_id()) lu_panic("the Mutex is already locked by this task", line);
+        if (l->owner == lu_task_id()) { lu_panic("the Mutex is already locked by this task", line); return false; }
         lu_lock();
         lu_wait();
         lu_unlock();
     }
+    if (l->poisoned) { lu_panic(LU_POISONED, line); return false; }
     l->owner = lu_task_id();
     l->held = true;
+    return true;
 }
 
 static void lu_mutex_unlock(lu_lock_t *l) {
@@ -3044,16 +3334,19 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_t owner;
     bool held;
+    bool poisoned; /* a task panicked while it held the lock (see `lu_mutex_poison`); read and written under `mu` */
 } lu_lock_t;
 
 static void lu_mutex_init(lu_lock_t *l) {
     pthread_mutex_init(&l->mu, NULL);
     l->held = false;
+    l->poisoned = false;
 }
 
 static void lu_mutex_destroy(lu_lock_t *l) { pthread_mutex_destroy(&l->mu); }
 
-static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
+/* False (the lock is not held) when the call panicked. */
+static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
     for (;;) {
         if (pthread_mutex_trylock(&l->mu) == 0) break;
         /* `held` and `owner` are written by the holder right after it locks `mu` and
@@ -3061,16 +3354,24 @@ static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
          * writes; another thread may race, and then `owner` is not its own whatever it
          * reads. Both are accessed atomically so that race is benign. */
         if (__atomic_load_n(&l->held, __ATOMIC_ACQUIRE) &&
-            pthread_equal(__atomic_load_n(&l->owner, __ATOMIC_RELAXED), pthread_self()))
+            pthread_equal(__atomic_load_n(&l->owner, __ATOMIC_RELAXED), pthread_self())) {
             lu_panic("the Mutex is already locked by this task", line);
+            return false;
+        }
         lu_lock();
         bool got = pthread_mutex_trylock(&l->mu) == 0;
         if (!got) lu_wait();
         lu_unlock();
         if (got) break;
     }
+    if (l->poisoned) {
+        pthread_mutex_unlock(&l->mu);
+        lu_panic(LU_POISONED, line);
+        return false;
+    }
     __atomic_store_n(&l->owner, pthread_self(), __ATOMIC_RELAXED);
     __atomic_store_n(&l->held, true, __ATOMIC_RELEASE);
+    return true;
 }
 
 static void lu_mutex_unlock(lu_lock_t *l) {
@@ -3081,6 +3382,9 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_unlock();
 }
 #endif
+
+/* Called with the lock held, by a `with` whose closure panicked. */
+static void lu_mutex_poison(lu_lock_t *l) { l->poisoned = true; }
 
 static lu_atomic *lu_atomic_new(int64_t v) {
     lu_atomic *a = lu_alloc(sizeof *a);
@@ -3105,7 +3409,7 @@ static int64_t lu_atomic_add(lu_atomic *a, int64_t n, int64_t line) {
     int64_t old = __atomic_load_n(&a->value, __ATOMIC_SEQ_CST);
     for (;;) {
         int64_t sum;
-        if (__builtin_add_overflow(old, n, &sum)) lu_panic("integer overflow", line);
+        if (__builtin_add_overflow(old, n, &sum)) { lu_panic("integer overflow", line); return 0; }
         if (__atomic_compare_exchange_n(&a->value, &old, sum, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return sum;
     }
 }

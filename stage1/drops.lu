@@ -289,6 +289,10 @@ fn (g: mut Gen) handle_wrappers(t: Ty) {
             }
             if kind == HandleKind.Task {
                 g.line("static void lu_taskrel_{type_key(t)}(void *p) \{ {c_type(t)} t = p; lu_drop_{type_key(t)}(&t); \}")
+                if g.unwinds() {
+                    // What a `scope` takes from a task of it: the panic nobody observed.
+                    g.line("static lu_panic_rec *lu_taskpan_{type_key(t)}(void *p) \{ {c_type(t)} t = p; lu_panic_rec *r = t->panic; t->panic = NULL; return r; \}")
+                }
             }
         }
         _ => {}
@@ -397,6 +401,11 @@ fn (g: mut Gen) drop_function(t: Ty) {
                     }
                 } else if value != "" {
                     value += " "
+                }
+                if kind == HandleKind.Task && g.unwinds() {
+                    // The last count of a task that panicked and was not waited for, and
+                    // that no scope took the panic of: nobody can see it any more.
+                    inside = "if ((*v)->panic) lu_pan_report((*v)->panic); "
                 }
                 g.line("    if (*v && lu_rc_release(&(*v)->rc)) \{ {value}{inside}lu_free(*v); \}")
             }
@@ -875,11 +884,27 @@ fn (g: Gen) drop_value(c: Cleanup) -> str {
 }
 
 /// The statements that destroy the cleanups above `mark`, newest first.
+/// A scope's marker (`SCOPE_JOIN`) is not a value: its `after` waits for the
+/// scope's tasks, and it runs *before* the locals of the scope body, which the
+/// tasks may borrow.
 fn (g: Gen) drop_lines(mark: int) -> []str {
     var lines: []str = []
     var i = g.cleanups.len() - 1
+    // The scope markers whose join already ran.
+    var joined: map[int]bool = {}
     for i >= mark {
         let c = g.cleanups[i].clone()
+        if g.unwinds() {
+            let at = g.scope_marker(i, mark)
+            if at >= 0 && !joined.has(at) {
+                joined.set(at, true)
+                lines.push(g.cleanups[at].after)
+            }
+            if c.key == SCOPE_JOIN {
+                i -= 1
+                continue
+            }
+        }
         var d = g.drop_value(c)
         if c.rest != "" {
             // The unreached items of a list a loop owns, then the buffer.
@@ -929,12 +954,18 @@ fn (g: mut Gen) truncate_cleanups(mark: int) {
 /// The end of a scope that opened at `mark`: its locals are dropped (unless
 /// the code before it jumped away) and leave the stack.
 fn (g: mut Gen) end_scope(mark: int, stmts: []Stmt) {
+    var check = false
     if !ends_flow(stmts) {
         for l in g.drop_lines(mark) {
             g.line(l)
         }
+        check = g.cleanups_may_run_drop(mark)
     }
     g.truncate_cleanups(mark)
+    if check {
+        // A `drop` that panicked ends the task before the code that follows runs.
+        g.line(g.leave_if_panicking())
+    }
 }
 
 /// The end of one iteration of a loop, whose header is written by hand one
@@ -1157,12 +1188,17 @@ fn (g: mut Gen) begin_temps() {
 /// before (`live` is false).
 fn (g: mut Gen) end_temps(live: bool) {
     let frame = g.temp_frames.pop() ?? TempFrame{}
+    var check = false
     if live {
         for l in g.drop_lines(frame.mark) {
             g.line(l)
         }
+        check = g.cleanups_may_run_drop(frame.mark)
     }
     g.truncate_cleanups(frame.mark)
+    if check {
+        g.line(g.leave_if_panicking())
+    }
 }
 
 /// A declaration at the start of the innermost statement.

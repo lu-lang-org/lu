@@ -646,6 +646,10 @@ fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
             if name == "wait" {
                 return MethodSig{ recv_mode: Mode.Own, params: [], ret: inner.clone() }
             }
+            // Like `wait`, but a panic in the task is an `Error`, not a panic in the waiter.
+            if name == "join" {
+                return MethodSig{ recv_mode: Mode.Own, params: [], ret: fallible(inner.clone()) }
+            }
         }
         Mutex => {
             if name == "get" {

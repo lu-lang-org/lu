@@ -655,6 +655,52 @@ fn runtime_is_current() {
     assert!(have == want, "stage1/runtime.lu is out of date: run `LU_UPDATE_RUNTIME=1 cargo test runtime_is_current`");
 }
 
+/// A task that panics (in a program that unwinds) does not stop at the panic:
+/// `lu_panic*` returns, so each call of the runtime that panics must leave its
+/// function at once with a harmless value, and must not touch the data the
+/// check just refused. Every use of `lu_panic(`, `lu_panic_str(`, `lu_panic_raw(`
+/// and `lu_index_panic(` in `runtime/lu_rt.h` has a `return` in the same block
+/// right after it (the same line, or the next non-blank one). The sites that
+/// are not catchable (the panics of the runtime itself) use `lu_panic_abort`
+/// or `lu_wpanic`, which never return, and are not covered.
+#[test]
+fn runtime_panic_sites_are_audited() {
+    let text = std::fs::read_to_string(repo().join("runtime").join("lu_rt.h")).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut failures = Vec::new();
+    let mut sites = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let code = line.trim_start();
+        if code.starts_with("/*") || code.starts_with('*') || code.starts_with("//") {
+            continue;
+        }
+        for call in ["lu_panic(", "lu_panic_str(", "lu_panic_raw(", "lu_index_panic("] {
+            let Some(at) = line.find(call) else { continue };
+            // Definitions, and the macro-free helpers that forward to each other.
+            if line.contains("static void") || line[..at].ends_with('_') {
+                continue;
+            }
+            // The forwarders (`lu_panic` -> `lu_panic_raw`, `lu_panic_str` -> `lu_panic_raw`,
+            // `lu_index_panic` -> `lu_panic`) are themselves `LU_NORETURN` functions: their callers return.
+            if lines[..i].iter().rev().take(6).any(|l| l.contains("LU_NORETURN static void lu_")) {
+                continue;
+            }
+            sites += 1;
+            let rest = &line[at..];
+            let after_call = match rest.find(';') {
+                Some(end) => &rest[end..],
+                None => "",
+            };
+            let next = lines[i + 1..].iter().map(|l| l.trim()).find(|l| !l.is_empty()).unwrap_or("");
+            if !(after_call.contains("return") || next.starts_with("return")) {
+                failures.push(format!("lu_rt.h:{}: `{}` is not followed by a return", i + 1, line.trim()));
+            }
+        }
+    }
+    assert!(sites >= 20, "found only {sites} panic sites: the audit lost them");
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
 /// The seed as `compiler` emits it. The C names the source files, so it is
 /// always made from the repository root with the module spelled `stage1`.
 fn emit_seed(compiler: &Path) -> std::process::Output {
@@ -692,6 +738,40 @@ fn bootstrap_seed_is_a_fixed_point() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(c.status.success(), "the rebuilt lu could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
     assert!(c.stdout == seed, "the compiler built from the seed emits another C than the seed: {}", first_difference(&seed, &c.stdout));
+}
+
+/// A compiler built with `LU_UNWIND=1` (every function checks for a panic of its
+/// task after the calls that can make one) is the same compiler: it emits the
+/// seed again. Prints how much slower it is than the normal one and fails far
+/// above what it measures (about 2%).
+#[test]
+fn unwinding_compiler_reproduces_the_seed() {
+    let seed = std::fs::read(repo().join("bootstrap").join("lu.c")).unwrap();
+    let dir = scratch("unwinding-compiler");
+    let built = Command::new(lu()).env("LU_UNWIND", "1").arg("build").arg(repo().join("stage1")).arg("-o").arg(dir.join("lu-unwind")).output().unwrap();
+    assert!(built.status.success(), "LU_UNWIND=1 lu could not build stage1:\n{}", String::from_utf8_lossy(&built.stderr));
+    let time = |bin: &Path| {
+        let mut best = f64::MAX;
+        let mut out = Vec::new();
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let c = emit_seed(bin);
+            best = best.min(start.elapsed().as_secs_f64());
+            assert!(c.status.success(), "{} could not compile stage1:\n{}", bin.display(), String::from_utf8_lossy(&c.stderr));
+            out = c.stdout;
+        }
+        (best, out)
+    };
+    let (unwinding, c) = time(&dir.join("lu-unwind"));
+    assert!(c == seed, "the compiler built with LU_UNWIND=1 emits another C than the seed: {}", first_difference(&seed, &c));
+    let normal_bin = dir.join("lu-normal");
+    let normal = Command::new(lu()).arg("build").arg(repo().join("stage1")).arg("-o").arg(&normal_bin).output().unwrap();
+    assert!(normal.status.success(), "lu could not build stage1:\n{}", String::from_utf8_lossy(&normal.stderr));
+    let (plain, _) = time(&normal_bin);
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("unwinding compiler: {unwinding:.3}s, normal: {plain:.3}s, ratio {:.3}", unwinding / plain);
+    // Run next to other tests this is noisy (alone it is about 2%): only a real regression fails.
+    assert!(unwinding / plain < 1.25,"unwinding costs {:.1}% on emit-c stage1", (unwinding / plain - 1.0) * 100.0);
 }
 
 /// The files for WebAssembly (`*_wasm.lu`) are checked with the native `lu`

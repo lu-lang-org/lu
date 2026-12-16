@@ -1,0 +1,94 @@
+// js: no, a panic in a task unwinds only in the C backend so far
+// wasm: no, a panic in a task unwinds only in the C backend so far
+// llvm: no, a panic in a task unwinds only in the C backend so far
+// What a task owns when it panics is dropped on the way out, innermost frame
+// first and the newest local first in each: locals, the value being built by
+// an expression, a partly built list, struct fields, a value in a closure, and
+// a string that was moved into a call. Nothing is dropped twice or leaked.
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+struct Pair {
+    left: Guard
+    right: Guard
+}
+
+fn guard(name: str) -> Guard {
+    return Guard{ name: name }
+}
+
+fn fail(on: bool) -> int {
+    if on {
+        panic("failed")
+    }
+    return 1
+}
+
+fn level3(on: bool) -> int {
+    let c = guard("c3")
+    let p = Pair{ left: guard("left"), right: guard("right") }
+    let d = guard("d3")
+    return fail(on) + p.left.name.len()
+}
+
+fn level2(on: bool) -> int {
+    let b = guard("b2")
+    let n = level3(on)
+    let after = guard("after")
+    return n
+}
+
+fn level1(on: bool) -> int {
+    let a = guard("a1")
+    let xs = [guard("x0"), guard("x1")]
+    let n = level2(on)
+    return n + xs.len()
+}
+
+fn built(on: bool) -> int {
+    // a list under construction when a later element panics
+    let items = [guard("i0"), guard("i1"), guard("i2")]
+    let names = items.map(fn(g: Guard) -> str {
+        if g.name == "i1" {
+            panic("map failed")
+        }
+        return g.name
+    })
+    return names.len()
+}
+
+fn moved(on: bool) -> int {
+    let label = "moved " + "label"
+    let k = guard("holder")
+    let n = fail(on)
+    return label.len() + n
+}
+
+fn main() {
+    print("-- ok")
+    let a = spawn {
+        return level1(false)
+    }
+    print(a.join() or err { -1 })
+    print("-- level1")
+    let b = spawn {
+        return level1(true)
+    }
+    print(b.join() or err { -1 })
+    print("-- map")
+    let c = spawn {
+        return built(true)
+    }
+    print(c.join() or err { -1 })
+    print("-- moved")
+    let d = spawn {
+        return moved(true)
+    }
+    print(d.join() or err { -1 })
+    print("-- end")
+}

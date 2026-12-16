@@ -1,0 +1,460 @@
+// Panics that unwind (SPEC §8, "Panics"). A panic in a spawned task ends that
+// task only: it records itself and returns, and every function on the way
+// leaves at once, running the drops of what it owns as a `?` would. The way
+// out is generated only for programs that spawn (see `program_spawns`), so
+// every other program, the compiler included, is generated as before.
+//
+// The runtime side is `LU_UNWIND` in `lu_rt.h`: `lu_panic*` returns, and
+// `LU_PANICKING()` says that this task is unwinding. Each place that can panic
+// is followed by a check of it:
+//
+//     (\{ T t_pv = call(...); if (LU_PANICKING()) \{ drops; return zero; \} t_pv; \})
+//
+// The checks are in `Gen.unwind_guard` (calls and operations, from `expr`) and
+// in the few places that build such code by hand (scopes, `select`, `wait`,
+// `with`, the loops of `map` and `filter`, the places of an assignment).
+
+/// After `x op= v` (`op` is not `=`), which panics on an overflow or a
+/// division by zero: the function is left, with a space to follow in a block.
+fn (g: Gen) arithmetic_check(op: str) -> str {
+    if !g.unwinds() || op == "=" {
+        return ""
+    }
+    return "{g.leave_if_panicking()} "
+}
+
+/// After the address of an assignment target `a[i]...` was taken, which panics
+/// when the index is out of bounds: the value that was to be stored (`tv`, owned
+/// when `op` is `=`) dies, and the function is left.
+fn (g: Gen) place_check(value_ty: Ty, tv: str, owned: bool) -> str {
+    if !g.unwinds() {
+        return ""
+    }
+    var gone = ""
+    if owned && c_has_value(value_ty) {
+        let d = drop_stmt(g.info, value_ty, tv)
+        if d != "" {
+            gone = "{d} "
+        }
+    }
+    return "if (LU_PANICKING()) \{ {gone}{g.leave_c()} \} "
+}
+
+/// The key in `Gen.fn_ref_thunks` that says the program is generated with
+/// unwinding. A program-wide switch needs a home that every method of `Gen` can
+/// read, and `Gen` and `Info` cannot grow (the compiler recurses so deeply that
+/// the size of their frames counts); `fn_ref_thunks` is a set of names that
+/// nothing else reads here, and a name with a space cannot be a function's.
+const UNWIND_KEY = " unwind"
+
+/// The `key` of the cleanup that stands for the open `scope` of tasks: its
+/// `after` joins them. The locals above it are the scope's own.
+const SCOPE_JOIN = -2
+
+/// The cleanup of the scope marker that the cleanup `i` belongs to (itself, if
+/// it is one) among those from `mark` up, or -1.
+fn (g: Gen) scope_marker(i: int, mark: int) -> int {
+    var m = i
+    for m >= mark {
+        if g.cleanups[m].key == SCOPE_JOIN {
+            return m
+        }
+        m -= 1
+    }
+    return -1
+}
+
+/// Whether the program starts a task: some closure is the body of a `spawn`
+/// (std modules included, so a program that serves HTTP or runs agents counts).
+fn program_spawns(info: Info) -> bool {
+    for id in info.closures.keys() {
+        if let c = info.closures.get(id) {
+            if c.task {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Whether the program being generated unwinds.
+fn (g: Gen) unwinds() -> bool {
+    return g.fn_ref_thunks.has(UNWIND_KEY)
+}
+
+/// The C that leaves the function while its task unwinds: the drops of what the
+/// function owns run with the panic set aside (a `drop` method is normal
+/// code), then a value of the return type that nobody looks at is returned.
+fn (g: Gen) leave_c() -> str {
+    let drops = g.exit_drops(0)
+    let zero = if c_has_value(g.current_ret) { "return (({c_type(g.current_ret)})\{0\});" } else { "return;" }
+    if drops == "" {
+        return "\{ {zero} \}"
+    }
+    return "\{ lu_pan_suspend(); {drops} lu_pan_resume(); {zero} \}"
+}
+
+/// Whether dropping a value of type `t` can run the code of a user `drop`
+/// method (or may, for a function value or an interface, which hold anything).
+/// Only then does a drop need the check for the panic it may make.
+fn may_run_drop(info: Info, t: Ty, seen: map[str]bool) -> bool {
+    return match t {
+        List(item) => may_run_drop(info, item, seen)
+        Map(key, value) => may_run_drop(info, key, seen) || may_run_drop(info, value, seen)
+        Optional(inner) => may_run_drop(info, inner, seen)
+        Untrusted(inner) => may_run_drop(info, inner, seen)
+        Result(value, err) => may_run_drop(info, value, seen) || may_run_drop(info, err, seen)
+        Handle(kind, inner) => may_run_drop(info, inner, seen)
+        Fn(params, ret) => true
+        Iface(name, args) => true
+        Struct(name, args) => named_may_run_drop(info, name, true, seen)
+        Enum(name, args) => named_may_run_drop(info, name, false, seen)
+        _ => false
+    }
+}
+
+fn named_may_run_drop(info: Info, name: str, is_struct: bool, seen: map[str]bool) -> bool {
+    if info.method(name, "drop").is_some() {
+        return true
+    }
+    if seen.has(name) {
+        return false
+    }
+    var visited = seen.clone()
+    visited.set(name, true)
+    if is_struct {
+        if let s = info.structs.get(name) {
+            for f in s.fields {
+                if may_run_drop(info, f.ty, visited) {
+                    return true
+                }
+            }
+        }
+    } else if let e = info.enums.get(name) {
+        for v in e.variants {
+            for f in v.fields {
+                if may_run_drop(info, f.ty, visited) {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
+/// Whether the cleanups above `mark` include one that can run a user `drop`.
+fn (g: Gen) cleanups_may_run_drop(mark: int) -> bool {
+    if !g.unwinds() {
+        return false
+    }
+    for i in mark..g.cleanups.len() {
+        let c = g.cleanups[i].clone()
+        if c.key != SCOPE_JOIN && may_run_drop(g.info, c.ty, {}) {
+            return true
+        }
+    }
+    return false
+}
+
+/// `if (LU_PANICKING()) leave` and a space, after a drop of a value of type `t`
+/// that may have panicked ("" when it cannot).
+fn (g: Gen) drop_check(t: Ty) -> str {
+    if !g.unwinds() || !may_run_drop(g.info, t, {}) {
+        return ""
+    }
+    return "{g.leave_if_panicking()} "
+}
+
+/// The way out of an unwinding task from a jump (`break`, `continue`) that
+/// dropped the cleanups above `mark` already: only those below it remain.
+fn (g: mut Gen) leave_below(mark: int) -> str {
+    let all = g.cleanups.clone()
+    g.truncate_cleanups(mark)
+    let c = g.leave_c()
+    g.cleanups = all
+    return c
+}
+
+/// After the drops of a jump out to `mark`.
+fn (g: mut Gen) jump_check(mark: int) -> str {
+    if !g.cleanups_may_run_drop(mark) {
+        return ""
+    }
+    return "if (LU_PANICKING()) {g.leave_below(mark)} "
+}
+
+/// The check after the drops of a `break` or `continue`.
+fn (g: mut Gen) loop_jump_check() -> str {
+    if g.loops.len() == 0 {
+        return ""
+    }
+    return g.jump_check(g.loops[g.loops.len() - 1])
+}
+
+/// A statement that leaves the function if the task is unwinding.
+fn (g: Gen) leave_if_panicking() -> str {
+    return "if (LU_PANICKING()) {g.leave_c()}"
+}
+
+/// `c`, a C expression of type `t` that may panic, followed by the way out
+/// of an unwinding task.
+fn (g: Gen) unwinding(c: str, t: Ty) -> str {
+    if !c_has_value(t) {
+        return "(\{ {c}; {g.leave_if_panicking()} \})"
+    }
+    return "(\{ {c_type(t)} t_pv = {c}; {g.leave_if_panicking()} t_pv; \})"
+}
+
+/// `c`, the C of `e`, with the check after it when `e` can panic. (`expr`
+/// recurses as deep as the expressions nest, and the compiler's own stack is
+/// what limits that: this is a thin test, and the work is out of line.)
+/// It is called through a function value on purpose: the C compiler would
+/// otherwise inline all of it into `expr`, and the frame of `expr` is paid
+/// once per nesting level of the source.
+fn (g: mut Gen) unwind_guard(e: Expr, c: str) -> str {
+    let check = guard_checked
+    return check(mut g, e, c)
+}
+
+fn guard_checked(g: mut Gen, e: Expr, c: str) -> str {
+    if !g.unwinds() || !g.can_panic(e) {
+        return c
+    }
+    return g.unwinding(c, g.info.ty(e))
+}
+
+/// The operations that make a panic, and the calls that may (any function of
+/// the program, a function value, a method, an interface method).
+fn (g: Gen) can_panic(e: Expr) -> bool {
+    return match e.kind {
+        Call(callee, callee_span, type_args, args) => g.call_can_panic(e, callee)
+        MethodCall(receiver, method, method_span, args) => g.method_can_panic(e, receiver, method)
+        Index(base, index) => true
+        Unary(op, operand) => op == "-"
+        Binary(op, left, right) => (op == "+" && !is_str(g.info.ty(left))) || op == "-" || op == "*" || op == "/" || op == "%"
+        Send(channel, value) => true
+        ChanNew(item, cap) => true
+        _ => false
+    }
+}
+
+fn (g: Gen) call_can_panic(e: Expr, callee: str) -> bool {
+    if g.info.fn_calls.has(e.id) {
+        return true
+    }
+    if g.info.json_calls.has(e.id) || callee == "print" || callee == "error" || callee == "panic" {
+        return false
+    }
+    if callee == "chr" {
+        return true
+    }
+    if callee == "ai__caps_push" || callee == "ai__caps_pop" {
+        return false
+    }
+    return g.info.fns.has(callee)
+}
+
+/// Mirrors `method_call`: which of its cases call generated code or a runtime
+/// function that panics.
+fn (g: Gen) method_can_panic(e: Expr, receiver: Expr, method: str) -> bool {
+    if g.info.field_calls.has(e.id) {
+        return true
+    }
+    let recv_ty = g.info.ty(receiver)
+    if method == "trust" && g.info.is_trusted_receiver(receiver) {
+        return false
+    }
+    // `Mutex.with`, `wait`, `Mutex.get`/`set` and the loops of `map`, `filter`, ... make their
+    // own check (they hold a lock, a handle or a list that the check must not lose).
+    if method == "with" && is_handle(recv_ty, HandleKind.Mutex) {
+        return false
+    }
+    if method == "with" && is_handle(recv_ty, HandleKind.Shared) {
+        return true
+    }
+    if method == "map" && is_list_type(recv_ty) {
+        return false
+    }
+    if method != "clone" && is_iface_type(recv_ty) {
+        return true
+    }
+    if g.info.module_calls.has(e.id) || g.info.variant_refs.has(e.id) {
+        return false
+    }
+    if let tn = type_name(recv_ty) {
+        if g.info.method(tn, method).is_some() {
+            return true
+        }
+    }
+    return builtin_can_panic(recv_ty, method)
+}
+
+fn is_list_type(t: Ty) -> bool {
+    return match t {
+        List(item) => true
+        _ => false
+    }
+}
+
+fn is_iface_type(t: Ty) -> bool {
+    return match t {
+        Iface(name, args) => true
+        _ => false
+    }
+}
+
+/// The built-in methods that panic or call a function value.
+fn builtin_can_panic(recv_ty: Ty, method: str) -> bool {
+    match recv_ty {
+        Str => {
+            return method == "byte" || method == "slice" || method == "split" || method == "repeat"
+        }
+        Handle(kind, inner) => {
+            if kind == HandleKind.Chan {
+                return method == "close"
+            }
+            return kind == HandleKind.Atomic && method == "add"
+        }
+        _ => {
+            return false
+        }
+    }
+}
+
+/// `t.wait()` in a program that unwinds. A task that panicked has no result
+/// (`taken`: nobody drops its zero value), and the waiter panics in turn with
+/// the same message; the check `unwind_guard` puts after the call leaves.
+fn (g: mut Gen) task_wait(recv_ty: Ty, inner: Ty, r: str, line: int) -> str {
+    let c = c_type(recv_ty)
+    let t = g.fresh("t_handle")
+    let release = "lu_drop_{type_key(recv_ty)}(&{t});"
+    let rethrow = "if ({t}->panic) \{ lu_panic_rec *t_p = {t}->panic; {t}->panic = NULL; lu_pan_rethrow(t_p, {line}, false); \}"
+    if c_has_value(inner) {
+        let value = c_type(inner)
+        return g.unwinding("(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {value} t_v = \{0\}; {rethrow} else \{ t_v = {t}->result; \} {t}->taken = true; {release} t_v; \})", inner)
+    }
+    return g.unwinding("(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {rethrow} {release} \})", inner)
+}
+
+/// `t.join()`: the result of the task, or the panic that ended it as an `Error`
+/// ("task panicked: <message> (at <file>:<line>)"). Nobody else sees that panic.
+fn (g: mut Gen) task_join(recv_ty: Ty, inner: Ty, r: str) -> str {
+    let c = c_type(recv_ty)
+    let t = g.fresh("t_handle")
+    let res = c_type(fallible(inner.clone()))
+    let release = "lu_drop_{type_key(recv_ty)}(&{t});"
+    let failed = "if ({t}->panic) \{ t_j = (({res})\{.ok = false, .err = ((lu_error)\{lu_pan_message({t}->panic)\})\}); {t}->panic = NULL; \}"
+    if c_has_value(inner) {
+        return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {res} t_j; {failed} else \{ t_j = (({res})\{.ok = true, .value = {t}->result\}); \} {t}->taken = true; {release} t_j; \})"
+    }
+    return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {res} t_j; {failed} else \{ t_j = (({res})\{.ok = true\}); \} {release} t_j; \})"
+}
+
+/// `xs.map(f)`, `filter`, `find`, `any` and `all` in a program that unwinds: the
+/// loop stops when `f` panics, and the list built so far dies (the check after
+/// the expression leaves). `head`, `each` and `call` are as in `list_loop`.
+fn (g: Gen) list_loop_unwinding(method: str, result: Ty, item: Ty, head: str, each: str, call: str, item_copy: str, r: str) -> str {
+    let list = c_type(Ty.List(item.clone()))
+    let stop = "if (LU_PANICKING()) break;"
+    if method == "map" {
+        var made = "int64_t"
+        match result {
+            List(x) => {
+                made = c_type(x)
+            }
+            _ => {}
+        }
+        let out = c_type(result)
+        let gone = drop_stmt(g.info, result, r)
+        return g.unwinding("(\{ {head}{out} {r} = \{0\}; {each} \{ {made} t_it = {call}; {stop} {out}_push(&{r}, t_it); \} if (LU_PANICKING()) \{ {gone} {r} = ({out})\{0\}; \} {r}; \})", result)
+    }
+    if method == "filter" {
+        let gone = drop_stmt(g.info, Ty.List(item.clone()), r)
+        return g.unwinding("(\{ {head}{list} {r} = \{0\}; {each} \{ bool t_it = {call}; {stop} if (t_it) {list}_push(&{r}, {item_copy}); \} if (LU_PANICKING()) \{ {gone} {r} = ({list})\{0\}; \} {r}; \})", Ty.List(item.clone()))
+    }
+    if method == "find" {
+        let opt = c_type(Ty.Optional(item.clone()))
+        return g.unwinding("(\{ {head}{opt} {r} = \{0\}; {each} \{ bool t_it = {call}; {stop} if (t_it) \{ {r} = ({opt})\{true, {item_copy}\}; break; \} \} {r}; \})", Ty.Optional(item.clone()))
+    }
+    if method == "any" {
+        return g.unwinding("(\{ {head}bool {r} = false; {each} \{ bool t_it = {call}; {stop} if (t_it) \{ {r} = true; break; \} \} {r}; \})", Ty.Bool)
+    }
+    return g.unwinding("(\{ {head}bool {r} = true; {each} \{ bool t_it = {call}; {stop} if (!t_it) \{ {r} = false; break; \} \} {r}; \})", Ty.Bool)
+}
+
+/// `m.get()` and `m.set(v)` where taking the lock can panic (the task holds
+/// it already, or it is poisoned): the lock is not held then, and the value to
+/// store is dropped. The check after the call leaves.
+fn (g: mut Gen) mutex_method(recv_ty: Ty, inner: Ty, method: str, cs: []str, line: int) -> str {
+    let c = c_type(recv_ty)
+    let t = g.fresh("t_handle")
+    let value = c_type(inner)
+    let lock = "lu_mutex_lock(&{t}->mu, {line})"
+    if method == "get" {
+        let cloned = g.clone_c(inner, "{t}->value")
+        return g.unwinding("(\{ {c} {t} = {cs[0]}; {value} t_v = \{0\}; if ({lock}) \{ t_v = {cloned}; lu_mutex_unlock(&{t}->mu); \} t_v; \})", inner)
+    }
+    // The value it held dies after the lock is released: a `drop` method may be
+    // slow, or use the same mutex.
+    let gone = drop_stmt(g.info, inner, "t_o")
+    let unused = drop_stmt(g.info, inner, "t_v")
+    let refused = if unused == "" { "" } else { " else \{ {unused} \}" }
+    if gone != "" {
+        return g.unwinding("(\{ {c} {t} = {cs[0]}; {value} t_v = {cs[1]}; if ({lock}) \{ {value} t_o = {t}->value; {t}->value = t_v; lu_mutex_unlock(&{t}->mu); {gone} \}{refused}; \})", Ty.Unit)
+    }
+    return g.unwinding("(\{ {c} {t} = {cs[0]}; {value} t_v = {cs[1]}; if ({lock}) \{ {t}->value = t_v; lu_mutex_unlock(&{t}->mu); \}{refused}; \})", Ty.Unit)
+}
+
+/// `m.with(f)` where `f` may panic or the lock may refuse (see `mutex_method`).
+/// If `f` panicked, the Mutex is poisoned (its value may be half changed) and
+/// unlocked; every later use of it panics.
+fn (g: Gen) mutex_with(head: str, t: str, result: Ty, call: str, line: int) -> str {
+    let lock = "lu_mutex_lock(&{t}->mu, {line})"
+    let after = "if (LU_PANICKING()) lu_mutex_poison(&{t}->mu); lu_mutex_unlock(&{t}->mu);"
+    if !c_has_value(result) {
+        return g.unwinding("(\{ {head}if ({lock}) \{ {call}; {after} \} \})", result)
+    }
+    return g.unwinding("(\{ {head}{c_type(result)} t_r = \{0\}; if ({lock}) \{ t_r = {call}; {after} \} t_r; \})", result)
+}
+
+/// A `scope` opens in a program that unwinds. The marker (`SCOPE_JOIN`) is a
+/// cleanup like the locals of the body: a panic in the body's own code leaves
+/// through it, which waits for the tasks (before the locals die, which they
+/// may borrow) and ends the budget the scope opened.
+fn (g: mut Gen) scope_marker_push(sc: str, budget: bool) {
+    let pop = if budget { " lu_budget_pop();" } else { "" }
+    g.cleanups.push(Cleanup{ key: SCOPE_JOIN, c_name: "", ty: Ty.Unit, after: "lu_scope_wait(&{sc});{pop}" })
+}
+
+/// The end of a `scope` whose body ran to its end, in a program that unwinds:
+/// the tasks are waited for, the budget ends, and the first panic of a task
+/// that nobody saw (`wait`, `join`) becomes the scope's own, once all tasks
+/// are done. `mark` is the height of the cleanups just above the marker.
+fn (g: mut Gen) scope_end_unwinding(saved: Saved, sc: str, body: Block, mark: int, line: int) -> str {
+    let pop = if opens_budget(body) { " lu_budget_pop();" } else { "" }
+    g.line("\{ lu_panic_rec *t_sp = lu_scope_wait_panic(&{sc});{pop} if (t_sp) lu_pan_rethrow(t_sp, {line}, true); \}")
+    // The scope is over: leaving now must not wait for it or end its budget again.
+    var kept: []Cleanup = []
+    for i in 0..g.cleanups.len() {
+        if i != mark - 1 {
+            kept.push(g.cleanups[i].clone())
+        }
+    }
+    g.cleanups = kept
+    g.line(g.leave_if_panicking())
+    g.end_scope(mark - 1, body.stmts)
+    return g.end_flat(saved)
+}
+
+/// `panic(msg)` in a program that unwinds: the message is copied into the
+/// record, so what `msg` owns dies here, and the function is left at once. In
+/// `main` (which cannot unwind) `lu_panic_str` ends the process as before.
+fn (g: mut Gen) panic_unwinding(msg: Expr, line: int) -> str {
+    if g.info.moves.has(msg.id) {
+        // A variable moved into the call: nobody else drops it.
+        let t = g.fresh("t_pm")
+        return "(\{ lu_str {t} = {g.expr(msg)}; lu_panic_str({t}, {line}); lu_str_release({t}); {g.leave_c()} \})"
+    }
+    let held = g.borrowed(msg)
+    return "(\{ lu_panic_str({held}, {line}); {g.leave_c()} \})"
+}

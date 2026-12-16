@@ -1515,8 +1515,26 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
             }
             if method == "push" {
                 // The item moves into the list: its bytes are copied.
-                let cell = g.spill(ops[1].v, item)
-                g.call_rt("list_push", "ptr {recv}, ptr {cell}, i64 {g.lay(item).size}")
+                // The common case (there is room) is inline: a store and a count, as in the
+                // C backend; only growing the buffer calls the runtime.
+                let len_p = g.gep_list(recv, 1)
+                let len = g.load(len_p, "i64")
+                let cap_p = g.gep_list(recv, 2)
+                let cap = g.load(cap_p, "i64")
+                let full = g.val("icmp eq i64 {len}, {cap}")
+                let growing = g.label("grow")
+                let room = g.label("room")
+                g.term("br i1 {full}, label %{growing}, label %{room}")
+                g.open(growing)
+                g.call_rt("list_grow", "ptr {recv}, i64 {g.lay(item).size}")
+                g.term("br label %{room}")
+                g.open(room)
+                let data_p = g.gep_list(recv, 0)
+                let data = g.val("load ptr, ptr {data_p}")
+                let dest = g.gep_item(item, data, len)
+                g.store_v(dest, item, ops[1].v)
+                let more = g.val("add nsw i64 {len}, 1")
+                g.store(len_p, "i64", more)
                 return ""
             }
             if method == "join" {

@@ -43,6 +43,55 @@ fn rt_fn(name: str, cname: str, ret: RtTy, params: []RtTy, noreturn: bool) -> Rt
     return RtFn{ name: name, cname: cname, ret: ret, params: params.clone(), noreturn: noreturn }
 }
 
+/// Whether the IR defines the function itself (`ir_inline_rt`) instead of
+/// calling a wrapper in the shim. These are the operations a program does all
+/// the time and that are a few instructions on the fast path: with a call across
+/// the two translation units they could not be inlined (the C backend inlines them).
+fn rt_inline(name: str) -> bool {
+    return name == "str_retain" || name == "str_release"
+}
+
+/// The IR of an inlined runtime function. A string is `{ ptr, len, buf }`; `buf`
+/// is null for an immortal string, else its first word is the reference count
+/// (the layout of `lu_strbuf`; the count moves like `lu_str_retain` and
+/// `lu_str_release` do it). The last release frees the buffer in the runtime.
+fn ir_inline_rt(name: str) -> str {
+    var t: []str = []
+    if name == "str_retain" {
+        t.push("define internal void @lu_ll_str_retain(ptr %out, ptr %s) #2 \{\n")
+        t.push("  %v = load %lu_str, ptr %s\n")
+        t.push("  store %lu_str %v, ptr %out\n")
+        t.push("  %bp = getelementptr inbounds %lu_str, ptr %s, i32 0, i32 2\n")
+        t.push("  %b = load ptr, ptr %bp\n")
+        t.push("  %none = icmp eq ptr %b, null\n")
+        t.push("  br i1 %none, label %done, label %inc\n")
+        t.push("inc:\n")
+        t.push("  %old = atomicrmw add ptr %b, i64 1 monotonic\n")
+        t.push("  br label %done\n")
+        t.push("done:\n")
+        t.push("  ret void\n")
+        t.push("\}\n\n")
+    } else {
+        t.push("define internal void @lu_ll_str_release(ptr %s) #2 \{\n")
+        t.push("  %bp = getelementptr inbounds %lu_str, ptr %s, i32 0, i32 2\n")
+        t.push("  %b = load ptr, ptr %bp\n")
+        t.push("  %none = icmp eq ptr %b, null\n")
+        t.push("  br i1 %none, label %done, label %dec\n")
+        t.push("dec:\n")
+        t.push("  %old = atomicrmw sub ptr %b, i64 1 acq_rel\n")
+        t.push("  %n = sub i64 %old, 1\n")
+        t.push("  %live = icmp sgt i64 %n, 0\n")
+        t.push("  br i1 %live, label %done, label %last\n")
+        t.push("last:\n")
+        t.push("  call void @lu_ll_str_free_last(ptr %b, i64 %n)\n")
+        t.push("  br label %done\n")
+        t.push("done:\n")
+        t.push("  ret void\n")
+        t.push("\}\n\n")
+    }
+    return t.join("")
+}
+
 /// Every runtime function the IR can call.
 fn rt_table() -> []RtFn {
     return [
@@ -81,7 +130,9 @@ fn rt_table() -> []RtFn {
         rt_fn("env_release", "lu_env_release", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("memdup", "lu_hl_memdup", RtTy.Ptr, [RtTy.Ptr, RtTy.I64], false),
         rt_fn("list_push", "lu_hl_list_push", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.I64], false),
-        rt_fn("map_find", "lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
+        rt_fn("str_free_last", "lu_hl_str_free_last", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("list_grow","lu_hl_list_grow", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("map_find","lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
         rt_fn("map_insert", "lu_hl_map_insert", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64, RtTy.I64], false),
         rt_fn("map_remove", "lu_hl_map_remove", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
         rt_fn("str_find", "lu_str_find", RtTy.I64, [RtTy.Str, RtTy.Str], false),
@@ -304,15 +355,28 @@ fn shim_helpers() -> []str {
     c.push("    return q;\n")
     c.push("\}\n")
 
+    // The release of a string that dropped the count to `n <= 0` (see `ir_inline_rt`).
+    c.push("static void lu_hl_str_free_last(void *buf, int64_t n) \{\n")
+    c.push("    if (n < 0) \{ /* released more often than retained */\n")
+    c.push("        lu_abnormal_exit = 1;\n")
+    c.push("        fflush(stdout);\n")
+    c.push("        fputs(\"lu: invalid free\\n\", stderr);\n")
+    c.push("        abort();\n")
+    c.push("    \}\n")
+    c.push("    lu_free(buf);\n")
+    c.push("\}\n")
+    // Room for one more item. The IR does the rest of a push inline when there is room.
+    c.push("static void lu_hl_list_grow(void *list, int64_t size) \{\n")
+    c.push("    lu_ll_list *l = list;\n")
+    c.push("    int64_t cap = l->cap ? l->cap * 2 : 4;\n")
+    c.push("    void *p = lu_alloc(cap * size);\n")
+    c.push("    if (l->len > 0) memcpy(p, l->ptr, (size_t)(l->len * size));\n")
+    c.push("    lu_free(l->ptr);\n")
+    c.push("    l->ptr = p; l->cap = cap;\n")
+    c.push("\}\n")
     c.push("static void lu_hl_list_push(void *list, void *item, int64_t size) \{\n")
     c.push("    lu_ll_list *l = list;\n")
-    c.push("    if (l->len == l->cap) \{\n")
-    c.push("        int64_t cap = l->cap ? l->cap * 2 : 4;\n")
-    c.push("        void *p = lu_alloc(cap * size);\n")
-    c.push("        if (l->len > 0) memcpy(p, l->ptr, (size_t)(l->len * size));\n")
-    c.push("        lu_free(l->ptr);\n")
-    c.push("        l->ptr = p; l->cap = cap;\n")
-    c.push("    \}\n")
+    c.push("    if (l->len == l->cap) lu_hl_list_grow(list, size);\n")
     c.push("    memcpy((char *)l->ptr + l->len * size, item, (size_t)size);\n")
     c.push("    l->len++;\n")
     c.push("\}\n")
@@ -392,10 +456,14 @@ fn shim_helpers() -> []str {
     c.push("\}\n")
 
     // The kind of a key: 0 is an `int`, 1 a `str`.
-    c.push("static bool lu_hl_key_eq(int64_t kind, const void *a, const void *b) \{\n")
+    // The operations below are written once for any kind and size, and always inlined into
+    // `lu_hl_map_find`, `_remove` and `_insert`, which call them with the constants of
+    // each kind: the probe loop is then as specialized as the C backend's `lu_M*_slot`.
+    c.push("#define LU_HL_INLINE static inline __attribute__((always_inline))\n")
+    c.push("LU_HL_INLINE bool lu_hl_key_eq(int64_t kind, const void *a, const void *b) \{\n")
     c.push("    return kind ? lu_eq_s(*(const lu_str *)a, *(const lu_str *)b) : lu_eq_i(*(const int64_t *)a, *(const int64_t *)b);\n")
     c.push("\}\n")
-    c.push("static int64_t lu_hl_map_slot(const lu_ll_map *m, const void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("LU_HL_INLINE int64_t lu_hl_map_slot(const lu_ll_map *m, const void *key, int64_t kind, int64_t ksize) \{\n")
     c.push("    uint64_t mask = (uint64_t)m->nslots - 1;\n")
     c.push("    uint64_t i = (kind ? lu_hash_s(*(const lu_str *)key) : lu_hash_i(*(const int64_t *)key)) & mask;\n")
     c.push("    for (;;) \{\n")
@@ -404,14 +472,17 @@ fn shim_helpers() -> []str {
     c.push("        i = (i + 1) & mask;\n")
     c.push("    \}\n")
     c.push("\}\n")
-    c.push("static int64_t lu_hl_map_find(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("LU_HL_INLINE int64_t lu_hl_map_find_k(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
     c.push("    lu_ll_map *m = map;\n")
     c.push("    if (m->nslots == 0) return -1;\n")
     c.push("    int64_t s = m->slots[lu_hl_map_slot(m, key, kind, ksize)];\n")
     c.push("    return s > 0 ? s - 1 : -1;\n")
     c.push("\}\n")
+    c.push("static int64_t lu_hl_map_find(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("    return kind ? lu_hl_map_find_k(map, key, 1, (int64_t)sizeof(lu_str)) : lu_hl_map_find_k(map, key, 0, (int64_t)sizeof(int64_t));\n")
+    c.push("\}\n")
     // Takes an entry out of the map: its position (the program takes the value and drops the key), or -1.
-    c.push("static int64_t lu_hl_map_remove(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("LU_HL_INLINE int64_t lu_hl_map_remove_k(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
     c.push("    lu_ll_map *m = map;\n")
     c.push("    if (m->nslots == 0) return -1;\n")
     c.push("    int64_t slot = lu_hl_map_slot(m, key, kind, ksize);\n")
@@ -419,6 +490,9 @@ fn shim_helpers() -> []str {
     c.push("    if (s <= 0) return -1;\n")
     c.push("    m->alive[s - 1] = false; m->slots[slot] = -1; m->len--;\n")
     c.push("    return s - 1;\n")
+    c.push("\}\n")
+    c.push("static int64_t lu_hl_map_remove(void *map, void *key, int64_t kind, int64_t ksize) \{\n")
+    c.push("    return kind ? lu_hl_map_remove_k(map, key, 1, (int64_t)sizeof(lu_str)) : lu_hl_map_remove_k(map, key, 0, (int64_t)sizeof(int64_t));\n")
     c.push("\}\n")
     c.push("/* Compacts the live entries (keeping their order) and rebuilds the index. */\n")
     c.push("static void lu_hl_map_rebuild(lu_ll_map *m, int64_t need, int64_t kind, int64_t ksize, int64_t vsize) \{\n")
@@ -443,7 +517,7 @@ fn shim_helpers() -> []str {
     c.push("    for (int64_t i = 0; i < n; i++) m->slots[lu_hl_map_slot(m, keys + i * ksize, kind, ksize)] = i + 1;\n")
     c.push("\}\n")
     // Adds an entry whose key is not in the map: the bytes of the key and the value move in.
-    c.push("static void lu_hl_map_insert(void *map, void *key, void *val, int64_t kind, int64_t ksize, int64_t vsize) \{\n")
+    c.push("LU_HL_INLINE void lu_hl_map_insert_k(void *map, void *key, void *val, int64_t kind, int64_t ksize, int64_t vsize) \{\n")
     c.push("    lu_ll_map *m = map;\n")
     c.push("    if ((m->n + 1) * 4 > m->nslots * 3) lu_hl_map_rebuild(m, m->len + 1, kind, ksize, vsize);\n")
     c.push("    if (m->n == m->cap) \{\n")
@@ -462,6 +536,10 @@ fn shim_helpers() -> []str {
     c.push("    m->alive[m->n] = true;\n")
     c.push("    m->slots[lu_hl_map_slot(m, key, kind, ksize)] = m->n + 1;\n")
     c.push("    m->n++; m->len++;\n")
+    c.push("\}\n")
+    c.push("static void lu_hl_map_insert(void *map, void *key, void *val, int64_t kind, int64_t ksize, int64_t vsize) \{\n")
+    c.push("    if (kind) lu_hl_map_insert_k(map, key, val, 1, (int64_t)sizeof(lu_str), vsize);\n")
+    c.push("    else lu_hl_map_insert_k(map, key, val, 0, (int64_t)sizeof(int64_t), vsize);\n")
     c.push("\}\n\n")
     return c
 }
@@ -487,7 +565,7 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str) -> str {
         out.push(h)
     }
     for f in rt_table() {
-        if used.has(f.name) {
+        if used.has(f.name) && !rt_inline(f.name) {
             out.push(rt_wrapper(f))
         }
     }

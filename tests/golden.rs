@@ -62,6 +62,43 @@ fn run_cases_in_llvm() {
     run_all(Some("llvm"));
 }
 
+/// The IR and the shim build with every clang that is installed, not only the
+/// one the rest of the suite happens to use: Apple's (`/usr/bin/clang`) and
+/// Homebrew's LLVM, which differ in version and in what they accept. Every
+/// fifth program that runs through LLVM is built with each (`LU_LLVM_CC`) and
+/// must print what the C build prints. With one clang only, it runs with that
+/// one and says so; with none, it skips.
+#[test]
+fn run_cases_with_each_clang() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the clang matrix did not run");
+        return;
+    }
+    let candidates = ["/usr/bin/clang", "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"];
+    let clangs: Vec<&str> = candidates.into_iter().filter(|c| Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success())).collect();
+    if clangs.len() < 2 {
+        eprintln!("note: only {} clang found ({clangs:?}); the matrix compares nothing", clangs.len());
+    }
+    let programs: Vec<common::Program> = common::programs(false).into_iter().filter(common::runs_in_llvm).step_by(5).collect();
+    assert!(programs.len() >= 20, "only {} programs in the subset", programs.len());
+    let mut failures = Vec::new();
+    for clang in &clangs {
+        for program in &programs {
+            let src = program.source();
+            let mut command = Command::new(common::lu());
+            command.args(["run", "--llvm"]).arg(&program.path).args(program.args()).envs(program.env()).env("LU_LLVM_CC", clang);
+            let mut problems = common::problems(&src, &program.expected(), &command.output().unwrap());
+            if !problems.is_empty() {
+                problems = common::problems(&src, &program.expected(), &command.output().unwrap());
+            }
+            if !problems.is_empty() {
+                failures.push(format!("{clang}: {}:\n{}", program.id, problems.join("\n")));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+}
+
 /// Why `lu run --wasm` cannot work here (no clang with a wasm32 target, no WASI
 /// sysroot, no wasmtime or Node), or `None` when it can.
 fn wasm_unavailable() -> Option<String> {

@@ -477,12 +477,12 @@ typedef struct lu_envh { int64_t rc; void (*drop)(void *); } lu_envh;
 
 static void lu_env_retain(void *env) {
     lu_envh *h = env;
-    if (h && h->rc > 0) __atomic_add_fetch(&h->rc, 1, __ATOMIC_RELAXED);
+    if (h && __atomic_load_n(&h->rc, __ATOMIC_RELAXED) > 0) __atomic_add_fetch(&h->rc, 1, __ATOMIC_RELAXED);
 }
 
 static void lu_env_release(void *env) {
     lu_envh *h = env;
-    if (!h || h->rc <= 0) return;
+    if (!h || __atomic_load_n(&h->rc, __ATOMIC_RELAXED) <= 0) return;
     if (__atomic_sub_fetch(&h->rc, 1, __ATOMIC_ACQ_REL) > 0) return;
     if (h->drop) h->drop(env);
     lu_free(env);
@@ -2273,8 +2273,13 @@ static void *lu_task_boot_run(void *p) {
 }
 
 /* The tasks other than the main thread that have not finished (running or
- * waiting). Read without the lock: it is only used at exit. */
-static int64_t lu_awake_tasks(void) { return lu_awake - 1 + lu_asleep; }
+ * waiting). Read under the lock: other tasks may still be changing the counts. */
+static int64_t lu_awake_tasks(void) {
+    lu_lock();
+    int64_t n = lu_awake - 1 + lu_asleep;
+    lu_unlock();
+    return n;
+}
 
 #ifdef LU_WASM_TASKS
 /* ------------------------------------------------- tasks in WebAssembly */
@@ -3051,20 +3056,25 @@ static void lu_mutex_destroy(lu_lock_t *l) { pthread_mutex_destroy(&l->mu); }
 static void lu_mutex_lock(lu_lock_t *l, int64_t line) {
     for (;;) {
         if (pthread_mutex_trylock(&l->mu) == 0) break;
-        /* Only this thread writes these while it holds the lock. */
-        if (l->held && pthread_equal(l->owner, pthread_self())) lu_panic("the Mutex is already locked by this task", line);
+        /* `held` and `owner` are written by the holder right after it locks `mu` and
+         * `held` is cleared before it unlocks, so a re-lock by the holder sees its own
+         * writes; another thread may race, and then `owner` is not its own whatever it
+         * reads. Both are accessed atomically so that race is benign. */
+        if (__atomic_load_n(&l->held, __ATOMIC_ACQUIRE) &&
+            pthread_equal(__atomic_load_n(&l->owner, __ATOMIC_RELAXED), pthread_self()))
+            lu_panic("the Mutex is already locked by this task", line);
         lu_lock();
         bool got = pthread_mutex_trylock(&l->mu) == 0;
         if (!got) lu_wait();
         lu_unlock();
         if (got) break;
     }
-    l->owner = pthread_self();
-    l->held = true;
+    __atomic_store_n(&l->owner, pthread_self(), __ATOMIC_RELAXED);
+    __atomic_store_n(&l->held, true, __ATOMIC_RELEASE);
 }
 
 static void lu_mutex_unlock(lu_lock_t *l) {
-    l->held = false;
+    __atomic_store_n(&l->held, false, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&l->mu);
     lu_lock();
     lu_notify();

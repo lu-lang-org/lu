@@ -718,3 +718,35 @@ fn wasm_compiler_reproduces_the_seed() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// The compiler through the LLVM backend (M14b): `lu build --llvm stage1` makes
+/// a compiler from the IR the backend generates for the compiler itself, and
+/// that compiler's `emit-c stage1` prints the seed byte for byte and its
+/// `emit-ll stage1` prints what the C-built `lu` prints. The compiler is the
+/// largest program the backend has seen (every feature, a huge drop workload),
+/// so a miscompile anywhere shows as a different output here. It takes about
+/// half a minute and skips with a note when no clang is installed.
+#[test]
+fn llvm_compiler_reproduces_the_seed() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the LLVM-built compiler was not tested");
+        return;
+    }
+    let dir = scratch("lu-llvm");
+    let compiler = dir.join("lu-llvm");
+    let started = std::time::Instant::now();
+    let built = Command::new(lu()).args(["build", "--llvm", "stage1", "-o"]).arg(&compiler).current_dir(repo()).output().unwrap();
+    assert!(built.status.success(), "lu build --llvm stage1 failed:\n{}", String::from_utf8_lossy(&built.stderr));
+    eprintln!("llvm_compiler_reproduces_the_seed: built in {:.1?}", started.elapsed());
+    let seed = std::fs::read(repo().join("bootstrap").join("lu.c")).unwrap();
+    let c = emit_seed(&compiler);
+    assert!(c.status.success(), "the LLVM-built lu could not compile stage1:\n{}", String::from_utf8_lossy(&c.stderr));
+    assert!(c.stdout == seed, "the LLVM-built compiler emits another C than the seed: {}", first_difference(&seed, &c.stdout));
+    let emit_ll = |compiler: &Path| Command::new(compiler).arg("emit-ll").arg("stage1").current_dir(repo()).output().unwrap();
+    let expected = emit_ll(lu());
+    let actual = emit_ll(&compiler);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(expected.status.success(), "lu emit-ll stage1 failed:\n{}", String::from_utf8_lossy(&expected.stderr));
+    assert!(actual.status.success(), "the LLVM-built lu could not emit the IR of stage1:\n{}", String::from_utf8_lossy(&actual.stderr));
+    assert!(actual.stdout == expected.stdout, "the LLVM-built compiler emits other IR than the C-built one: {}", first_difference(&expected.stdout, &actual.stdout));
+}

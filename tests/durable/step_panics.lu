@@ -1,0 +1,45 @@
+// run: first
+// run: second
+// A step that panics records nothing (SPEC §8 "Panics", §10 "Durable runs"). The
+// step runs in a task here, so its panic ends that task (`join` says so) and not
+// the program. The journal has no record of the step, and the run is not
+// poisoned: process 2 opens it and the step, now with a table that is not
+// empty, runs and records.
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Shows the journal without its header (the nonce changes on every run).
+fn show(path: str) -> ! {
+    let text = fs.read_file(path)?
+    var records = 0
+    for line in text.split("\n") {
+        if line != "" && !line.contains("\"kind\":\"run\"") {
+            print(line)
+            records += 1
+        }
+    }
+    print("{records} records")
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    let run = durable.run(durable.files("runs"), "risky", "1")?
+    let table: []int = if first { [] } else { [10, 20, 30] }
+    let attempt = spawn {
+        return run.step("pick", fn() -> int! {
+            print("computing pick")
+            return table[2]
+        }) or err { -1 }
+    }
+    let got = attempt.join() or err {
+        let cut = err.message().find(" (at ") ?? err.message().len()
+        print("the step panicked: {err.message().slice(0, cut)}")
+        -2
+    }
+    print("got {got}")
+    show("runs/risky.jsonl")?
+    if !first {
+        run.finish()?
+    }
+}

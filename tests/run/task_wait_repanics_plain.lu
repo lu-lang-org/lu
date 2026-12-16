@@ -1,0 +1,27 @@
+// panic: boom in worker
+// A panic in a task ends that task only, and `wait` panics in turn in the
+// waiter, which here is `main`: it ends the program. (task_wait_repanics.lu is
+// the same program with `drop` methods, which JavaScript cannot run.)
+fn inner() -> int {
+    let s = "inner"
+    if s.len() > 0 {
+        panic("boom in worker")
+    }
+    return 1
+}
+
+fn main() {
+    // `join` of a task that does not panic gives its result.
+    let probe = spawn {
+        return 1
+    }
+    print(probe.join() or err { 0 })
+    let t = spawn {
+        let v = inner()
+        print("unreachable {v}")
+        return v
+    }
+    print("waiting")
+    let n = t.wait()
+    print("unreachable {n}")
+}

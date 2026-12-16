@@ -1517,6 +1517,7 @@ fn (g: mut Gen) function_body(f: FnDecl) {
     g.cleanups = []
     g.loops = []
     g.own_params()
+    g.stack_failed_leave()
     g.stmts(f.body.stmts)
     g.end_scope(0, f.body.stmts)
     if is_unit_result(g.current_ret) {
@@ -1565,7 +1566,8 @@ fn (g: mut Gen) stmt(s: Stmt) {
                 if name == "_" && c_has_value(t) && needs_drop(g.info, t) && owned_rvalue(g.info, value) {
                     // `_` binds nothing: the value dies at once.
                     let tmp = g.fresh("t_drop")
-                    g.line("\{ {c_type(t)} {tmp} = {value_c}; {drop_stmt(g.info, t, tmp)} {g.drop_check(t)}\}")
+                    let check = g.drop_check(t)
+                    g.line("\{ {c_type(t)} {tmp} = {value_c}; {drop_stmt(g.info, t, tmp)} {check}\}")
                 } else {
                     g.line("(void)({value_c});")
                 }
@@ -1668,9 +1670,12 @@ fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
         let refused = g.place_check(g.info.final_ty(value), tv, op == "=")
         if drops_old {
             let tn = g.fresh("t_new")
-            g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; {refused}{pt} {tn} = {rhs}; {drop_stmt(g.info, target_ty, "*{tp}")} *{tp} = {tn}; {g.drop_check(target_ty)}{g.arithmetic_check(op)}\}")
+            let after_drop = g.drop_check(target_ty)
+            let after_op = g.arithmetic_check(op)
+            g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; {refused}{pt} {tn} = {rhs}; {drop_stmt(g.info, target_ty, "*{tp}")} *{tp} = {tn}; {after_drop}{after_op}\}")
         } else {
-            g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; {refused}*{tp} = {rhs}; {g.arithmetic_check(op)}\}")
+            let after_op = g.arithmetic_check(op)
+            g.line("\{ {vt} {tv} = {value_c}; {pt} *{tp} = &{place}; {refused}*{tp} = {rhs}; {after_op}\}")
         }
     } else {
         let place = g.place(target)
@@ -1688,11 +1693,14 @@ fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
             if plan.guard != "" {
                 drop = "if ({plan.guard}) \{ {drop} \}"
             }
-            g.line("\{ {c_type(target_ty)} {tn} = {rhs}; {drop} {place} = {tn};{plan.reinit} {g.drop_check(target_ty)}{g.arithmetic_check(op)}\}")
+            let after_drop = g.drop_check(target_ty)
+            let after_op = g.arithmetic_check(op)
+            g.line("\{ {c_type(target_ty)} {tn} = {rhs}; {drop} {place} = {tn};{plan.reinit} {after_drop}{after_op}\}")
         } else {
             g.line("{place} = {rhs};{plan.reinit}")
             if g.unwinds() && op != "=" {
-                g.line(g.arithmetic_check(op))
+                let after_op = g.arithmetic_check(op)
+                g.line(after_op)
             }
         }
     }
@@ -1732,7 +1740,8 @@ fn (g: mut Gen) discard(e: Expr) {
                 if needs_drop(g.info, ty) && owned_rvalue(g.info, e) {
                     // The result is owned by no one: it dies at once.
                     let tmp = g.fresh("t_drop")
-                    g.line("\{ {c_type(ty)} {tmp} = {c}; {drop_stmt(g.info, ty, tmp)} {g.drop_check(ty)}\}")
+                    let check = g.drop_check(ty)
+                    g.line("\{ {c_type(ty)} {tmp} = {c}; {drop_stmt(g.info, ty, tmp)} {check}\}")
                 } else {
                     g.line("(void)({c});")
                 }
@@ -2864,6 +2873,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
             }
         }
     }
+    g.stack_failed_leave()
     g.stmts(closure.body.stmts)
     g.end_scope(0, closure.body.stmts)
     if is_unit_result(info.ret) {
@@ -3075,7 +3085,8 @@ fn (g: mut Gen) select_cases(arms: []SelectArm, line: int) -> str {
     }
     if g.unwinds() {
         // A send on a closed channel panics: no case ran, and the values to send are dropped above.
-        g.line(g.leave_if_panicking())
+        let check = g.leave_if_panicking()
+        g.line(check)
     }
     // An `if` chain, not a `switch`: `break` in a body leaves the enclosing loop.
     for i in 0..chosen.len() {
@@ -3794,7 +3805,8 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         let l = c_type(str_list)
         let a = g.fresh("t_args")
         let code = g.fresh("t_code")
-        return "(\{ {l} {a} = {cs[1]}; int64_t {code} = 0; lu_error {err} = \{0\}; bool {ok} = lu_os_run({cs[0]}, {a}.ptr, {a}.len, &{code}, &{err}); ({r})\{{ok}, {code}, {err}\}; \})"
+        // WebAssembly has no processes: there it panics, which a task that unwinds checks for.
+        return g.unavailable_guard("(\{ {l} {a} = {cs[1]}; int64_t {code} = 0; lu_error {err} = \{0\}; bool {ok} = lu_os_run({cs[0]}, {a}.ptr, {a}.len, &{code}, &{err}); ({r})\{{ok}, {code}, {err}\}; \})", fallible(Ty.Int))
     }
     if key == "io.read_line" {
         return "(\{ lu_str {out} = \{0\}; bool {ok} = lu_io_read_line(&{out}); ({opt_str})\{{ok}, {out}\}; \})"
@@ -3813,7 +3825,7 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
             body = cs[2]
             has_body = "true"
         }
-        return "(\{ {c_type(str_list)} {h} = {cs[1]}; lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_http(\"{method}\", {cs[0]}, {h}.ptr, {h}.len, {body}, {has_body}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+        return g.unavailable_guard("(\{ {c_type(str_list)} {h} = {cs[1]}; lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_http(\"{method}\", {cs[0]}, {h}.ptr, {h}.len, {body}, {has_body}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Str))
     }
     if module == "sys" {
         return g.sys_call(name, cs, out, err, ok)
@@ -3918,7 +3930,8 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
                 g.line("\} else \{")
                 g.line("    lu_panic(\"unreachable match\", {line});")
                 if g.unwinds() {
-                    g.line("    {g.leave_c()}")
+                    let leave = g.leave_c()
+                    g.line("    {leave}")
                 }
                 g.line("\}")
             }
@@ -3974,7 +3987,7 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         } else if name == "connect" {
             call = "lu_sock_open({cs[0]}, false, &{out}, &{err})"
         }
-        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
+        return g.unavailable_guard("(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Int))
     }
     if name == "write" || name == "ws_send" {
         let r = c_type(fallible(Ty.Unit))
@@ -3982,7 +3995,7 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         if name == "ws_send" {
             call = "lu_ws_send({cs[0]}, {cs[1]}, {cs[2]}, &{err})"
         }
-        return "(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
+        return g.unavailable_guard("(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
     }
     if name == "read_until" || name == "read_n" {
         let r = c_type(fallible(Ty.Str))
@@ -3990,12 +4003,12 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         if name == "read_n" {
             call = "lu_sock_read_n({cs[0]}, {cs[1]}, &{out}, &{err})"
         }
-        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
+        return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Str))
     }
     if name == "ws_recv" {
         let r = c_type(fallible(Ty.Optional(Ty.Str)))
         let some = g.fresh("t_some")
-        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})"
+        return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})", fallible(Ty.Optional(Ty.Str)))
     }
     if name == "durable_open" {
         let r = c_type(fallible(Ty.Str))

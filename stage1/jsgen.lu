@@ -815,7 +815,7 @@ fn (g: mut JsGen) stmt(s: Stmt) {
                 t = g.info.final_ty(value)
             }
             if name == "_" || !js_has_value(t) {
-                g.effect(js)
+                g.dropped_effect(value, js)
             } else {
                 let l = g.declare(name, false)
                 let kw = if mutable { "let" } else { "const" }
@@ -1009,9 +1009,25 @@ fn (g: mut JsGen) discard(e: Expr) {
         }
         _ => {
             let js = g.expr(e)
-            g.effect(js)
+            g.dropped_effect(e, js)
         }
     }
+}
+
+/// `js`, the value of `e`, evaluated for its effect and dropped. A `spawn`
+/// there has no handle: nobody can wait for the task, so a panic in it is
+/// reported when it happens (natively, when the task ends with its handle gone).
+fn (g: mut JsGen) dropped_effect(e: Expr, js: str) {
+    match e.kind {
+        Spawn(c) => {
+            if js.starts_with("$spawn(") {
+                g.effect("$spawn_detached(" + js.slice(7, js.len()))
+                return
+            }
+        }
+        _ => {}
+    }
+    g.effect(js)
 }
 
 fn (g: mut JsGen) for_stmt(kind: ForKind, body: Block) {
@@ -1344,15 +1360,27 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
             let sc = g.fresh("t")
             g.line("const {sc} = [];")
             g.task_scopes.push(sc)
-            g.line("\{")
+            // A panic in the scope's own code still waits for its tasks (they may
+            // borrow what the code owns), and its budget ends after them.
+            g.line("try \{")
             g.block(body)
-            g.line("\}")
-            g.task_scopes.pop()
-            let wait = g.yield_call("$scope_wait({sc})")
-            g.effect(wait)
+            g.line("\} catch (e) \{")
+            g.indent += 1
+            let fail = g.yield_call("$scope_fail({sc}, e)")
+            g.effect(fail)
             if opens_budget(body) {
                 g.line("$budget_pop();")
             }
+            g.line("throw e;")
+            g.indent -= 1
+            g.line("\}")
+            g.task_scopes.pop()
+            let first = g.yield_call("$scope_join({sc}, false)")
+            let p = g.temp(first)
+            if opens_budget(body) {
+                g.line("$budget_pop();")
+            }
+            g.line("$scope_rethrow({p}, {g.site(e.span.start)});")
             return "undefined"
         }
         Select(arms) => {
@@ -1770,11 +1798,15 @@ fn (g: mut JsGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg,
         g.effect(lock)
         let call = g.yield_call("{f}({m})")
         let result = g.info.ty(e)
+        // A panic inside poisons the Mutex (and releases it); the lock is not
+        // released on any other way out.
         var r = "undefined"
         if js_has_value(result) {
-            r = g.temp(call)
+            r = g.fresh("t")
+            g.line("let {r};")
+            g.line("try \{ {r} = {call}; \} catch (e) \{ $poison({m}, e); throw e; \}")
         } else {
-            g.effect(call)
+            g.line("try \{ {call}; \} catch (e) \{ $poison({m}, e); throw e; \}")
         }
         g.line("$unlock({m});")
         return r
@@ -1883,7 +1915,10 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
         return "$close({r}, {site})"
     }
     if kind == HandleKind.Task {
-        return g.yield_call("$wait({r})")
+        if method == "join" {
+            return g.yield_call("$join({r})")
+        }
+        return g.yield_call("$wait({r}, {site})")
     }
     if kind == HandleKind.Mutex && method == "get" {
         let m = g.temp(r)

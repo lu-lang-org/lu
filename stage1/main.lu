@@ -425,7 +425,7 @@ fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    let out = generate_ll(c.program, c.info.clone(), c.map, runtime, script, dir)
+    let out = generate_ll(c.program, c.info.clone(), c.map, runtime, script, dir, (os.env("LU_UNWIND") ?? "") == "1")
     if out.error != "" {
         io.eprint("error: the LLVM backend does not support {out.error} yet")
         os.exit(1)

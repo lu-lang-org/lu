@@ -1,0 +1,29 @@
+// exit: 101 panic in task: index out of bounds
+// A task nobody waits for: its panic is printed (natively when the task ends
+// with its handle gone; in JavaScript, which has no drops, as soon as it
+// happens for a `spawn` statement and when `main` returns for a handle that is
+// kept), the rest of the program runs on, and the program exits with 101 at
+// its normal end. (task_detached.lu is the same with `drop` methods.)
+import "std/time"
+
+fn main() {
+    // `join` of a task that does not panic gives its result.
+    let probe = spawn {
+        return 1
+    }
+    print(probe.join() or err { 0 })
+    spawn {
+        let xs: []int = []
+        let i = xs.len() + 3
+        print(xs[i])
+    }
+    time.sleep(50)
+    print("main goes on")
+    let kept = spawn {
+        panic("kept but never waited for")
+    }
+    let u = spawn {
+        return 7
+    }
+    print(u.wait())
+}

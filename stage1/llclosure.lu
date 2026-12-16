@@ -303,12 +303,16 @@ fn (g: mut LGen) call_ptr(target: str, ret: Ty, lead: []str, ops: []Op) -> str {
     }
     if !has_value(r) {
         g.ins("call void {target}({all.join(", ")})")
+        g.pan_check()
         return ""
     }
     if ll_scalar(r) != "" {
-        return g.val("call {ll_scalar(r)} {target}({all.join(", ")})")
+        let v = g.val("call {ll_scalar(r)} {target}({all.join(", ")})")
+        g.pan_check()
+        return v
     }
     g.ins("call void {target}({all.join(", ")})")
+    g.pan_check()
     return slot
 }
 
@@ -420,6 +424,14 @@ fn (g: mut LGen) list_loop(e: Expr, receiver: Expr, method: str, item: Ty, args:
         r = rslot
     } else {
         r = g.val("call {ll_scalar(out_item)} {target}(ptr {env}, {ops_text(ops_one)})")
+    }
+    // The loop stops when the function panicked, and the list it built so far dies.
+    if g.unwind && (method == "map" || method == "filter") {
+        g.cleanups.push(LCleanup{ addr: out, ty: result.clone() })
+        g.pan_check()
+        g.cleanups.pop()
+    } else {
+        g.pan_check()
     }
     if method == "map" {
         let cellv = g.spill(r, out_item)

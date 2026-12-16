@@ -16,9 +16,11 @@ const $node = typeof process !== "undefined" && !!(process.versions && process.v
 // ------------------------------------------------------------------ panics
 
 class $Panic {
-    constructor(message, site) {
+    constructor(message, site, note) {
         this.message = message;
         this.site = site;
+        // Where a `wait()` or a `scope` passed a panic of a task on (lines of text), or "".
+        this.note = note || "";
     }
 }
 
@@ -378,8 +380,22 @@ class $Task {
         this.result = undefined;
         this.resume = undefined;
         this.waiters = [];
+        // The panic that ended the task, until someone observes it (`wait`, `join`, the
+        // scope the task belongs to) or it is reported.
+        this.panic = null;
+        // Spawned inside a `scope`: the scope sees its panic.
+        this.scoped = false;
+        // Spawned as a statement: there is no handle, so nobody can wait for it.
+        this.detached = false;
     }
 }
+
+// Tasks that panicked, are not in a scope and may still be waited for, in the order
+// they ended. What is left when `main` returns is reported then (JavaScript has no
+// drops to say when a handle is gone).
+const $unseen = new Set();
+// Panics reported without anyone to receive them: the program then ends with 101.
+let $unobserved = 0;
 
 let $cur = null;
 let $readyQ = [];
@@ -406,8 +422,18 @@ function $kick() {
 
 function $spawn(body, scope) {
     const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "", $cur ? $cur.budget : null);
-    if (scope) scope.push(t);
+    if (scope) {
+        scope.push(t);
+        t.scoped = true;
+    }
     $readyQ.push(t);
+    return t;
+}
+
+// `spawn { ... }` as a statement: its handle is dropped at once.
+function $spawn_detached(body, scope) {
+    const t = $spawn(body, scope);
+    if (!scope) t.detached = true;
     return t;
 }
 
@@ -427,6 +453,12 @@ function $loop() {
             try {
                 r = t.gen.next(v);
             } catch (e) {
+                // A panic ends the task it happens in; `main`'s ends the program.
+                if (e instanceof $Panic && t !== $mainTask) {
+                    t.panic = e;
+                    $finish(t, undefined);
+                    continue;
+                }
                 $crash(e);
                 return;
             }
@@ -445,23 +477,63 @@ function $loop() {
 function $finish(t, v) {
     t.done = true;
     t.result = v;
+    const waited = t.waiters.length > 0;
     for (const w of t.waiters) $wake(w, undefined);
     t.waiters = [];
+    if (t.panic && !t.scoped && !waited) {
+        // Nobody waits for it now: a task with no handle is reported at once, and one
+        // with a handle if nobody has waited for it by the time `main` returns.
+        if (t.detached) {
+            $report(t.panic);
+            t.panic = null;
+        } else {
+            $unseen.add(t);
+        }
+    }
     if (t === $mainTask) {
+        // The handles of `main` died before it returned (or failed): what nobody saw is reported.
+        for (const u of $unseen) {
+            if (u.panic) $report(u.panic);
+        }
+        $unseen.clear();
         if ($mainFallible && !v.ok) {
             $err_out("error: " + v.e.message);
             $end(1);
         } else {
-            $end(0);
+            $end($unobserved > 0 ? 101 : 0);
         }
     }
+}
+
+function $panic_text(head, p) {
+    return `${head}: ${p.message}` + (p.site ? `\n  at ${p.site}` : "") + (p.note ? `\n  ${p.note}` : "");
+}
+
+// A panic nobody can observe any more: said on stderr, and the program ends with 101.
+function $report(p) {
+    $err_out($panic_text("panic in task", p));
+    $unobserved++;
+}
+
+// The panic of a task that someone observes: it is theirs now.
+function $take_panic(t) {
+    const p = t.panic;
+    t.panic = null;
+    $unseen.delete(t);
+    return p;
+}
+
+// What a `wait()` or a scope that passes the panic of a task on throws in the waiter.
+function $rethrow(p, where, in_scope) {
+    const at = (in_scope ? "in a task of the scope that ended at " : "in a task waited for at ") + where;
+    return new $Panic(p.message, p.site, p.note ? p.note + "\n  " + at : at);
 }
 
 function $crash(e) {
     if (e instanceof $Exit) {
         $end(e.code);
     } else if (e instanceof $Panic) {
-        $err_out(e.site ? `panic: ${e.message}\n  at ${e.site}` : `panic: ${e.message}`);
+        $err_out($panic_text("panic", e));
         $end(101);
     } else if (e instanceof RangeError && /call stack/.test(e.message)) {
         $err_out("fatal: stack overflow");
@@ -492,16 +564,55 @@ function $main(entry, fallible) {
 
 // --------------------------------------------------------------------- waiting
 
-function* $wait(t) {
+function* $task_done(t) {
     if (!t.done) {
         t.waiters.push($cur);
         yield;
     }
+}
+
+// `t.wait()`: a task that panicked passes its panic on to the waiter.
+function* $wait(t, site) {
+    yield* $task_done(t);
+    if (t.panic) throw $rethrow($take_panic(t), site, false);
     return t.result;
 }
 
-function* $scope_wait(tasks) {
-    for (const t of tasks) yield* $wait(t);
+// `t.join()`: the panic of the task as an error.
+function* $join(t) {
+    yield* $task_done(t);
+    if (t.panic) {
+        const p = $take_panic(t);
+        return $fail($error("task panicked: " + p.message + (p.site ? " (at " + p.site + ")" : "")));
+    }
+    return $ok(t.result);
+}
+
+// Waits for every task of a scope. Gives the first panic (in the order the tasks
+// were spawned) that nobody observed; the others are reported. With `all`, they all are.
+function* $scope_join(tasks, all) {
+    for (const t of tasks) yield* $task_done(t);
+    let first = null;
+    for (const t of tasks) {
+        if (!t.panic) continue;
+        const p = $take_panic(t);
+        if (!first && !all) first = p;
+        else $report(p);
+    }
+    return first;
+}
+
+// The end of a scope whose body ran to its end: it panics in turn with the first
+// panic nobody observed (`p`, from `$scope_join`), once every task is done.
+function $scope_rethrow(p, site) {
+    if (p) throw $rethrow(p, site, true);
+}
+
+// A scope left by an exception: when it is a panic of a task (not of `main`, which
+// ends the program at once) the scope's tasks finish first, as natively. They may
+// borrow what the scope's code owns.
+function* $scope_fail(tasks, e) {
+    if (e instanceof $Panic && $cur !== $mainTask) yield* $scope_join(tasks, true);
 }
 
 function* $sleep(ms) {
@@ -714,18 +825,32 @@ class $Mutex {
         this.locked = false;
         this.owner = null;
         this.q = new $Queue();
+        // A task panicked while it held the lock: the value may be half changed.
+        this.poisoned = false;
     }
 }
+
+const $POISONED = "the Mutex is poisoned: a task panicked while holding it";
 
 function* $lock(m, site) {
     if (!m.locked) {
         m.locked = true;
         m.owner = $cur;
-        return;
+    } else {
+        if (m.owner === $cur) $panic("the Mutex is already locked by this task", site);
+        m.q.push($cur);
+        yield; // the lock is handed over: this task owns it when it runs again
     }
-    if (m.owner === $cur) $panic("the Mutex is already locked by this task", site);
-    m.q.push($cur);
-    yield;
+    if (m.poisoned) {
+        $unlock(m);
+        $panic($POISONED, site);
+    }
+}
+
+// `with` was left by an exception `e`: a panic poisons the Mutex; either way it is unlocked.
+function $poison(m, e) {
+    if (e instanceof $Panic) m.poisoned = true;
+    $unlock(m);
 }
 
 function $unlock(m) {

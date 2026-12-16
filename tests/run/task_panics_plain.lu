@@ -1,0 +1,134 @@
+// Every runtime panic in a task ends that task, wherever it happens, and
+// `join` gives it back as an error; a Mutex held by a task that panics is
+// poisoned (and released); a `scope` inside a task re-panics into that task.
+// (task_runtime_panics.lu and task_join_mutex.lu are the same programs with
+// `drop` methods, which JavaScript cannot run.)
+import "std/time"
+
+interface Shape {
+    fn area() -> int
+}
+
+struct Sq {
+    side: int
+}
+
+fn (s: Sq) area() -> int {
+    return 100 / s.side
+}
+
+fn at(xs: []int, i: int) -> int {
+    return xs[i]
+}
+
+fn zero() -> int {
+    return 0
+}
+
+fn cut(msg: str) -> str {
+    let parts = msg.split(" (at ")
+    return parts[0]
+}
+
+fn show(name: str, r: int!) {
+    let v = r or err {
+        print("{name}: {cut(err.message())}")
+        return
+    }
+    print("{name}: ok {v}")
+}
+
+fn main() {
+    let a = spawn {
+        return at([1, 2, 3], 7)
+    }
+    show("index", a.join())
+    let b = spawn {
+        return 10 / zero()
+    }
+    show("division", b.join())
+    let c = spawn {
+        let ys = [1, 2, 3].map(fn(x: int) -> int { return x / (x - 2) })
+        return ys.len()
+    }
+    show("map", c.join())
+    let d = spawn {
+        let s: Shape = Sq{ side: 0 }
+        return s.area()
+    }
+    show("iface", d.join())
+    let e = spawn {
+        var zs = [1, 2]
+        zs[5] = 9
+        return zs.len()
+    }
+    show("assign", e.join())
+    let f = spawn {
+        let s = "hello"
+        return s.slice(3, 99).len()
+    }
+    show("slice", f.join())
+    let k = spawn {
+        let ch = chan[int](1)
+        ch.close()
+        ch <- 1
+        return 0
+    }
+    show("closed", k.join())
+    let ok = spawn {
+        return 42
+    }
+    show("fine", ok.join())
+
+    // the Mutex of a task that panicked inside `with` is poisoned and free
+    let m = Mutex(10)
+    let m2 = m.clone()
+    let holder = spawn {
+        m2.with(fn(v: mut int) {
+            v += 1
+            print(10 / (v - v))
+        })
+        return 0
+    }
+    show("holder", holder.join())
+    let m3 = m.clone()
+    let later = spawn {
+        return m3.get()
+    }
+    show("later", later.join())
+
+    // a task that fails around a healthy Mutex does not poison it
+    let healthy = Mutex(5)
+    let healthy2 = healthy.clone()
+    let bystander = spawn {
+        healthy2.set(6)
+        let xs: []int = []
+        return xs[0]
+    }
+    show("bystander", bystander.join())
+    print(healthy.get())
+
+    // a scope inside a task: the panic of its inner task is the task's own
+    let outer = spawn {
+        scope {
+            spawn {
+                time.sleep(5)
+                panic("inner failed")
+            }
+        }
+        return 1
+    }
+    show("scope", outer.join())
+
+    // a channel and a nested scope after the panics
+    let results = chan[int](2)
+    scope {
+        spawn {
+            results <- 1
+            results <- 2
+        }
+    }
+    let first = <-results ?? 0
+    let second = <-results ?? 0
+    print(first * 10 + second)
+}

@@ -1,7 +1,5 @@
 // exit: 101 panic in task: index out of bounds
-// js: no, a panic in a task unwinds only in the C backend so far
-// wasm: no, a panic in a task unwinds only in the C backend so far
-// llvm: no, a panic in a task unwinds only in the C backend so far
+// js: no, the program has `drop` methods, which JavaScript cannot run (task_detached_plain.lu has none)
 // A task nobody waits for: its panic is printed when it happens, the rest of
 // the program runs on, and `main` exits with 101 at its normal end.
 import "std/time"
@@ -15,7 +13,7 @@ fn (g: mut Guard) drop() {
 }
 
 fn main() {
-    // `join` is what makes the LLVM backend refuse this program (see the header).
+    // `join` of a task that does not panic gives its result.
     let probe = spawn {
         return 1
     }

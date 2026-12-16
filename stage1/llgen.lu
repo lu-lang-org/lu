@@ -57,6 +57,11 @@ struct LCleanup {
     /// The value is in a box (a recursive field of an enum), which is freed
     /// after the value is dropped.
     boxed: bool
+    /// For the marker of an open `scope` in a program that unwinds: the memory of
+    /// its `lu_scope`, and whether it opened a budget. Leaving through it waits
+    /// for the tasks (and ends the budget) before the locals above it die.
+    tasks: str
+    budget: bool
 }
 
 /// A statement being generated: where its temporaries start in the stack.
@@ -158,6 +163,17 @@ struct LGen {
     /// The `scope`s around the code being generated, innermost last: the
     /// memory of each `lu_scope`.
     task_scopes: []str
+    /// A panic in a task unwinds it (see `lldrops.lu`): the calls and operations
+    /// that can panic are followed by a check of the flag. `checks` is whether
+    /// the function being made has them (the helpers that destroy values do not).
+    unwind: bool
+    checks: bool
+    /// The way out of the function being made for a given set of owners (by
+    /// the signature of the cleanups), the text of those blocks (they go after
+    /// the body), and the metadata that marks a branch as rarely taken.
+    exits: map[str]str
+    cold: []str
+    unlikely: int
 }
 
 /// `{ i64, i1 }`, what the overflow intrinsics return.
@@ -173,8 +189,9 @@ const MAP_T = "%lu_map"
 /// the debug information records: the linker needs it to find the objects'
 /// debug information. `emit-ll` leaves it empty so that its output does not
 /// depend on where it runs.
-fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, script: str, dir: str) -> LlOut {
-    var g = LGen{ plan: plan_moves(info), info: info, lt: line_tables(map), ret: Ty.Unit, at: -1, blk: -1 }
+fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, script: str, dir: str, force_unwind: bool) -> LlOut {
+    let unwind = force_unwind || program_spawns(info)
+    var g = LGen{ plan: plan_moves(info), info: info, lt: line_tables(map), ret: Ty.Unit, at: -1, blk: -1, unwind: unwind }
     var paths: []str = []
     for file in map.files {
         paths.push(file.path)
@@ -183,6 +200,9 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     }
     g.cu = g.meta.add("distinct !DICompileUnit(language: DW_LANG_C99, file: !{g.file_ids[0]}, producer: \"lu\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)")
     let nothing = g.meta.add("!\{null\}")
+    if unwind {
+        g.unlikely = g.meta.add("!\{!\"branch_weights\", i32 1, i32 4000\}")
+    }
     g.sub_ty = g.meta.add("!DISubroutineType(types: !{nothing})")
     let version = g.meta.add("!\{i32 2, !\"Debug Info Version\", i32 3\}")
     let dwarf = g.meta.add("!\{i32 7, !\"Dwarf Version\", i32 4\}")
@@ -225,7 +245,11 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push("{MAP_T} = type \{ ptr, ptr, ptr, i64, i64, i64, ptr, i64 \}\n")
     // A `select` case (`lu_case`), a `scope` (`lu_scope`) and an atomic (`lu_atomic`).
     ir.push("%lu_case = type \{ i8, ptr, ptr, ptr \}\n")
-    ir.push("%lu_scope = type [5 x i64]\n")
+    // A scope of a program that unwinds has one more word: how to take the panic of a task.
+    ir.push("%lu_scope = type [{if g.unwind { 6 } else { 5 }} x i64]\n")
+    if g.unwind {
+        ir.push("@lu_ll_pan_any_p = external constant ptr\n")
+    }
     ir.push("%lu_atomic = type \{ i64, i64 \}\n")
     let order = g.info.type_order.clone()
     for name in order {
@@ -244,7 +268,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     }
     // The call form of the debug intrinsic: clang 21 and LLVM 19 and later all read it.
     ir.push("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n")
-    for f in rt_table() {
+    for f in rt_table(g.unwind) {
         if g.used.has(f.name) && !rt_inline(f.name) {
             ir.push(rt_decl(f))
         }
@@ -252,7 +276,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push("\nattributes #0 = \{ noreturn cold nounwind \}\n")
     ir.push("attributes #1 = \{ nounwind \}\n")
     ir.push("attributes #2 = \{ alwaysinline nounwind \}\n\n")
-    for f in rt_table() {
+    for f in rt_table(g.unwind) {
         if g.used.has(f.name) && rt_inline(f.name) {
             ir.push(ir_inline_rt(f.name))
         }
@@ -287,7 +311,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push("!llvm.dbg.cu = !\{!{g.cu}\}\n")
     ir.push("!llvm.module.flags = !\{!{version}, !{dwarf}\}\n")
     ir.push(g.meta.lines.join(""))
-    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script) }
+    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script, g.unwind) }
 }
 
 // ----------------------------------------------------------------- output
@@ -998,6 +1022,9 @@ fn (g: mut LGen) begin_fn(ret: Ty) {
     g.temp_frames = []
     g.cur_label = "entry"
     g.terminated = false
+    g.checks = g.unwind
+    g.exits = {}
+    g.cold = []
     g.ret = ret.clone()
     g.ret_ptr = ll_aggregate(ret)
 }
@@ -1051,5 +1078,7 @@ fn (g: mut LGen) finish_fn(name: str, ir_params: []str, end_at: int) {
     g.funcs.push("define internal {ret_ty} @{name}({ir_params.join(", ")}) #1 !dbg !{g.sp} \{\nentry:\n")
     g.funcs.push(g.allocas.join(""))
     g.funcs.push(g.body.join(""))
+    // The ways out of a task that unwinds (`unwind_exit`).
+    g.funcs.push(g.cold.join(""))
     g.funcs.push("\}\n\n")
 }

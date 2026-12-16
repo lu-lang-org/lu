@@ -417,7 +417,10 @@ fn build_wasm(c: str, work: str, out: str) -> bool! {
     let sysroot = wasi_sysroot()?
     // A program that spawns tasks needs binaryen's Asyncify to switch between
     // them (the runtime, `lu_rt.h`, explains how); the others stay as clang links them.
-    let tasks = c.contains("lu_task_start(lu_run_")
+    // The needle is built in two pieces so that the compiler's own source (and the C it
+    // makes) does not contain it: `lu.wasm` is not a program that spawns.
+    let needle = "lu_task_start(" + "lu_run_"
+    let tasks = c.contains(needle)
     var optimizer = ""
     if tasks {
         optimizer = wasm_optimizer()?

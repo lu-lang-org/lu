@@ -964,7 +964,8 @@ fn (g: mut Gen) end_scope(mark: int, stmts: []Stmt) {
     g.truncate_cleanups(mark)
     if check {
         // A `drop` that panicked ends the task before the code that follows runs.
-        g.line(g.leave_if_panicking())
+        let leave = g.leave_if_panicking()
+        g.line(leave)
     }
 }
 
@@ -1197,7 +1198,8 @@ fn (g: mut Gen) end_temps(live: bool) {
     }
     g.truncate_cleanups(frame.mark)
     if check {
-        g.line(g.leave_if_panicking())
+        let leave = g.leave_if_panicking()
+        g.line(leave)
     }
 }
 

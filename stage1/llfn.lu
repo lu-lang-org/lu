@@ -151,10 +151,18 @@ fn (g: mut LGen) assign(target: Expr, op: str, value: Expr) {
     if op == "=" {
         // The new value is computed first; the old one dies after it.
         let v = g.ev(value)
+        // A place that panics (an index outside the list) must not leak the new value.
+        var held: []str = []
+        if g.unwind {
+            g.hold_operand(v, t, mut held)
+        }
         let p = g.addr(target)
+        g.release_operands(held)
         g.at = target.span.start
         g.drop_at(p, t)
         g.store_v(p, t, v)
+        // A `drop` that panicked ends the task; the new value is in its place, and dies with it.
+        g.drop_check(t)
         return
     }
     if is_str(t) {
@@ -220,6 +228,7 @@ fn (g: mut LGen) discard(e: Expr) {
                 let v = g.ev(e)
                 if ll_scalar(t) == "" {
                     g.drop_at(v, t)
+                    g.drop_check(t)
                 }
             }
         }
@@ -720,7 +729,7 @@ fn (g: mut LGen) addr(e: Expr) -> str {
             g.term("br i1 {outside}, label %{failing}, label %{fine}")
             g.open(failing)
             g.call_rt("index_panic", "i64 {i}, i64 {len}, i64 {site_of(position(g.lt, e.span.start))}")
-            g.term("unreachable")
+            g.panic_exit()
             g.open(fine)
             let data_p = g.gep_list(b, 0)
             let data = g.val("load ptr, ptr {data_p}")
@@ -1182,7 +1191,7 @@ fn (g: mut LGen) guard(bad: str, message: str, site: int) {
     g.open(failing)
     let text = g.cstr(message)
     g.call_rt("panic", "ptr {text}, i64 {site}")
-    g.term("unreachable")
+    g.panic_exit()
     g.open(fine)
 }
 
@@ -1249,10 +1258,13 @@ fn (g: mut LGen) emit_call(e: Expr, name: str, ret: Ty, modes: []Mode, tys: []Ty
     g.at = e.span.start
     if !has_value(r) {
         g.ins("call void {name}({ops_text(ops)})")
+        g.pan_check()
         return ""
     }
     if ll_scalar(r) != "" {
-        return g.val("call {ll_scalar(r)} {name}({ops_text(ops)})")
+        let v = g.val("call {ll_scalar(r)} {name}({ops_text(ops)})")
+        g.pan_check()
+        return v
     }
     let slot = g.new_slot(r)
     var all = ["ptr {slot}"]
@@ -1260,6 +1272,7 @@ fn (g: mut LGen) emit_call(e: Expr, name: str, ret: Ty, modes: []Mode, tys: []Ty
         all.push(ops_text(ops))
     }
     g.ins("call void {name}({all.join(", ")})")
+    g.pan_check()
     return slot
 }
 
@@ -1297,7 +1310,7 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
         let s = g.borrow(args[0].e)
         g.at = e.span.start
         g.call_rt("panic_str", "ptr {s}, i64 {site}")
-        g.term("unreachable")
+        g.panic_exit()
         return ""
     }
     if callee == "error" && !g.info.fns.has("error") {
@@ -1313,6 +1326,7 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
         g.at = e.span.start
         let out = g.new_slot(Ty.Str)
         g.call_rt("chr", "ptr {out}, i64 {code}, i64 {site}")
+        g.pan_check()
         return out
     }
     if callee == "ai__caps_push" {
@@ -1455,11 +1469,14 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
                 return g.val("icmp eq i64 {n}, 0")
             }
             if method == "byte" {
-                return g.call_rt_val("str_byte", "i64", "{all}, i64 {site}")
+                let b = g.call_rt_val("str_byte", "i64", "{all}, i64 {site}")
+                g.pan_check()
+                return b
             }
             if method == "slice" {
                 let out = g.new_slot(Ty.Str)
                 g.call_rt("str_slice", "ptr {out}, {all}, i64 {site}")
+                g.pan_check()
                 return out
             }
             if method == "contains" || method == "starts_with" || method == "ends_with" {
@@ -1469,6 +1486,7 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
             if method == "split" {
                 let out = g.new_slot(sig.ret)
                 g.call_rt("str_split", "ptr {out}, {all}, i64 {site}")
+                g.pan_check()
                 return out
             }
             if method == "trim" {
@@ -1500,6 +1518,7 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
             if method == "repeat" {
                 let out = g.new_slot(Ty.Str)
                 g.call_rt("str_repeat", "ptr {out}, {all}, i64 {site}")
+                g.pan_check()
                 return out
             }
         }

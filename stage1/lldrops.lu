@@ -230,8 +230,21 @@ fn (g: mut LGen) drop_rest(c: LCleanup) {
 /// Destroys the cleanups above `mark`, newest first.
 fn (g: mut LGen) drop_lines(mark: int) {
     var i = g.cleanups.len() - 1
+    // The scope markers whose tasks were waited for already.
+    var joined: map[int]bool = {}
     for i >= mark {
         let c = g.cleanups[i].clone()
+        if g.unwind {
+            let at = g.scope_marker(i, mark)
+            if at >= 0 && !joined.has(at) {
+                joined.set(at, true)
+                g.join_scope(g.cleanups[at].clone())
+            }
+            if c.tasks != "" {
+                i -= 1
+                continue
+            }
+        }
         if c.rest != "" {
             g.drop_rest(c)
         } else {
@@ -250,6 +263,10 @@ fn (g: mut LGen) drop_lines(mark: int) {
 /// The drops of a jump out to `mark`.
 fn (g: mut LGen) exit_drops(mark: int) {
     g.drop_lines(mark)
+    if g.cleanups_may_run_drop(mark) {
+        // A `drop` that panicked ends the task before the jump goes on.
+        g.check_below(mark)
+    }
 }
 
 /// An operand that is already evaluated and not yet taken by what it is an
@@ -290,10 +307,16 @@ fn (g: mut LGen) truncate_cleanups(mark: int) {
 /// The end of a scope that opened at `mark`: its locals are dropped (unless
 /// the code before it jumped away) and leave the stack.
 fn (g: mut LGen) end_scope(mark: int) {
+    var check = false
     if !g.terminated {
+        check = g.cleanups_may_run_drop(mark)
         g.drop_lines(mark)
     }
     g.truncate_cleanups(mark)
+    if check {
+        // A `drop` that panicked ends the task before the code that follows runs.
+        g.pan_check()
+    }
 }
 
 /// A statement starts: its temporaries are the cleanups above this height.

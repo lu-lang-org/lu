@@ -1,0 +1,39 @@
+// In WebAssembly a task has a stack of its own, and one that runs out of it
+// panics that task only (natively the operating system ends the program, so
+// this runs only there): the frames it was in drop what they own on the way
+// out, `join` gives the panic back, and the program goes on.
+struct Guard {
+    hits: Atomic[int]
+}
+
+fn (g: mut Guard) drop() {
+    g.hits.add(1)
+}
+
+fn down(n: int, hits: Atomic[int]) -> int {
+    let g = Guard{ hits: hits.clone() }
+    if n < 0 {
+        return 0
+    }
+    return down(n + 1, hits) + 1
+}
+
+fn main() {
+    let hits = Atomic(0)
+    let h = hits.clone()
+    let t = spawn {
+        return down(0, h)
+    }
+    let r = t.join() or err {
+        let parts = err.message().split(" (it ")
+        print(parts[0])
+        -1
+    }
+    print(r)
+    // every frame that ran dropped its guard
+    print(hits.get() > 1000)
+    let again = spawn {
+        return 7
+    }
+    print(again.wait())
+}

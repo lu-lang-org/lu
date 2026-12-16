@@ -1,7 +1,5 @@
 // exit: 101 while unwinding from
-// js: no, a panic in a task unwinds only in the C backend so far
-// wasm: no, a panic in a task unwinds only in the C backend so far
-// llvm: no, a panic in a task unwinds only in the C backend so far
+// js: no, a `drop` method waits for a task, and JavaScript runs no drops (the compiler refuses the type)
 // A `drop` that waits for a task that panicked, while its own task unwinds,
 // is a second panic during unwinding: the program stops and says both, even
 // though the outer `join` would otherwise have caught the first one.

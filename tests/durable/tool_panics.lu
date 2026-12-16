@@ -1,0 +1,52 @@
+// run: first
+// run: second
+// A tool that panics in a run of an agent (SPEC §8 "Panics", §10 "Durable runs"):
+// the call has an error result, "the tool panicked: ...", which is journaled like
+// any other result. Process 2 opens the same run: the ask replays from the
+// journal, so the tool does not run (and does not panic) again.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/fs"
+import "std/os"
+
+/// Reads an entry of a table that is empty.
+fn explode(
+    /// The entry.
+    i: int,
+) -> str {
+    print("tool: explode {i}")
+    let table: []str = []
+    return table[i]
+}
+
+/// Shows the result records of the journal, without the place of the panic.
+fn show(path: str) -> ! {
+    let text = fs.read_file(path)?
+    for line in text.split("\n") {
+        if line.contains("\"kind\":\"result\"") {
+            let at = line.find(" (at ")
+            if let i = at {
+                print("{line.slice(0, i)}...")
+            } else {
+                print(line)
+            }
+        }
+    }
+}
+
+fn main() -> ! {
+    let first = os.args()[0] == "first"
+    let model = mock.model([
+        mock.tool_call("explode", "\{\"i\": 2\}"),
+        mock.text("the tool failed"),
+    ])
+    let agent: Agent[str] = Agent{ model: model, instructions: "Use the tool.", tools: [ai.tool(explode)] }
+    let run = durable.run(durable.files("runs"), "explode", "1")?
+    let said = run.ask("read", agent, "Call the tool.")?
+    print("answer: {said}")
+    show("runs/explode.jsonl")?
+    if !first {
+        run.finish()?
+    }
+}

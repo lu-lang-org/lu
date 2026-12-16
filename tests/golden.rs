@@ -50,6 +50,28 @@ fn run_cases_in_wasm() {
     run_all(Some("wasm"));
 }
 
+/// What only WebAssembly has (SPEC §8, "Panics"): a task that runs out of its
+/// stack, or calls what WebAssembly does not have, panics that task only. The
+/// programs are in `tests/fixtures`; `join` gives the panic back.
+#[test]
+fn wasm_task_panics_stay_in_the_task() {
+    if let Some(why) = wasm_unavailable() {
+        common::wasm_skip(&why, "the WebAssembly task panic cases");
+        return;
+    }
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let cases = [
+        ("wasm_task_overflow.lu", "task panicked: a task's stack overflowed in WebAssembly\n-1\ntrue\n7\n"),
+        ("wasm_task_depth.lu", "task panicked: a task's stack overflowed in WebAssembly\n-1\n20000\n"),
+        ("wasm_task_unavailable.lu", "task panicked: os.run is not available in WebAssembly\n-1\n"),
+    ];
+    for (file, expected) in cases {
+        let out = Command::new(common::lu()).args(["run", "--wasm"]).arg(fixtures.join(file)).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{file}:\n{}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{file}: exited with {:?}", out.status.code());
+    }
+}
+
 /// Every program that does not say `// llvm: no, <reason>` also runs through
 /// the LLVM backend (`lu run --llvm`) with the same results. Each slice of
 /// M14b removes some of those headers.

@@ -16,7 +16,7 @@
 
 /// After `x op= v` (`op` is not `=`), which panics on an overflow or a
 /// division by zero: the function is left, with a space to follow in a block.
-fn (g: Gen) arithmetic_check(op: str) -> str {
+fn (g: mut Gen) arithmetic_check(op: str) -> str {
     if !g.unwinds() || op == "=" {
         return ""
     }
@@ -26,7 +26,7 @@ fn (g: Gen) arithmetic_check(op: str) -> str {
 /// After the address of an assignment target `a[i]...` was taken, which panics
 /// when the index is out of bounds: the value that was to be stored (`tv`, owned
 /// when `op` is `=`) dies, and the function is left.
-fn (g: Gen) place_check(value_ty: Ty, tv: str, owned: bool) -> str {
+fn (g: mut Gen) place_check(value_ty: Ty, tv: str, owned: bool) -> str {
     if !g.unwinds() {
         return ""
     }
@@ -85,13 +85,77 @@ fn (g: Gen) unwinds() -> bool {
 /// The C that leaves the function while its task unwinds: the drops of what the
 /// function owns run with the panic set aside (a `drop` method is normal
 /// code), then a value of the return type that nobody looks at is returned.
-fn (g: Gen) leave_c() -> str {
+fn (g: Gen) leave_inline() -> str {
     let drops = g.exit_drops(0)
     let zero = if c_has_value(g.current_ret) { "return (({c_type(g.current_ret)})\{0\});" } else { "return;" }
     if drops == "" {
         return "\{ {zero} \}"
     }
     return "\{ lu_pan_suspend(); {drops} lu_pan_resume(); {zero} \}"
+}
+
+/// The way out of the function for a task that unwinds. The drops of what the
+/// function owns are written once for each distinct set of owners, as a function
+/// of its own that takes pointers to them (they are in scope where the check is,
+/// whatever expression it is in); a check calls it, then returns. A call costs
+/// much less than a copy of all the drops, and it is not a `goto`: a jump out of
+/// an expression nested in the arguments of a call breaks the code generation of
+/// clang at -O2 (an instruction after the jump, with no block).
+fn (g: mut Gen) leave_c() -> str {
+    let zero = if c_has_value(g.current_ret) { "return (({c_type(g.current_ret)})\{0\});" } else { "return;" }
+    var params: []str = []
+    var args: []str = []
+    var moved: []Cleanup = []
+    for c in g.cleanups {
+        if c.key == SCOPE_JOIN || c.rest != "" || c.parts.len() > 0 || c.after != "" {
+            return g.leave_inline()
+        }
+        if drop_stmt(g.info, c.ty, c.c_name) == "" {
+            continue
+        }
+        let n = moved.len()
+        params.push("{c_type(c.ty)} *u{n}")
+        args.push("&{c.c_name}")
+        var flag = ""
+        if c.flag != "" {
+            flag = "(*f{n})"
+            params.push("bool *f{n}")
+            args.push("&{c.flag}")
+        }
+        moved.push(Cleanup{ key: c.key, c_name: "(*u{n})", ty: c.ty.clone(), flag: flag })
+    }
+    if moved.len() == 0 {
+        return "\{ {zero} \}"
+    }
+    let here = g.cleanups.clone()
+    g.cleanups = moved
+    let drops = g.exit_drops(0)
+    g.cleanups = here
+    let shape = "({params.join(", ")}) \{ lu_pan_suspend(); {drops} lu_pan_resume(); \}\n"
+    // Cold: a panic is the rare case, so the compiler keeps these out of the way of the code.
+    let head = "static void __attribute__((cold, noinline)) "
+    var name = ""
+    for p in g.lifted {
+        if name == "" && p.starts_with("{head}lu_uwf_") && p.ends_with(shape) {
+            name = p.slice(head.len(), p.len() - shape.len())
+        }
+    }
+    if name == "" {
+        name = g.fresh("lu_uwf")
+        g.lifted.push("{head}{name}{shape}")
+    }
+    return "\{ {name}({args.join(", ")}); {zero} \}"
+}
+
+/// After a function took what it owns (`own_params`): in WebAssembly a task
+/// that unwinds records the overflow of its stack at the entry check instead
+/// of ending the program, and the function leaves at once (`LU_STACK_FAILED`
+/// is 0 natively, where the operating system takes the overflow).
+fn (g: mut Gen) stack_failed_leave() {
+    if g.unwinds() {
+        let leave = g.leave_c()
+        g.line("if (LU_STACK_FAILED()) {leave}")
+    }
 }
 
 /// Whether dropping a value of type `t` can run the code of a user `drop`
@@ -158,7 +222,7 @@ fn (g: Gen) cleanups_may_run_drop(mark: int) -> bool {
 
 /// `if (LU_PANICKING()) leave` and a space, after a drop of a value of type `t`
 /// that may have panicked ("" when it cannot).
-fn (g: Gen) drop_check(t: Ty) -> str {
+fn (g: mut Gen) drop_check(t: Ty) -> str {
     if !g.unwinds() || !may_run_drop(g.info, t, {}) {
         return ""
     }
@@ -170,7 +234,7 @@ fn (g: Gen) drop_check(t: Ty) -> str {
 fn (g: mut Gen) leave_below(mark: int) -> str {
     let all = g.cleanups.clone()
     g.truncate_cleanups(mark)
-    let c = g.leave_c()
+    let c = g.leave_inline()
     g.cleanups = all
     return c
 }
@@ -192,17 +256,26 @@ fn (g: mut Gen) loop_jump_check() -> str {
 }
 
 /// A statement that leaves the function if the task is unwinding.
-fn (g: Gen) leave_if_panicking() -> str {
+fn (g: mut Gen) leave_if_panicking() -> str {
     return "if (LU_PANICKING()) {g.leave_c()}"
 }
 
 /// `c`, a C expression of type `t` that may panic, followed by the way out
 /// of an unwinding task.
-fn (g: Gen) unwinding(c: str, t: Ty) -> str {
+fn (g: mut Gen) unwinding(c: str, t: Ty) -> str {
     if !c_has_value(t) {
         return "(\{ {c}; {g.leave_if_panicking()} \})"
     }
     return "(\{ {c_type(t)} t_pv = {c}; {g.leave_if_panicking()} t_pv; \})"
+}
+
+/// `c`, a call of a runtime primitive that WebAssembly does not have (it panics
+/// there, `lu_unavailable`), with the check after it in a program that unwinds.
+fn (g: mut Gen) unavailable_guard(c: str, t: Ty) -> str {
+    if !g.unwinds() {
+        return c
+    }
+    return g.unwinding(c, t)
 }
 
 /// `c`, the C of `e`, with the check after it when `e` can panic. (`expr`
@@ -353,7 +426,7 @@ fn (g: mut Gen) task_join(recv_ty: Ty, inner: Ty, r: str) -> str {
 /// `xs.map(f)`, `filter`, `find`, `any` and `all` in a program that unwinds: the
 /// loop stops when `f` panics, and the list built so far dies (the check after
 /// the expression leaves). `head`, `each` and `call` are as in `list_loop`.
-fn (g: Gen) list_loop_unwinding(method: str, result: Ty, item: Ty, head: str, each: str, call: str, item_copy: str, r: str) -> str {
+fn (g: mut Gen) list_loop_unwinding(method: str, result: Ty, item: Ty, head: str, each: str, call: str, item_copy: str, r: str) -> str {
     let list = c_type(Ty.List(item.clone()))
     let stop = "if (LU_PANICKING()) break;"
     if method == "map" {
@@ -408,7 +481,7 @@ fn (g: mut Gen) mutex_method(recv_ty: Ty, inner: Ty, method: str, cs: []str, lin
 /// `m.with(f)` where `f` may panic or the lock may refuse (see `mutex_method`).
 /// If `f` panicked, the Mutex is poisoned (its value may be half changed) and
 /// unlocked; every later use of it panics.
-fn (g: Gen) mutex_with(head: str, t: str, result: Ty, call: str, line: int) -> str {
+fn (g: mut Gen) mutex_with(head: str, t: str, result: Ty, call: str, line: int) -> str {
     let lock = "lu_mutex_lock(&{t}->mu, {line})"
     let after = "if (LU_PANICKING()) lu_mutex_poison(&{t}->mu); lu_mutex_unlock(&{t}->mu);"
     if !c_has_value(result) {
@@ -441,7 +514,8 @@ fn (g: mut Gen) scope_end_unwinding(saved: Saved, sc: str, body: Block, mark: in
         }
     }
     g.cleanups = kept
-    g.line(g.leave_if_panicking())
+    let check = g.leave_if_panicking()
+    g.line(check)
     g.end_scope(mark - 1, body.stmts)
     return g.end_flat(saved)
 }

@@ -103,6 +103,8 @@ typedef struct {
 } lu_panic_rec;
 /* Set while this task unwinds: the generated code checks it. */
 static __thread lu_panic_rec *lu_pan_cur = NULL;
+/* The record of a panic while the drops of the frames it leaves run (see `lu_pan_suspend`). */
+static __thread lu_panic_rec *lu_pan_hold = NULL;
 /* A task started by a program that unwinds: its panics are recorded. */
 static __thread bool lu_catchable = false;
 /* How many threads unwind now. Read-mostly: only a panic and a task boundary
@@ -152,8 +154,18 @@ LU_NORETURN static void lu_panic_str(lu_str msg, int64_t line) {
 }
 
 #ifdef LU_WASM
-/* What WebAssembly cannot do yet panics where it is used. */
-__attribute__((noreturn)) static void lu_unavailable(const char *what) {
+/* What WebAssembly cannot do yet panics where it is used. In a task of a
+ * program that unwinds the panic is recorded (it has no source site) and the
+ * function returns a harmless value: the code that called it checks. */
+LU_NORETURN static void lu_unavailable(const char *what) {
+#ifdef LU_UNWIND
+    if (lu_catchable) {
+        char msg[256];
+        int n = snprintf(msg, sizeof msg, "%s is not available in WebAssembly", what);
+        lu_pan_record((const uint8_t *)msg, n, 0);
+        return;
+    }
+#endif
     lu_abnormal_exit = 1;
     fflush(stdout);
     fprintf(stderr, "panic: %s is not available in WebAssembly\n", what);
@@ -177,7 +189,15 @@ __attribute__((noreturn)) static void lu_wpanic(const char *msg) {
  * empty.) `lu_stack_floor` is that limit; with tasks it changes at each switch.
  */
 extern unsigned char __stack_low; /* the end of the module's own stack (wasm-ld) */
+#ifdef LU_UNWIND
+/* A task that unwinds runs the drops of the frames it leaves right where the
+ * stack ran out: they get a band below the floor (LU_WASM_UNWIND_BAND), so the
+ * margin is larger in the programs that spawn. */
+#define LU_WASM_STACK_MARGIN ((uintptr_t)64 << 10)
+#define LU_WASM_UNWIND_BAND ((uintptr_t)48 << 10)
+#else
 #define LU_WASM_STACK_MARGIN ((uintptr_t)16 << 10)
+#endif
 
 static inline uintptr_t lu_sp_get(void) {
     uintptr_t v;
@@ -189,13 +209,50 @@ static inline void lu_sp_set(uintptr_t v) { __asm__ volatile("local.get %0\n\tgl
 
 static uintptr_t lu_stack_floor = 0;
 static int64_t lu_depth = 0; /* the Lu functions running in this task, for sizing the buffer that suspends it */
-static __attribute__((noreturn)) void lu_stack_overflow(void);
+LU_NORETURN static void lu_stack_overflow(void);
+#ifdef LU_UNWIND
+/* How many Lu calls deep a task that unwinds may go (-DLU_WASM_MAX_DEPTH=<n> changes it): wasmtime
+ * (with the 64 MiB `lu run --wasm` gives it) and Node both trap near 500 000 small frames. */
+#ifndef LU_WASM_MAX_DEPTH
+#define LU_WASM_MAX_DEPTH 100000
+#endif
+static void lu_depth_overflow(void);
+#endif
 
+/* 1 when the function that called it must leave at once: the stack of a task
+ * that unwinds ran out (see `LU_STACK_FAILED`). Everywhere else it is the end
+ * of the program. */
+__attribute__((noinline, cold)) static int lu_frame_slow(uintptr_t sp) {
+    bool low = sp < lu_stack_floor;
+#ifdef LU_UNWIND
+    /* The drops of the frames a panic leaves may call functions too: they
+     * run in the band below the floor, which the margin keeps free. */
+    if (lu_pan_hold && (!low || sp >= lu_stack_floor - LU_WASM_UNWIND_BAND)) return 0;
+    if (lu_catchable) {
+        if (low) lu_stack_overflow();
+        else lu_depth_overflow();
+        return 1;
+    }
+#endif
+    if (low) lu_stack_overflow();
+    return 0;
+}
+
+/* The check is a compare and a branch in every function; what follows a failed one is out of line. */
 static inline int lu_frame_enter(void) {
 #ifdef LU_WASM_TASKS
     lu_depth++;
 #endif
-    if (__builtin_expect(lu_sp_get() < lu_stack_floor, 0)) lu_stack_overflow();
+    uintptr_t sp = lu_sp_get();
+#if defined(LU_UNWIND) && defined(LU_WASM_TASKS)
+    /* The engine's own call stack is not the linear stack above: frames that
+     * keep everything in registers never move `__stack_pointer`, and a runtime
+     * that runs out of that one traps ("call stack exhausted"). A task that
+     * unwinds is held to a depth well under what the engines allow. */
+    if (__builtin_expect(sp < lu_stack_floor || lu_depth > LU_WASM_MAX_DEPTH, 0)) return lu_frame_slow(sp);
+#else
+    if (__builtin_expect(sp < lu_stack_floor, 0)) return lu_frame_slow(sp);
+#endif
     return 0;
 }
 
@@ -207,6 +264,8 @@ static inline void lu_frame_leave(int *unused) {
 }
 
 #define LU_STACK_CHECK() int lu_frame_ __attribute__((cleanup(lu_frame_leave))) = lu_frame_enter()
+/* After the function took what it owns: true if the stack ran out in a task that unwinds. */
+#define LU_STACK_FAILED() (lu_frame_ != 0)
 
 /* Busy loops: a task that polls an Atomic, a Mutex, a channel or the clock
  * never waits, so every LU_WASM_POLL such operations it lets the others run. */
@@ -227,6 +286,7 @@ static void lu_poll_yield(void);
 __attribute__((constructor)) static void lu_stack_init(void) { lu_stack_floor = (uintptr_t)&__stack_low + LU_WASM_STACK_MARGIN; }
 #else
 #define LU_STACK_CHECK() ((void)0)
+#define LU_STACK_FAILED() 0
 #define LU_POLL() ((void)0)
 #endif
 
@@ -533,8 +593,6 @@ static void lu_str_release(lu_str s) {
  * code (its calls are not cut short) and a panic inside it, which finds the
  * record held, aborts: "panic while unwinding".
  */
-static __thread lu_panic_rec *lu_pan_hold = NULL;
-
 static lu_str lu_pan_copy(const uint8_t *p, int64_t n) {
     lu_str s = lu_str_new(n);
     if (n > 0) memcpy((uint8_t *)s.ptr, p, (size_t)n);
@@ -558,10 +616,14 @@ static void lu_pan_free(lu_panic_rec *p) {
     lu_free(p);
 }
 
+/* A panic of the WebAssembly runtime (an overflow of a task's stack, something
+ * that does not exist there) has no source site: the line is 0 and it is left out. */
+static bool lu_pan_sited(int64_t site) { return (site & 0xffffffff) != 0; }
+
 static void lu_pan_print(const char *head, lu_panic_rec *p) {
     static const char *files[] = LU_FILES;
-    fprintf(stderr, "%s: %.*s\n  at %s:%lld\n", head, (int)p->msg.len, (const char *)p->msg.ptr, files[p->site >> 32],
-            (long long)(p->site & 0xffffffff));
+    fprintf(stderr, "%s: %.*s\n", head, (int)p->msg.len, (const char *)p->msg.ptr);
+    if (lu_pan_sited(p->site)) fprintf(stderr, "  at %s:%lld\n", files[p->site >> 32], (long long)(p->site & 0xffffffff));
     if (p->note.len > 0) fprintf(stderr, "  %.*s\n", (int)p->note.len, (const char *)p->note.ptr);
 }
 
@@ -573,9 +635,10 @@ static void lu_pan_abort_double(const uint8_t *msg, int64_t len, int64_t line) {
     lu_panic_rec *first = lu_pan_hold;
     lu_abnormal_exit = 1;
     fflush(stdout);
-    fprintf(stderr, "panic: %.*s\n  at %s:%lld\n  while unwinding from: %.*s\n    at %s:%lld\n", (int)len, (const char *)msg,
-            files[line >> 32], (long long)(line & 0xffffffff), (int)first->msg.len, (const char *)first->msg.ptr,
-            files[first->site >> 32], (long long)(first->site & 0xffffffff));
+    fprintf(stderr, "panic: %.*s\n", (int)len, (const char *)msg);
+    if (lu_pan_sited(line)) fprintf(stderr, "  at %s:%lld\n", files[line >> 32], (long long)(line & 0xffffffff));
+    fprintf(stderr, "  while unwinding from: %.*s\n", (int)first->msg.len, (const char *)first->msg.ptr);
+    if (lu_pan_sited(first->site)) fprintf(stderr, "    at %s:%lld\n", files[first->site >> 32], (long long)(first->site & 0xffffffff));
     exit(LU_PANIC_EXIT);
 }
 
@@ -646,7 +709,8 @@ static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
 static lu_str lu_pan_message(lu_panic_rec *p) {
     static const char *files[] = LU_FILES;
     char at[512];
-    int n = snprintf(at, sizeof at, " (at %s:%lld)", files[p->site >> 32], (long long)(p->site & 0xffffffff));
+    int n = 0;
+    if (lu_pan_sited(p->site)) n = snprintf(at, sizeof at, " (at %s:%lld)", files[p->site >> 32], (long long)(p->site & 0xffffffff));
     static const char head[] = "task panicked: ";
     lu_str s = lu_str_new((int64_t)(sizeof head - 1) + p->msg.len + n);
     uint8_t *w = (uint8_t *)s.ptr;
@@ -2220,6 +2284,7 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
     (void)code;
     (void)err;
     lu_unavailable("os.run");
+    return false;
 #else
     if (memchr(program.ptr, 0, (size_t)program.len)) {
         lu_buf b = {0};
@@ -2589,14 +2654,32 @@ static void lu_wfatal(const char *msg) {
     exit(LU_PANIC_EXIT);
 }
 
-static __attribute__((noreturn)) void lu_stack_overflow(void) {
+/* In a task that unwinds the overflow is a panic of that task (it has no source
+ * site); the function that entered leaves, see `lu_frame_enter`. */
+LU_NORETURN static void lu_stack_overflow(void) {
     if (lu_cur && lu_cur->stack) {
         char msg[200];
-        snprintf(msg, sizeof msg, "a task's stack overflowed in WebAssembly (it has %zu KiB; raise it with -DLU_WASM_STACK=<bytes> in LU_CFLAGS)", lu_cur->stack_size >> 10);
+        int n = snprintf(msg, sizeof msg, "a task's stack overflowed in WebAssembly (it has %zu KiB; raise it with -DLU_WASM_STACK=<bytes> in LU_CFLAGS)", lu_cur->stack_size >> 10);
+#ifdef LU_UNWIND
+        if (lu_catchable) {
+            lu_pan_record((const uint8_t *)msg, n, 0);
+            return;
+        }
+#endif
+        (void)n;
         lu_wpanic(msg);
     }
     lu_wpanic("stack overflow");
 }
+
+#ifdef LU_UNWIND
+/* A task that unwinds went more than LU_WASM_MAX_DEPTH calls deep: its panic. */
+static void lu_depth_overflow(void) {
+    char msg[200];
+    int n = snprintf(msg, sizeof msg, "a task's stack overflowed in WebAssembly (it ran more than %d calls deep; raise it with -DLU_WASM_MAX_DEPTH=<n> in LU_CFLAGS)", (int)LU_WASM_MAX_DEPTH);
+    lu_pan_record((const uint8_t *)msg, n, 0);
+}
+#endif
 
 /* The size of the C stack of a task started now. */
 static size_t lu_wtask_stack_size(void) {
@@ -2858,7 +2941,7 @@ static int64_t lu_time_now_ms(void) {
 }
 #elif defined(LU_WASM)
 static int64_t lu_task_id(void) { return 0; } /* one task */
-static __attribute__((noreturn)) void lu_stack_overflow(void) { lu_wpanic("stack overflow"); }
+LU_NORETURN static void lu_stack_overflow(void) { lu_wpanic("stack overflow"); }
 static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
 #else
 static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
@@ -3812,6 +3895,7 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     (void)out;
     (void)err;
     lu_unavailable("http requests");
+    return false;
 #else
     /* A budget that has run out stops the request before it starts, and the time
      * it has left is the request's timeout (SPEC §10, "Budgets"). */
@@ -4016,6 +4100,7 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 #ifdef LU_WASM
     (void)fd;
     lu_unavailable("sockets (http.serve, http.listen, connecting)");
+    return false;
 #else
     struct addrinfo hints = {0}, *res = NULL;
     hints.ai_family = AF_UNSPEC;
@@ -4070,6 +4155,7 @@ static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
     (void)conn;
     (void)err;
     lu_unavailable("sockets (http.serve, http.listen, connecting)");
+    return false;
 #else
     for (;;) {
         int c = accept((int)fd, NULL, NULL);
@@ -4097,6 +4183,7 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
     (void)data;
     (void)err;
     lu_unavailable("sockets (http.serve, http.listen, connecting)");
+    return false;
 #else
     int64_t done = 0;
     while (done < data.len) {
@@ -4121,6 +4208,7 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
     (void)got;
     (void)err;
     lu_unavailable("sockets (http.serve, http.listen, connecting)");
+    return false;
 #else
     *got = 0;
     while (*got < n) {

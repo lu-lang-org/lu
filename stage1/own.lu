@@ -912,6 +912,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
 fn (o: mut Owner) closure(e: Expr, closure: Closure) {
     let info = o.info.closures.get(e.id) ?? ClosureInfo{ ret: Ty.Unit }
     var captured: []TaskCapture = []
+    var parts: []Place = []
     for i in 0..info.captures.len() {
         let cap = info.captures[i].clone()
         let outer = o.lookup(cap.name) ?? -1
@@ -925,6 +926,11 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
             // A task owns what it does not borrow: the variable moves into it.
             if info.task && !info.by_ref[i] && !o.is_copy(cap.ty) {
                 o.move_into_task(key, cap.name, e.span)
+                if let b = o.bindings.get(key) {
+                    if let parent = b.parent {
+                        o.record_parts(parent, e.span, mut parts)
+                    }
+                }
             }
             // What a task of a `scope` borrows cannot move until the scope ends.
             if info.task && info.by_ref[i] && o.scope_borrows.len() > 0 {
@@ -959,7 +965,7 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
             }
         }
         if o.recording {
-            o.sites.set(e.id, MoveSite{ at: e.span.start, captures: captured })
+            o.sites.set(e.id, MoveSite{ at: e.span.start, moved: parts, captures: captured })
         }
     }
     o.block(closure.body)

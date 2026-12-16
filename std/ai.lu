@@ -1402,7 +1402,9 @@ fn Ai__loop[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, jour
         // The tools of a turn run in parallel: a replayed turn took as long as its slowest one.
         var replayed_ms = 0
         for t in own tasks {
-            let took = t.wait()
+            // A tool that panics does not end the agent: the model gets an error result,
+            // like any other failure of a tool (and a run journals it as such).
+            let took = t.join() or err { Ai__tool_panicked(err.message()) }
             let output = took.text
             if !parked[i] {
                 Ai__emit(events, Ai__event("tool_result", output, names[i], ids[i], label))
@@ -1595,6 +1597,16 @@ fn (h: Approvals) pending() -> []ToolCall {
         }
         return calls
     })
+}
+
+/// What a turn records for a tool whose task panicked: `msg` is the error `join()` gave
+/// ("task panicked: <message> (at <file>:<line>)").
+fn Ai__tool_panicked(msg: str) -> Ai__Took {
+    var why = msg.clone()
+    if msg.starts_with("task panicked: ") {
+        why = msg.slice(15, msg.len())
+    }
+    return Ai__Took{ text: "error: the tool panicked: {why}", ms: 0 }
 }
 
 /// A failing tool tells the model why, so the agent can go on.

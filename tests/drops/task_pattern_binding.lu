@@ -1,0 +1,81 @@
+// A binding of a pattern (`if let`, `match`) that moves into a task closure
+// takes its value out of the variable it came from: it is dropped once, by
+// the task, and the variable it was taken from is not dropped again.
+struct Guard {
+    name: str
+    items: []str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+enum Slot {
+    Full(g: Guard)
+    Empty
+}
+
+fn make(i: int) -> ?Guard {
+    if i % 3 == 2 {
+        return none
+    }
+    return Guard{ name: "g{i}", items: ["a{i}", "b"] }
+}
+
+fn describe(g: Guard) -> str {
+    return "{g.name} {g.items.len()}"
+}
+
+fn if_let(i: int) {
+    let read = make(i)
+    if let g = read {
+        let t = spawn { return describe(g) }
+        print(t.join() or err { "failed" })
+    } else {
+        print("none {i}")
+    }
+}
+
+fn if_let_field(i: int) {
+    let read = make(i)
+    if let g = read {
+        let t = spawn { return g.name }
+        print(t.join() or err { "failed" })
+    }
+}
+
+fn if_let_clone(i: int) {
+    let read = make(i)
+    if let g = read {
+        let t = spawn { return describe(g.clone()) }
+        print(t.join() or err { "failed" })
+    }
+}
+
+fn arm(i: int) {
+    let slot = if i % 2 == 0 { Slot.Full(Guard{ name: "s{i}", items: ["z"] }) } else { Slot.Empty }
+    match slot {
+        Full(g) => {
+            let t = spawn { return describe(g) }
+            print(t.wait())
+        }
+        Empty => {
+            print("empty {i}")
+        }
+    }
+}
+
+fn main() {
+    for i in 0..4 {
+        if_let(i)
+    }
+    for i in 0..3 {
+        if_let_field(i)
+    }
+    for i in 0..3 {
+        if_let_clone(i)
+    }
+    for i in 0..3 {
+        arm(i)
+    }
+}

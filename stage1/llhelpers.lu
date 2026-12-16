@@ -56,6 +56,9 @@ fn (g: mut LGen) begin_helper(name: str, shown: str) {
     g.temp_frames = []
     g.cur_label = "entry"
     g.terminated = false
+    g.checks = false
+    g.exits = {}
+    g.cold = []
     g.at = -1
     let file = g.file_ids[0]
     g.sp = g.meta.add("distinct !DISubprogram(name: \"{ll_escape(shown)}\", linkageName: \"{name.slice(1, name.len())}\", scope: !{file}, file: !{file}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition, unit: !{g.cu})")
@@ -129,6 +132,13 @@ fn (g: mut LGen) helper(req: HelperReq) {
         g.end_helper(name, "ptr %b")
     } else if req.kind == "taskrun" {
         g.taskrun_helper(t)
+        g.end_helper_ty(name, "ptr", "ptr %p")
+    } else if req.kind == "taskpan" {
+        // How a `scope` takes the panic of a task nobody observed.
+        let pp = g.panic_field(t, "%p")
+        let rec = g.val("load ptr, ptr {pp}")
+        g.ins("store ptr null, ptr {pp}")
+        g.term("ret ptr {rec}")
         g.end_helper_ty(name, "ptr", "ptr %p")
     } else if req.kind == "dyndrop" {
         g.drop_at("%self", t)

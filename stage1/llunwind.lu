@@ -1,0 +1,241 @@
+// LLVM backend (M19): panics that unwind a task (SPEC §8, "Panics"), the twin
+// of `unwind.lu`. A panic in a spawned task records itself in the runtime and
+// returns; every function on the way leaves at once, dropping what it owns as
+// a `return` would, until the body of the task returns to its thread. It is
+// generated only for programs that spawn (`program_spawns`), so every other
+// program, the compiler included, has none of it.
+//
+// After each call of generated code, and each operation or runtime function
+// that can panic, the IR reads the count of the threads that unwind (a
+// shared word the shim exports); only when it is not zero does it ask whether
+// this thread is one, and then it jumps to the exit of the function for the
+// owners in scope (`unwind_exit`): the drops with the panic set aside (a
+// `drop` method is normal code), and a return of a zero value that nobody
+// looks at. Memory that is owned is zero from the start of the function and
+// zero once moved (see `lldrops.lu`), which is what lets a jump leave from
+// anywhere.
+
+/// The marker of an open `scope` below cleanup `i` (or `i` itself), at or above
+/// `mark`, or -1.
+fn (g: LGen) scope_marker(i: int, mark: int) -> int {
+    var m = i
+    for m >= mark {
+        if g.cleanups[m].tasks != "" {
+            return m
+        }
+        m -= 1
+    }
+    return -1
+}
+
+/// Waits for the tasks of the scope that `c` marks, and ends the budget it opened.
+fn (g: mut LGen) join_scope(c: LCleanup) {
+    g.call_rt("scope_wait", "ptr {c.tasks}")
+    if c.budget {
+        g.call_rt("budget_pop", "")
+    }
+}
+
+/// Whether the cleanups from `mark` up include one that can run a user `drop`
+/// method, whose panic the code after the drops must look for.
+fn (g: LGen) cleanups_may_run_drop(mark: int) -> bool {
+    if !g.unwind || !g.checks {
+        return false
+    }
+    for i in mark..g.cleanups.len() {
+        let c = g.cleanups[i].clone()
+        if c.tasks == "" && may_run_drop(g.info, c.ty, {}) {
+            return true
+        }
+    }
+    return false
+}
+
+/// After the drop of a value of type `t` that may have panicked (a `drop` method).
+fn (g: mut LGen) drop_check(t: Ty) {
+    if g.unwind && g.checks && may_run_drop(g.info, t, {}) {
+        g.pan_check()
+    }
+}
+
+/// A check with only the cleanups below `mark` in scope (the ones above died).
+fn (g: mut LGen) check_below(mark: int) {
+    let all = g.cleanups.clone()
+    g.truncate_cleanups(mark)
+    g.pan_check()
+    g.cleanups = all
+}
+
+/// Returns a zero value (nobody reads it: the caller checks first).
+fn (g: mut LGen) zero_ret() {
+    if ll_scalar(g.ret) != "" {
+        g.term("ret {ll_scalar(g.ret)} zeroinitializer")
+    } else {
+        g.term("ret void")
+    }
+}
+
+/// The label of the block that leaves the function while its task unwinds,
+/// for the owners in scope now: made once per distinct set of owners, on the
+/// side, and put after the body.
+fn (g: mut LGen) unwind_exit() -> str {
+    var parts: []str = []
+    for c in g.cleanups {
+        parts.push("{c.addr}|{type_key(c.ty)}|{c.temp}|{c.rest}|{c.boxed}|{c.tasks}|{c.budget}")
+    }
+    let sig = parts.join(";")
+    if let known = g.exits.get(sig) {
+        return known
+    }
+    let label = g.label("unwind")
+    g.exits.set(sig, label)
+    let start = g.body.len()
+    let from = g.cur_label
+    let ended = g.terminated
+    let was = g.checks
+    g.checks = false
+    g.open(label)
+    g.call_rt("pan_suspend", "")
+    g.drop_lines(0)
+    g.call_rt("pan_resume", "")
+    g.zero_ret()
+    var made: []str = []
+    for g.body.len() > start {
+        made.push(g.body.pop() ?? "")
+    }
+    var i = made.len() - 1
+    for i >= 0 {
+        g.cold.push(made[i])
+        i -= 1
+    }
+    g.body_restore(from, ended)
+    g.checks = was
+    return label
+}
+
+/// Goes on in the block `label` that was left, as it was.
+fn (g: mut LGen) body_restore(label: str, ended: bool) {
+    g.cur_label = label
+    g.terminated = ended
+}
+
+/// After a call or an operation that can panic: if this task is unwinding,
+/// leave the function.
+fn (g: mut LGen) pan_check() {
+    if !g.unwind || !g.checks {
+        return
+    }
+    let exit = g.unwind_exit()
+    let word = g.val("load ptr, ptr @lu_ll_pan_any_p")
+    let count = g.val("load atomic i64, ptr {word} monotonic, align 8")
+    let some = g.val("icmp ne i64 {count}, 0")
+    let ask = g.label("pcold")
+    let fine = g.label("pok")
+    g.term("br i1 {some}, label %{ask}, label %{fine}, !prof !{g.unlikely}")
+    g.open(ask)
+    let mine = g.call_rt_val("pan_mine", "i64", "")
+    let here = g.val("icmp ne i64 {mine}, 0")
+    g.term("br i1 {here}, label %{exit}, label %{fine}")
+    g.open(fine)
+}
+
+/// After the runtime function that panics (the call has returned, as it does
+/// in a task that unwinds): the way out. In a program that does not unwind the
+/// function never returns.
+fn (g: mut LGen) panic_exit() {
+    if g.unwind && g.checks {
+        let exit = g.unwind_exit()
+        g.term("br label %{exit}")
+    } else {
+        g.term("unreachable")
+    }
+}
+
+/// `t.wait()` and `t.join()` in a program that unwinds. The thread is joined, then:
+/// - `wait`: a task that panicked has no result (`taken`: nobody drops its
+///   zeros), and the waiter panics in turn with the same message (the check
+///   after leaves); otherwise the result moves out.
+/// - `join`: the result as a `T!`, or the panic as an `Error` ("task panicked:
+///   <message> (at <file>:<line>)"). Nobody else sees that panic.
+/// Either way the handle is given up.
+fn (g: mut LGen) task_wait_unwinding(recv_ty: Ty, inner: Ty, joining: bool, handle: str, blk: str, site: int, ret: Ty) -> str {
+    let done_p = g.blk_field(recv_ty, blk, 1)
+    g.call_rt("task_join", "ptr {done_p}")
+    let pp = g.panic_field(recv_ty, blk)
+    let rec = g.val("load ptr, ptr {pp}")
+    let failed = g.val("icmp ne ptr {rec}, null")
+    let bad = g.label("taskpanic")
+    let good = g.label("taskdone")
+    let after = g.label("taskended")
+    // Where the result goes: a slot of the function (a number is loaded after the join).
+    var slot = ""
+    if joining {
+        slot = g.new_slot(ret)
+    } else if has_value(inner) {
+        slot = g.new_slot(inner)
+    }
+    g.term("br i1 {failed}, label %{bad}, label %{good}")
+    g.open(bad)
+    g.ins("store ptr null, ptr {pp}")
+    if joining {
+        // The slot is zero once, when the function starts: in a loop it has the last result.
+        g.clear(slot, ret)
+        let ep = g.gep_at(ret, slot, res_err_idx(inner))
+        g.call_rt("pan_message", "ptr {ep}, ptr {rec}")
+    } else {
+        g.call_rt("pan_rethrow", "ptr {rec}, i64 {site}, i64 0")
+    }
+    g.term("br label %{after}")
+    g.open(good)
+    if joining {
+        let flag_p = g.gep_at(ret, slot, 0)
+        g.store(flag_p, "i8", "true")
+    }
+    if has_value(inner) {
+        let rp = g.blk_field(recv_ty, blk, 6)
+        if joining {
+            let vp = g.gep_at(ret, slot, 1)
+            g.copy_agg(vp, rp, inner)
+        } else {
+            g.copy_agg(slot, rp, inner)
+        }
+    }
+    g.term("br label %{after}")
+    g.open(after)
+    if has_value(inner) {
+        let taken_p = g.blk_field(recv_ty, blk, 2)
+        g.ins("store i8 1, ptr {taken_p}")
+    }
+    g.drop_at(handle, recv_ty)
+    var out = slot
+    if !joining && has_value(inner) && ll_scalar(inner) != "" {
+        out = g.load(slot, ll_mem(inner))
+    }
+    if !joining {
+        g.pan_check()
+    }
+    return out
+}
+
+/// `m.lock()` where taking the lock can panic (the task holds it already, or it
+/// is poisoned): the lock is not held then, `spare` (a value that was to be
+/// stored, of type `t`; "" for none) dies, and the task leaves.
+fn (g: mut LGen) lock_or_leave(lock: str, site: int, spare: str, t: Ty) {
+    let ok = g.call_rt_val("mutex_lock_ok", "i64", "ptr {lock}, i64 {site}")
+    let got = g.val("icmp ne i64 {ok}, 0")
+    let go = g.label("locked")
+    let no = g.label("refused")
+    g.term("br i1 {got}, label %{go}, label %{no}")
+    g.open(no)
+    if spare != "" {
+        g.drop_at(spare, t)
+    }
+    g.leave_now()
+    g.open(go)
+}
+
+/// Leaves now, from the middle of a block.
+fn (g: mut LGen) leave_now() {
+    let exit = g.unwind_exit()
+    g.term("br label %{exit}")
+}

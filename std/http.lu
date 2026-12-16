@@ -6,6 +6,7 @@
 // `http__serve` is `http.serve`; `Http__` names are internal. In the
 // browser, the JavaScript runtime provides `connect_ws` and `events`.
 
+import "std/io"
 import "std/sys"
 
 /// An HTTP request a server received.
@@ -181,7 +182,7 @@ fn Http__max_connections() -> int {
     return 1024
 }
 
-fn Http__connection(socket: int, handler: fn(Request) -> Response) {
+fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
     // A client that sends nothing for 30 seconds is let go.
     sys.timeout(socket, 30000)
     let read = Http__read(socket) or err {
@@ -190,9 +191,20 @@ fn Http__connection(socket: int, handler: fn(Request) -> Response) {
         return
     }
     if let req = read {
-        Http__respond(socket, handler(req))
+        // The handler runs in a task of its own: if it panics the client gets a 500
+        // and the connection ends as any other (the socket is closed, and the caller
+        // gives the connection back), instead of the panic ending this task halfway.
+        let call = spawn { return handler(req) }
+        let response = call.join() or err { Http__failed(err.message()) }
+        Http__respond(socket, response)
     }
     sys.close(socket)
+}
+
+/// The answer to a request whose handler panicked (`why` is what `join()` said).
+fn Http__failed(why: str) -> Response {
+    io.eprint("http: the handler panicked: {why}")
+    return http__text(500, "internal server error")
 }
 
 /// The next request; `none` when the client closed the connection first.

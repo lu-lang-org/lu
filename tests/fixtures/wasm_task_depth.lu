@@ -1,0 +1,25 @@
+// A task that recurses without ever touching the linear stack (the frames live in
+// registers) would trap the engine ("call stack exhausted"). In WebAssembly a
+// task is held to a fixed depth instead, and running past it panics that task only.
+fn rec(n: int) -> int {
+    if n == 0 {
+        return 0
+    }
+    return 1 + rec(n - 1)
+}
+
+fn main() {
+    let t = spawn {
+        return rec(10000000)
+    }
+    let r = t.join() or err {
+        let parts = err.message().split(" (it ran")
+        print(parts[0])
+        -1
+    }
+    print(r)
+    let ok = spawn {
+        return rec(20000)
+    }
+    print(ok.wait())
+}

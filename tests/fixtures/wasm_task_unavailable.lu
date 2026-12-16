@@ -1,0 +1,30 @@
+// `os.run` has no WebAssembly version: the compiler refuses a program that
+// reaches it, except through an interface value, where it panics when it runs.
+// In a task that panic ends the task only, and `join` gives it back.
+import "std/os"
+
+interface Runner {
+    fn go() -> int!
+}
+
+struct Echo {
+    word: str
+}
+
+fn (e: Echo) go() -> int! {
+    return os.run("echo", [e.word])
+}
+
+fn main() {
+    let r: Runner = Echo{ word: "hi" }
+    let t = spawn {
+        let code = r.go() or err { -2 }
+        print("unreachable {code}")
+        return code
+    }
+    let n = t.join() or err {
+        print(err.message())
+        -1
+    }
+    print(n)
+}

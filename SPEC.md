@@ -527,7 +527,7 @@ fn (x: mut T) drop() { ... }
 
 #### What is not dropped
 
-- **A panic in `main` aborts the program** (§8): no drops run. A panic inside a task of a program built by the C backend unwinds that task instead: the drops of everything it owns run, innermost first (§8). Other backends still abort on every panic.
+- **A panic in `main` aborts the program** (§8): no drops run. A panic in a spawned task unwinds that task instead and runs its drops (§8, "Panics"), in the C, LLVM and WebAssembly backends. Values being built inside the runtime, and values already moved into a call that has not started, are not dropped (a leak, never a double free). During unwinding, drops run with the capabilities in force where the panic happened. JavaScript runs no drops (below), so a panic in a task there ends the task and nothing is dropped.
 - `os.exit` runs no drops.
 - Tasks still running when `main` returns are not dropped, and neither are the values they own.
 
@@ -540,6 +540,7 @@ Values reachable only from each other are never freed. Cycles of handles (`Share
 - Dropping a `Task` handle **detaches** the task. Its result is dropped by whichever side finishes last: the task if no one is waiting, otherwise the code that calls `wait()`.
 - Values left in a channel are dropped when its last handle dies.
 - Values moved into a task are dropped by the task when it ends.
+- A task that panics drops what it owns on the way out, including its handles: a channel it held loses a count, but is not closed. A receiver waiting for that task's values keeps waiting; close the channel from the code that sees the panic (`join()`).
 - A `scope` ends only after its tasks have dropped what they own, so a `drop` method that blocks on something only code after the scope can provide (for example an unbuffered send) keeps the scope from ending.
 
 #### The browser
@@ -856,15 +857,23 @@ Otherwise `err` has the general `Error` type, and every typed error is converted
 
 ### Panics
 
-`panic(msg)` is for bugs, not for expected failures. A panic in `main` **aborts the program** with a message and exit code 101; no `drop` runs. In the C backend a panic in a spawned task is local to it (the JavaScript, WebAssembly and LLVM backends still abort the whole program):
+`panic(msg)` is for bugs, not for expected failures. A panic in `main` **aborts the program** with a message and exit code 101: no `drop` runs.
 
-- The task unwinds: what it owns is dropped (§6, "Destruction"), innermost frame first and the newest local first in each. A `drop` that panics while the task is already unwinding aborts the program, with both messages.
+A panic in a spawned task ends **that task only**. Nothing inside the task can catch it; the code that waits for the task sees it:
+
+- The task unwinds: each function it was running returns at once, dropping what it owns as a `?` would (§6, "Destruction"), innermost frame first and the newest local first in each. A `scope` it leaves waits for its own tasks first, and a `Mutex` whose `with` it leaves is poisoned (§9). A `drop` that panics while the task is already unwinding aborts the program, with both messages; a `drop` that panics otherwise (at the end of a block, in an assignment) is a panic of the task like any other, and nothing after it runs.
 - `t.join()` gives `T!`: the result, or an `Error` "task panicked: <message> (at <file>:<line>)". `t.wait()` panics in the waiter instead, with the same message and a note of where it waited.
-- A `scope` waits for all its tasks, even after one panicked, and then panics with the first panic nobody saw (in spawn order) and reports the others on stderr.
-- A task nobody waits for or joins prints `panic in task: <message>` when its handle is dropped, and `main` then exits with 101 at its normal end.
-- A `Mutex` whose `with` closure panicked is poisoned: later uses panic with "the Mutex is poisoned: a task panicked while holding it".
+- A `scope` waits for all its tasks, even after one panicked, and then panics with the first panic of its tasks (in spawn order) that nobody waited for or joined; it reports the others on stderr.
+- A panic nobody can see any more (the task's handle was dropped, and the task is not in a scope that takes it) is printed on stderr as `panic in task: <message>`, the program goes on, and it exits with 101 when `main` returns.
+- Every runtime panic counts (an index out of bounds, an integer overflow, a send on a closed channel, a poisoned Mutex), and so does `panic(msg)`.
 
-Catching a panic anywhere else is not possible. (The full account of the design is still to be written: §16.)
+What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (the C and LLVM backends crash, as any native program does; give a deep recursion a thread of its own and a bigger stack with care); and the panics of the WebAssembly scheduler.
+
+The backends differ in these ways:
+
+- **C and LLVM** unwind by return-flag propagation. It is compiled only into programs that spawn, so every other program (and the compiler) is exactly what it was.
+- **WebAssembly** is the same code. A task there that recurses more than 100000 calls deep, or runs out of its linear stack, panics instead of trapping ("a task's stack overflowed in WebAssembly"); the limit can be changed with `-DLU_WASM_MAX_DEPTH=<n>` in `LU_CFLAGS`. Programs that spawn are larger, because of the checks of the unwinding and what Asyncify adds around them (measured against the compiler before M19: a program of 100 KB grew by 17 %, one of 130 KB by 61 %, one of 500 KB by 35 %). `-Os` or `-Oz` in `LU_CFLAGS` trades speed for size (`-Oz` brings the largest of them to +22 %, and runs about 25 % slower).
+- **JavaScript** ends the task with the same messages and observation rules, but runs no drops (§6, "The browser"). A stack overflow in a task there is still a fatal error of the whole program: the engine's `RangeError` is not a Lu panic.
 
 ---
 
@@ -875,7 +884,7 @@ Catching a panic anywhere else is not possible. (The full account of the design 
 - Tasks are lightweight green threads, scheduled M:N over OS threads with work stealing.
 - Blocking operations (I/O, channel ops, `sleep`) park the task, not the OS thread.
 - There is no `async`/`await`. Any function can be called from any task.
-- Each task runs on its own OS thread, with the same semantics (only the cost differs), and a panic in any task aborts the program, as everywhere.
+- Each task runs on its own OS thread, with the same semantics (only the cost differs). A panic ends the task it happens in (§8, "Panics"); one in `main` ends the program.
 
 ### spawn
 
@@ -892,6 +901,7 @@ let result = t.wait()         // Task[T].wait() -> T
 - `spawn f(a, b)` is short for `spawn { return f(a, b) }`: the variables in the arguments are moved into the task, which evaluates them.
 - The variables a task uses are **moved** into it (copy types are copied), so the task owns them and may modify them; the spawning code cannot use them afterwards.
 - `t.wait()` blocks until the task finishes and returns its result. It consumes the handle: a task is waited for at most once, and a `Task` cannot be cloned.
+- `t.join()` is `wait()` that gives `T!`: an error when the task panicked, instead of panicking in turn. It also consumes the handle.
 - If a `Task` handle is dropped, the task keeps running detached, and its result is dropped by whichever side finishes last. When `main` returns, the program ends, with any tasks still running (they, and what they own, are not dropped).
 
 **Rule:** anything that crosses into a spawned task is moved, copied, or handle-copied. Borrowing a local variable from a detached task is a compile error:
@@ -955,7 +965,7 @@ fn sum_parallel(nums: []int) -> int {
 - A `scope` cannot be left early: `return`, `break`, `continue` and a `?` that would leave it are errors inside it (inside a `try` within the scope, `?` is fine).
 - A variable that a task of the scope borrows cannot be moved until the scope ends. Calling a borrowed function (a function-typed parameter) counts as modifying it, since the closure behind it may modify what it borrows.
 
-A panic inside a `scope`, as anywhere, aborts the program: the remaining tasks are not joined.
+A panic in a task of the scope does not stop the others: the scope waits for all of them, then panics with the first panic (in the order the tasks were spawned) that no `wait()` or `join()` saw; the other panics are reported on stderr. A panic in the scope's own code also waits for the tasks before it leaves the scope (so what they borrow is still alive). Keep the handle and `join()` it to deal with a task's panic inside the scope. There is no cancellation: the siblings of a task that panicked run to their end.
 
 A `scope` can also bound what the code inside it spends: `scope(Limits{ tokens: 50_000, time: 30s }) { ... }` (§10, "Budgets").
 
@@ -980,6 +990,8 @@ hits.add(1)
 ```
 
 `Mutex[T]`, `Shared[T]`, `Weak[T]` and `Atomic[int]` are handles: copying one (into tasks, too) gives access to the same value.
+
+If a task panics inside `with`, the `Mutex` is *poisoned*: the lock is released (its value may be half changed), and every later `with`, `get` and `set` panics with `the Mutex is poisoned: a task panicked while holding it`. A task that locks a `Mutex` it already holds panics too, instead of waiting for itself.
 
 | Type | Created with | Methods |
 |---|---|---|
@@ -1131,7 +1143,7 @@ The **output type is the contract**:
 
 ### Concurrent tool calls
 
-When the model requests several tools in one turn, `ask` runs them **in parallel**, each in its own task. Tools follow the normal concurrency rules from §9, so parallel tool execution is data-race free by construction.
+When the model requests several tools in one turn, `ask` runs them **in parallel**, each in its own task. Tools follow the normal concurrency rules from §9, so parallel tool execution is data-race free by construction. A tool that panics fails its call and nothing else: the model gets the result `error: the tool panicked: <message>`, as for any tool that fails, the other tools of the turn finish, and a durable run journals it like any result (so a replay does not run the tool again).
 
 Agents compose with the rest of the language:
 
@@ -1633,7 +1645,7 @@ let run = durable.run(store, "invoices", "1")?   // opens the run, or starts it
 
 | `Run` | |
 |---|---|
-| `step(name, f)` | `T!`, for `f: fn() -> T!`. The first time, it runs `f` and records the result. When the run is opened again, it gives the recorded result without running `f`. **At least once**: if the process stops after `f` acted but before its result was recorded, `f` runs again. A failure is not recorded, so the step runs again next time. |
+| `step(name, f)` | `T!`, for `f: fn() -> T!`. The first time, it runs `f` and records the result. When the run is opened again, it gives the recorded result without running `f`. **At least once**: if the process stops after `f` acted but before its result was recorded, `f` runs again. A failure is not recorded, so the step runs again next time. A step whose function panics (in a task, §8) records nothing either. |
 | `step_once(name, f)` | The same, **at most once**: it records that `f` starts before running it. If the run is opened again and finds a start with no result, it does not run `f`, and the step fails with `` step `<name>` may have run before the program stopped, so it is not run again `` |
 | `ask(name, agent, prompt)` | `T!` for an `Agent[T]`: `agent.ask(prompt)`, journaled (below). The name is written like a run id (it is part of the ids of the calls) and is unique among the asks of the run |
 | `ask_about(name, agent, prompt, data)`, `stream(name, agent, prompt)` | the same for `ask_about` and `stream` |
@@ -2351,6 +2363,7 @@ fn main() -> ! {
 - `WebSocket`: `send(text) -> !`, `receive() -> ?str!` (`none` once closed; pings are answered), `close()`.
 - `http.serve_n(addr, count, handler) -> !` serves `count` connections, waits for them to finish and returns, closing the listener: a server that ends, for tests and one-shot tools.
 - `std/http` serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
+- A handler that panics answers `500` (`internal server error`, and the panic on stderr); the socket is closed, the connection is given back, and the server goes on. The handler of each request runs in a task of its own.
 - Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
 - A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
 
@@ -2538,7 +2551,8 @@ Being honest about the cost of "no lifetimes":
 | Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. A `str` slice shares its buffer instead. |
 | Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
 | Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; break them with `Weak[T]`. |
-| Panics | Unwinding runs `drop` | A panic in a task unwinds it (C backend); in `main` it aborts and no drops run. |
+| Panics | Unwinding runs `drop` | A panic in `main` aborts; in a task it unwinds that task (drops run) and the waiter sees it (§8). Programs that spawn pay a check after each call that can panic (under 1 % of run time in the measurements; WebAssembly code of such a program grows by 17 to 61 %, see §8; a native recursion that clang used to turn into a loop (`1 + f(n - 1)`) now keeps its frames, about 48 bytes each). Nothing can catch a panic in the middle of a task. |
+| Stack overflow in a task | Aborts (stack overflow) | Native: the process crashes. WebAssembly: the task panics. JavaScript: the whole program fails (the engine's error is not a panic). |
 
 ---
 
@@ -2598,7 +2612,8 @@ fn main() -> ! {
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
 - Cancellation of tasks inside `scope` (cooperative tokens?).
-- **Destruction:** panics local to a task in the JavaScript, WebAssembly and LLVM backends (the C backend has them, §8); how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run; a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
+- **Panics in tasks:** recovering a poisoned `Mutex`; cancelling the siblings of a task that panicked in a `scope` (it needs cancellation points); closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
+- **Destruction:** how a `drop` that touches a capability (a file, the network) is checked against `uses` at the places it can run; a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
 
@@ -2675,3 +2690,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M16 | Durable runs (§10, "Durable runs"). `std/durable` with a `RunStore` interface and a file store (synced appends, `flock`). `run.step`, `step_once` and `ask`, journaled and replayed by name. The agent loop journals its turns, results, waits and decisions. Labels, `untrusted_from` and waiting calls survive a restart. A run without `approvals` suspends, and `durable.decide` answers it from another process. A `start` record is synced before each way out: one that was running at a crash is in doubt and runs at most once (a person decides, `in_doubt` on the `ToolCall` and in the events), or again with `durable.key()` when marked `.idempotent()` (listed by `lu caps`); a read-only tool runs again. Versioned journals (the record of the way out and the run's version win over new code); compile-time checks of journaled types and step functions; a test harness that kills and restarts programs; `examples/durable_invoices.lu`. The usage and time of each turn are M17; the remaining limits are in "Limits" | Done |
 | M17 | Budgets (§10, "Budgets"). `Duration` literals. `Budget`, `Limits` and `scope(...)`, carried by tasks like capabilities; a nested budget gets the least of what each level has left, with atomic accounting. `ModelRequest.max_tokens` and `ModelResponse.usage` from every provider and the mock, and `ai.priced`. The agent loop charges every model call (the output held back before the call, the usage settled after), `Agent.limits` gives each ask a budget, and the `usage` event reports each answer. The points that check a budget fail at once when it runs out. On a durable resume, the recorded usage and time of the turns and tools are charged again. `examples/budget_research.lu`. The limits are in "Limits and not yet" | Done |
 | M18 | `Weak[T]` (§6, "Shared ownership"): `Weak(shared)` and `upgrade() -> ?Shared[T]`. A `Shared` block has a weak count next to its strong one: the value dies with the last `Shared`, the block with the last `Weak`, and `upgrade` is a compare-and-swap that never brings a dead value back. Cycles broken with `Weak` free everything (the memory suite checks it). In JavaScript a `Weak` keeps its value. `examples/weak_tree.lu` | Done |
+| M19 | Panics local to a task (§8, "Panics"): a panic in a spawned task unwinds that task, running its drops, waiting for the tasks of the scopes it leaves and poisoning the Mutexes it held; `wait()` passes it on, `Task.join() -> T!` gives it as an error, a `scope` panics with its tasks' first unobserved panic, a panic nobody sees is reported and makes the exit code 101; `main` still aborts. Return-flag propagation in the C, WebAssembly and LLVM backends, compiled only into programs that spawn (a task that recurses too deep in WebAssembly panics); JavaScript ends the task the same way but runs no drops. `std/ai` turns a tool's panic into its error result, `std/http` answers 500, and a durable step that panics records nothing | Done |

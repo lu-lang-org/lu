@@ -93,11 +93,13 @@ fn ir_inline_rt(name: str) -> str {
 }
 
 /// Every runtime function the IR can call.
-fn rt_table() -> []RtFn {
+fn rt_table(unwind: bool) -> []RtFn {
+    // In a program that unwinds a panic in a task returns (SPEC §8), and the IR leaves.
+    let ends = !unwind
     return [
-        rt_fn("panic", "lu_panic", RtTy.Void, [RtTy.Ptr, RtTy.I64], true),
-        rt_fn("panic_str", "lu_panic_str", RtTy.Void, [RtTy.Str, RtTy.I64], true),
-        rt_fn("index_panic", "lu_index_panic", RtTy.Void, [RtTy.I64, RtTy.I64, RtTy.I64], true),
+        rt_fn("panic", "lu_panic", RtTy.Void, [RtTy.Ptr, RtTy.I64], ends),
+        rt_fn("panic_str", "lu_panic_str", RtTy.Void, [RtTy.Str, RtTy.I64], ends),
+        rt_fn("index_panic", "lu_index_panic", RtTy.Void, [RtTy.I64, RtTy.I64, RtTy.I64], ends),
         rt_fn("print", "lu_print", RtTy.Void, [RtTy.Str], false),
         rt_fn("int_to_str", "lu_int_to_str", RtTy.Str, [RtTy.I64], false),
         rt_fn("duration_to_str", "lu_duration_to_str", RtTy.Str, [RtTy.I64], false),
@@ -237,7 +239,20 @@ fn rt_table() -> []RtFn {
         rt_fn("ws_close", "lu_ws_close", RtTy.Void, [RtTy.I64, RtTy.Bool], false),
         rt_fn("ws_accept_key", "lu_ws_accept_key", RtTy.Str, [RtTy.Str], false),
         rt_fn("ws_new_key", "lu_ws_new_key", RtTy.Str, [], false),
-        rt_fn("script", "lu_hl_script", RtTy.Str, [], false)
+        rt_fn("script", "lu_hl_script", RtTy.Str, [], false),
+        // Panics that unwind a task (`llunwind.lu`); only a program that spawns uses them.
+        rt_fn("pan_mine", "lu_hl_pan_mine", RtTy.Bool, [], false),
+        rt_fn("pan_suspend", "lu_pan_suspend", RtTy.Void, [], false),
+        rt_fn("pan_resume", "lu_pan_resume", RtTy.Void, [], false),
+        rt_fn("pan_report", "lu_pan_report", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("pan_message", "lu_pan_message", RtTy.Str, [RtTy.Ptr], false),
+        rt_fn("pan_rethrow", "lu_hl_pan_rethrow", RtTy.Void, [RtTy.Ptr, RtTy.I64, RtTy.I64], false),
+        rt_fn("task_enter", "lu_hl_task_enter", RtTy.Void, [], false),
+        rt_fn("task_leave", "lu_hl_task_leave", RtTy.Void, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("scope_add3", "lu_hl_scope_add3", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("scope_take", "lu_scope_wait_panic", RtTy.Ptr, [RtTy.Ptr], false),
+        rt_fn("mutex_lock_ok", "lu_mutex_lock", RtTy.Bool, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("mutex_after", "lu_hl_mutex_after", RtTy.Void, [RtTy.Ptr], false)
     ]
 }
 
@@ -382,7 +397,8 @@ fn shim_helpers() -> []str {
     c.push("\}\n")
 
     c.push("static lu_ll_list lu_hl_str_split(lu_str s, lu_str sep, int64_t line) \{\n")
-    c.push("    if (sep.len == 0) lu_panic(\"split: the separator is empty\", line);\n")
+    // (in a task that unwinds the panic returns: the caller looks for it)
+    c.push("    if (sep.len == 0) \{ lu_panic(\"split: the separator is empty\", line); return (lu_ll_list)\{0\}; \}\n")
     c.push("    lu_ll_list out = \{0\};\n")
     c.push("    int64_t start = 0;\n")
     c.push("    for (int64_t i = 0; i + sep.len <= s.len;) \{\n")
@@ -442,7 +458,9 @@ fn shim_helpers() -> []str {
     // a `select` case is four fields (a flag, the channel, the data and where the
     // result goes), a lock fits the slot of a Mutex, and a budget or an atomic is
     // a value and a count.
-    c.push("_Static_assert(sizeof(lu_scope) == 40 && _Alignof(lu_scope) == 8, \"lu_scope does not have the layout of program.ll\");\n")
+    // (a scope of a program that unwinds has the word of `take` too)
+    c.push("#ifdef LU_UNWIND\n#define LU_LL_SCOPE_SIZE 48\n#else\n#define LU_LL_SCOPE_SIZE 40\n#endif\n")
+    c.push("_Static_assert(sizeof(lu_scope) == LU_LL_SCOPE_SIZE && _Alignof(lu_scope) == 8, \"lu_scope does not have the layout of program.ll\");\n")
     c.push("_Static_assert(sizeof(lu_case) == 32 && _Alignof(lu_case) == 8 && offsetof(lu_case, send) == 0 && offsetof(lu_case, chan) == 8 && offsetof(lu_case, data) == 16 && offsetof(lu_case, ok) == 24, \"lu_case does not have the layout of program.ll\");\n")
     c.push("_Static_assert(sizeof(lu_lock_t) <= 96 && _Alignof(lu_lock_t) <= 8, \"program.ll gives the lock of a Mutex 96 bytes\");\n")
     c.push("_Static_assert(sizeof(lu_atomic) == 16 && _Alignof(lu_atomic) == 8 && offsetof(lu_atomic, rc) == 8, \"lu_atomic does not have the layout of program.ll\");\n")
@@ -544,11 +562,39 @@ fn shim_helpers() -> []str {
     return c
 }
 
+/// What the IR of a program that unwinds a panic in a task needs of the
+/// runtime that a wrapper of one call does not give. `lu_ll_pan_any_p` is
+/// where the IR finds the count of the threads that unwind (a plain load).
+fn unwind_helpers() -> []str {
+    var c: []str = []
+    c.push("int64_t *const lu_ll_pan_any_p = &lu_pan_any;\n")
+    c.push("static bool lu_hl_pan_mine(void) \{ return lu_pan_cur != NULL; \}\n")
+    // The thread of a task: its panics are recorded from here on; and the end of its
+    // body (`taken`: a task that panicked has no result, and nobody must drop its zeros).
+    c.push("static void lu_hl_task_enter(void) \{ lu_catchable = true; \}\n")
+    c.push("static void lu_hl_task_leave(void *slot, void *taken) \{\n")
+    c.push("    if (!lu_pan_cur) return;\n")
+    c.push("    *(lu_panic_rec **)slot = lu_pan_take();\n")
+    c.push("    *(uint8_t *)taken = 1;\n")
+    c.push("    lu_caps_leave(lu_caps_base);\n")
+    c.push("    lu_budget_leave(lu_budget_base);\n")
+    c.push("\}\n")
+    c.push("static void lu_hl_pan_rethrow(void *p, int64_t line, int64_t in_scope) \{ lu_pan_rethrow(p, line, in_scope != 0); \}\n")
+    c.push("static void lu_hl_scope_add3(void *s, void *done, void *task, void *release, void *take) \{\n")
+    c.push("    lu_scope_add3(s, done, task, (void (*)(void *))release, (lu_panic_rec *(*)(void *))take);\n")
+    c.push("\}\n")
+    c.push("static void lu_hl_mutex_after(void *l) \{\n")
+    c.push("    if (LU_PANICKING()) lu_mutex_poison(l);\n")
+    c.push("    lu_mutex_unlock(l);\n")
+    c.push("\}\n")
+    return c
+}
+
 /// The C file of a program: the runtime, the helpers for lists and maps, the
 /// wrappers the IR uses (`used`, by name) and `main`. `paths` are the source
 /// files, for the panic messages, and `script` the browser part of the program
 /// (what `http.script()` serves).
-fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str) -> str {
+fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool) -> str {
     var quoted: []str = []
     for p in paths {
         quoted.push("\"{c_string(p)}\"")
@@ -556,6 +602,10 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str) -> str {
     var out: []str = []
     out.push("/* Generated by lu --llvm: the runtime, and the way into it for program.ll. Do not edit. */\n")
     out.push("#define LU_FILES \{{quoted.join(", ")}\}\n")
+    if unwind {
+        // A panic in a task unwinds it (SPEC §8, "Panics"; see `llunwind.lu`).
+        out.push("#define LU_UNWIND 1\n")
+    }
     out.push(runtime)
     out.push("\n#include <stddef.h>\n")
     // The IR mirrors the layout of `lu_str`; a runtime that changes it breaks the build.
@@ -564,7 +614,12 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str) -> str {
     for h in shim_helpers() {
         out.push(h)
     }
-    for f in rt_table() {
+    if unwind {
+        for h in unwind_helpers() {
+            out.push(h)
+        }
+    }
+    for f in rt_table(unwind) {
         if used.has(f.name) && !rt_inline(f.name) {
             out.push(rt_wrapper(f))
         }
@@ -573,7 +628,14 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str) -> str {
     out.push("int main(int argc, char **argv) \{\n")
     out.push("    lu_argc = argc;\n")
     out.push("    lu_argv = argv;\n")
-    out.push("    return lu_ll_main();\n")
+    if unwind {
+        // A panic that nobody saw (a task nobody waited for) still fails the program.
+        out.push("    int code = lu_ll_main();\n")
+        out.push("    if (code == 0 && __atomic_load_n(&lu_unobserved, __ATOMIC_RELAXED) > 0) code = LU_PANIC_EXIT;\n")
+        out.push("    return code;\n")
+    } else {
+        out.push("    return lu_ll_main();\n")
+    }
     out.push("\}\n")
     return out.join("")
 }

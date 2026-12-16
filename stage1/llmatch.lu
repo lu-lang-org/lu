@@ -335,7 +335,7 @@ fn (g: mut LGen) match_into(e: Expr, slot: str, t: Ty) {
                 g.at = e.span.start
                 let text = g.cstr("unreachable match")
                 g.call_rt("panic", "ptr {text}, i64 {site_of(position(g.lt, e.span.start))}")
-                g.term("unreachable")
+                g.panic_exit()
             }
             g.open(end_l)
         }

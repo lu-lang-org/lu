@@ -1,0 +1,76 @@
+// A tool that panics does not end the agent (SPEC §8 "Panics", §10 "Agents"):
+// the tools of a turn run in tasks, and the panic of one becomes the error
+// result of that call, like any other failure of a tool. The other tools of the
+// turn finish, and the model answers with all the results.
+import "std/ai"
+
+/// Doubles a number.
+fn double(
+    /// The number to double.
+    n: int,
+) -> int {
+    return n * 2
+}
+
+/// Reads an entry of a table that is empty.
+fn lookup(
+    /// The entry.
+    i: int,
+) -> int {
+    let table: []int = []
+    return table[i]
+}
+
+/// Divides by zero.
+fn crash() -> int {
+    let zero = 0
+    return 1 / zero
+}
+
+struct Scripted {
+    calls: Atomic[int]
+}
+
+fn call(id: str, name: str, input: str) -> ToolCall! {
+    return ToolCall{ id: id, name: name, input: json(input)? }
+}
+
+fn (m: Scripted) complete(request: ModelRequest) -> ModelResponse! {
+    if m.calls.add(1) == 1 {
+        let calls = [
+            call("a", "double", "\{\"n\": 4\}")?,
+            call("b", "lookup", "\{\"i\": 3\}")?,
+            call("c", "crash", "\{\}")?,
+        ]
+        return ModelResponse{ text: "", tool_calls: calls }
+    }
+    var parts: []str = []
+    for message in request.messages {
+        if message.role == "tool" {
+            // The panic says where it happened: only its message is shown.
+            let at = message.content.find(" (at ")
+            if let i = at {
+                parts.push("{message.tool_call_id}: {message.content.slice(0, i)}")
+            } else {
+                parts.push("{message.tool_call_id}: {message.content}")
+            }
+        }
+    }
+    return ModelResponse{ text: parts.join("\n"), tool_calls: [] }
+}
+
+fn main() -> ! {
+    let worker: Agent[str] = Agent{
+        model: Scripted{ calls: Atomic(0) },
+        instructions: "Use the tools.",
+        tools: [ai.tool(double), ai.tool(lookup), ai.tool(crash)],
+    }
+    print(worker.ask("go")?)
+    // The agent is still good: a second ask works.
+    let again: Agent[str] = Agent{
+        model: Scripted{ calls: Atomic(0) },
+        instructions: "Use the tools.",
+        tools: [ai.tool(double), ai.tool(lookup), ai.tool(crash)],
+    }
+    print(again.ask("again")?.len() > 0)
+}

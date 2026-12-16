@@ -1,0 +1,54 @@
+// js: no, serves HTTP
+// wasm: no, serves HTTP
+// A handler that panics answers 500 (SPEC §8 "Panics", §10): the handler runs in a
+// task of its own, so the panic ends that task and not the connection's. The socket
+// is closed and the connection is given back; the server keeps serving. The
+// server turns away connections past 1024 that are alive, so serving more than
+// that many panics and then a good request shows that none was kept.
+import "std/http"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    if req.path == "/boom" {
+        let xs: []int = []
+        return http.text(200, "never {xs[3]}")
+    }
+    return http.text(200, "fine {req.path}")
+}
+
+fn first(url: str) -> str {
+    for attempt in 0..500 {
+        let body = http.get(url, []) or err {
+            if err.message().starts_with("HTTP ") {
+                return err.message()
+            }
+            time.sleep(10)
+            continue
+        }
+        return body
+    }
+    return "the server never listened"
+}
+
+fn main() -> ! {
+    spawn {
+        http.serve("127.0.0.1:18937", handle) or err { print("serve failed: {err.message()}") }
+    }
+    print(first("http://127.0.0.1:18937/before"))
+    print(first("http://127.0.0.1:18937/boom"))
+    let refused = Atomic(0)
+    scope {
+        for t in 0..10 {
+            spawn {
+                for i in 0..110 {
+                    let r = http.get("http://127.0.0.1:18937/boom", []) or err { err.message() }
+                    if !r.starts_with("HTTP 500") {
+                        refused.add(1)
+                    }
+                }
+            }
+        }
+    }
+    print("answers that were not a 500: {refused.get()}")
+    print(http.get("http://127.0.0.1:18937/after", [])?)
+}

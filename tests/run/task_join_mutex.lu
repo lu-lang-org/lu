@@ -1,6 +1,4 @@
-// js: no, a panic in a task unwinds only in the C backend so far
-// wasm: no, a panic in a task unwinds only in the C backend so far
-// llvm: no, a panic in a task unwinds only in the C backend so far
+// js: no, the program has `drop` methods, which JavaScript cannot run (task_panics_plain.lu has none)
 // A task that panics inside `Mutex.with` poisons the Mutex: the lock is
 // released (nobody deadlocks) and every later use panics, while a task that
 // only panics near it leaves it alone. `join` catches the panics, `scope` in

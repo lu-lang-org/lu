@@ -1,6 +1,4 @@
-// js: no, a panic in a task unwinds only in the C backend so far
-// wasm: no, a panic in a task unwinds only in the C backend so far
-// llvm: no, a panic in a task unwinds only in the C backend so far
+// js: no, the program has `drop` methods, which JavaScript cannot run (task_panics_plain.lu has none)
 // Every runtime panic in a task unwinds it, wherever it happens: index, slice,
 // division, overflow, list methods with a closure, interface calls, a failing
 // assignment target, a closed channel, a function value. Each worker owns a

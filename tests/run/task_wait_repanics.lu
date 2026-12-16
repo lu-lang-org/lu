@@ -1,7 +1,5 @@
 // panic: boom in worker
-// js: no, a panic in a task unwinds only in the C backend so far
-// wasm: no, a panic in a task unwinds only in the C backend so far
-// llvm: no, a panic in a task unwinds only in the C backend so far
+// js: no, the program has `drop` methods, which JavaScript cannot run (task_wait_repanics_plain.lu has none)
 // A panic in a task unwinds the task (its locals are dropped, innermost first)
 // and `wait` panics in turn in the waiter, which here is `main`.
 struct Guard {
@@ -23,7 +21,7 @@ fn inner() -> int {
 
 fn main() {
     let outer = Guard{ name: "main" }
-    // `join` is what makes the LLVM backend refuse this program (see the header).
+    // `join` of a task that does not panic gives its result.
     let probe = spawn {
         return 1
     }

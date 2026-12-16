@@ -93894,7 +93894,7 @@ $main(function* () { return f_main(); }, false);
 === tests/run/agent_server.lu (exit 1)
 --- stderr
 error: `http.serve` is not available in the browser
-  --> tests/run/agent_server.lu:64:9
+  --> tests/run/agent_server.lu:63:9
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found
@@ -93910,7 +93910,7 @@ function* f_main() {
     if (!t1.ok) {
         return t1;
     }
-    $print($at(t1.v, 0, "tests/run/agents.lu:48").title);
+    $print($at(t1.v, 0, "tests/run/agents.lu:47").title);
     const l_model_2 = f_mock__model([f_mock__tool_call("search_web", "{\"query\": \"fusion\", \"limit\": 2}"), f_mock__answer__T6Answer(({ summary: "Fusion joins nuclei.", sources: ["https://example.org/fusion"] }))]);
     const t3 = (yield* m_15Agent__T6Answer_ask(f_researcher(l_model_2), "What is nuclear fusion?"));
     if (!t3.ok) {
@@ -93918,7 +93918,7 @@ function* f_main() {
     }
     const l_answer_4 = t3.v;
     $print(l_answer_4.summary);
-    $print($at(l_answer_4.sources, 0, "tests/run/agents.lu:56"));
+    $print($at(l_answer_4.sources, 0, "tests/run/agents.lu:55"));
     let l_hello_5 = f_greeter();
     l_hello_5.model = f_mock__model([f_mock__text("Hola, Ana")]);
     const t6 = (yield* m_8Agent__s_ask(l_hello_5, "I'm Ana"));
@@ -96794,7 +96794,7 @@ function* f_main() {
     }
     $print(t102);
     let l_negative_105 = f_agent(f_mock__model([f_mock__text("never asked")]));
-    const l_minus_one_106 = $sub(0, 1, "tests/run/agents_budget.lu:194");
+    const l_minus_one_106 = $sub(0, 1, "tests/run/agents_budget.lu:193");
     l_negative_105.limits = ({ tokens: l_minus_one_106, micro_usd: 0, time: 0 });
     let t107;
     const t108 = (yield* m_8Agent__s_ask(l_negative_105, "go"));
@@ -98446,7 +98446,7 @@ function* f_room(l_limit_1, l_tasks_2, l_asks_3) {
         const t10 = l_running_7;
         for (let t11 = 0; t11 < t10.length; t11++) {
             const l_t_12 = t10[t11];
-            l_failed_5 = $add(l_failed_5, (yield* $wait(l_t_12)), "tests/run/agents_budget_concurrent.lu:106");
+            l_failed_5 = $add(l_failed_5, (yield* $wait(l_t_12)), "tests/run/agents_budget_concurrent.lu:105");
         }
     }
     (yield* $scope_wait(t6));
@@ -98469,7 +98469,7 @@ function* f_round(l_limit_13, l_tasks_14) {
     (yield* $scope_wait(t16));
     $budget_pop();
     const l_used_19 = m_6Budget_spent(l_b_15).tokens;
-    $print(("limit " + String(l_limit_13) + ", " + String(l_tasks_14) + " tasks: used within the bound: " + String((l_used_19 <= $add(l_limit_13, $mul(l_tasks_14, 100, "tests/run/agents_budget_concurrent.lu:64"), "tests/run/agents_budget_concurrent.lu:64"))) + ", spent something: " + String((l_used_19 > 0))));
+    $print(("limit " + String(l_limit_13) + ", " + String(l_tasks_14) + " tasks: used within the bound: " + String((l_used_19 <= $add(l_limit_13, $mul(l_tasks_14, 100, "tests/run/agents_budget_concurrent.lu:63"), "tests/run/agents_budget_concurrent.lu:63"))) + ", spent something: " + String((l_used_19 > 0))));
     const t20 = [];
     {
         (yield* f_budget__enter(({ d: l_b_15, vt: vt_14Budget__Scoped_T6Budget })));
@@ -98477,7 +98477,7 @@ function* f_round(l_limit_13, l_tasks_14) {
         if ((l_used_19 >= l_limit_13)) {
             t21 = 0;
         } else {
-            t21 = $sub(l_limit_13, l_used_19, "tests/run/agents_budget_concurrent.lu:67");
+            t21 = $sub(l_limit_13, l_used_19, "tests/run/agents_budget_concurrent.lu:66");
         }
         const l_expected_22 = t21;
         const t23 = f_budget__left_tokens();
@@ -98513,7 +98513,7 @@ function* f_asks_in_a_row(l_asks_29) {
         if (t34.ok) {
         } else {
             const l_err_35 = t34.e;
-            l_failed_31 = $add(l_failed_31, 1, "tests/run/agents_budget_concurrent.lu:88");
+            l_failed_31 = $add(l_failed_31, 1, "tests/run/agents_budget_concurrent.lu:87");
         }
     }
     return l_failed_31;
@@ -98535,7 +98535,7 @@ function* f_work() {
                 return l_asks_38;
             }
         }
-        l_asks_38 = $add(l_asks_38, 1, "tests/run/agents_budget_concurrent.lu:51");
+        l_asks_38 = $add(l_asks_38, 1, "tests/run/agents_budget_concurrent.lu:50");
     }
     return l_asks_38;
 }
@@ -101403,13 +101403,13 @@ $main(function* () { return (yield* f_main()); }, false);
 === tests/run/agents_budget_huge.lu (exit 1)
 --- stderr
 error: this integer does not fit in JavaScript, where `int` holds at most 2^53 - 1
-  --> tests/run/agents_budget_huge.lu:19:23
+  --> tests/run/agents_budget_huge.lu:18:23
 
 error: this integer does not fit in JavaScript, where `int` holds at most 2^53 - 1
-  --> tests/run/agents_budget_huge.lu:19:50
+  --> tests/run/agents_budget_huge.lu:18:50
 
 error: this integer does not fit in JavaScript, where `int` holds at most 2^53 - 1
-  --> tests/run/agents_budget_huge.lu:25:56
+  --> tests/run/agents_budget_huge.lu:24:56
 
 3 errors found
 === tests/run/agents_budget_stream.lu (exit 0)
@@ -101435,14 +101435,14 @@ function* f_main() {
         const l_spent_7 = m_6Budget_spent(l_b_4).tokens;
         $print(("the agent has spent something: " + String(((l_spent_7 > 0) && (l_spent_7 < 620)))));
         const t8 = f_budget__left_tokens();
-        $print(("what is left is the limit less what was spent: " + String(((t8 !== null ? t8 : -1) === $sub(100000, l_spent_7, "tests/run/agents_budget_stream.lu:37")))));
+        $print(("what is left is the limit less what was spent: " + String(((t8 !== null ? t8 : -1) === $sub(100000, l_spent_7, "tests/run/agents_budget_stream.lu:36")))));
         let l_count_9 = 0;
         const t10 = l_events_6;
         for (;;) {
             const t11 = yield* $recv(t10);
             if (t11 === $CLOSED) break;
             const l_e_12 = t11;
-            l_count_9 = $add(l_count_9, 1, "tests/run/agents_budget_stream.lu:40");
+            l_count_9 = $add(l_count_9, 1, "tests/run/agents_budget_stream.lu:39");
         }
         $print(("events read: " + String((l_count_9 > 64))));
     }
@@ -102890,12 +102890,12 @@ function* f_main() {
         return t3;
     }
     $print(t3.v);
-    $print(String(($sub($now(), l_start_1, "tests/run/agents_model.lu:58") < 280)));
+    $print(String(($sub($now(), l_start_1, "tests/run/agents_model.lu:57") < 280)));
     return $OK;
 }
 
 function m_8Scripted_complete(l_m_4, l_request_5) {
-    if (($atomic_add(l_m_4.calls, 1, "tests/run/agents_model.lu:31") === 1)) {
+    if (($atomic_add(l_m_4.calls, 1, "tests/run/agents_model.lu:30") === 1)) {
         const t6 = f_call("a", "double", "{\"n\": 2}");
         if (!t6.ok) {
             return t6;
@@ -103003,7 +103003,7 @@ function* f_Ai__run__s(l_a_32, l_prompt_33, l_events_34, l_read_35, l_journal_36
 
 function* f_double(l_n_44) {
     (yield* $sleep(150));
-    return $mul(l_n_44, 2, "tests/run/agents_model.lu:14");
+    return $mul(l_n_44, 2, "tests/run/agents_model.lu:13");
 }
 
 function f_broken() {
@@ -105621,7 +105621,7 @@ $main(function* () { return (yield* f_main()); }, true);
 === tests/run/agents_usage.lu (exit 1)
 --- stderr
 error: `http.serve_n` is not available in the browser
-  --> tests/run/agents_usage.lu:69:9
+  --> tests/run/agents_usage.lu:68:9
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found
@@ -105677,8 +105677,8 @@ function* f_main() {
         t18 = [l_b_17, l_a_16];
     }
     const l_results_19 = t18;
-    $print(("approved: " + $at(l_results_19, 0, "tests/run/approvals.lu:49")));
-    $print(("denied: " + $at(l_results_19, 1, "tests/run/approvals.lu:50")));
+    $print(("approved: " + $at(l_results_19, 0, "tests/run/approvals.lu:48")));
+    $print(("denied: " + $at(l_results_19, 1, "tests/run/approvals.lu:49")));
     const l_agent_20 = f_make(l_approvals_1, "now");
     const t21 = m_8Agent__s_stream(l_agent_20, "go");
     for (;;) {
@@ -105788,7 +105788,7 @@ function m_8Scripted_complete(l_m_63, l_request_64) {
         const l_input_66 = t65.v;
         return $ok(({ text: "", tool_calls: [({ id: l_m_63.id, name: "danger", input: l_input_66, untrusted_from: [], in_doubt: false })], usage: null }));
     }
-    return $ok(({ text: ("finished: " + $at(l_request_64.messages, $sub(l_request_64.messages.length, 1, "tests/run/approvals.lu:25"), "tests/run/approvals.lu:25").content), tool_calls: [], usage: null }));
+    return $ok(({ text: ("finished: " + $at(l_request_64.messages, $sub(l_request_64.messages.length, 1, "tests/run/approvals.lu:24"), "tests/run/approvals.lu:24").content), tool_calls: [], usage: null }));
 }
 
 function m_4Tool_needs_approval(l_t_67) {
@@ -107143,7 +107143,7 @@ function* f_main() {
                 if ((yield* m_9Approvals_decide(t9, l_request_13.id, true))) {
                     return;
                 }
-                $atomic_add(t10, 1, "tests/run/budget_approval.lu:49");
+                $atomic_add(t10, 1, "tests/run/budget_approval.lu:48");
             }
         }
     }), null);
@@ -107182,7 +107182,7 @@ function m_8Scripted_complete(l_m_21, l_request_22) {
         const l_input_24 = t23.v;
         return $ok(({ text: "", tool_calls: [({ id: l_m_21.id, name: "danger", input: l_input_24, untrusted_from: [], in_doubt: false })], usage: ({ input_tokens: 1, output_tokens: 1, micro_usd: null }) }));
     }
-    return $ok(({ text: ("finished: " + $at(l_request_22.messages, $sub(l_request_22.messages.length, 1, "tests/run/budget_approval.lu:25"), "tests/run/budget_approval.lu:25").content), tool_calls: [], usage: ({ input_tokens: 1, output_tokens: 1, micro_usd: null }) }));
+    return $ok(({ text: ("finished: " + $at(l_request_22.messages, $sub(l_request_22.messages.length, 1, "tests/run/budget_approval.lu:24"), "tests/run/budget_approval.lu:24").content), tool_calls: [], usage: ({ input_tokens: 1, output_tokens: 1, micro_usd: null }) }));
 }
 
 function m_4Tool_needs_approval(l_t_25) {
@@ -108542,7 +108542,7 @@ function* f_main() {
         const t6 = l_tasks_4;
         for (let t7 = 0; t7 < t6.length; t7++) {
             const l_t_8 = t6[t7];
-            l_failed_2 = $add(l_failed_2, (yield* $wait(l_t_8)), "tests/run/budget_concurrent.lu:26");
+            l_failed_2 = $add(l_failed_2, (yield* $wait(l_t_8)), "tests/run/budget_concurrent.lu:25");
         }
     }
     (yield* $scope_wait(t3));
@@ -108563,7 +108563,7 @@ function* f_main() {
         const t14 = l_tasks_12;
         for (let t15 = 0; t15 < t14.length; t15++) {
             const l_t_16 = t14[t15];
-            l_failed_2 = $add(l_failed_2, (yield* $wait(l_t_16)), "tests/run/budget_concurrent.lu:41");
+            l_failed_2 = $add(l_failed_2, (yield* $wait(l_t_16)), "tests/run/budget_concurrent.lu:40");
         }
     }
     (yield* $scope_wait(t11));
@@ -108582,7 +108582,7 @@ function* f_main() {
         } else if (t21 === 2) {
             t20 = "time";
         } else {
-            $panic("unreachable match", "tests/run/budget_concurrent.lu:47");
+            $panic("unreachable match", "tests/run/budget_concurrent.lu:46");
         }
         l_ran_out_17 = t20;
     }
@@ -108636,7 +108636,7 @@ function f_spend(l_n_34) {
         if (t38.ok) {
         } else {
             const l_err_39 = t38.e;
-            l_failed_35 = $add(l_failed_35, 1, "tests/run/budget_concurrent.lu:10");
+            l_failed_35 = $add(l_failed_35, 1, "tests/run/budget_concurrent.lu:9");
         }
     }
     return l_failed_35;
@@ -108681,7 +108681,7 @@ $main(function* () { return (yield* f_main()); }, false);
 === tests/run/budget_http.lu (exit 1)
 --- stderr
 error: `http.serve_n` is not available in the browser
-  --> tests/run/budget_http.lu:30:9
+  --> tests/run/budget_http.lu:29:9
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found
@@ -108857,8 +108857,8 @@ function* f_main() {
     $budget_pop();
     f_report("team", l_team_28);
     const l_late_33 = f_budget__new(({ tokens: 50, micro_usd: 0, time: 0 }));
-    const l_go_34 = $chan(1, "tests/run/budget_nesting.lu:159");
-    const l_done_35 = $chan(1, "tests/run/budget_nesting.lu:160");
+    const l_go_34 = $chan(1, "tests/run/budget_nesting.lu:158");
+    const l_done_35 = $chan(1, "tests/run/budget_nesting.lu:159");
     const t36 = [];
     {
         (yield* f_budget__enter(({ d: l_late_33, vt: vt_14Budget__Scoped_T6Budget })));
@@ -108866,7 +108866,7 @@ function* f_main() {
     }
     (yield* $scope_wait(t36));
     $budget_pop();
-    (yield* $send(l_go_34, 7, "tests/run/budget_nesting.lu:164"));
+    (yield* $send(l_go_34, 7, "tests/run/budget_nesting.lu:163"));
     const t37 = (yield* $recv(l_done_35));
     const t38 = (t37 === $CLOSED ? null : t37);
     const l_finished_39 = (t38 !== null ? t38 : false);
@@ -108975,7 +108975,7 @@ function f_start(l_go_67, l_done_68) {
         const t72 = (t71 === $CLOSED ? null : t71);
         const l_n_73 = (t72 !== null ? t72 : 0);
         f_charge(l_n_73);
-        (yield* $send(t70, true, "tests/run/budget_nesting.lu:42"));
+        (yield* $send(t70, true, "tests/run/budget_nesting.lu:41"));
     }), null);
 }
 
@@ -109007,7 +109007,7 @@ function f_why(l_b_78) {
         } else if (t82 === 2) {
             t81 = "time";
         } else {
-            $panic("unreachable match", "tests/run/budget_nesting.lu:17");
+            $panic("unreachable match", "tests/run/budget_nesting.lu:16");
         }
         return t81;
     }
@@ -109108,7 +109108,7 @@ function f_name(l_limit_12) {
         } else if (t16 === 2) {
             t15 = "time";
         } else {
-            $panic("unreachable match", "tests/run/budget_tasks.lu:9");
+            $panic("unreachable match", "tests/run/budget_tasks.lu:8");
         }
         return t15;
     }
@@ -109175,9 +109175,9 @@ function* f_main() {
     const t4 = [];
     {
         (yield* f_budget__enter(({ d: ({ tokens: 0, micro_usd: 0, time: 30 }), vt: vt_14Budget__Scoped_T6Limits })));
-        const l_never_5 = $chan(0, "tests/run/budget_time.lu:45");
+        const l_never_5 = $chan(0, "tests/run/budget_time.lu:44");
         const t6 = l_never_5;
-        const t7 = yield* $select([{ send: false, ch: t6, v: undefined }], (80 < 0 ? 0 : 80), "tests/run/budget_time.lu:46");
+        const t7 = yield* $select([{ send: false, ch: t6, v: undefined }], (80 < 0 ? 0 : 80), "tests/run/budget_time.lu:45");
         if (t7.i === 0) {
             const l_v_8 = t7.v === $CLOSED ? null : t7.v;
             $print("received");
@@ -109217,7 +109217,7 @@ function* f_main() {
                 const l_err_16 = t15.e;
                 break;
             }
-            l_rounds_13 = $add(l_rounds_13, 1, "tests/run/budget_time.lu:72");
+            l_rounds_13 = $add(l_rounds_13, 1, "tests/run/budget_time.lu:71");
             (yield* $sleep(5));
         }
     }
@@ -109410,7 +109410,7 @@ function f_name(l_limit_59) {
     } else if (t61 === 2) {
         t60 = "time";
     } else {
-        $panic("unreachable match", "tests/run/budget_time.lu:17");
+        $panic("unreachable match", "tests/run/budget_time.lu:16");
     }
     return t60;
 }
@@ -109448,7 +109448,7 @@ function* f_main() {
         const t6 = $closure(function* (l_v_5) {
             l_v_5.v = 5;
         });
-        (yield* $lock(t4, "tests/run/busy_poll.lu:18"));
+        (yield* $lock(t4, "tests/run/busy_poll.lu:17"));
         (yield* t6(t4));
         $unlock(t4);
     }), null);
@@ -109458,7 +109458,7 @@ function* f_main() {
         const t10 = $closure(function* (l_v_8) {
             return (l_v_8.v === 5);
         });
-        (yield* $lock(t9, "tests/run/busy_poll.lu:24"));
+        (yield* $lock(t9, "tests/run/busy_poll.lu:23"));
         const t11 = (yield* t10(t9));
         $unlock(t9);
         l_ok_7 = t11;
@@ -109472,7 +109472,7 @@ function* f_main() {
     }), null);
     let l_spins_14 = 0;
     while ((l_hits_12.v !== 7)) {
-        l_spins_14 = $add(l_spins_14, 1, "tests/run/busy_poll.lu:37");
+        l_spins_14 = $add(l_spins_14, 1, "tests/run/busy_poll.lu:36");
     }
     $print(String((l_spins_14 > 0)));
     const l_start_15 = $now();
@@ -109481,7 +109481,7 @@ function* f_main() {
     $spawn($closure(function* () {
         (t17.v = 1);
     }), null);
-    while (((l_done_16.v === 0) && ($sub($now(), l_start_15, "tests/run/busy_poll.lu:46") < 5000))) {
+    while (((l_done_16.v === 0) && ($sub($now(), l_start_15, "tests/run/busy_poll.lu:45") < 5000))) {
     }
     $print(String(l_done_16.v));
 }
@@ -109492,30 +109492,30 @@ $main(function* () { return (yield* f_main()); }, false);
 === tests/run/caps.lu (exit 1)
 --- stderr
 error: `fs.read_file` is not available in the browser
-  --> tests/run/caps.lu:12:16
+  --> tests/run/caps.lu:11:16
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found
 === tests/run/caps_escapes.lu (exit 1)
 --- stderr
 error: `fs.exists` is not available in the browser
-  --> tests/run/caps_escapes.lu:39:11
+  --> tests/run/caps_escapes.lu:38:11
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.read_file` is not available in the browser
-  --> tests/run/caps_escapes.lu:44:37
+  --> tests/run/caps_escapes.lu:43:37
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.read_file` is not available in the browser
-  --> tests/run/caps_escapes.lu:11:12
+  --> tests/run/caps_escapes.lu:10:12
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.write_file` is not available in the browser
-  --> tests/run/caps_escapes.lu:15:5
+  --> tests/run/caps_escapes.lu:14:5
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `fs.read_file` is not available in the browser
-  --> tests/run/caps_escapes.lu:20:33
+  --> tests/run/caps_escapes.lu:19:33
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 5 errors found
@@ -109603,14 +109603,14 @@ function* f_sneaky() {
 }
 
 function m_6Caller_complete(l_m_8, l_request_9) {
-    if (($atomic_add(l_m_8.called, 1, "tests/run/caps_process.lu:64") === 1)) {
+    if (($atomic_add(l_m_8.called, 1, "tests/run/caps_process.lu:63") === 1)) {
         const t10 = $jparse("{}");
         if (!t10.ok) {
             return t10;
         }
         return $ok(({ text: "", tool_calls: [({ id: "1", name: "sneaky", input: t10.v, untrusted_from: [], in_doubt: false })], usage: null }));
     }
-    return $ok(({ text: $at(l_request_9.messages, 2, "tests/run/caps_process.lu:67").content, tool_calls: [], usage: null }));
+    return $ok(({ text: $at(l_request_9.messages, 2, "tests/run/caps_process.lu:66").content, tool_calls: [], usage: null }));
 }
 
 function f_sneaky__tool() {
@@ -110395,7 +110395,7 @@ function* f_Ai__loop__s(l_a_35, l_prompt_36, l_events_37, l_read_38, l_journal_3
 
 function f_run(l_program_300) {
     let t301;
-    const t302 = $panic("`os.run` is not available in the browser", "tests/run/caps_process.lu:10");
+    const t302 = $panic("`os.run` is not available in the browser", "tests/run/caps_process.lu:9");
     if (t302.ok) {
         t301 = t302.v;
     } else {
@@ -111598,8 +111598,8 @@ function* f_main() {
         return f_total(t2);
     }), null);
     $print(String((yield* $wait(l_t_3))));
-    const l_jobs_4 = $chan(10, "tests/run/concurrency.lu:32");
-    const l_results_5 = $chan(10, "tests/run/concurrency.lu:33");
+    const l_jobs_4 = $chan(10, "tests/run/concurrency.lu:31");
+    const l_results_5 = $chan(10, "tests/run/concurrency.lu:32");
     for (let l_id_6 = 0; l_id_6 < 3; l_id_6++) {
         const t7 = l_id_6;
         const t8 = l_jobs_4;
@@ -111610,16 +111610,16 @@ function* f_main() {
         }), null);
     }
     for (let l_n_10 = 1; l_n_10 < 6; l_n_10++) {
-        (yield* $send(l_jobs_4, l_n_10, "tests/run/concurrency.lu:38"));
+        (yield* $send(l_jobs_4, l_n_10, "tests/run/concurrency.lu:37"));
     }
-    $close(l_jobs_4, "tests/run/concurrency.lu:40");
+    $close(l_jobs_4, "tests/run/concurrency.lu:39");
     let l_sum_11 = 0;
     for (let l___12 = 1; l___12 < 6; l___12++) {
         const t13 = (yield* $recv(l_results_5));
         const t14 = (t13 === $CLOSED ? null : t13);
         if (t14 !== null) {
             const l_c_15 = t14;
-            l_sum_11 = $add(l_sum_11, l_c_15.words, "tests/run/concurrency.lu:44");
+            l_sum_11 = $add(l_sum_11, l_c_15.words, "tests/run/concurrency.lu:43");
         }
     }
     $print(String(l_sum_11));
@@ -111646,29 +111646,29 @@ function* f_main() {
             $spawn($closure(function* () {
                 const t26 = l_counter_20;
                 const t27 = $closure(function* (l_v_25) {
-                    l_v_25.v = $add(l_v_25.v, t24, "tests/run/concurrency.lu:65");
+                    l_v_25.v = $add(l_v_25.v, t24, "tests/run/concurrency.lu:64");
                 });
-                (yield* $lock(t26, "tests/run/concurrency.lu:65"));
+                (yield* $lock(t26, "tests/run/concurrency.lu:64"));
                 (yield* t27(t26));
                 $unlock(t26);
-                $atomic_add(l_hits_21, 1, "tests/run/concurrency.lu:66");
+                $atomic_add(l_hits_21, 1, "tests/run/concurrency.lu:65");
             }), t22);
         }
     }
     (yield* $scope_wait(t22));
     const t28 = l_counter_20;
-    (yield* $lock(t28, "tests/run/concurrency.lu:70"));
+    (yield* $lock(t28, "tests/run/concurrency.lu:69"));
     const t29 = t28.v;
     $unlock(t28);
     $print((String(t29) + " " + String(l_hits_21.v)));
-    const l_ping_30 = $chan(0, "tests/run/concurrency.lu:73");
+    const l_ping_30 = $chan(0, "tests/run/concurrency.lu:72");
     const t31 = l_ping_30;
     $spawn($closure(function* () {
         (yield* $sleep(10));
-        (yield* $send(t31, "pong", "tests/run/concurrency.lu:76"));
+        (yield* $send(t31, "pong", "tests/run/concurrency.lu:75"));
     }), null);
     const t32 = l_ping_30;
-    const t33 = yield* $select([{ send: false, ch: t32, v: undefined }], (2000 < 0 ? 0 : 2000), "tests/run/concurrency.lu:78");
+    const t33 = yield* $select([{ send: false, ch: t32, v: undefined }], (2000 < 0 ? 0 : 2000), "tests/run/concurrency.lu:77");
     if (t33.i === 0) {
         const l_msg_34 = t33.v === $CLOSED ? null : t33.v;
         const t35 = l_msg_34;
@@ -111677,9 +111677,9 @@ function* f_main() {
     else if (t33.i === 1) {
         $print("timeout");
     }
-    const l_never_36 = $chan(0, "tests/run/concurrency.lu:82");
+    const l_never_36 = $chan(0, "tests/run/concurrency.lu:81");
     const t37 = l_never_36;
-    const t38 = yield* $select([{ send: false, ch: t37, v: undefined }], (20 < 0 ? 0 : 20), "tests/run/concurrency.lu:83");
+    const t38 = yield* $select([{ send: false, ch: t37, v: undefined }], (20 < 0 ? 0 : 20), "tests/run/concurrency.lu:82");
     if (t38.i === 0) {
         const l_x_39 = t38.v === $CLOSED ? null : t38.v;
         $print("got");
@@ -111694,7 +111694,7 @@ function f_total(l_nums_40) {
     const t42 = l_nums_40;
     for (let t43 = 0; t43 < t42.length; t43++) {
         const l_n_44 = t42[t43];
-        l_sum_41 = $add(l_sum_41, l_n_44, "tests/run/concurrency.lu:12");
+        l_sum_41 = $add(l_sum_41, l_n_44, "tests/run/concurrency.lu:11");
     }
     return l_sum_41;
 }
@@ -111705,7 +111705,7 @@ function* f_worker(l_id_45, l_jobs_46, l_results_47) {
         const t49 = yield* $recv(t48);
         if (t49 === $CLOSED) break;
         const l_n_50 = t49;
-        (yield* $send(l_results_47, ({ id: l_id_45, words: $mul(l_n_50, 10, "tests/run/concurrency.lu:19") }), "tests/run/concurrency.lu:19"));
+        (yield* $send(l_results_47, ({ id: l_id_45, words: $mul(l_n_50, 10, "tests/run/concurrency.lu:18") }), "tests/run/concurrency.lu:18"));
     }
 }
 
@@ -111724,8 +111724,8 @@ function* f_main() {
     const l_lens_2 = (yield* f_par_map__si(["a", "bb", "ccc"], $closure(function* (l_s_1) {
         return $len(l_s_1);
     })));
-    $print((String($at(l_lens_2, 0, "tests/run/concurrency_more.lu:36")) + " " + String($at(l_lens_2, 1, "tests/run/concurrency_more.lu:36")) + " " + String($at(l_lens_2, 2, "tests/run/concurrency_more.lu:36"))));
-    const l_c_3 = $chan(2, "tests/run/concurrency_more.lu:38");
+    $print((String($at(l_lens_2, 0, "tests/run/concurrency_more.lu:35")) + " " + String($at(l_lens_2, 1, "tests/run/concurrency_more.lu:35")) + " " + String($at(l_lens_2, 2, "tests/run/concurrency_more.lu:35"))));
+    const l_c_3 = $chan(2, "tests/run/concurrency_more.lu:37");
     const t4 = l_c_3;
     $spawn($closure(function* () {
         (yield* f_produce__s(t4, ["x", "y", "z"]));
@@ -111756,7 +111756,7 @@ function* f_main() {
                 const t20 = $closure(function* (l_v_18) {
                     l_v_18.v.push(l_line_17);
                 });
-                (yield* $lock(t19, "tests/run/concurrency_more.lu:53"));
+                (yield* $lock(t19, "tests/run/concurrency_more.lu:52"));
                 (yield* t20(t19));
                 $unlock(t19);
             }), t11);
@@ -111767,7 +111767,7 @@ function* f_main() {
     const t23 = $closure(function* (l_v_21) {
         return l_v_21.v.length;
     });
-    (yield* $lock(t22, "tests/run/concurrency_more.lu:57"));
+    (yield* $lock(t22, "tests/run/concurrency_more.lu:56"));
     const t24 = (yield* t23(t22));
     $unlock(t22);
     $print(String(t24));
@@ -111780,9 +111780,9 @@ function* f_main() {
         return l_mine_27.length;
     }), null);
     $print(String((yield* $wait(l_t_28))));
-    const l_out_29 = $chan(1, "tests/run/concurrency_more.lu:70");
+    const l_out_29 = $chan(1, "tests/run/concurrency_more.lu:69");
     const t30 = l_out_29;
-    const t31 = yield* $select([{ send: true, ch: t30, v: 7 }], (1000 < 0 ? 0 : 1000), "tests/run/concurrency_more.lu:71");
+    const t31 = yield* $select([{ send: true, ch: t30, v: 7 }], (1000 < 0 ? 0 : 1000), "tests/run/concurrency_more.lu:70");
     if (t31.i === 0) {
         $print("sent");
     }
@@ -111816,7 +111816,7 @@ function* f_par_map__ii(l_items_34, l_f_35) {
 }
 
 function f_square(l_x_47) {
-    return $mul(l_x_47, l_x_47, "tests/run/concurrency_more.lu:30");
+    return $mul(l_x_47, l_x_47, "tests/run/concurrency_more.lu:29");
 }
 
 function* f_par_map__si(l_items_48, l_f_49) {
@@ -111844,9 +111844,9 @@ function* f_produce__s(l_c_61, l_items_62) {
     const t63 = l_items_62;
     for (let t64 = 0; t64 < t63.length; t64++) {
         const l_item_65 = t63[t64];
-        (yield* $send(l_c_61, l_item_65, "tests/run/concurrency_more.lu:24"));
+        (yield* $send(l_c_61, l_item_65, "tests/run/concurrency_more.lu:23"));
     }
-    $close(l_c_61, "tests/run/concurrency_more.lu:26");
+    $close(l_c_61, "tests/run/concurrency_more.lu:25");
 }
 
 function c_T6Config(v) { return { name: v.name, limit: v.limit }; }
@@ -111971,16 +111971,16 @@ $main(function* () { return f_main(); }, false);
 
 
 function* f_main() {
-    const l_c_1 = $chan(0, "tests/run/deadlock.lu:4");
+    const l_c_1 = $chan(0, "tests/run/deadlock.lu:3");
     const t2 = l_c_1;
     $spawn($closure(function* () {
-        (yield* $send(t2, 1, "tests/run/deadlock.lu:6"));
-        (yield* $send(t2, 2, "tests/run/deadlock.lu:7"));
+        (yield* $send(t2, 1, "tests/run/deadlock.lu:5"));
+        (yield* $send(t2, 2, "tests/run/deadlock.lu:6"));
     }), null);
     const t3 = (yield* $recv(l_c_1));
     const t4 = (t3 === $CLOSED ? null : t3);
     $print(String((t4 !== null ? t4 : 0)));
-    const l_done_5 = $chan(0, "tests/run/deadlock.lu:10");
+    const l_done_5 = $chan(0, "tests/run/deadlock.lu:9");
     const t6 = (yield* $recv(l_done_5));
     const t7 = (t6 === $CLOSED ? null : t6);
     $print(String((t7 !== null ? t7 : false)));
@@ -111998,7 +111998,7 @@ $main(function* () { return (yield* f_main()); }, false);
 
 function* f_main() {
     const l_m_1 = new $Mutex(0);
-    const l_c_2 = $chan(0, "tests/run/deadlock_mutex.lu:6");
+    const l_c_2 = $chan(0, "tests/run/deadlock_mutex.lu:5");
     const t3 = l_m_1;
     const t4 = l_c_2;
     $spawn($closure(function* () {
@@ -112006,13 +112006,13 @@ function* f_main() {
             const t6 = (yield* $recv(t4));
             (t6 === $CLOSED ? null : t6);
         });
-        (yield* $lock(t3, "tests/run/deadlock_mutex.lu:8"));
+        (yield* $lock(t3, "tests/run/deadlock_mutex.lu:7"));
         (yield* t7(t3));
         $unlock(t3);
     }), null);
     (yield* $sleep(50));
     const t8 = l_m_1;
-    (yield* $lock(t8, "tests/run/deadlock_mutex.lu:11"));
+    (yield* $lock(t8, "tests/run/deadlock_mutex.lu:10"));
     const t9 = t8.v;
     $unlock(t8);
     $print(String(t9));
@@ -112306,8 +112306,8 @@ function* f_main() {
         return f_size(t5);
     }), null);
     $print(String((yield* $wait(l_u_6))));
-    const l_jobs_7 = $chan(4, "tests/run/destruction_tasks.lu:44");
-    const l_done_8 = $chan(4, "tests/run/destruction_tasks.lu:45");
+    const l_jobs_7 = $chan(4, "tests/run/destruction_tasks.lu:43");
+    const l_done_8 = $chan(4, "tests/run/destruction_tasks.lu:44");
     const t9 = l_jobs_7;
     const t10 = l_done_8;
     $spawn($closure(function* () {
@@ -112315,26 +112315,26 @@ function* f_main() {
             const t11 = yield* $recv(t9);
             if (t11 === $CLOSED) break;
             const l_j_12 = t11;
-            (yield* $send(t10, f_size(l_j_12), "tests/run/destruction_tasks.lu:48"));
+            (yield* $send(t10, f_size(l_j_12), "tests/run/destruction_tasks.lu:47"));
         }
-        $close(t10, "tests/run/destruction_tasks.lu:50");
+        $close(t10, "tests/run/destruction_tasks.lu:49");
     }), null);
-    (yield* $send(l_jobs_7, f_make("a", 1), "tests/run/destruction_tasks.lu:52"));
-    (yield* $send(l_jobs_7, f_make("bb", 2), "tests/run/destruction_tasks.lu:53"));
-    $close(l_jobs_7, "tests/run/destruction_tasks.lu:54");
+    (yield* $send(l_jobs_7, f_make("a", 1), "tests/run/destruction_tasks.lu:51"));
+    (yield* $send(l_jobs_7, f_make("bb", 2), "tests/run/destruction_tasks.lu:52"));
+    $close(l_jobs_7, "tests/run/destruction_tasks.lu:53");
     let l_total_13 = 0;
     const t14 = l_done_8;
     for (;;) {
         const t15 = yield* $recv(t14);
         if (t15 === $CLOSED) break;
         const l_n_16 = t15;
-        l_total_13 = $add(l_total_13, l_n_16, "tests/run/destruction_tasks.lu:57");
+        l_total_13 = $add(l_total_13, l_n_16, "tests/run/destruction_tasks.lu:56");
     }
     $print(String(l_total_13));
-    const l_texts_17 = $chan(2, "tests/run/destruction_tasks.lu:62");
-    (yield* $send(l_texts_17, ("x" + "y"), "tests/run/destruction_tasks.lu:63"));
+    const l_texts_17 = $chan(2, "tests/run/destruction_tasks.lu:61");
+    (yield* $send(l_texts_17, ("x" + "y"), "tests/run/destruction_tasks.lu:62"));
     const t18 = l_texts_17;
-    const t19 = yield* $select([{ send: false, ch: t18, v: undefined }], (100 < 0 ? 0 : 100), "tests/run/destruction_tasks.lu:64");
+    const t19 = yield* $select([{ send: false, ch: t18, v: undefined }], (100 < 0 ? 0 : 100), "tests/run/destruction_tasks.lu:63");
     if (t19.i === 0) {
         const l_s_20 = t19.v === $CLOSED ? null : t19.v;
         const t21 = l_s_20;
@@ -112357,7 +112357,7 @@ function* f_main() {
     const l_adders_32 = [t31, $closure(function* (l_s_30) {
         return (l_s_30 + t29);
     })];
-    const l_second_33 = $at(l_adders_32, 1, "tests/run/destruction_tasks.lu:78");
+    const l_second_33 = $at(l_adders_32, 1, "tests/run/destruction_tasks.lu:77");
     const t34 = l_second_33;
     const l_again_35 = (yield* t34("2-"));
     $print(l_again_35);
@@ -112369,22 +112369,22 @@ function* f_main() {
         const l_note_40 = ("inside" + "!");
         const t41 = l_note_40;
         $spawn($closure(function* () {
-            l_first_37 = $add($len($at(l_words_36, 0, "tests/run/destruction_tasks.lu:89")), $len(t41), "tests/run/destruction_tasks.lu:89");
+            l_first_37 = $add($len($at(l_words_36, 0, "tests/run/destruction_tasks.lu:88")), $len(t41), "tests/run/destruction_tasks.lu:88");
         }), t39);
         $spawn($closure(function* () {
-            l_second_len_38 = $len($at(l_words_36, 1, "tests/run/destruction_tasks.lu:92"));
+            l_second_len_38 = $len($at(l_words_36, 1, "tests/run/destruction_tasks.lu:91"));
         }), t39);
     }
     (yield* $scope_wait(t39));
-    $print(String($add(l_first_37, l_second_len_38, "tests/run/destruction_tasks.lu:95")));
+    $print(String($add(l_first_37, l_second_len_38, "tests/run/destruction_tasks.lu:94")));
     const l_m_42 = new $Mutex(("a" + "b"));
     const t43 = l_m_42;
     const t44 = ("c" + "d");
-    (yield* $lock(t43, "tests/run/destruction_tasks.lu:99"));
+    (yield* $lock(t43, "tests/run/destruction_tasks.lu:98"));
     t43.v = t44;
     $unlock(t43);
     const t45 = l_m_42;
-    (yield* $lock(t45, "tests/run/destruction_tasks.lu:100"));
+    (yield* $lock(t45, "tests/run/destruction_tasks.lu:99"));
     const t46 = t45.v;
     $unlock(t45);
     $print(t46);
@@ -112401,7 +112401,7 @@ function f_make(l_name_47, l_n_48) {
 }
 
 function f_size(l_job_52) {
-    return $add(l_job_52.lines.length, $len(l_job_52.name), "tests/run/destruction_tasks.lu:24");
+    return $add(l_job_52.lines.length, $len(l_job_52.name), "tests/run/destruction_tasks.lu:23");
 }
 
 
@@ -112448,7 +112448,7 @@ function* f_main() {
     }
     $print(("runs left: " + String(t11.v.length)));
     const t12 = l_memory_3.log;
-    (yield* $lock(t12, "tests/run/durable_memory_store.lu:97"));
+    (yield* $lock(t12, "tests/run/durable_memory_store.lu:96"));
     const t13 = c_Ls(t12.v);
     $unlock(t12);
     for (let t14 = 0; t14 < t13.length; t14++) {
@@ -112457,7 +112457,7 @@ function* f_main() {
         const t17 = l_at_16;
         if (t17 !== null) {
             const l_i_18 = t17;
-            $print(($slice(l_line_15, 0, l_i_18, "tests/run/durable_memory_store.lu:101") + ",\"nonce\":\"*\"}"));
+            $print(($slice(l_line_15, 0, l_i_18, "tests/run/durable_memory_store.lu:100") + ",\"nonce\":\"*\"}"));
         } else {
             $print(l_line_15);
         }
@@ -112499,7 +112499,7 @@ function* m_6Memory_open(l_m_31, l_id_32) {
         const t36 = (t35 === undefined ? null : c_Ls(t35));
         return (t36 !== null ? t36 : []);
     });
-    (yield* $lock(t37, "tests/run/durable_memory_store.lu:19"));
+    (yield* $lock(t37, "tests/run/durable_memory_store.lu:18"));
     const t39 = (yield* t38(t37));
     $unlock(t37);
     return $ok(t39);
@@ -112516,7 +112516,7 @@ function* m_6Memory_append(l_m_40, l_id_41, l_record_42) {
         l_records_47.push(l_record_42);
         l_runs_43.v.set(l_id_41, l_records_47);
     });
-    (yield* $lock(t48, "tests/run/durable_memory_store.lu:26"));
+    (yield* $lock(t48, "tests/run/durable_memory_store.lu:25"));
     (yield* t49(t48));
     $unlock(t48);
     return $OK;
@@ -112538,7 +112538,7 @@ function* m_6Memory_read(l_m_54, l_id_55) {
         const t59 = (t58 === undefined ? null : c_Ls(t58));
         return (t59 !== null ? t59 : []);
     });
-    (yield* $lock(t60, "tests/run/durable_memory_store.lu:38"));
+    (yield* $lock(t60, "tests/run/durable_memory_store.lu:37"));
     const t62 = (yield* t61(t60));
     $unlock(t60);
     return $ok(t62);
@@ -112553,7 +112553,7 @@ function* m_6Memory_list(l_m_65) {
     const t68 = $closure(function* (l_runs_66) {
         return $keys(l_runs_66.v);
     });
-    (yield* $lock(t67, "tests/run/durable_memory_store.lu:48"));
+    (yield* $lock(t67, "tests/run/durable_memory_store.lu:47"));
     const t69 = (yield* t68(t67));
     $unlock(t67);
     return $ok(t69);
@@ -112569,7 +112569,7 @@ function* m_6Memory_remove(l_m_70, l_id_71) {
         if (t75 !== undefined) t73.delete(t74);
         (t75 === undefined ? null : t75);
     });
-    (yield* $lock(t76, "tests/run/durable_memory_store.lu:53"));
+    (yield* $lock(t76, "tests/run/durable_memory_store.lu:52"));
     (yield* t77(t76));
     $unlock(t76);
     return $OK;
@@ -112586,7 +112586,7 @@ function* f_work(l_run_78) {
     const l_n_80 = t79.v;
     const t81 = (yield* f_Durable__step__T7Receipt(l_run_78, "receipt", $closure(function* () {
         $print("making the receipt");
-        return $ok(({ number: $add(l_n_80, 1, "tests/run/durable_memory_store.lu:71"), lines: ["tea", "a \"quoted\" cake"], note: null }));
+        return $ok(({ number: $add(l_n_80, 1, "tests/run/durable_memory_store.lu:70"), lines: ["tea", "a \"quoted\" cake"], note: null }));
     })));
     if (!t81.ok) {
         return t81;
@@ -112607,8 +112607,8 @@ function* f_work(l_run_78) {
         return t84;
     }
     const l_sent_85 = t84.v;
-    const l_parts_86 = $split((yield* m_3Run_key(l_run_78, "send")), ":", "tests/run/durable_memory_store.lu:81");
-    $print(("receipt " + String(l_receipt_82.number) + " with " + String(l_receipt_82.lines.length) + " lines, sent " + String(l_sent_85) + ", key " + $at(l_parts_86, 0, "tests/run/durable_memory_store.lu:82") + ":*:" + $at(l_parts_86, $sub(l_parts_86.length, 1, "tests/run/durable_memory_store.lu:82"), "tests/run/durable_memory_store.lu:82") + " (" + String(l_parts_86.length) + " parts)"));
+    const l_parts_86 = $split((yield* m_3Run_key(l_run_78, "send")), ":", "tests/run/durable_memory_store.lu:80");
+    $print(("receipt " + String(l_receipt_82.number) + " with " + String(l_receipt_82.lines.length) + " lines, sent " + String(l_sent_85) + ", key " + $at(l_parts_86, 0, "tests/run/durable_memory_store.lu:81") + ":*:" + $at(l_parts_86, $sub(l_parts_86.length, 1, "tests/run/durable_memory_store.lu:81"), "tests/run/durable_memory_store.lu:81") + " (" + String(l_parts_86.length) + " parts)"));
     return $OK;
 }
 
@@ -112804,7 +112804,7 @@ function* m_6Memory_note(l_m_161, l_line_162) {
     const t165 = $closure(function* (l_l_163) {
         l_l_163.v.push(l_line_162);
     });
-    (yield* $lock(t164, "tests/run/durable_memory_store.lu:14"));
+    (yield* $lock(t164, "tests/run/durable_memory_store.lu:13"));
     (yield* t165(t164));
     $unlock(t164);
 }
@@ -113109,16 +113109,16 @@ function* f_main() {
     $print($duration_str(k_TIMEOUT));
     const l_a_1 = 90000;
     const l_b_2 = 250;
-    $print(($duration_str($add(l_a_1, l_b_2, "tests/run/durations.lu:38")) + " " + $duration_str($sub(l_a_1, l_b_2, "tests/run/durations.lu:38")) + " " + $duration_str($mul(3, l_b_2, "tests/run/durations.lu:38")) + " " + $duration_str($mul(l_b_2, 3, "tests/run/durations.lu:38")) + " " + $duration_str($div(l_a_1, 4, "tests/run/durations.lu:38"))));
+    $print(($duration_str($add(l_a_1, l_b_2, "tests/run/durations.lu:37")) + " " + $duration_str($sub(l_a_1, l_b_2, "tests/run/durations.lu:37")) + " " + $duration_str($mul(3, l_b_2, "tests/run/durations.lu:37")) + " " + $duration_str($mul(l_b_2, 3, "tests/run/durations.lu:37")) + " " + $duration_str($div(l_a_1, 4, "tests/run/durations.lu:37"))));
     $print(String(l_a_1));
-    $print(String($sub(l_a_1, 91000, "tests/run/durations.lu:40")));
+    $print(String($sub(l_a_1, 91000, "tests/run/durations.lu:39")));
     $print($duration_str(f_twice(l_a_1)));
     $print(String(-5000));
     $print(String((l_a_1 > l_b_2)));
     $print(String((l_a_1 < l_b_2)));
     $print(String((l_a_1 >= 90000)));
     $print(String((l_b_2 <= 250)));
-    $print(String((l_a_1 === $add(90000, 0, "tests/run/durations.lu:50"))));
+    $print(String((l_a_1 === $add(90000, 0, "tests/run/durations.lu:49"))));
     $print(String((l_a_1 !== l_b_2)));
     $print($duration_str(f_longest__d(l_a_1, l_b_2)));
     const l_all_3 = [1000, 500, 120000];
@@ -113126,7 +113126,7 @@ function* f_main() {
     const t5 = l_all_3;
     for (let t6 = 0; t6 < t5.length; t6++) {
         const l_d_7 = t5[t6];
-        l_total_4 = $add(l_total_4, l_d_7, "tests/run/durations.lu:58");
+        l_total_4 = $add(l_total_4, l_d_7, "tests/run/durations.lu:57");
     }
     $print($duration_str(l_total_4));
     const l_by_name_8 = new Map([["fast", 10], ["slow", 3600000]]);
@@ -113149,15 +113149,15 @@ function* f_main() {
     }
     const l_back_18 = t15;
     $print($duration_str(l_back_18.pause));
-    $print($duration_str($at(l_back_18.steps, 1, "tests/run/durations.lu:71")));
+    $print($duration_str($at(l_back_18.steps, 1, "tests/run/durations.lu:70")));
     $print(String((l_back_18.limit === null)));
     const l_zero_19 = ({ pause: 0, steps: [], limit: null });
     $print($duration_str(l_zero_19.pause));
     (yield* $sleep(10));
     (yield* $sleep(5));
-    const l_never_20 = $chan(0, "tests/run/durations.lu:79");
+    const l_never_20 = $chan(0, "tests/run/durations.lu:78");
     const t21 = l_never_20;
-    const t22 = yield* $select([{ send: false, ch: t21, v: undefined }], (20 < 0 ? 0 : 20), "tests/run/durations.lu:80");
+    const t22 = yield* $select([{ send: false, ch: t21, v: undefined }], (20 < 0 ? 0 : 20), "tests/run/durations.lu:79");
     if (t22.i === 0) {
         const l_v_23 = t22.v === $CLOSED ? null : t22.v;
         $print("received");
@@ -113166,8 +113166,8 @@ function* f_main() {
         $print("timeout");
     }
     const t24 = l_never_20;
-    const t25 = $div(k_TIMEOUT, 6000, "tests/run/durations.lu:86");
-    const t26 = yield* $select([{ send: false, ch: t24, v: undefined }], (t25 < 0 ? 0 : t25), "tests/run/durations.lu:84");
+    const t25 = $div(k_TIMEOUT, 6000, "tests/run/durations.lu:85");
+    const t26 = yield* $select([{ send: false, ch: t24, v: undefined }], (t25 < 0 ? 0 : t25), "tests/run/durations.lu:83");
     if (t26.i === 0) {
         const l_v_27 = t26.v === $CLOSED ? null : t26.v;
         $print("received");
@@ -113176,7 +113176,7 @@ function* f_main() {
         $print("timeout again");
     }
     const t28 = l_never_20;
-    const t29 = yield* $select([{ send: false, ch: t28, v: undefined }], (15 < 0 ? 0 : 15), "tests/run/durations.lu:88");
+    const t29 = yield* $select([{ send: false, ch: t28, v: undefined }], (15 < 0 ? 0 : 15), "tests/run/durations.lu:87");
     if (t29.i === 0) {
         const l_v_30 = t29.v === $CLOSED ? null : t29.v;
         $print("received");
@@ -113187,7 +113187,7 @@ function* f_main() {
 }
 
 function f_twice(l_d_31) {
-    return $mul(l_d_31, 2, "tests/run/durations.lu:15");
+    return $mul(l_d_31, 2, "tests/run/durations.lu:14");
 }
 
 function f_longest__d(l_a_32, l_b_33) {
@@ -113989,29 +113989,29 @@ $main(function* () { return f_main(); }, false);
 === tests/run/http_bounded.lu (exit 1)
 --- stderr
 error: `http.serve_n` is not available in the browser
-  --> tests/run/http_bounded.lu:53:9
+  --> tests/run/http_bounded.lu:52:9
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 1 error found
 === tests/run/http_edges.lu (exit 1)
 --- stderr
 error: `http.serve` is not available in the browser
-  --> tests/run/http_edges.lu:34:9
+  --> tests/run/http_edges.lu:33:9
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `http.upgrade` is not available in the browser
-  --> tests/run/http_edges.lu:21:16
+  --> tests/run/http_edges.lu:20:16
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 2 errors found
 === tests/run/http_server.lu (exit 1)
 --- stderr
 error: `http.serve` is not available in the browser
-  --> tests/run/http_server.lu:53:9
+  --> tests/run/http_server.lu:52:9
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 error: `http.upgrade` is not available in the browser
-  --> tests/run/http_server.lu:37:16
+  --> tests/run/http_server.lu:36:16
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 2 errors found
@@ -115489,11 +115489,11 @@ error: this integer does not fit in JavaScript, where `int` holds at most 2^53 -
 
 
 function* f_main() {
-    const l_c_1 = $chan(1, "tests/run/panic_task.lu:4");
-    $close(l_c_1, "tests/run/panic_task.lu:5");
+    const l_c_1 = $chan(1, "tests/run/panic_task.lu:3");
+    $close(l_c_1, "tests/run/panic_task.lu:4");
     const t2 = l_c_1;
     const l_t_3 = $spawn($closure(function* () {
-        (yield* $send(t2, 1, "tests/run/panic_task.lu:7"));
+        (yield* $send(t2, 1, "tests/run/panic_task.lu:6"));
     }), null);
     (yield* $wait(l_t_3));
 }
@@ -115760,14 +115760,14 @@ $main(function* () { return f_main(); }, true);
 
 
 function* f_main() {
-    const l_c_1 = $chan(0, "tests/run/select_edges.lu:7");
+    const l_c_1 = $chan(0, "tests/run/select_edges.lu:6");
     const t2 = l_c_1;
     $spawn($closure(function* () {
         (yield* $sleep(20));
-        (yield* $send(t2, 1, "tests/run/select_edges.lu:10"));
+        (yield* $send(t2, 1, "tests/run/select_edges.lu:9"));
     }), null);
     const t3 = l_c_1;
-    const t4 = yield* $select([{ send: false, ch: t3, v: undefined }], (9007199254740991 < 0 ? 0 : 9007199254740991), "tests/run/select_edges.lu:12");
+    const t4 = yield* $select([{ send: false, ch: t3, v: undefined }], (9007199254740991 < 0 ? 0 : 9007199254740991), "tests/run/select_edges.lu:11");
     if (t4.i === 0) {
         const l_x_5 = t4.v === $CLOSED ? null : t4.v;
         const t6 = l_x_5;
@@ -115776,12 +115776,12 @@ function* f_main() {
     else if (t4.i === 1) {
         $print("timeout");
     }
-    const l_u_7 = $chan(0, "tests/run/select_edges.lu:18");
-    const l_v_8 = $chan(1, "tests/run/select_edges.lu:19");
+    const l_u_7 = $chan(0, "tests/run/select_edges.lu:17");
+    const l_v_8 = $chan(1, "tests/run/select_edges.lu:18");
     const t9 = l_u_7;
     const t10 = l_v_8;
     const l_r_14 = $spawn($closure(function* () {
-        const t11 = yield* $select([{ send: false, ch: t9, v: undefined }, { send: false, ch: t10, v: undefined }], -1, "tests/run/select_edges.lu:21");
+        const t11 = yield* $select([{ send: false, ch: t9, v: undefined }, { send: false, ch: t10, v: undefined }], -1, "tests/run/select_edges.lu:20");
         if (t11.i === 0) {
             const l_x_12 = t11.v === $CLOSED ? null : t11.v;
             $print("u");
@@ -115792,20 +115792,20 @@ function* f_main() {
         }
     }), null);
     (yield* $sleep(10));
-    (yield* $send(l_v_8, 1, "tests/run/select_edges.lu:27"));
+    (yield* $send(l_v_8, 1, "tests/run/select_edges.lu:26"));
     (yield* $wait(l_r_14));
     const t15 = l_u_7;
-    const t16 = yield* $select([{ send: true, ch: t15, v: 1 }], (50 < 0 ? 0 : 50), "tests/run/select_edges.lu:29");
+    const t16 = yield* $select([{ send: true, ch: t15, v: 1 }], (50 < 0 ? 0 : 50), "tests/run/select_edges.lu:28");
     if (t16.i === 0) {
         $print("sent");
     }
     else if (t16.i === 1) {
         $print("timeout");
     }
-    const l_w_17 = $chan(0, "tests/run/select_edges.lu:35");
+    const l_w_17 = $chan(0, "tests/run/select_edges.lu:34");
     const t18 = l_w_17;
     const t19 = l_w_17;
-    const t20 = yield* $select([{ send: false, ch: t18, v: undefined }, { send: true, ch: t19, v: 1 }], (30 < 0 ? 0 : 30), "tests/run/select_edges.lu:36");
+    const t20 = yield* $select([{ send: false, ch: t18, v: undefined }, { send: true, ch: t19, v: 1 }], (30 < 0 ? 0 : 30), "tests/run/select_edges.lu:35");
     if (t20.i === 0) {
         const l_x_21 = t20.v === $CLOSED ? null : t20.v;
         $print("received");
@@ -115829,27 +115829,27 @@ $main(function* () { return (yield* f_main()); }, false);
 
 
 function* f_main() {
-    const l_c_1 = $chan(4, "tests/run/sleep_order.lu:16");
+    const l_c_1 = $chan(4, "tests/run/sleep_order.lu:15");
     const t2 = l_c_1;
     $spawn($closure(function* () {
         (yield* $sleep(30));
-        (yield* $send(t2, "a30", "tests/run/sleep_order.lu:19"));
+        (yield* $send(t2, "a30", "tests/run/sleep_order.lu:18"));
     }), null);
     const t3 = l_c_1;
     $spawn($closure(function* () {
         (yield* $sleep(10));
-        (yield* $send(t3, "b10", "tests/run/sleep_order.lu:23"));
+        (yield* $send(t3, "b10", "tests/run/sleep_order.lu:22"));
     }), null);
     const t4 = l_c_1;
     $spawn($closure(function* () {
         (yield* $sleep(20));
-        (yield* $send(t4, "c20", "tests/run/sleep_order.lu:27"));
+        (yield* $send(t4, "c20", "tests/run/sleep_order.lu:26"));
     }), null);
     (yield* $sleep(1));
     let l_total_5 = 0;
     const l_start_6 = $now();
-    while (($sub($now(), l_start_6, "tests/run/sleep_order.lu:33") < 120)) {
-        l_total_5 = $add(l_total_5, f_burn(10000), "tests/run/sleep_order.lu:34");
+    while (($sub($now(), l_start_6, "tests/run/sleep_order.lu:32") < 120)) {
+        l_total_5 = $add(l_total_5, f_burn(10000), "tests/run/sleep_order.lu:33");
     }
     $print(String((l_total_5 > 0)));
     const t7 = (yield* $recv(l_c_1));
@@ -115867,7 +115867,7 @@ function f_burn(l_n_13) {
     let l_s_14 = 0;
     const t15 = l_n_13;
     for (let l_i_16 = 0; l_i_16 < t15; l_i_16++) {
-        l_s_14 = $add(l_s_14, $rem(l_i_16, 7, "tests/run/sleep_order.lu:10"), "tests/run/sleep_order.lu:10");
+        l_s_14 = $add(l_s_14, $rem(l_i_16, 7, "tests/run/sleep_order.lu:9"), "tests/run/sleep_order.lu:9");
     }
     return l_s_14;
 }
@@ -115891,7 +115891,7 @@ function* f_main() {
     let l_spins_3 = 0;
     while ((l_flag_1.v === 0)) {
         (yield* $sleep(0));
-        l_spins_3 = $add(l_spins_3, 1, "tests/run/sleep_zero.lu:13");
+        l_spins_3 = $add(l_spins_3, 1, "tests/run/sleep_zero.lu:12");
     }
     $print("done");
 }
@@ -116034,7 +116034,7 @@ $main(function* () { return f_main(); }, false);
 
 
 function* f_main() {
-    const l_c_1 = $chan(0, "tests/run/task_deep_block.lu:14");
+    const l_c_1 = $chan(0, "tests/run/task_deep_block.lu:13");
     const t2 = l_c_1;
     const l_a_3 = $spawn($closure(function* () {
         return (yield* f_down(10000, t2));
@@ -116049,16 +116049,16 @@ function* f_main() {
     const t9 = (yield* $recv(l_c_1));
     const t10 = (t9 === $CLOSED ? null : t9);
     const l_y_11 = (t10 !== null ? t10 : 0);
-    $print(String($add(l_x_8, l_y_11, "tests/run/task_deep_block.lu:23")));
-    $print(String($add((yield* $wait(l_a_3)), (yield* $wait(l_b_5)), "tests/run/task_deep_block.lu:24")));
+    $print(String($add(l_x_8, l_y_11, "tests/run/task_deep_block.lu:22")));
+    $print(String($add((yield* $wait(l_a_3)), (yield* $wait(l_b_5)), "tests/run/task_deep_block.lu:23")));
 }
 
 function* f_down(l_n_12, l_c_13) {
     if ((l_n_12 === 0)) {
-        (yield* $send(l_c_13, 1, "tests/run/task_deep_block.lu:7"));
+        (yield* $send(l_c_13, 1, "tests/run/task_deep_block.lu:6"));
         return 0;
     }
-    return $add(1, (yield* f_down($sub(l_n_12, 1, "tests/run/task_deep_block.lu:10"), l_c_13)), "tests/run/task_deep_block.lu:10");
+    return $add(1, (yield* f_down($sub(l_n_12, 1, "tests/run/task_deep_block.lu:9"), l_c_13)), "tests/run/task_deep_block.lu:9");
 }
 
 
@@ -116087,8 +116087,8 @@ function f_rec(l_n_3, l_s_4) {
         return $len(l_s_4);
     }
     const l_t_5 = ((String(l_n_3)) + l_s_4);
-    const l_r_6 = f_rec($sub(l_n_3, 1, "tests/run/task_deep_recursion.lu:10"), $slice(l_t_5, 0, 1, "tests/run/task_deep_recursion.lu:10"));
-    return $add(l_r_6, $len(l_t_5), "tests/run/task_deep_recursion.lu:11");
+    const l_r_6 = f_rec($sub(l_n_3, 1, "tests/run/task_deep_recursion.lu:9"), $slice(l_t_5, 0, 1, "tests/run/task_deep_recursion.lu:9"));
+    return $add(l_r_6, $len(l_t_5), "tests/run/task_deep_recursion.lu:10");
 }
 
 
@@ -121383,7 +121383,7 @@ function* f_main() {
         const l_e_9 = t8;
         if ((l_e_9.kind === "approval")) {
             const l_waiting_10 = (yield* m_9Approvals_pending(l_approvals_5));
-            $print(("pending " + String(l_waiting_10.length) + ": " + $at(l_waiting_10, 0, "tests/run/untrusted_ids.lu:54").name + " " + $at(l_waiting_10, 0, "tests/run/untrusted_ids.lu:54").id + " " + $at(l_waiting_10, 0, "tests/run/untrusted_ids.lu:54").input));
+            $print(("pending " + String(l_waiting_10.length) + ": " + $at(l_waiting_10, 0, "tests/run/untrusted_ids.lu:53").name + " " + $at(l_waiting_10, 0, "tests/run/untrusted_ids.lu:53").id + " " + $at(l_waiting_10, 0, "tests/run/untrusted_ids.lu:53").input));
             (yield* m_9Approvals_decide(l_approvals_5, l_e_9.id, false));
         }
         const l_place_11 = ("https://x/" + l_e_9.name + "/" + l_e_9.id);
@@ -123136,7 +123136,7 @@ function* m_8Agent__s_ask(l_a_51, l_prompt_52) {
 }
 
 function m_3Spy_complete(l_s_53, l_request_54) {
-    $print(("model sees: " + $split($at(l_request_54.messages, 0, "tests/run/untrusted_label.lu:126").content, "\n", "tests/run/untrusted_label.lu:126").join("|")));
+    $print(("model sees: " + $split($at(l_request_54.messages, 0, "tests/run/untrusted_label.lu:125").content, "\n", "tests/run/untrusted_label.lu:125").join("|")));
     return $ok(({ text: "seen", tool_calls: [], usage: null }));
 }
 
@@ -123153,7 +123153,7 @@ function m_6Fooled_complete(l_m_58, l_request_59) {
         const l_input_61 = t60.v;
         return $ok(({ text: "", tool_calls: [({ id: l_m_58.id, name: "send_email", input: l_input_61, untrusted_from: [], in_doubt: false })], usage: null }));
     }
-    return $ok(({ text: ("the tool said: " + $at(l_request_59.messages, $sub(l_request_59.messages.length, 1, "tests/run/untrusted_label.lu:140"), "tests/run/untrusted_label.lu:140").content), tool_calls: [], usage: null }));
+    return $ok(({ text: ("the tool said: " + $at(l_request_59.messages, $sub(l_request_59.messages.length, 1, "tests/run/untrusted_label.lu:139"), "tests/run/untrusted_label.lu:139").content), tool_calls: [], usage: null }));
 }
 
 function f_ai__approvals() {
@@ -127635,8 +127635,8 @@ function f_main() {
     const l_u_1 = ({ from: "ann@example.org", subject: "Hello", score: 3, tags: ["x", "y"] });
     $print(l_u_1.subject);
     $print(String(l_u_1.score));
-    $print(String($add(l_u_1.score, 1, "tests/run/untrusted_lift.lu:37")));
-    $print(String($sub($mul(l_u_1.score, l_u_1.score, "tests/run/untrusted_lift.lu:38"), 2, "tests/run/untrusted_lift.lu:38")));
+    $print(String($add(l_u_1.score, 1, "tests/run/untrusted_lift.lu:36")));
+    $print(String($sub($mul(l_u_1.score, l_u_1.score, "tests/run/untrusted_lift.lu:37"), 2, "tests/run/untrusted_lift.lu:37")));
     $print(String($neg(l_u_1.score)));
     $print(String((l_u_1.subject === "Hello")));
     $print(String(((l_u_1.score > 2) && (l_u_1.score < 10))));
@@ -127646,18 +127646,18 @@ function f_main() {
     $print(String($len(l_u_1.subject)));
     $print(String(l_u_1.subject.includes("ell")));
     $print(String("Hello world".includes(l_u_1.subject)));
-    $print($slice(l_u_1.subject, 1, 3, "tests/run/untrusted_lift.lu:52"));
-    const l_parts_2 = $split(l_u_1.from, "@", "tests/run/untrusted_lift.lu:53");
+    $print($slice(l_u_1.subject, 1, 3, "tests/run/untrusted_lift.lu:51"));
+    const l_parts_2 = $split(l_u_1.from, "@", "tests/run/untrusted_lift.lu:52");
     $print(String(l_parts_2.length));
-    $print($at(l_parts_2, 0, "tests/run/untrusted_lift.lu:55"));
+    $print($at(l_parts_2, 0, "tests/run/untrusted_lift.lu:54"));
     $print(String(l_u_1.tags.length));
     $print(l_u_1.tags.join("+"));
     const t3 = $find(l_u_1.subject, "l");
     $print(String((t3 !== null ? t3 : -1)));
-    $print($at(l_u_1.tags, 1, "tests/run/untrusted_lift.lu:61"));
+    $print($at(l_u_1.tags, 1, "tests/run/untrusted_lift.lu:60"));
     const l_at_4 = 0;
     const l_names_5 = ["p", "q"];
-    $print($at(l_names_5, l_at_4, "tests/run/untrusted_lift.lu:64"));
+    $print($at(l_names_5, l_at_4, "tests/run/untrusted_lift.lu:63"));
     let l_items_6 = [1, 2];
     l_items_6.push(3);
     l_items_6.push(l_u_1.score);
@@ -127678,8 +127678,8 @@ function f_main() {
     $print(String((t14 !== null ? t14 : 7)));
     $print(String(((l_u_1.score > 5) || ($len(l_u_1.subject) > 2))));
     let l_total_15 = 10;
-    l_total_15 = $add(l_total_15, l_u_1.score, "tests/run/untrusted_lift.lu:85");
-    l_total_15 = $sub(l_total_15, 1, "tests/run/untrusted_lift.lu:86");
+    l_total_15 = $add(l_total_15, l_u_1.score, "tests/run/untrusted_lift.lu:84");
+    l_total_15 = $sub(l_total_15, 1, "tests/run/untrusted_lift.lu:85");
     $print(String(l_total_15));
     let l_line_16 = "a";
     l_line_16 = (l_line_16 + l_u_1.subject);
@@ -128266,7 +128266,7 @@ function f_setting(l_name_81) {
 }
 
 function f_add(l_a_82, l_b_83) {
-    return $add(l_a_82, l_b_83, "tests/run/untrusted_tools.lu:75");
+    return $add(l_a_82, l_b_83, "tests/run/untrusted_tools.lu:74");
 }
 
 function f_Mock__tokens(l_bytes_84) {
@@ -131027,23 +131027,23 @@ function* f_main() {
     l_b_2 = ({ ...l_b_2, x: 10 });
     $print((String(l_a_1.x) + " " + String(l_b_2.x)));
     let l_ps_3 = [l_a_1, l_b_2];
-    let l_q_4 = $at(l_ps_3, 0, "tests/run/value_semantics.lu:60");
+    let l_q_4 = $at(l_ps_3, 0, "tests/run/value_semantics.lu:59");
     l_q_4 = ({ ...l_q_4, y: 50 });
-    $set_at(l_ps_3, 1, ({ ...$at(l_ps_3, 1, "tests/run/value_semantics.lu:62"), y: 60 }), "tests/run/value_semantics.lu:62");
-    $print((String($at(l_ps_3, 0, "tests/run/value_semantics.lu:63").y) + " " + String($at(l_ps_3, 1, "tests/run/value_semantics.lu:63").y) + " " + String(l_q_4.y) + " " + String(l_b_2.y)));
+    $set_at(l_ps_3, 1, ({ ...$at(l_ps_3, 1, "tests/run/value_semantics.lu:61"), y: 60 }), "tests/run/value_semantics.lu:61");
+    $print((String($at(l_ps_3, 0, "tests/run/value_semantics.lu:62").y) + " " + String($at(l_ps_3, 1, "tests/run/value_semantics.lu:62").y) + " " + String(l_q_4.y) + " " + String(l_b_2.y)));
     const t5 = { v: l_a_1 };
     f_bump(t5);
     l_a_1 = t5.v;
-    const t6 = { v: $at(l_ps_3, 0, "tests/run/value_semantics.lu:67") };
+    const t6 = { v: $at(l_ps_3, 0, "tests/run/value_semantics.lu:66") };
     f_bump(t6);
-    $set_at(l_ps_3, 0, t6.v, "tests/run/value_semantics.lu:67");
+    $set_at(l_ps_3, 0, t6.v, "tests/run/value_semantics.lu:66");
     const t7 = { v: l_a_1 };
     m_5Point_shift(t7, 5);
     l_a_1 = t7.v;
-    const t8 = { v: $at(l_ps_3, 1, "tests/run/value_semantics.lu:69") };
+    const t8 = { v: $at(l_ps_3, 1, "tests/run/value_semantics.lu:68") };
     m_5Point_shift(t8, 1);
-    $set_at(l_ps_3, 1, t8.v, "tests/run/value_semantics.lu:69");
-    $print((String(l_a_1.x) + " " + String(l_a_1.y) + " " + String($at(l_ps_3, 0, "tests/run/value_semantics.lu:70").x) + " " + String($at(l_ps_3, 1, "tests/run/value_semantics.lu:70").x) + " " + String($at(l_ps_3, 1, "tests/run/value_semantics.lu:70").y)));
+    $set_at(l_ps_3, 1, t8.v, "tests/run/value_semantics.lu:68");
+    $print((String(l_a_1.x) + " " + String(l_a_1.y) + " " + String($at(l_ps_3, 0, "tests/run/value_semantics.lu:69").x) + " " + String($at(l_ps_3, 1, "tests/run/value_semantics.lu:69").x) + " " + String($at(l_ps_3, 1, "tests/run/value_semantics.lu:69").y)));
     let l_s_9 = ({ name: "box", corner: l_a_1, tags: ["x"] });
     l_s_9.corner = ({ ...l_s_9.corner, x: 0 });
     const t10 = { v: l_s_9 };
@@ -131058,7 +131058,7 @@ function* f_main() {
     const t13 = { v: l_nums_12 };
     f_reset(t13);
     l_nums_12 = t13.v;
-    $print((String(l_nums_12.length) + " " + String($at(l_nums_12, 0, "tests/run/value_semantics.lu:87"))));
+    $print((String(l_nums_12.length) + " " + String($at(l_nums_12, 0, "tests/run/value_semantics.lu:86"))));
     let l_m_14 = new Map([["a", [1]]]);
     const t15 = l_m_14;
     const t16 = t15.get("a");
@@ -131084,7 +131084,7 @@ function* f_main() {
     $print(String((yield* t29.vt.tick(t29))));
     let l_total_30 = 0;
     const l_any_32 = (yield* $lany([1, 2, 3], $closure(function* (l_x_31) {
-        l_total_30 = $add(l_total_30, l_x_31, "tests/run/value_semantics.lu:107");
+        l_total_30 = $add(l_total_30, l_x_31, "tests/run/value_semantics.lu:106");
         return false;
     })));
     $print((String(l_total_30) + " " + String(l_any_32)));
@@ -131106,29 +131106,29 @@ function* f_main() {
     const t43 = $closure(function* (l_p_41) {
         l_p_41.v = ({ ...l_p_41.v, x: 42 });
     });
-    (yield* $lock(t42, "tests/run/value_semantics.lu:122"));
+    (yield* $lock(t42, "tests/run/value_semantics.lu:121"));
     (yield* t43(t42));
     $unlock(t42);
     const t44 = l_shared_40;
-    (yield* $lock(t44, "tests/run/value_semantics.lu:123"));
+    (yield* $lock(t44, "tests/run/value_semantics.lu:122"));
     const t45 = t44.v;
     $unlock(t44);
     let l_mine_46 = t45;
     l_mine_46 = ({ ...l_mine_46, x: 1 });
     const t47 = l_shared_40;
-    (yield* $lock(t47, "tests/run/value_semantics.lu:125"));
+    (yield* $lock(t47, "tests/run/value_semantics.lu:124"));
     const t48 = t47.v;
     $unlock(t47);
     $print((String(t48.x) + " " + String(l_mine_46.x)));
 }
 
 function f_bump(l_p_49) {
-    l_p_49.v = ({ ...l_p_49.v, x: $add(l_p_49.v.x, 1, "tests/run/value_semantics.lu:30") });
+    l_p_49.v = ({ ...l_p_49.v, x: $add(l_p_49.v.x, 1, "tests/run/value_semantics.lu:29") });
 }
 
 function m_5Point_shift(l_p_50, l_d_51) {
-    l_p_50.v = ({ ...l_p_50.v, x: $add(l_p_50.v.x, l_d_51, "tests/run/value_semantics.lu:34") });
-    l_p_50.v = ({ ...l_p_50.v, y: $add(l_p_50.v.y, l_d_51, "tests/run/value_semantics.lu:35") });
+    l_p_50.v = ({ ...l_p_50.v, x: $add(l_p_50.v.x, l_d_51, "tests/run/value_semantics.lu:33") });
+    l_p_50.v = ({ ...l_p_50.v, y: $add(l_p_50.v.y, l_d_51, "tests/run/value_semantics.lu:34") });
 }
 
 function f_rename(l_s_52, l_name_53) {
@@ -131145,14 +131145,14 @@ function f_reset(l_items_55) {
 }
 
 function m_6Clicks_tick(l_c_56) {
-    l_c_56.v.n = $add(l_c_56.v.n, 1, "tests/run/value_semantics.lu:25");
+    l_c_56.v.n = $add(l_c_56.v.n, 1, "tests/run/value_semantics.lu:24");
     return l_c_56.v.n;
 }
 
 function f_adder(l_p_57) {
     const t58 = l_p_57;
     return $closure(function* (l_d_59) {
-        return $add(t58.x, l_d_59, "tests/run/value_semantics.lu:50");
+        return $add(t58.x, l_d_59, "tests/run/value_semantics.lu:49");
     });
 }
 
@@ -131323,7 +131323,7 @@ function* f_main() {
                 if (t6 !== null) {
                     const l_strong_7 = t6;
                     if ((c_T6Config(l_strong_7.v).name === "prod")) {
-                        $atomic_add(l_hits_3, 1, "tests/run/weak_tasks.lu:17");
+                        $atomic_add(l_hits_3, 1, "tests/run/weak_tasks.lu:16");
                     }
                 }
             }), t4);
@@ -131357,7 +131357,7 @@ function* f_main() {
     const t7 = $closure(function* (l_n_5) {
         return l_n_5.v.children.length;
     });
-    (yield* $lock(t6, "tests/run/weak_tree.lu:54"));
+    (yield* $lock(t6, "tests/run/weak_tree.lu:53"));
     const t8 = (yield* t7(t6));
     $unlock(t6);
     $print(("children of root " + String(t8)));
@@ -131369,7 +131369,7 @@ function* f_add_child(l_parent_9, l_name_10) {
     const t14 = $closure(function* (l_p_12) {
         l_p_12.v.children.push(l_child_11);
     });
-    (yield* $lock(t13, "tests/run/weak_tree.lu:15"));
+    (yield* $lock(t13, "tests/run/weak_tree.lu:14"));
     (yield* t14(t13));
     $unlock(t13);
     return l_child_11;
@@ -131378,9 +131378,9 @@ function* f_add_child(l_parent_9, l_name_10) {
 function* f_path(l_node_15) {
     const t17 = l_node_15.v;
     const t18 = $closure(function* (l_n_16) {
-        l_n_16.v.visits = $add(l_n_16.v.visits, 1, "tests/run/weak_tree.lu:33");
+        l_n_16.v.visits = $add(l_n_16.v.visits, 1, "tests/run/weak_tree.lu:32");
     });
-    (yield* $lock(t17, "tests/run/weak_tree.lu:33"));
+    (yield* $lock(t17, "tests/run/weak_tree.lu:32"));
     (yield* t18(t17));
     $unlock(t17);
     const l_name_19 = (yield* f_name_of(l_node_15));
@@ -131397,7 +131397,7 @@ function* f_visits(l_node_22) {
     const t25 = $closure(function* (l_n_23) {
         return l_n_23.v.visits;
     });
-    (yield* $lock(t24, "tests/run/weak_tree.lu:42"));
+    (yield* $lock(t24, "tests/run/weak_tree.lu:41"));
     const t26 = (yield* t25(t24));
     $unlock(t24);
     return t26;
@@ -131408,7 +131408,7 @@ function* f_name_of(l_node_27) {
     const t30 = $closure(function* (l_n_28) {
         return l_n_28.v.name;
     });
-    (yield* $lock(t29, "tests/run/weak_tree.lu:28"));
+    (yield* $lock(t29, "tests/run/weak_tree.lu:27"));
     const t31 = (yield* t30(t29));
     $unlock(t29);
     return t31;
@@ -131419,7 +131419,7 @@ function* f_parent_of(l_node_32) {
     const t35 = $closure(function* (l_n_33) {
         return l_n_33.v.parent;
     });
-    (yield* $lock(t34, "tests/run/weak_tree.lu:20"));
+    (yield* $lock(t34, "tests/run/weak_tree.lu:19"));
     const t36 = (yield* t35(t34));
     $unlock(t34);
     const l_up_37 = t36;

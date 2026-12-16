@@ -1,0 +1,783 @@
+// LLVM backend (M14b): tasks, channels, `select`, handles and capabilities.
+//
+// The threads, the channels, the locks and the frames of capabilities are the
+// runtime's, in C (`lu_rt.h`): the IR builds what they work on and calls them
+// through the wrappers of `llrt.lu`.
+//
+// - A task is a block `{ rc, done, taken, scoped, fin, body, result }` (the
+//   twin of the C backend's) with a count for the handle, one for the thread
+//   and one for the `scope` it was spawned in. The thread runs
+//   `@lu_taskrun_<key>`, which calls the body (a function value), frees its
+//   environment, and gives the runtime the flags to say the task is done.
+// - A `Mutex` is `{ rc, lock, value }` (the lock is an opaque slot the runtime
+//   treats as a `lu_lock_t`), a `Shared` is `{ rc, weak, value }`, a `Weak` points
+//   to the block of a `Shared`, an `Atomic` is the runtime's own `lu_atomic`
+//   `{ value, rc }` and a channel is the runtime's own `lu_chan`. A handle is the
+//   pointer to its block, so the all-zero handle (null) holds nothing and
+//   its drop does nothing.
+// - The counts are atomic: the last handle may die on any thread.
+
+/// The kind of a handle type.
+fn handle_kind(t: Ty) -> HandleKind {
+    return match erase_untrusted(t) {
+        Handle(kind, inner) => kind
+        _ => HandleKind.Chan
+    }
+}
+
+/// What a handle type holds (the result, for a task).
+fn handle_inner(t: Ty) -> Ty {
+    return match erase_untrusted(t) {
+        Handle(kind, inner) => erase_untrusted(inner)
+        _ => Ty.Unit
+    }
+}
+
+/// The type of the block a handle points to: a `Weak` points to the block of a `Shared`.
+fn handle_block_ty(t: Ty) -> Ty {
+    if handle_kind(t) == HandleKind.Weak {
+        return Ty.Handle(HandleKind.Shared, handle_inner(t))
+    }
+    return erase_untrusted(t)
+}
+
+/// The layout of a sequence of fields, as a struct puts them.
+fn (g: LGen) seq_layout(parts: []Layout) -> Layout {
+    var offset = 0
+    var align = 1
+    for l in parts {
+        offset = round_up(offset, l.align) + l.size
+        if l.align > align {
+            align = l.align
+        }
+    }
+    return Layout{ size: round_up(offset, align), align: align }
+}
+
+/// The size of the block of a task, a `Mutex` or a `Shared`.
+fn (g: LGen) block_layout(t: Ty) -> Layout {
+    let kind = handle_kind(t)
+    let inner = handle_inner(t)
+    let word = Layout{ size: 8, align: 8 }
+    let byte = Layout{ size: 1, align: 1 }
+    if kind == HandleKind.Task {
+        var parts = [word, byte, byte, byte, byte, Layout{ size: 16, align: 8 }]
+        if has_value(inner) {
+            parts.push(g.lay(inner))
+        }
+        return g.seq_layout(parts)
+    }
+    if kind == HandleKind.Mutex {
+        return g.seq_layout([word, Layout{ size: 96, align: 1 }, g.lay(inner)])
+    }
+    return g.seq_layout([word, word, g.lay(inner)])
+}
+
+/// The IR type of the block of a task, a `Mutex` or a `Shared` (a `Weak` has
+/// that of its `Shared`); the first request defines it.
+fn (g: mut LGen) block_ty(t: Ty) -> str {
+    let b = handle_block_ty(t)
+    let kind = handle_kind(b)
+    if kind == HandleKind.Atomic {
+        return "%lu_atomic"
+    }
+    let name = "%lu_blk_{type_key(b)}"
+    if !g.helpers_done.has(name) {
+        g.helpers_done.set(name, true)
+        let inner = handle_inner(b)
+        var fields: []str = []
+        if kind == HandleKind.Task {
+            // The count, `done`, `taken`, `scoped`, `fin`, the body and the result.
+            fields = ["i64", "i8", "i8", "i8", "i8", "%lu_fn"]
+            if has_value(inner) {
+                fields.push(ll_mem(inner))
+            }
+        } else if kind == HandleKind.Mutex {
+            fields = ["i64", "[96 x i8]", ll_mem(inner)]
+        } else {
+            fields = ["i64", "i64", ll_mem(inner)]
+        }
+        g.globals.push("{name} = type \{ {fields.join(", ")} \}\n")
+    }
+    return name
+}
+
+/// A pointer to field `idx` of the block `blk` of the handle type `t`.
+fn (g: mut LGen) blk_field(t: Ty, blk: str, idx: int) -> str {
+    let ty = g.block_ty(t)
+    return g.val("getelementptr inbounds {ty}, ptr {blk}, i32 0, i32 {idx}")
+}
+
+/// The count of strong handles: the first word of every block but an atomic's.
+fn (g: mut LGen) rc_field(t: Ty, blk: str) -> str {
+    if handle_kind(t) == HandleKind.Atomic {
+        return g.blk_field(t, blk, 1)
+    }
+    return g.blk_field(t, blk, 0)
+}
+
+/// The count of the `Weak`s of a `Shared`, plus one for all its strong handles.
+fn (g: mut LGen) weak_field(t: Ty, blk: str) -> str {
+    return g.blk_field(t, blk, 1)
+}
+
+fn (g: mut LGen) rc_retain(p: str) {
+    let old = g.val("atomicrmw add ptr {p}, i64 1 monotonic")
+}
+
+/// Gives up a count: whether it was the last.
+fn (g: mut LGen) rc_release(p: str) -> str {
+    let old = g.val("atomicrmw sub ptr {p}, i64 1 acq_rel")
+    return g.val("icmp eq i64 {old}, 1")
+}
+
+/// A branch on `last` (the result of `rc_release`): the code that follows runs
+/// when it was; the label to continue at is the result, to be entered.
+fn (g: mut LGen) when_last(last: str) -> str {
+    let yes = g.label("last")
+    let no = g.label("others")
+    g.term("br i1 {last}, label %{yes}, label %{no}")
+    g.open(yes)
+    return no
+}
+
+/// The destruction of a handle at `%p`: one count less, and the last one
+/// destroys the block and what it holds.
+fn (g: mut LGen) drop_handle(t: Ty, kind: HandleKind, inner: Ty) {
+    let blk = g.val("load ptr, ptr %p")
+    let there = g.val("icmp ne ptr {blk}, null")
+    let run = g.label("handle")
+    let done = g.label("nohandle")
+    g.term("br i1 {there}, label %{run}, label %{done}")
+    g.open(run)
+    if kind == HandleKind.Chan {
+        g.call_rt("chan_release", "ptr {blk}")
+    } else if kind == HandleKind.Atomic {
+        let rc = g.rc_field(t, blk)
+        let last = g.rc_release(rc)
+        let no = g.when_last(last)
+        g.call_rt("free", "ptr {blk}")
+        g.enter(no)
+    } else if kind == HandleKind.Weak {
+        // Gives up a weak count; it never touches the value.
+        let shared = handle_block_ty(t)
+        let weak = g.weak_field(shared, blk)
+        let last = g.rc_release(weak)
+        let no = g.when_last(last)
+        g.call_rt("free", "ptr {blk}")
+        g.enter(no)
+    } else if kind == HandleKind.Shared {
+        // The value dies with the last strong handle; the block stays while a `Weak` points to it.
+        let rc = g.rc_field(t, blk)
+        let last = g.rc_release(rc)
+        let no = g.when_last(last)
+        if needs_drop(g.info, inner) {
+            let value = g.blk_field(t, blk, 2)
+            g.drop_at(value, inner)
+        }
+        let weak = g.weak_field(t, blk)
+        let weak_last = g.rc_release(weak)
+        let no_free = g.when_last(weak_last)
+        g.call_rt("free", "ptr {blk}")
+        g.enter(no_free)
+        g.enter(no)
+    } else if kind == HandleKind.Mutex {
+        let rc = g.rc_field(t, blk)
+        let last = g.rc_release(rc)
+        let no = g.when_last(last)
+        if needs_drop(g.info, inner) {
+            let value = g.blk_field(t, blk, 2)
+            g.drop_at(value, inner)
+        }
+        let lock = g.blk_field(t, blk, 1)
+        g.call_rt("mutex_destroy", "ptr {lock}")
+        g.call_rt("free", "ptr {blk}")
+        g.enter(no)
+    } else {
+        // A task: the result nobody took dies with the last count.
+        let rc = g.rc_field(t, blk)
+        let last = g.rc_release(rc)
+        let no = g.when_last(last)
+        if has_value(inner) && needs_drop(g.info, inner) {
+            let taken_p = g.blk_field(t, blk, 2)
+            let was = g.load(taken_p, "i8")
+            let keep = g.label("taken")
+            let lose = g.label("result")
+            g.term("br i1 {was}, label %{keep}, label %{lose}")
+            g.open(lose)
+            let result = g.blk_field(t, blk, 6)
+            g.drop_at(result, inner)
+            g.enter(keep)
+        }
+        g.call_rt("free", "ptr {blk}")
+        g.enter(no)
+    }
+    g.enter(done)
+}
+
+/// A copy of the handle at `%src`, written at `%out`: one more count (a null
+/// handle has none).
+fn (g: mut LGen) clone_handle(t: Ty, kind: HandleKind, inner: Ty) {
+    let blk = g.val("load ptr, ptr %src")
+    g.ins("store ptr {blk}, ptr %out")
+    let there = g.val("icmp ne ptr {blk}, null")
+    let run = g.label("handle")
+    let done = g.label("nohandle")
+    g.term("br i1 {there}, label %{run}, label %{done}")
+    g.open(run)
+    if kind == HandleKind.Chan {
+        g.call_rt("chan_retain", "ptr {blk}")
+    } else if kind == HandleKind.Weak {
+        let weak = g.weak_field(handle_block_ty(t), blk)
+        g.rc_retain(weak)
+    } else {
+        let rc = g.rc_field(t, blk)
+        g.rc_retain(rc)
+    }
+    g.enter(done)
+}
+
+// ------------------------------------------------------------------- tasks
+
+/// `spawn { ... }`: the task block, with the body (a function value whose
+/// environment the thread frees), and the thread that runs it.
+fn (g: mut LGen) spawn_task(e: Expr, c: Closure) -> str {
+    let task_ty = g.ety(e)
+    if !g.ty_ok(task_ty) {
+        return "null"
+    }
+    let result = handle_inner(task_ty)
+    let body = g.closure_value(e, c)
+    g.at = e.span.start
+    let size = g.block_layout(task_ty).size
+    let blk = g.call_rt_val("alloc", "ptr", "i64 {size}")
+    // The handle and the thread each hold a count, and so does a `scope`
+    // until it has seen the task end.
+    let scoped = g.task_scopes.len() > 0
+    let counts = if scoped { "3" } else { "2" }
+    let flag = if scoped { "1" } else { "0" }
+    let rc_p = g.blk_field(task_ty, blk, 0)
+    g.ins("store i64 {counts}, ptr {rc_p}")
+    let done_p = g.blk_field(task_ty, blk, 1)
+    g.ins("store i8 0, ptr {done_p}")
+    let taken_p = g.blk_field(task_ty, blk, 2)
+    g.ins("store i8 0, ptr {taken_p}")
+    let scoped_p = g.blk_field(task_ty, blk, 3)
+    g.ins("store i8 {flag}, ptr {scoped_p}")
+    let fin_p = g.blk_field(task_ty, blk, 4)
+    g.ins("store i8 0, ptr {fin_p}")
+    let body_p = g.blk_field(task_ty, blk, 5)
+    g.copy_agg(body_p, body, Ty.Fn([], result.clone()))
+    if scoped {
+        let sc = g.task_scopes[g.task_scopes.len() - 1]
+        let rel = g.request("taskrel", task_ty)
+        g.call_rt("scope_add2", "ptr {sc}, ptr {fin_p}, ptr {blk}, ptr {rel}")
+    }
+    let run = g.request("taskrun", task_ty)
+    g.call_rt("task_start", "ptr {run}, ptr {blk}")
+    let out = g.new_slot(task_ty)
+    g.ins("store ptr {blk}, ptr {out}")
+    return out
+}
+
+/// The function a task's thread runs: the body, then the end of the task.
+fn (g: mut LGen) taskrun_helper(t: Ty) {
+    let inner = handle_inner(t)
+    let fn_ty = Ty.Fn([], inner.clone())
+    let fv = g.blk_field(t, "%p", 5)
+    let env_p = g.gep_at(fn_ty, fv, 0)
+    let env = g.val("load ptr, ptr {env_p}")
+    let call_p = g.gep_at(fn_ty, fv, 1)
+    let target = g.val("load ptr, ptr {call_p}")
+    if has_value(inner) {
+        let rp = g.blk_field(t, "%p", 6)
+        if ll_scalar(inner) != "" {
+            let sc = ll_scalar(inner)
+            let r = g.val("call {sc} {target}(ptr {env})")
+            g.store(rp, ll_mem(inner), r)
+        } else {
+            g.ins("call void {target}(ptr {rp}, ptr {env})")
+        }
+    } else {
+        g.ins("call void {target}(ptr {env})")
+    }
+    // The environment is the task's own: its captures were dropped by the body.
+    g.call_rt("free", "ptr {env}")
+    let scoped_p = g.blk_field(t, "%p", 3)
+    let is_scoped = g.load(scoped_p, "i8")
+    let fin_p = g.blk_field(t, "%p", 4)
+    let fin = g.val("select i1 {is_scoped}, ptr {fin_p}, ptr null")
+    let rel = g.request("taskrel", t)
+    let done_p = g.blk_field(t, "%p", 1)
+    g.call_rt("task_finish_then", "ptr {done_p}, ptr {fin}, ptr {rel}, ptr %p")
+    g.term("ret ptr null")
+}
+
+/// `scope { ... }`: the tasks spawned directly inside are waited for at the
+/// end, after the body and before its locals die.
+fn (g: mut LGen) scope_expr(e: Expr, body: Block) -> str {
+    let sc = g.alloca("%lu_scope", 8)
+    g.at = e.span.start
+    g.ins("store %lu_scope zeroinitializer, ptr {sc}")
+    g.task_scopes.push(sc)
+    // The locals of the body die after the tasks are done with them.
+    g.scopes.push({})
+    let mark = g.cleanups.len()
+    g.stmts(body.stmts)
+    g.scopes.pop()
+    g.task_scopes.pop()
+    g.at = e.span.end - 1
+    g.call_rt("scope_wait", "ptr {sc}")
+    if opens_budget(body) {
+        g.call_rt("budget_pop", "")
+    }
+    g.end_scope(mark)
+    return ""
+}
+
+// ---------------------------------------------------------------- channels
+
+/// `chan[T]()` and `chan[T](n)`.
+fn (g: mut LGen) chan_new(e: Expr, cap: ?Expr) -> str {
+    let t = g.ety(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let item = handle_inner(t)
+    var n = "0"
+    if let x = cap {
+        n = g.ev(x)
+    }
+    g.at = e.span.start
+    let site = site_of(position(g.lt, e.span.start))
+    let size = g.lay(item).size
+    var c = ""
+    if g.owns(item) {
+        // The values left in the buffer are destroyed with the channel.
+        let drop = g.request("chdrop", item)
+        c = g.call_rt_val("chan_new2", "ptr", "i64 {n}, i64 {size}, ptr {drop}, i64 {site}")
+    } else {
+        c = g.call_rt_val("chan_new", "ptr", "i64 {n}, i64 {size}, i64 {site}")
+    }
+    let out = g.new_slot(t)
+    g.ins("store ptr {c}, ptr {out}")
+    return out
+}
+
+/// `ch <- value`: the value moves into the channel.
+fn (g: mut LGen) send_expr(e: Expr, channel: Expr, value: Expr) -> str {
+    let item = g.vty(value)
+    if !g.ty_ok(item) {
+        return ""
+    }
+    let ch = g.borrow(channel)
+    g.at = e.span.start
+    let c = g.val("load ptr, ptr {ch}")
+    let v = g.ev(value)
+    g.at = e.span.start
+    let p = g.spill(v, item)
+    let site = site_of(position(g.lt, e.span.start))
+    g.call_rt("chan_send", "ptr {c}, ptr {p}, i64 {site}")
+    return ""
+}
+
+/// `<-ch`: an optional, `none` once the channel is closed and empty.
+fn (g: mut LGen) recv_expr(e: Expr, channel: Expr) -> str {
+    let t = g.ety(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let ch = g.borrow(channel)
+    g.at = e.span.start
+    let c = g.val("load ptr, ptr {ch}")
+    let out = g.new_slot(t)
+    g.clear(out, t)
+    let vp = g.gep_at(t, out, 1)
+    let ok = g.call_rt_val("chan_recv", "i64", "ptr {c}, ptr {vp}")
+    let some = g.val("icmp ne i64 {ok}, 0")
+    let flag = g.gep_at(t, out, 0)
+    g.store(flag, "i8", some)
+    return out
+}
+
+/// `select`: the channels and the values first, in order; the runtime picks a
+/// case, whose body then runs.
+fn (g: mut LGen) select_expr(e: Expr, arms: []SelectArm) -> str {
+    var n = 0
+    for arm in arms {
+        match arm.kind {
+            After(ms) => {}
+            _ => {
+                n += 1
+            }
+        }
+    }
+    var cases = "null"
+    if n > 0 {
+        cases = g.alloca("[{n} x %lu_case]", 8)
+    }
+    var timeout = "-1"
+    var after_body: ?ArmBody = none
+    // The cases with a body, in order: what each receives or sends.
+    var chosen: []SelectArm = []
+    var items: []Ty = []
+    var values: []str = []
+    var flags: []str = []
+    for arm in arms {
+        match arm.kind {
+            Recv(binding, channel) => {
+                let item = handle_inner(g.ety(channel))
+                if !g.ty_ok(item) {
+                    return ""
+                }
+                let ch = g.borrow(channel)
+                g.at = arm.span.start
+                let c = g.val("load ptr, ptr {ch}")
+                let slot = g.alloca_ty(item)
+                g.clear(slot, item)
+                let ok = g.alloca("i8", 1)
+                g.ins("store i8 0, ptr {ok}")
+                g.select_case(cases, chosen.len(), false, c, slot, ok)
+                chosen.push(arm.clone())
+                items.push(item.clone())
+                values.push(slot)
+                flags.push(ok)
+            }
+            Send(channel, value) => {
+                let item = g.vty(value)
+                if !g.ty_ok(item) {
+                    return ""
+                }
+                let ch = g.borrow(channel)
+                g.at = arm.span.start
+                let c = g.val("load ptr, ptr {ch}")
+                let v = g.ev(value)
+                g.at = arm.span.start
+                let slot = g.spill(v, item)
+                g.select_case(cases, chosen.len(), true, c, slot, "null")
+                chosen.push(arm.clone())
+                items.push(item.clone())
+                values.push(slot)
+                flags.push("")
+            }
+            After(ms) => {
+                let m = g.ev(ms)
+                g.at = arm.span.start
+                let neg = g.val("icmp slt i64 {m}, 0")
+                timeout = g.val("select i1 {neg}, i64 0, i64 {m}")
+                after_body = arm.body.clone()
+            }
+        }
+    }
+    g.at = e.span.start
+    let site = site_of(position(g.lt, e.span.start))
+    let count = chosen.len()
+    let k = g.call_rt_val("select", "i64", "ptr {cases}, i64 {count}, i64 {timeout}, i64 {site}")
+    // A value to send that was not sent is dropped.
+    for i in 0..chosen.len() {
+        match chosen[i].kind {
+            Send(channel, value) => {
+                if g.owns(items[i]) {
+                    let sent = g.val("icmp eq i64 {k}, {i}")
+                    let keep = g.label("sent")
+                    let lose = g.label("unsent")
+                    g.term("br i1 {sent}, label %{keep}, label %{lose}")
+                    g.open(lose)
+                    g.drop_at(values[i], items[i])
+                    g.enter(keep)
+                }
+            }
+            _ => {}
+        }
+    }
+    let end_l = g.label("endselect")
+    for i in 0..chosen.len() {
+        let is_it = g.val("icmp eq i64 {k}, {i}")
+        let body = g.label("case")
+        let next = g.label("other")
+        g.term("br i1 {is_it}, label %{body}, label %{next}")
+        g.open(body)
+        g.scopes.push({})
+        let mark = g.cleanups.len()
+        match chosen[i].kind {
+            Recv(binding, channel) => {
+                var bound = false
+                if let b = binding {
+                    if b.name != "_" {
+                        bound = true
+                        let opt = Ty.Optional(items[i].clone())
+                        let slot = g.new_slot(opt)
+                        g.clear(slot, opt)
+                        let ok = g.load(flags[i], "i8")
+                        let flag_p = g.gep_at(opt, slot, 0)
+                        g.store(flag_p, "i8", ok)
+                        let value_p = g.gep_at(opt, slot, 1)
+                        g.copy_agg(value_p, values[i], items[i])
+                        g.declare(b.name, LLocal{ addr: slot, ty: opt.clone() })
+                        g.own_local(slot, opt)
+                    }
+                }
+                if !bound && g.owns(items[i]) {
+                    // What was received and not named dies with the arm (zeros if the channel closed).
+                    g.cleanups.push(LCleanup{ addr: values[i], ty: items[i].clone() })
+                }
+            }
+            _ => {}
+        }
+        g.arm_body(chosen[i].body, "", Ty.Unit)
+        g.end_scope(mark)
+        g.scopes.pop()
+        g.jump(end_l)
+        g.open(next)
+    }
+    if let body = after_body {
+        let is_it = g.val("icmp eq i64 {k}, {chosen.len()}")
+        let run = g.label("timeout")
+        g.term("br i1 {is_it}, label %{run}, label %{end_l}")
+        g.open(run)
+        g.arm_body(body, "", Ty.Unit)
+        g.jump(end_l)
+    } else {
+        g.jump(end_l)
+    }
+    g.open(end_l)
+    return ""
+}
+
+/// Fills case `i` of the array of `select` cases.
+fn (g: mut LGen) select_case(cases: str, i: int, send: bool, ch: str, data: str, ok: str) {
+    let base = g.val("getelementptr inbounds %lu_case, ptr {cases}, i64 {i}")
+    let flag = if send { "1" } else { "0" }
+    let f0 = g.val("getelementptr inbounds %lu_case, ptr {base}, i32 0, i32 0")
+    g.ins("store i8 {flag}, ptr {f0}")
+    let f1 = g.val("getelementptr inbounds %lu_case, ptr {base}, i32 0, i32 1")
+    g.ins("store ptr {ch}, ptr {f1}")
+    let f2 = g.val("getelementptr inbounds %lu_case, ptr {base}, i32 0, i32 2")
+    g.ins("store ptr {data}, ptr {f2}")
+    let f3 = g.val("getelementptr inbounds %lu_case, ptr {base}, i32 0, i32 3")
+    g.ins("store ptr {ok}, ptr {f3}")
+}
+
+/// `for x in ch`: receives until the channel is closed; what is received
+/// belongs to the body.
+fn (g: mut LGen) each_chan(name: str, name_span: Span, iter: Expr, body: Block) {
+    g.at = name_span.start
+    let item = handle_inner(g.ety(iter))
+    if !g.ty_ok(item) {
+        return
+    }
+    // A channel that is a temporary dies with the statement.
+    let ch = g.borrow(iter)
+    let c = g.val("load ptr, ptr {ch}")
+    let x = g.alloca_ty(item)
+    let head = g.label("recv")
+    let inside = g.label("do")
+    let done = g.label("endrecv")
+    g.enter(head)
+    g.at = name_span.start
+    let ok = g.call_rt_val("chan_recv", "i64", "ptr {c}, ptr {x}")
+    let more = g.val("icmp ne i64 {ok}, 0")
+    g.term("br i1 {more}, label %{inside}, label %{done}")
+    g.open(inside)
+    g.scopes.push({})
+    g.declare(name, LLocal{ addr: x, ty: item.clone() })
+    let mark = g.cleanups.len()
+    g.loops.push(LoopCtx{ brk: done, cont: head, mark: mark })
+    g.own_local(x, item)
+    g.block(body)
+    g.end_scope(mark)
+    g.loops.pop()
+    g.scopes.pop()
+    g.jump(head)
+    g.open(done)
+}
+
+// ----------------------------------------------------------------- handles
+
+/// `Mutex(v)`, `Shared(v)`, `Weak(shared)`, `Atomic(n)`.
+fn (g: mut LGen) handle_new(e: Expr, args: []Arg) -> str {
+    let t = g.ety(e)
+    if !g.ty_ok(t) {
+        return "null"
+    }
+    let kind = handle_kind(t)
+    let inner = handle_inner(t)
+    let out = g.new_slot(t)
+    if kind == HandleKind.Weak {
+        // One more weak count on the block of `shared`, which is only read.
+        let s = g.borrow(args[0].e)
+        g.at = e.span.start
+        let blk = g.val("load ptr, ptr {s}")
+        let weak = g.weak_field(handle_block_ty(t), blk)
+        g.rc_retain(weak)
+        g.ins("store ptr {blk}, ptr {out}")
+        return out
+    }
+    let v = g.ev(args[0].e)
+    g.at = e.span.start
+    if kind == HandleKind.Atomic {
+        let a = g.call_rt_val("atomic_new", "ptr", "i64 {v}")
+        g.ins("store ptr {a}, ptr {out}")
+        return out
+    }
+    let size = g.block_layout(t).size
+    let blk = g.call_rt_val("alloc", "ptr", "i64 {size}")
+    let rc_p = g.blk_field(t, blk, 0)
+    g.ins("store i64 1, ptr {rc_p}")
+    let second = g.blk_field(t, blk, 1)
+    if kind == HandleKind.Mutex {
+        g.call_rt("mutex_init", "ptr {second}")
+    } else {
+        g.ins("store i64 1, ptr {second}")
+    }
+    let value_p = g.blk_field(t, blk, 2)
+    g.store_v(value_p, inner, v)
+    g.ins("store ptr {blk}, ptr {out}")
+    return out
+}
+
+/// The methods of a handle; `ops[0]` is the handle (a pointer to the memory
+/// that holds it), then the arguments.
+fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret: Ty) -> str {
+    let kind = handle_kind(recv_ty)
+    let inner = handle_inner(recv_ty)
+    let site = site_of(position(g.lt, e.span.start))
+    let blk = g.val("load ptr, ptr {ops[0].v}")
+    if kind == HandleKind.Chan {
+        g.call_rt("chan_close", "ptr {blk}, i64 {site}")
+        return ""
+    }
+    if kind == HandleKind.Task {
+        // `wait()` takes the result and gives up the handle.
+        let done_p = g.blk_field(recv_ty, blk, 1)
+        g.call_rt("task_join", "ptr {done_p}")
+        var result = ""
+        if has_value(inner) {
+            let rp = g.blk_field(recv_ty, blk, 6)
+            if ll_scalar(inner) != "" {
+                result = g.load(rp, ll_mem(inner))
+            } else {
+                result = g.new_slot(inner)
+                g.copy_agg(result, rp, inner)
+            }
+            let taken_p = g.blk_field(recv_ty, blk, 2)
+            g.ins("store i8 1, ptr {taken_p}")
+        }
+        g.drop_at(ops[0].v, recv_ty)
+        return result
+    }
+    if kind == HandleKind.Mutex {
+        let lock = g.blk_field(recv_ty, blk, 1)
+        let value = g.blk_field(recv_ty, blk, 2)
+        if method == "get" {
+            g.call_rt("mutex_lock", "ptr {lock}, i64 {site}")
+            var out = ""
+            if ll_scalar(inner) != "" {
+                out = g.load(value, ll_mem(inner))
+            } else {
+                out = g.new_slot(inner)
+                g.clone_into(out, value, inner)
+            }
+            g.call_rt("mutex_unlock", "ptr {lock}")
+            return out
+        }
+        // `set`: the value it held dies after the lock is released: a `drop`
+        // method may be slow, or use the same mutex.
+        var old = ""
+        g.call_rt("mutex_lock", "ptr {lock}, i64 {site}")
+        if g.owns(inner) {
+            old = g.alloca_ty(inner)
+            g.copy_agg(old, value, inner)
+        }
+        g.store_v(value, inner, ops[1].v)
+        g.call_rt("mutex_unlock", "ptr {lock}")
+        if old != "" {
+            g.drop_at(old, inner)
+        }
+        return ""
+    }
+    if kind == HandleKind.Weak {
+        // The new strong count belongs to the optional, which gives it up in its drop.
+        let shared = handle_block_ty(recv_ty)
+        let rc = g.rc_field(shared, blk)
+        let ok = g.call_rt_val("rc_upgrade", "i64", "ptr {rc}")
+        let some = g.val("icmp ne i64 {ok}, 0")
+        let out = g.new_slot(ret)
+        g.clear(out, ret)
+        let flag_p = g.gep_at(ret, out, 0)
+        g.store(flag_p, "i8", some)
+        let kept = g.val("select i1 {some}, ptr {blk}, ptr null")
+        let value_p = g.gep_at(ret, out, 1)
+        g.ins("store ptr {kept}, ptr {value_p}")
+        return out
+    }
+    if kind == HandleKind.Shared {
+        let value = g.blk_field(recv_ty, blk, 2)
+        if ll_scalar(inner) != "" {
+            return g.load(value, ll_mem(inner))
+        }
+        let out = g.new_slot(inner)
+        g.clone_into(out, value, inner)
+        return out
+    }
+    if method == "get" {
+        return g.call_rt_val("atomic_load", "i64", "ptr {blk}")
+    }
+    if method == "set" {
+        g.call_rt("atomic_store", "ptr {blk}, i64 {ops[1].v}")
+        return ""
+    }
+    return g.call_rt_val("atomic_add", "i64", "ptr {blk}, i64 {ops[1].v}, i64 {site}")
+}
+
+/// `m.with(f)` and `s.with(f)`: `f` runs on the value, holding the lock of a `Mutex`.
+fn (g: mut LGen) handle_with(e: Expr, receiver: Expr, args: []Arg) -> str {
+    let recv_ty = g.ety(receiver)
+    let inner = handle_inner(recv_ty)
+    let result = g.ety(e)
+    let is_mutex = handle_kind(recv_ty) == HandleKind.Mutex
+    let mode = if is_mutex { Mode.Mut } else { Mode.Read }
+    let f_ty = Ty.Fn([FnParam{ mode: mode, ty: inner.clone() }], result.clone())
+    if !g.ty_ok(recv_ty) || !g.ty_ok(f_ty) {
+        return ""
+    }
+    // The receiver is only read: a temporary one (`shared.get().with(f)`) dies with the statement.
+    let ops = g.operands([Mode.Read, Mode.Read], [recv_ty.clone(), f_ty.clone()], [receiver.clone(), args[0].e.clone()])
+    g.at = e.span.start
+    let site = site_of(position(g.lt, e.span.start))
+    let blk = g.val("load ptr, ptr {ops[0].v}")
+    let env_p = g.gep_at(f_ty, ops[1].v, 0)
+    let env = g.val("load ptr, ptr {env_p}")
+    let call_p = g.gep_at(f_ty, ops[1].v, 1)
+    let target = g.val("load ptr, ptr {call_p}")
+    let value = g.blk_field(recv_ty, blk, 2)
+    var arg = Op{ ty: "ptr", v: value }
+    let lock = g.blk_field(recv_ty, blk, 1)
+    if is_mutex {
+        g.call_rt("mutex_lock", "ptr {lock}, i64 {site}")
+    } else if ll_scalar(inner) != "" {
+        let loaded = g.load(value, ll_mem(inner))
+        arg = Op{ ty: ll_scalar(inner), v: loaded }
+    }
+    g.at = e.span.start
+    let r = g.call_ptr(target, result, ["ptr {env}"], [arg])
+    if is_mutex {
+        g.call_rt("mutex_unlock", "ptr {lock}")
+    }
+    return r
+}
+
+// ------------------------------------------------------------ capabilities
+
+/// `ai__caps_push(name, caps)`: a frame of capabilities that the frame owns the list of.
+fn (g: mut LGen) caps_push_call(e: Expr, args: []Arg) -> str {
+    let name = g.borrow(args[0].e)
+    let list = g.ev(args[1].e)
+    g.at = e.span.start
+    let data_p = g.gep_list(list, 0)
+    let data = g.val("load ptr, ptr {data_p}")
+    let len_p = g.gep_list(list, 1)
+    let len = g.load(len_p, "i64")
+    g.call_rt("caps_push_own", "ptr {name}, ptr {data}, i64 {len}")
+    return ""
+}

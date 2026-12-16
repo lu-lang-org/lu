@@ -115,6 +115,9 @@ fn first_difference(expected: &[u8], actual: &[u8]) -> String {
     format!("line {}\n  expected: {}\n  actual:   {}", first + 1, e.lines().nth(first).unwrap_or("<end>"), a.lines().nth(first).unwrap_or("<end>"))
 }
 
+/// The size above which a snapshot keeps the hash of an output, not the output.
+const LARGE_SNAPSHOT_BYTES: usize = 400_000;
+
 /// What `lu <command>` prints for each program: one section per program, with
 /// its exit code, standard output and standard error. Paths are relative to
 /// the repository, which is also where the commands run. The JavaScript
@@ -125,7 +128,14 @@ fn snapshot_text(command: &str, programs: &[PathBuf]) -> String {
     for program in programs {
         let relative = program.strip_prefix(repo()).unwrap_or(program);
         let out = Command::new(lu()).arg(command).arg(relative).current_dir(repo()).output().unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout).replacen(&runtime, "<lu_rt.js>\n", 1);
+        let mut stdout = String::from_utf8_lossy(&out.stdout).replacen(&runtime, "<lu_rt.js>\n", 1);
+        // The IR of a program that uses the agent library is close to a megabyte:
+        // a snapshot of all of it would weigh tens of megabytes. Such an output is
+        // kept as its size and a hash, which still show any change.
+        if command == "emit-ll" && stdout.len() > LARGE_SNAPSHOT_BYTES {
+            let hash = stdout.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+            stdout = format!("<{} lines, {} bytes, fnv1a {hash:016x}>\n", stdout.lines().count(), stdout.len());
+        }
         text.push_str(&format!("=== {} (exit {})\n{stdout}", relative.display(), out.status.code().unwrap_or(-1)));
         if !stdout.is_empty() && !stdout.ends_with('\n') {
             text.push('\n');

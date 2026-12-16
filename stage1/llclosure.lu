@@ -79,18 +79,18 @@ fn (g: mut LGen) fnref_helper(thunk: str) {
 /// The function of the closure is made after the one it is in (`closure_function`).
 fn (g: mut LGen) closure_value(e: Expr, c: Closure) -> str {
     let info = g.info.closures.get(e.id) ?? ClosureInfo{ ret: Ty.Unit }
-    let fn_ty = g.ety(e)
-    if !g.ty_ok(fn_ty) {
-        return "null"
-    }
+    var fn_ty = g.ety(e)
     if info.task {
-        g.fail("a `spawn`")
+        // A `spawn` is a task; what it holds to run is a function that gives the result.
+        fn_ty = Ty.Fn([], handle_inner(fn_ty))
+    }
+    if !g.ty_ok(fn_ty) {
         return "null"
     }
     // The environment is told apart by what it holds: a key type with a
     // parameter for each capture, a `mut` one when the closure points to the variable.
     var caps: []FnParam = []
-    var words: []Ty = [Ty.Int, Ty.Int]
+    var words: []Ty = [Ty.Int, Ty.Int, Ty.Int]
     for i in 0..info.captures.len() {
         let ct = erase_untrusted(info.captures[i].ty)
         if !g.ty_ok(ct) {
@@ -108,7 +108,8 @@ fn (g: mut LGen) closure_value(e: Expr, c: Closure) -> str {
     let env_ty = "%lu_env_{type_key(key)}"
     if !g.helpers_done.has(env_ty) {
         g.helpers_done.set(env_ty, true)
-        var fields = ["i64", "ptr"]
+        // The count, what destroys the captures, the capabilities it runs within.
+        var fields = ["i64", "ptr", "ptr"]
         for p in caps {
             fields.push(if p.mode == Mode.Mut { "ptr" } else { ll_mem(p.ty) })
         }
@@ -120,14 +121,28 @@ fn (g: mut LGen) closure_value(e: Expr, c: Closure) -> str {
     g.at = e.span.start
     let slot = g.new_slot(fn_ty)
     var env = ""
+    // The capabilities the closure was made under: counted by one that escapes
+    // (and let go in its environment's drop), as they are by the frame of a task,
+    // which starts with the thread's own.
+    let top = g.call_rt_val("caps_top", "ptr", "")
+    var held = top
     if info.escaping {
         // On the heap, with a count of one that the function value owns.
         env = g.call_rt_val("alloc", "ptr", "i64 {g.parts_layout(words).size}")
         let count = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 0")
-        g.ins("store i64 1, ptr {count}")
-        let drop = g.request("envdrop", key)
-        let drop_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 1")
-        g.ins("store ptr {drop}, ptr {drop_p}")
+        if info.task {
+            // A task's environment is not counted: its own thread frees it, and
+            // the body drops what was moved or copied into it.
+            g.ins("store i64 0, ptr {count}")
+            let drop_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 1")
+            g.ins("store ptr null, ptr {drop_p}")
+        } else {
+            g.ins("store i64 1, ptr {count}")
+            let drop = g.request("envdrop", key)
+            let drop_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 1")
+            g.ins("store ptr {drop}, ptr {drop_p}")
+            held = g.call_rt_val("caps_retain", "ptr", "ptr {top}")
+        }
     } else {
         // In the frame, never counted.
         env = g.alloca(env_ty, 8)
@@ -136,6 +151,9 @@ fn (g: mut LGen) closure_value(e: Expr, c: Closure) -> str {
         let drop_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 1")
         g.ins("store ptr null, ptr {drop_p}")
     }
+    let caps_p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 2")
+    g.ins("store ptr {held}, ptr {caps_p}")
+    let site = g.info.moves.get(e.id) ?? MoveSite{}
     for i in 0..info.captures.len() {
         let cap = info.captures[i].clone()
         let ct = erase_untrusted(cap.ty)
@@ -145,9 +163,20 @@ fn (g: mut LGen) closure_value(e: Expr, c: Closure) -> str {
             return "null"
         }
         let from = (local ?? LLocal{ addr: "null", ty: Ty.Int }).addr
-        let p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 {i + 2}")
+        let p = g.val("getelementptr inbounds {env_ty}, ptr {env}, i32 0, i32 {i + 3}")
         if info.by_ref[i] {
             g.ins("store ptr {from}, ptr {p}")
+        } else if info.task {
+            // What a task owns is moved into it, or copied (a copy type that holds
+            // something gets one more count); the body drops it.
+            if i < site.captures.len() && site.captures[i].moved {
+                g.copy_agg(p, from, ct)
+                g.clear(from, ct)
+            } else if i < site.captures.len() && site.captures[i].dup {
+                g.clone_into(p, from, ct)
+            } else {
+                g.copy_agg(p, from, ct)
+            }
         } else {
             // An escaping closure holds copies, which it destroys with the environment.
             g.clone_into(p, from, ct)
@@ -185,21 +214,53 @@ fn (g: mut LGen) closure_function(r: ClosureReq) {
         ir_params.push("ptr %ret")
     }
     ir_params.push("ptr %env")
+    let site = g.info.moves.get(r.e.id) ?? MoveSite{}
     for i in 0..info.captures.len() {
         let cap = info.captures[i].clone()
         let ct = erase_untrusted(cap.ty)
-        let slot = g.val("getelementptr inbounds {r.env}, ptr %env, i32 0, i32 {i + 2}")
+        let slot = g.val("getelementptr inbounds {r.env}, ptr %env, i32 0, i32 {i + 3}")
         if info.by_ref[i] {
             let target = g.val("load ptr, ptr {slot}")
             g.declare(cap.name, LLocal{ addr: target, ty: ct, ptr: true })
         } else {
-            g.declare(cap.name, LLocal{ addr: slot, ty: ct })
+            g.declare(cap.name, LLocal{ addr: slot, ty: ct.clone() })
+            // What a task took is the body's: it dies when the body ends, or when
+            // the body moves it away.
+            if info.task && i < site.captures.len() && site.captures[i].inner != 0 {
+                g.own_local(slot, ct)
+            }
         }
     }
     g.scopes.push({})
     g.declare_params(info.params, mut ir_params)
     g.stmts(r.closure.body.stmts)
-    g.finish_fn(linkage, ir_params, r.closure.body.span.end - 1)
+    g.finish_fn("{linkage}_b", ir_params, r.closure.body.span.end - 1)
+    // The closure runs within the capabilities of where it was made, wherever it
+    // is called: the function in the value enters them, and leaves them after the body.
+    g.caps_wrapper(r.name, "@{linkage}_b", r.env, ret, ir_params)
+}
+
+/// The function a closure's value points to: it enters the capabilities of its
+/// environment, calls the body with the same arguments, and leaves them.
+fn (g: mut LGen) caps_wrapper(name: str, body: str, env_ty: str, ret: Ty, ir_params: []str) {
+    g.begin_helper(name, "closure")
+    let caps_p = g.val("getelementptr inbounds {env_ty}, ptr %env, i32 0, i32 2")
+    let caps = g.val("load ptr, ptr {caps_p}")
+    let saved = g.call_rt_val("caps_top", "ptr", "")
+    g.call_rt("caps_enter", "ptr {caps}")
+    let params = ir_params.join(", ")
+    if ll_scalar(ret) != "" {
+        let sc = ll_scalar(ret)
+        let v = g.val("call {sc} {body}({params})")
+        g.call_rt("caps_leave", "ptr {saved}")
+        g.term("ret {sc} {v}")
+        g.end_helper_ty(name, sc, params)
+    } else {
+        g.ins("call void {body}({params})")
+        g.call_rt("caps_leave", "ptr {saved}")
+        g.term("ret void")
+        g.end_helper_ty(name, "void", params)
+    }
 }
 
 /// What the environment of an escaping closure does when its count reaches
@@ -209,10 +270,14 @@ fn (g: mut LGen) envdrop_helper(t: Ty) {
         Fn(params, ret) => {
             for i in 0..params.len() {
                 if params[i].mode == Mode.Read && needs_drop(g.info, params[i].ty) {
-                    let p = g.val("getelementptr inbounds %lu_env_{type_key(t)}, ptr %e, i32 0, i32 {i + 2}")
+                    let p = g.val("getelementptr inbounds %lu_env_{type_key(t)}, ptr %e, i32 0, i32 {i + 3}")
                     g.drop_at(p, params[i].ty)
                 }
             }
+            // It held a count of the capabilities it was made under.
+            let caps_p = g.val("getelementptr inbounds %lu_env_{type_key(t)}, ptr %e, i32 0, i32 2")
+            let caps = g.val("load ptr, ptr {caps_p}")
+            g.call_rt("caps_release", "ptr {caps}")
         }
         _ => {}
     }

@@ -280,23 +280,34 @@ impl Drop for Process {
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
     Native,
+    /// The native program built through the LLVM backend (`lu build --llvm`).
+    Llvm,
     Wasm,
 }
 
 impl Target {
     fn name(self) -> &'static str {
-        if self == Target::Native { "native" } else { "wasm" }
+        match self {
+            Target::Native => "native",
+            Target::Llvm => "llvm",
+            Target::Wasm => "wasm",
+        }
     }
 }
 
 /// Builds `case` for the target, and gives the command that starts it.
 fn build(target: Target, case: &Path, bin: &Path) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(bin).unwrap();
-    if target == Target::Native {
+    if target != Target::Wasm {
         let exe = bin.join("program");
-        let out = Command::new(common::lu()).arg("build").arg(case).arg("-o").arg(&exe).output().unwrap();
+        let mut command = Command::new(common::lu());
+        command.arg("build");
+        if target == Target::Llvm {
+            command.arg("--llvm");
+        }
+        let out = command.arg(case).arg("-o").arg(&exe).output().unwrap();
         if !out.status.success() {
-            return Err(format!("`lu build` failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+            return Err(format!("`lu build{}` failed:\n{}", if target == Target::Llvm { " --llvm" } else { "" }, String::from_utf8_lossy(&out.stderr)));
         }
         return Ok(vec![exe.to_string_lossy().into_owned()]);
     }
@@ -447,6 +458,17 @@ fn run_cases(target: Target) {
 #[test]
 fn durable_cases() {
     run_cases(Target::Native);
+}
+
+/// The same cases through the LLVM backend: a run killed or stopped at a crash
+/// point must recover the same way.
+#[test]
+fn durable_cases_in_llvm() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("skipping the LLVM durable cases: {why}");
+        return;
+    }
+    run_cases(Target::Llvm);
 }
 
 #[test]

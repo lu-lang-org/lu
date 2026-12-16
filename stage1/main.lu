@@ -78,7 +78,7 @@ fn main() -> ! {
             }
             let f = front(path, false)?
             let checked = compile(f)
-            let out = native_ll(checked, RUNTIME_C, "")
+            let out = native_ll(checked, RUNTIME_C, RUNTIME_JS, "")
             io.write(if shim { out.shim } else { out.ir })
         }
         "emit-js" => {
@@ -414,13 +414,17 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
 
 /// The native side as LLVM IR and the C file it is linked with (`--llvm`).
 /// Reports what the LLVM backend cannot generate yet and exits.
-fn native_ll(c: Checked, runtime: str, dir: str) -> LlOut {
+fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
     if !c.info.fns.has("main") && !c.info.fns.has("main__guard") {
         io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `lu build --js`")
         os.exit(1)
     }
     native_checks(c)
-    let out = generate_ll(c.program, c.info.clone(), c.map, runtime, dir)
+    var script = ""
+    if c.info.fns.has("browser") {
+        script = browser_js(c, js_runtime)
+    }
+    let out = generate_ll(c.program, c.info.clone(), c.map, runtime, script, dir)
     if out.error != "" {
         io.eprint("error: the LLVM backend does not support {out.error} yet")
         os.exit(1)

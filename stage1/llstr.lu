@@ -95,8 +95,132 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         g.store(fp, "i8", flag)
         return out
     }
+    if module == "sys" || key == "http.get" || key == "http.post" {
+        return g.sys_call(e, key, name, sig, modes, tys, exprs)
+    }
     g.fail("`{key}`")
     return ""
+}
+
+/// The calls into `std/sys` (sockets, WebSockets, durable journals, budgets,
+/// the key and the nonce of a run) and `http.get` and `http.post`: each goes to
+/// the runtime function of the same name, with what it gives back in the
+/// result, as `sys_call` of `cgen.lu` does.
+fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mode, tys: []Ty, exprs: []Expr) -> str {
+    let ops = g.operands(modes, tys, exprs)
+    g.at = e.span.start
+    // A boolean goes to the runtime as a number.
+    var args: []str = []
+    for op in ops {
+        if op.ty == "i1" {
+            let wide = g.val("zext i1 {op.v} to i64")
+            args.push("i64 {wide}")
+        } else {
+            args.push("{op.ty} {op.v}")
+        }
+    }
+    match sig.ret {
+        Result(value, err) => {
+            let out = g.new_slot(sig.ret)
+            g.clear(out, sig.ret)
+            let ep = g.gep_at(sig.ret, out, res_err_idx(value))
+            var vp = "null"
+            if has_value(value) {
+                vp = g.gep_at(sig.ret, out, 1)
+            }
+            var ok = ""
+            if key == "http.get" || key == "http.post" {
+                let list = ops[1].v
+                let data_p = g.gep_list(list, 0)
+                let data = g.val("load ptr, ptr {data_p}")
+                let len_p = g.gep_list(list, 1)
+                let len = g.load(len_p, "i64")
+                var body = g.new_slot(Ty.Str)
+                var post = "0"
+                var has_body = "0"
+                if name == "post" {
+                    body = ops[2].v
+                    post = "1"
+                    has_body = "1"
+                }
+                ok = g.call_rt_val("http", "i64", "i64 {post}, ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {body}, i64 {has_body}, ptr {vp}, ptr {ep}")
+            } else if name == "ws_recv" {
+                // The optional text: whether there was one, and the text.
+                let some_p = g.gep_at(value, vp, 0)
+                let text_p = g.gep_at(value, vp, 1)
+                ok = g.call_rt_val("ws_recv", "i64", "{args.join(", ")}, ptr {some_p}, ptr {text_p}, ptr {ep}")
+            } else {
+                var rt = name
+                var tail = ""
+                if name == "listen" || name == "connect" {
+                    rt = "sock_open"
+                    tail = if name == "listen" { ", i64 1" } else { ", i64 0" }
+                    tail += ", ptr {vp}"
+                } else if name == "accept" {
+                    rt = "sock_accept"
+                    tail = ", ptr {vp}"
+                } else if name == "write" {
+                    rt = "sock_write"
+                } else if name == "read_until" {
+                    rt = "sock_read_until"
+                    tail = ", ptr {vp}"
+                } else if name == "read_n" {
+                    rt = "sock_read_n"
+                    tail = ", ptr {vp}"
+                } else if name == "durable_open" {
+                    tail = ", ptr {vp}"
+                }
+                ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
+            }
+            let flag = g.val("icmp ne i64 {ok}, 0")
+            let fp = g.gep_at(sig.ret, out, 0)
+            g.store(fp, "i8", flag)
+            return out
+        }
+        _ => {}
+    }
+    // A budget is a handle: the runtime wants the block it points to.
+    if name == "budget_push" || name == "budget_spent" || name == "budget_exceeded" {
+        let blk = g.val("load ptr, ptr {ops[0].v}")
+        args[0] = "ptr {blk}"
+    }
+    if name == "budget_new" {
+        let h = g.call_rt_val("budget_new", "ptr", args.join(", "))
+        let out = g.new_slot(sig.ret)
+        g.ins("store ptr {h}, ptr {out}")
+        return out
+    }
+    if name == "budget_pop" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" {
+        var rt = name
+        if name == "close" {
+            rt = "sock_close"
+        } else if name == "shutdown" {
+            rt = "sock_shutdown"
+        } else if name == "timeout" {
+            rt = "sock_timeout"
+        }
+        g.call_rt(rt, args.join(", "))
+        return ""
+    }
+    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" {
+        return g.call_rt_val(name, "i64", args.join(", "))
+    }
+    if name == "budget_reserve" || name == "utf8_valid" {
+        let r = g.call_rt_val(name, "i64", args.join(", "))
+        return g.val("icmp ne i64 {r}, 0")
+    }
+    // The rest give a string, through the first pointer.
+    var rt = name
+    if name == "lower" {
+        rt = "lower_ascii"
+    }
+    let out = g.new_slot(Ty.Str)
+    var all = ["ptr {out}"]
+    for a in args {
+        all.push(a)
+    }
+    g.call_rt(rt, all.join(", "))
+    return out
 }
 
 /// Writes the text of a number or a boolean to `out`; whether it is owned.

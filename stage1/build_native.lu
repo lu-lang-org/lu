@@ -262,7 +262,7 @@ fn compile_to_c(module: str, wasm: bool) -> str! {
 fn compile_to_ll(module: str) -> LlOut! {
     let f = front(module, false)?
     let checked = compile(f)
-    return native_ll(checked, RUNTIME_C, os.env("PWD") ?? "")
+    return native_ll(checked, RUNTIME_C, RUNTIME_JS, os.env("PWD") ?? "")
 }
 
 /// Builds the program from its IR and its C shim with clang (`LU_LLVM_CC`):

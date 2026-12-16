@@ -403,8 +403,12 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         List(x) => {
             item = x.clone()
         }
+        Handle(kind, inner) => {
+            g.each_chan(name, name_span, iter, body)
+            return
+        }
         _ => {
-            g.fail("a `for` over a channel or a map")
+            g.fail("a `for` over a map")
             return
         }
     }
@@ -877,6 +881,24 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         Match(scrutinee, arms) => {
             return g.match_value(e)
         }
+        Spawn(c) => {
+            return g.spawn_task(e, c)
+        }
+        ChanNew(item, cap) => {
+            return g.chan_new(e, cap)
+        }
+        Send(channel, value) => {
+            return g.send_expr(e, channel, value)
+        }
+        Recv(channel) => {
+            return g.recv_expr(e, channel)
+        }
+        Select(arms) => {
+            return g.select_expr(e, arms)
+        }
+        Scope(body) => {
+            return g.scope_expr(e, body)
+        }
         _ => {
             g.fail("{expr_kind(e)} expressions")
             return "0"
@@ -1293,8 +1315,18 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
         g.call_rt("chr", "ptr {out}, i64 {code}, i64 {site}")
         return out
     }
+    if callee == "ai__caps_push" {
+        return g.caps_push_call(e, args)
+    }
+    if callee == "ai__caps_pop" {
+        g.call_rt("caps_pop_free", "")
+        return ""
+    }
+    if (callee == "Mutex" || callee == "Shared" || callee == "Weak" || callee == "Atomic") && !g.info.fns.has(callee) {
+        return g.handle_new(e, args)
+    }
     let found = g.info.fns.get(callee)
-    if found.is_none() || g.info.lu_module_calls.has(e.id) {
+    if found.is_none() {
         g.fail("a call of `{callee}`")
         return ""
     }
@@ -1321,10 +1353,6 @@ fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) 
     if g.info.field_calls.has(e.id) {
         return g.field_call(e, receiver, method, args)
     }
-    if g.info.lu_module_calls.has(e.id) {
-        g.fail("a call of a function of a standard module")
-        return ""
-    }
     if let r = g.info.variant_refs.get(e.id) {
         return g.variant_value(e, r.enum_name, r.index, args)
     }
@@ -1342,6 +1370,9 @@ fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) 
             }
             _ => {}
         }
+    }
+    if method == "with" && (is_handle(recv_ty, HandleKind.Mutex) || is_handle(recv_ty, HandleKind.Shared)) {
+        return g.handle_with(e, receiver, args)
     }
     if method != "clone" {
         match recv_ty {
@@ -1581,6 +1612,9 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
                 g.ins("call void {helper}(ptr {out}, ptr {recv}, ptr {k})")
                 return out
             }
+        }
+        Handle(kind, inner) => {
+            return g.handle_method(e, recv_ty, method, ops, sig.ret)
         }
         _ => {}
     }

@@ -1,0 +1,42 @@
+// A closure that does not escape and assigns a field of a `mut` parameter (or
+// of a `mut` receiver) drops the value the field held, like an assignment in
+// the function itself does.
+struct G {
+    name: str
+}
+
+fn (g: mut G) drop() {
+    print("drop {g.name}")
+}
+
+struct C {
+    g: G
+    n: int
+}
+
+fn each(f: fn(int)) {
+    f(1)
+}
+
+fn (c: mut C) replace() {
+    each(fn(v: int) { c.g = G{ name: "by method" } })
+}
+
+fn replace_param(c: mut C) {
+    each(fn(v: int) { c.g = G{ name: "by param" } })
+}
+
+fn replace_whole(g: mut G) {
+    each(fn(v: int) { g = G{ name: "whole" } })
+}
+
+fn main() {
+    var c = C{ g: G{ name: "first" }, n: 0 }
+    c.replace()
+    print("after method")
+    replace_param(mut c)
+    print("after param")
+    var g = G{ name: "g0" }
+    replace_whole(mut g)
+    print("after whole")
+}

@@ -182,7 +182,7 @@ fn (g: mut LGen) clone_into(dst: str, src: str, t: Ty) {
         g.call_rt("env_retain", "ptr {env}")
         return
     }
-    if is_struct(u) || is_list(u) || is_map(u) || is_iface(u) {
+    if is_struct(u) || is_list(u) || is_map(u) || is_iface(u) || is_any_handle(u) {
         let name = g.request("clone", u)
         g.ins("call void {name}(ptr {dst}, ptr {src})")
         return

@@ -148,6 +148,9 @@ struct LGen {
     helpers_done: map[str]bool
     /// The closures whose functions are still to be made.
     closures: []ClosureReq
+    /// The `scope`s around the code being generated, innermost last: the
+    /// memory of each `lu_scope`.
+    task_scopes: []str
 }
 
 /// `{ i64, i1 }`, what the overflow intrinsics return.
@@ -163,7 +166,7 @@ const MAP_T = "%lu_map"
 /// the debug information records: the linker needs it to find the objects'
 /// debug information. `emit-ll` leaves it empty so that its output does not
 /// depend on where it runs.
-fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, dir: str) -> LlOut {
+fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, script: str, dir: str) -> LlOut {
     var g = LGen{ plan: plan_moves(info), info: info, lt: line_tables(map), ret: Ty.Unit, at: -1 }
     var paths: []str = []
     for file in map.files {
@@ -209,6 +212,10 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, d
     ir.push("%lu_iface = type \{ ptr, ptr \}\n")
     ir.push("{LIST_T} = type \{ ptr, i64, i64 \}\n")
     ir.push("{MAP_T} = type \{ ptr, ptr, ptr, i64, i64, i64, ptr, i64 \}\n")
+    // A `select` case (`lu_case`), a `scope` (`lu_scope`) and an atomic (`lu_atomic`).
+    ir.push("%lu_case = type \{ i8, ptr, ptr, ptr \}\n")
+    ir.push("%lu_scope = type [5 x i64]\n")
+    ir.push("%lu_atomic = type \{ i64, i64 \}\n")
     let order = g.info.type_order.clone()
     for name in order {
         if g.info.structs.has(name) && g.struct_supported(name) {
@@ -237,11 +244,13 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, d
     let entry = g.meta.add("distinct !DISubprogram(name: \"lu_ll_main\", scope: !{g.file_ids[0]}, file: !{g.file_ids[0]}, line: 0, type: !{g.sub_ty}, scopeLine: 0, flags: DIFlagArtificial, spFlags: DISPFlagDefinition | DISPFlagOptimized, unit: !{g.cu})")
     let entry_at = g.meta.add("!DILocation(line: 0, scope: !{entry})")
     ir.push("define i32 @lu_ll_main() #1 !dbg !{entry} \{\n")
+    // A `main` with a `uses` clause runs within its capabilities.
+    let main_fn = if g.info.fns.has("main__guard") { "lu_fn_main__guard" } else { "lu_fn_main" }
     if g.info.main_fallible {
         // A `main` that fails prints `error: <message>` and the exit code is 1.
         let rt = fallible(Ty.Unit)
         ir.push("  %r = alloca {ll_mem(rt)}, align 8\n")
-        ir.push("  call void @lu_fn_main(ptr %r), !dbg !{entry_at}\n")
+        ir.push("  call void @{main_fn}(ptr %r), !dbg !{entry_at}\n")
         ir.push("  %ok8 = load i8, ptr %r, !dbg !{entry_at}\n")
         ir.push("  %ok = icmp ne i8 %ok8, 0, !dbg !{entry_at}\n")
         ir.push("  br i1 %ok, label %good, label %bad, !dbg !{entry_at}\n")
@@ -252,14 +261,14 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, d
         ir.push("good:\n")
         ir.push("  ret i32 0, !dbg !{entry_at}\n")
     } else {
-        ir.push("  call void @lu_fn_main(), !dbg !{entry_at}\n")
+        ir.push("  call void @{main_fn}(), !dbg !{entry_at}\n")
         ir.push("  ret i32 0, !dbg !{entry_at}\n")
     }
     ir.push("\}\n\n")
     ir.push("!llvm.dbg.cu = !\{!{g.cu}\}\n")
     ir.push("!llvm.module.flags = !\{!{version}, !{dwarf}\}\n")
     ir.push(g.meta.lines.join(""))
-    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime) }
+    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script) }
 }
 
 // ----------------------------------------------------------------- output
@@ -445,6 +454,8 @@ fn ll_mem(t: Ty) -> str {
         // is the box that holds the value and the table of its methods.
         Fn(params, ret) => "%lu_fn"
         Iface(name, args) => "%lu_iface"
+        // A handle is a pointer to its block (see `lltask.lu`).
+        Handle(kind, inner) => "ptr"
         // `?T` is a flag and the value, `T!E` a flag, the value (unless there is
         // none) and the error.
         Optional(inner) => "\{ i8, {ll_mem(inner)} \}"
@@ -485,6 +496,7 @@ fn (g: LGen) lay(t: Ty) -> Layout {
         ErrorT => Layout{ size: 24, align: 8 }
         Fn(params, ret) => Layout{ size: 16, align: 8 }
         Iface(name, args) => Layout{ size: 16, align: 8 }
+        Handle(kind, inner) => Layout{ size: 8, align: 8 }
         Optional(inner) => g.parts_layout([Ty.Bool, inner.clone()])
         Result(value, err) => if is_unit(value) {
             g.parts_layout([Ty.Bool, err.clone()])
@@ -594,6 +606,7 @@ fn (g: mut LGen) supported(t: Ty) -> bool {
         Optional(inner) => g.supported(inner)
         Result(value, err) => (is_unit(value) || g.supported(value)) && g.supported(err)
         Fn(params, ret) => g.fn_supported(params, ret)
+        Handle(kind, inner) => is_unit(inner) || g.supported(inner)
         Iface(name, args) => args.len() == 0 && g.info.interfaces.has(name) && is_user_iface(t)
         _ => false
     }
@@ -887,15 +900,6 @@ fn (g: mut LGen) function(f: FnDecl) {
     if g.failure != "" {
         return
     }
-    if f.name == "main" && f.receiver.is_none() {
-        if g.info.fns.has("main__guard") {
-            g.fail("a `main` with a `uses` clause")
-        }
-    }
-    if f.caps.is_some() {
-        g.fail("a function with a `uses` clause")
-        return
-    }
     // The receiver (if any) and the parameters.
     var params: []ParamSig = []
     var ret = Ty.Unit
@@ -964,6 +968,7 @@ fn (g: mut LGen) begin_fn(ret: Ty) {
     g.scopes.push({})
     g.loops = []
     g.tries = []
+    g.task_scopes = []
     g.cleanups = []
     g.temp_frames = []
     g.cur_label = "entry"

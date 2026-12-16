@@ -990,8 +990,8 @@ fn (g: Gen) assign_drops(target: Expr, ty: Ty, op: str) -> bool {
 
 /// Whether a closure that points to the variable `name` may drop the value it
 /// holds when it assigns: the variable is an owned local of this function that
-/// is never moved (so it always holds a value), or a capture of this closure
-/// that is one.
+/// is never moved (so it always holds a value), a `mut` parameter, or a capture
+/// of this closure that is one.
 fn (g: Gen) capture_droppable(name: str) -> bool {
     let local = g.lookup(name) ?? CLocal{ c_name: "", is_ptr: false }
     if local.c_name == "" {
@@ -1000,6 +1000,10 @@ fn (g: Gen) capture_droppable(name: str) -> bool {
     if let i = g.cleanup_of(local.c_name) {
         let c = g.cleanups[i].clone()
         return c.key >= 0 && c.flag == "" && c.parts.len() == 0 && c.rest == ""
+    }
+    if local.is_ptr && !local.c_name.starts_with("env->") {
+        // A `mut` parameter (or receiver) is the caller's value, which always holds one.
+        return true
     }
     return local.is_ptr && g.byref_owned.has(local.c_name)
 }

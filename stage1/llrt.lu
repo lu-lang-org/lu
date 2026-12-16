@@ -111,7 +111,82 @@ fn rt_table() -> []RtFn {
         rt_fn("jdec_b", "lu_jdec_b", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("jdec_raw", "lu_jdec_raw", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("jp_error", "lu_hl_jp_error", RtTy.Str, [RtTy.Ptr], false),
-        rt_fn("json_unfence", "lu_json_unfence", RtTy.Str, [RtTy.Str], false)
+        rt_fn("json_unfence", "lu_json_unfence", RtTy.Str, [RtTy.Str], false),
+        // Tasks, scopes, channels, `select`, locks and atomics. Their blocks are the
+        // IR's (see `lltask.lu`); the runtime sees `bool done` and `bool fin`, the
+        // `lu_chan`, the `lu_scope`, the `lu_case`s and the lock slot of a Mutex.
+        rt_fn("task_start", "lu_task_start", RtTy.Void, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("task_finish_then", "lu_task_finish_then", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("task_join", "lu_task_join", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("scope_add2", "lu_scope_add2", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("scope_wait", "lu_scope_wait", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("chan_new", "lu_chan_new", RtTy.Ptr, [RtTy.I64, RtTy.I64, RtTy.I64], false),
+        rt_fn("chan_new2", "lu_chan_new2", RtTy.Ptr, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.I64], false),
+        rt_fn("chan_send", "lu_chan_send", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.I64], false),
+        rt_fn("chan_recv", "lu_chan_recv", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("chan_close", "lu_chan_close", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("chan_retain", "lu_chan_retain", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("chan_release", "lu_chan_release", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("select", "lu_select", RtTy.I64, [RtTy.Ptr, RtTy.I64, RtTy.I64, RtTy.I64], false),
+        rt_fn("mutex_init", "lu_mutex_init", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("mutex_destroy", "lu_mutex_destroy", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("mutex_lock", "lu_mutex_lock", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("mutex_unlock", "lu_mutex_unlock", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("atomic_new", "lu_atomic_new", RtTy.Ptr, [RtTy.I64], false),
+        rt_fn("atomic_load", "lu_atomic_load", RtTy.I64, [RtTy.Ptr], false),
+        rt_fn("atomic_store", "lu_atomic_store", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("atomic_add", "lu_atomic_add", RtTy.I64, [RtTy.Ptr, RtTy.I64, RtTy.I64], false),
+        rt_fn("rc_upgrade", "lu_rc_upgrade", RtTy.Bool, [RtTy.Ptr], false),
+        // Capability frames and budgets live in thread-local variables of the
+        // runtime: the IR reaches them only through these.
+        rt_fn("caps_top", "lu_hl_caps_top", RtTy.Ptr, [], false),
+        rt_fn("caps_enter", "lu_caps_enter", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("caps_leave", "lu_caps_leave", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("caps_retain", "lu_caps_retain", RtTy.Ptr, [RtTy.Ptr], false),
+        rt_fn("caps_release", "lu_caps_release", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("caps_push_own", "lu_caps_push_own", RtTy.Void, [RtTy.Str, RtTy.Ptr, RtTy.I64], false),
+        rt_fn("caps_pop_free", "lu_caps_pop_free", RtTy.Void, [], false),
+        rt_fn("budget_new", "lu_budget_new", RtTy.Ptr, [RtTy.I64, RtTy.I64, RtTy.I64], false),
+        rt_fn("budget_push", "lu_budget_push", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("budget_pop", "lu_budget_pop", RtTy.Void, [], false),
+        rt_fn("budget_check", "lu_budget_check", RtTy.Str, [], false),
+        rt_fn("budget_charge", "lu_budget_charge", RtTy.Str, [RtTy.I64, RtTy.I64], false),
+        rt_fn("budget_time", "lu_budget_time", RtTy.Str, [RtTy.I64, RtTy.Bool], false),
+        rt_fn("budget_reserve_up_to", "lu_budget_reserve_up_to", RtTy.I64, [RtTy.I64], false),
+        rt_fn("budget_left", "lu_budget_left", RtTy.I64, [RtTy.I64], false),
+        rt_fn("budget_reserve", "lu_budget_reserve", RtTy.Bool, [RtTy.I64, RtTy.I64], false),
+        rt_fn("budget_settle", "lu_budget_settle", RtTy.Str, [RtTy.I64, RtTy.I64, RtTy.I64, RtTy.I64], false),
+        rt_fn("budget_spent", "lu_budget_spent", RtTy.I64, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("budget_exceeded", "lu_budget_exceeded", RtTy.I64, [RtTy.Ptr], false),
+        // Durable runs, and the key of the tool call a task runs.
+        rt_fn("durable_open", "lu_durable_open", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("durable_append", "lu_durable_append", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("durable_post", "lu_durable_post", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("durable_remove", "lu_durable_remove", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("durable_close", "lu_durable_close", RtTy.Void, [RtTy.Str], false),
+        rt_fn("durable_crash_point", "lu_durable_crash_point", RtTy.Void, [RtTy.Str, RtTy.Str, RtTy.Str], false),
+        rt_fn("task_key_set", "lu_task_key_set", RtTy.Void, [RtTy.Str], false),
+        rt_fn("task_key", "lu_task_key", RtTy.Str, [], false),
+        rt_fn("nonce", "lu_nonce", RtTy.Str, [], false),
+        // Sockets, HTTP and WebSockets (`std/sys`).
+        rt_fn("http", "lu_hl_http", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_open", "lu_sock_open", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_accept", "lu_sock_accept", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_write", "lu_sock_write", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("sock_read_until", "lu_sock_read_until", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_read_n", "lu_sock_read_n", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
+        rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
+        rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
+        rt_fn("lower_ascii", "lu_lower_ascii", RtTy.Str, [RtTy.Str], false),
+        rt_fn("utf8_valid", "lu_hl_utf8_valid", RtTy.Bool, [RtTy.Str], false),
+        rt_fn("percent_decode", "lu_percent_decode", RtTy.Str, [RtTy.Str], false),
+        rt_fn("ws_send", "lu_ws_send", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Bool, RtTy.Ptr], false),
+        rt_fn("ws_recv", "lu_ws_recv", RtTy.Bool, [RtTy.I64, RtTy.Bool, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ws_close", "lu_ws_close", RtTy.Void, [RtTy.I64, RtTy.Bool], false),
+        rt_fn("ws_accept_key", "lu_ws_accept_key", RtTy.Str, [RtTy.Str], false),
+        rt_fn("ws_new_key", "lu_ws_new_key", RtTy.Str, [], false),
+        rt_fn("script", "lu_hl_script", RtTy.Str, [], false)
     ]
 }
 
@@ -299,6 +374,23 @@ fn shim_helpers() -> []str {
     c.push("    return out;\n")
     c.push("\}\n")
 
+    // What the IR mirrors of the tasks, channels and handles: a scope is five words,
+    // a `select` case is four fields (a flag, the channel, the data and where the
+    // result goes), a lock fits the slot of a Mutex, and a budget or an atomic is
+    // a value and a count.
+    c.push("_Static_assert(sizeof(lu_scope) == 40 && _Alignof(lu_scope) == 8, \"lu_scope does not have the layout of program.ll\");\n")
+    c.push("_Static_assert(sizeof(lu_case) == 32 && _Alignof(lu_case) == 8 && offsetof(lu_case, send) == 0 && offsetof(lu_case, chan) == 8 && offsetof(lu_case, data) == 16 && offsetof(lu_case, ok) == 24, \"lu_case does not have the layout of program.ll\");\n")
+    c.push("_Static_assert(sizeof(lu_lock_t) <= 96 && _Alignof(lu_lock_t) <= 8, \"program.ll gives the lock of a Mutex 96 bytes\");\n")
+    c.push("_Static_assert(sizeof(lu_atomic) == 16 && _Alignof(lu_atomic) == 8 && offsetof(lu_atomic, rc) == 8, \"lu_atomic does not have the layout of program.ll\");\n")
+    c.push("_Static_assert(sizeof(bool) == 1, \"the flags of a task are read as bytes by program.ll\");\n")
+    // The frames of capabilities are per thread: the IR asks for the top through this.
+    c.push("static lu_caps *lu_hl_caps_top(void) \{ return lu_caps_top; \}\n")
+    c.push("static bool lu_hl_utf8_valid(lu_str s) \{ return lu_utf8_valid(s.ptr, s.len); \}\n")
+    c.push("static lu_str lu_hl_script(void) \{ return lu_script; \}\n")
+    c.push("static bool lu_hl_http(int64_t post, lu_str url, void *headers, int64_t nheaders, lu_str body, bool has_body, lu_str *out, lu_error *err) \{\n")
+    c.push("    return lu_http(post ? \"POST\" : \"GET\", url, (const lu_str *)headers, nheaders, body, has_body, out, err);\n")
+    c.push("\}\n")
+
     // The kind of a key: 0 is an `int`, 1 a `str`.
     c.push("static bool lu_hl_key_eq(int64_t kind, const void *a, const void *b) \{\n")
     c.push("    return kind ? lu_eq_s(*(const lu_str *)a, *(const lu_str *)b) : lu_eq_i(*(const int64_t *)a, *(const int64_t *)b);\n")
@@ -376,8 +468,9 @@ fn shim_helpers() -> []str {
 
 /// The C file of a program: the runtime, the helpers for lists and maps, the
 /// wrappers the IR uses (`used`, by name) and `main`. `paths` are the source
-/// files, for the panic messages.
-fn shim_c(paths: []str, used: map[str]bool, runtime: str) -> str {
+/// files, for the panic messages, and `script` the browser part of the program
+/// (what `http.script()` serves).
+fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str) -> str {
     var quoted: []str = []
     for p in paths {
         quoted.push("\"{c_string(p)}\"")
@@ -389,6 +482,7 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str) -> str {
     out.push("\n#include <stddef.h>\n")
     // The IR mirrors the layout of `lu_str`; a runtime that changes it breaks the build.
     out.push("_Static_assert(sizeof(lu_str) == 24 && _Alignof(lu_str) == 8 && offsetof(lu_str, ptr) == 0 && offsetof(lu_str, len) == 8 && offsetof(lu_str, buf) == 16, \"lu_str does not have the layout of program.ll\");\n")
+    out.push("static const lu_str lu_script = {str_literal(script)};\n")
     for h in shim_helpers() {
         out.push(h)
     }

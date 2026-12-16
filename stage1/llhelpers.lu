@@ -49,6 +49,7 @@ fn (g: mut LGen) begin_helper(name: str, shown: str) {
     g.scopes = []
     g.loops = []
     g.tries = []
+    g.task_scopes = []
     g.cleanups = []
     g.temp_frames = []
     g.cur_label = "entry"
@@ -114,6 +115,19 @@ fn (g: mut LGen) helper(req: HelperReq) {
     } else if req.kind == "envdrop" {
         g.envdrop_helper(t)
         g.end_helper(name, "ptr %e")
+    } else if req.kind == "chdrop" {
+        // What a channel destroys of the values nobody received.
+        g.drop_at("%p", t)
+        g.end_helper(name, "ptr %p")
+    } else if req.kind == "taskrel" {
+        // The last count of a task block, given up by the thread or by the `scope`.
+        let slot = g.alloca("ptr", 8)
+        g.ins("store ptr %b, ptr {slot}")
+        g.drop_at(slot, t)
+        g.end_helper(name, "ptr %b")
+    } else if req.kind == "taskrun" {
+        g.taskrun_helper(t)
+        g.end_helper_ty(name, "ptr", "ptr %p")
     } else if req.kind == "dyndrop" {
         g.drop_at("%self", t)
         g.call_rt("free", "ptr %self")
@@ -227,6 +241,9 @@ fn (g: mut LGen) drop_helper(t: Ty) {
             let f = g.vt_entry(vt, g.iface_methods(name) + 1)
             g.ins("call void {f}(ptr {data})")
             g.enter(done)
+        }
+        Handle(kind, inner) => {
+            g.drop_handle(t, kind, inner)
         }
         Optional(inner) => {
             let flag_p = g.gep_at(t, "%p", 0)
@@ -411,6 +428,9 @@ fn (g: mut LGen) clone_helper(t: Ty) {
             let to_vt = g.gep_at(t, "%out", 1)
             g.ins("store ptr {vt}, ptr {to_vt}")
             g.enter(done)
+        }
+        Handle(kind, inner) => {
+            g.clone_handle(t, kind, inner)
         }
         Optional(inner) => {
             let from_flag = g.gep_at(t, "%src", 0)

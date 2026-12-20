@@ -655,8 +655,18 @@ static void lu_test_lock(void) {
 
 static void lu_test_unlock(void) { __atomic_store_n(&lu_test_flag, 0, __ATOMIC_RELEASE); }
 
-static void lu_test_enter(int64_t tag) { lu_test_cur = tag; }
+static void lu_fake_enter(lu_str name);
 
+/* The first thing a test does in its task: it is test `tag`, called `name`, and under
+ * `lu test` it gets a frame of fakes of its own. */
+static void lu_test_enter(int64_t tag, lu_str name) {
+    lu_test_cur = tag;
+#ifdef LU_TESTING
+    lu_fake_enter(name);
+#else
+    (void)name;
+#endif
+}
 /* A task of test `tag` started (+1) or ended (-1). */
 static void lu_test_live_add(int64_t tag, int64_t d) {
     if (tag == 0) return;
@@ -1356,10 +1366,37 @@ static void lu_buf_free(lu_buf *b) {
  * "fs.write:./out", "env:API_*", "process:cc", "exit".
  */
 
+/*
+ * The fakes of `lu test` (SPEC §13, "Fakes") are plain data on a frame of the
+ * capability chain: `lu_test_enter` puts one such frame under each test, the
+ * tasks the test spawns inherit it like any other frame, and `std/fake` adds
+ * items to it. An item is a rule (an answer for a request, a file, a program...)
+ * or an entry of a log (the requests made); the effects ask the innermost fake
+ * frame before they touch the real world. A fake frame restricts nothing.
+ * Nothing in here calls back into Lu, so C, LLVM and WebAssembly share it.
+ */
+enum { LU_FK_TEST, LU_FK_HTTP, LU_FK_FILE, LU_FK_DIR, LU_FK_RUN, LU_FK_ENV, LU_FK_MODEL, LU_FK_REQ, LU_FK_RAN };
+
+typedef struct lu_fake_item {
+    int64_t kind;
+    lu_str a, b, c; /* owned copies */
+    int64_t n;
+    struct lu_fake_item *next;
+} lu_fake_item;
+
+typedef struct lu_fake {
+    int spin;
+    lu_str test; /* the name of the test, which names its own `uses` frame */
+    lu_fake_item *head, *tail;
+    bool fs_on, env_on, clock_on; /* the file system, the environment and the clock are the fake's */
+    int64_t clock_ms;
+} lu_fake;
+
 typedef struct lu_caps {
     lu_str fn;
     const lu_str *items;
     int64_t n;
+    lu_fake *fake; /* a frame of fakes: it owns this (and restricts nothing) */
     /* A closure's frame: the frames where the closure was created, which
      * still apply when it is called elsewhere (`items` is unused). */
     struct lu_caps *link;
@@ -1373,11 +1410,41 @@ typedef struct lu_caps {
 
 static __thread lu_caps *lu_caps_top = NULL;
 
+static void lu_fake_free(lu_fake *f) {
+    for (lu_fake_item *it = f->head; it;) {
+        lu_fake_item *next = it->next;
+        lu_str_release(it->a);
+        lu_str_release(it->b);
+        lu_str_release(it->c);
+        lu_free(it);
+        it = next;
+    }
+    lu_str_release(f->test);
+    lu_free(f);
+}
+
+/* The fake of the frames `top`, or NULL: the innermost fake frame of the chain, and of the
+ * frames a closure was made under. */
+static lu_fake *lu_fake_in(lu_caps *top) {
+    for (lu_caps *c = top; c; c = c->parent) {
+        if (c->fake) return c->fake;
+        if (c->link) {
+            lu_fake *f = lu_fake_in(c->link);
+            if (f) return f;
+        }
+    }
+    return NULL;
+}
+
+/* The fake of this task (its test's), or NULL: always NULL outside `lu test`. */
+static lu_fake *lu_fake_cur(void) { return lu_fake_in(lu_caps_top); }
+
 static void lu_caps_push(lu_str fn, const lu_str *items, int64_t n) {
     lu_caps *c = lu_alloc(sizeof *c);
     c->fn = fn;
     c->items = items;
     c->n = n;
+    c->fake = NULL;
     c->link = NULL;
     c->parent = lu_caps_top; /* the count the top had moves to the new frame */
     c->rc = 1;
@@ -1413,6 +1480,7 @@ static void lu_caps_release(lu_caps *c) {
         if (__atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL) != 0) return;
         lu_caps *parent = c->parent;
         lu_caps_release(c->link);
+        if (c->fake) lu_fake_free(c->fake);
         if (c->own_items) {
             for (int64_t i = 0; i < c->n; i++) lu_str_release(c->items[i]);
             lu_free((void *)c->items);
@@ -1442,6 +1510,20 @@ static void lu_caps_leave(lu_caps *saved) {
 
 /* The frames a task's thread started with, which it owns until it is done. */
 static __thread lu_caps *lu_caps_base = NULL;
+
+/* A test begins (in its own task, before anything else): a frame of fakes goes on the frames
+ * of the task, so what the task spawns inherits it. The task body is a closure, and the
+ * frame goes when the closure returns, like those of its other callees. */
+static void lu_fake_enter(lu_str name) {
+    lu_caps *c = lu_alloc(sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->parent = lu_caps_top; /* the count the top had moves to the new frame */
+    c->rc = 1;
+    c->fake = lu_alloc(sizeof *c->fake);
+    memset(c->fake, 0, sizeof *c->fake);
+    c->fake->test = lu_str_retain(name);
+    lu_caps_top = c;
+}
 
 /* The key of the tool call a task runs (`durable.key()`, SPEC §10, "Durable runs"):
  * the agent loop of a run sets it in the task of each call. Like the capability
@@ -1520,6 +1602,19 @@ static __thread lu_bframe *lu_budget_top = NULL;
 static __thread lu_bframe *lu_budget_base = NULL;
 static int lu_budget_spin = 0;
 static int64_t lu_now_ms(void);
+
+/* The time Lu code sees: the real one, or the fake clock of the test (`fake.clock`) that the
+ * task belongs to, which only `time.sleep` and `fake.advance` move. Budgets count time
+ * with it, so a test can run a minute of budget in no time at all. The scheduler's
+ * deadlines (`select`'s `after`, waits) stay on the real clock. */
+static int64_t lu_clock_ms(void) {
+    lu_fake *f = lu_fake_cur();
+    if (f && f->clock_on) return __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+    return lu_now_ms();
+}
+
+/* In the budgets, "now" is the clock of the test. */
+#define lu_now_ms() lu_clock_ms()
 #ifdef LU_UNWIND
 static void lu_cancel_scope_deadline(int64_t at_ms);
 #endif
@@ -1836,6 +1931,8 @@ static int64_t lu_budget_exceeded(lu_atomic *h) {
     return code;
 }
 
+#undef lu_now_ms
+
 static void lu_caps_thread_end(void) {
     lu_caps_release(lu_caps_base);
     lu_caps_base = NULL;
@@ -2027,6 +2124,7 @@ static bool lu_path_within(lu_str root, lu_str target) {
  * (a file that is open, a directory entry): a path check then does not walk it again. */
 static lu_caps *lu_caps_deny_res(lu_caps *top, const char *kind, lu_str value, const char *abs) {
     for (lu_caps *c = top; c; c = c->parent) {
+        if (c->fake) continue; /* a frame of fakes allows everything */
         if (c->link) {
             lu_caps *denied = lu_caps_deny_res(c->link, kind, value, abs);
             if (denied) return denied;
@@ -2103,8 +2201,444 @@ static bool lu_fs_denied_entry(const char *kind, lu_str path, lu_error *err) {
     return true;
 }
 
+/* ---------------------------------------------------------------- fakes */
+/*
+ * What the effects ask the fakes of a test (`lu_fake`, above). Each effect checks
+ * its capabilities first, so a fake never lets through what `uses` forbids, and then
+ * asks the fake of its task: it answers, or says nothing is faked and the real thing
+ * runs, or (for the network and for processes) panics, because a test is hermetic:
+ * it may touch the real ones only if its own `uses` clause names them. The files, the
+ * environment and the clock are the real ones until the test fakes one of them, and
+ * from then on only the fake's.
+ */
+static bool lu_cancel_io(void);
+
+static void lu_fake_lock(lu_fake *f) {
+    while (__atomic_exchange_n(&f->spin, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void lu_fake_unlock(lu_fake *f) { __atomic_store_n(&f->spin, 0, __ATOMIC_RELEASE); }
+
+static lu_str lu_fake_dup(lu_str s) {
+    lu_str d = lu_str_new(s.len);
+    if (s.len > 0) memcpy((uint8_t *)d.ptr, s.ptr, (size_t)s.len);
+    return d;
+}
+
+/* A panic of the test that is using the fakes, with no source site (the runtime is where it
+ * happens). The caller returns a harmless value right after, as after any panic. */
+LU_NORETURN static void lu_fake_panic(lu_str msg) {
+#ifdef LU_UNWIND
+    if (lu_catchable) {
+        lu_pan_record(msg.ptr, msg.len, 0);
+        return;
+    }
+#endif
+    lu_abnormal_exit = 1;
+    fflush(stdout);
+    fprintf(stderr, "panic: %.*s\n", (int)msg.len, (const char *)msg.ptr);
+    exit(LU_PANIC_EXIT);
+}
+
+static void lu_fake_say(const char *text) { lu_fake_panic((lu_str){(const uint8_t *)text, (int64_t)strlen(text), NULL}); }
+
+/* A test touched the real network or a real process without saying so. */
+static void lu_fake_unfaked(lu_fake *f, const char *what, lu_str detail, const char *fix) {
+    lu_buf b = {0};
+    lu_buf_cstr(&b, "unfaked ");
+    lu_buf_cstr(&b, what);
+    lu_buf_cstr(&b, " in test `");
+    lu_buf_raw(&b, f->test);
+    lu_buf_cstr(&b, "`: ");
+    lu_buf_raw(&b, detail);
+    lu_buf_cstr(&b, ": add ");
+    lu_buf_cstr(&b, fix);
+    lu_buf_cstr(&b, " to the test");
+    lu_str m = lu_buf_str(&b);
+    lu_fake_panic(m);
+    lu_str_release(m);
+}
+
+/* Whether the `uses` clause of the test itself (the frame named like it) has a `kind`: then it
+ * may touch the real thing. What the code under test says in its own clauses does not count. */
+static bool lu_fake_real_ok(lu_fake *f, const char *kind) {
+    size_t kl = strlen(kind);
+    for (lu_caps *c = lu_caps_top; c; c = c->parent) {
+        if (c->fake) break;
+        if (c->link || !c->items || c->fn.len != f->test.len) continue;
+        if (f->test.len > 0 && memcmp(c->fn.ptr, f->test.ptr, (size_t)f->test.len) != 0) continue;
+        for (int64_t i = 0; i < c->n; i++) {
+            lu_str it = c->items[i];
+            if ((size_t)it.len >= kl && memcmp(it.ptr, kind, kl) == 0 && ((size_t)it.len == kl || it.ptr[kl] == ':')) return true;
+        }
+    }
+    return false;
+}
+
+/* `*` in `pat` stands for any text. */
+static bool lu_fake_glob(lu_str pat, lu_str s) {
+    int64_t p = 0, i = 0, star = -1, mark = 0;
+    while (i < s.len) {
+        if (p < pat.len && pat.ptr[p] == '*') {
+            star = p++;
+            mark = i;
+        } else if (p < pat.len && pat.ptr[p] == s.ptr[i]) {
+            p++;
+            i++;
+        } else if (star >= 0) {
+            p = star + 1;
+            i = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pat.len && pat.ptr[p] == '*') p++;
+    return p == pat.len;
+}
+
+static bool lu_fake_same(lu_str a, lu_str b) { return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0); }
+
+/* A path as the fake file system keys it: without a leading `./` or a trailing `/`. */
+static lu_str lu_fake_path(lu_str p) {
+    while (p.len >= 2 && p.ptr[0] == '.' && p.ptr[1] == '/') {
+        p.ptr += 2;
+        p.len -= 2;
+    }
+    while (p.len > 1 && p.ptr[p.len - 1] == '/') p.len--;
+    if (p.len == 1 && p.ptr[0] == '.') p.len = 0;
+    return p;
+}
+
+/* Whether `path` is inside the directory `dir` (both as `lu_fake_path` keys). */
+static bool lu_fake_inside(lu_str dir, lu_str path) {
+    if (dir.len == 0) return path.len > 0;
+    return path.len > dir.len && memcmp(path.ptr, dir.ptr, (size_t)dir.len) == 0 && path.ptr[dir.len] == '/';
+}
+
+static void lu_fake_push_locked(lu_fake *f, int64_t kind, lu_str a, lu_str b, lu_str c, int64_t n) {
+    lu_fake_item *it = lu_alloc(sizeof *it);
+    it->kind = kind;
+    it->a = lu_fake_dup(a);
+    it->b = lu_fake_dup(b);
+    it->c = lu_fake_dup(c);
+    it->n = n;
+    it->next = NULL;
+    if (f->tail) f->tail->next = it;
+    else f->head = it;
+    f->tail = it;
+}
+
+/* The network: 0 nothing is faked (the real request runs), 1 answered (`out`), 2 failed (`err`, or a panic
+ * that is recorded and `err` empty). The newest rule that matches wins. */
+static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_body, lu_str *out, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return 0;
+    if (lu_cancel_io()) {
+        *err = (lu_error){0};
+        return 2;
+    }
+    lu_str spent = lu_budget_check();
+    if (spent.len > 0) {
+        *err = (lu_error){spent};
+        return 2;
+    }
+    lu_str m = {(const uint8_t *)method, (int64_t)strlen(method), NULL};
+    bool found = false;
+    int64_t status = 0;
+    lu_str reply = {0};
+    lu_fake_lock(f);
+    lu_fake_push_locked(f, LU_FK_REQ, m, url, has_body ? body : (lu_str){0}, 0);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_HTTP && lu_fake_glob(it->a, m) && lu_fake_glob(it->b, url)) {
+            found = true;
+            status = it->n;
+            reply = it->c;
+        }
+    }
+    if (found) reply = lu_fake_dup(reply);
+    lu_fake_unlock(f);
+    if (!found) {
+        if (lu_fake_real_ok(f, "net")) return 0;
+        lu_buf d = {0};
+        lu_buf_cstr(&d, method);
+        lu_buf_cstr(&d, " ");
+        lu_buf_raw(&d, url);
+        lu_str detail = lu_buf_str(&d);
+        lu_fake_unfaked(f, "network access", detail, "`fake.http(...)` or `uses net(\"...\")`");
+        lu_str_release(detail);
+        *err = (lu_error){0};
+        return 2;
+    }
+    lu_buf e = {0};
+    if (status < 0) {
+        lu_buf_cstr(&e, "request failed: ");
+        lu_buf_raw(&e, reply);
+    } else if (status >= 200 && status < 300) {
+        *out = reply;
+        return 1;
+    } else {
+        char code[24];
+        snprintf(code, sizeof code, "%lld", (long long)status);
+        lu_buf_cstr(&e, "HTTP ");
+        lu_buf_cstr(&e, code);
+        lu_buf_cstr(&e, " from ");
+        lu_buf_raw(&e, url);
+        lu_buf_cstr(&e, ": ");
+        lu_buf_raw(&e, reply);
+    }
+    lu_str_release(reply);
+    *err = (lu_error){lu_buf_str(&e)};
+    return 2;
+}
+
+/* The files of a test that has fake ones: in memory, and only theirs. */
+static bool lu_fake_fs_read(lu_fake *f, lu_str path, lu_str *out, lu_error *err) {
+    lu_str key = lu_fake_path(path);
+    bool found = false;
+    lu_str text = {0};
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_FILE && lu_fake_same(it->a, key)) {
+            found = true;
+            text = it->c;
+        }
+    }
+    if (found) text = lu_fake_dup(text);
+    lu_fake_unlock(f);
+    if (!found) {
+        errno = ENOENT;
+        *err = lu_error_from_errno("cannot read", path);
+        return false;
+    }
+    *out = text;
+    return true;
+}
+
+static bool lu_fake_fs_write(lu_fake *f, lu_str path, lu_str content) {
+    lu_str key = lu_fake_path(path);
+    lu_fake_lock(f);
+    lu_fake_item *at = NULL;
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_FILE && lu_fake_same(it->a, key)) at = it;
+    }
+    if (at) {
+        lu_str_release(at->c);
+        at->c = lu_fake_dup(content);
+        at->n = 1;
+    } else {
+        lu_fake_push_locked(f, LU_FK_FILE, key, (lu_str){0}, content, 1);
+    }
+    lu_fake_unlock(f);
+    return true;
+}
+
+/* Whether a path is a fake file, or a fake directory (declared, or with something inside). */
+static bool lu_fake_fs_exists(lu_fake *f, lu_str path) {
+    lu_str key = lu_fake_path(path);
+    bool yes = key.len == 0;
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it && !yes; it = it->next) {
+        if (it->kind != LU_FK_FILE && it->kind != LU_FK_DIR) continue;
+        if (lu_fake_same(it->a, key) || lu_fake_inside(key, it->a)) yes = true;
+    }
+    lu_fake_unlock(f);
+    return yes;
+}
+
+static int lu_fake_name_order(const void *a, const void *b) {
+    const lu_str *x = a, *y = b;
+    int64_t n = x->len < y->len ? x->len : y->len;
+    int c = n > 0 ? memcmp(x->ptr, y->ptr, (size_t)n) : 0;
+    if (c != 0) return c;
+    return (x->len > y->len) - (x->len < y->len);
+}
+
+/* The names inside a directory: the first part of what is under it, sorted, each once. */
+static bool lu_fake_fs_list(lu_fake *f, lu_str path, lu_str **names, int64_t *count, lu_error *err) {
+    lu_str dir = lu_fake_path(path);
+    bool exists = dir.len == 0;
+    int64_t cap = 16, n = 0;
+    lu_str *items = lu_alloc(cap * (int64_t)sizeof(lu_str));
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind != LU_FK_FILE && it->kind != LU_FK_DIR) continue;
+        if (lu_fake_same(it->a, dir)) exists = true;
+        if (!lu_fake_inside(dir, it->a)) continue;
+        exists = true;
+        lu_str rest = {it->a.ptr + (dir.len > 0 ? dir.len + 1 : 0), it->a.len - (dir.len > 0 ? dir.len + 1 : 0), NULL};
+        int64_t end = 0;
+        while (end < rest.len && rest.ptr[end] != '/') end++;
+        lu_str name = {rest.ptr, end, NULL};
+        bool seen = false;
+        for (int64_t i = 0; i < n && !seen; i++) seen = lu_fake_same(items[i], name);
+        if (seen) continue;
+        if (n == cap) {
+            items = lu_realloc(items, cap * 2 * (int64_t)sizeof(lu_str));
+            cap *= 2;
+        }
+        items[n++] = lu_fake_dup(name);
+    }
+    lu_fake_unlock(f);
+    if (!exists) {
+        lu_free(items);
+        errno = ENOENT;
+        *err = lu_error_from_errno("cannot list", path);
+        return false;
+    }
+    qsort(items, (size_t)n, sizeof(lu_str), lu_fake_name_order);
+    *names = items;
+    *count = n;
+    return true;
+}
+
+/* The environment of a test that has fake variables: only those. */
+static bool lu_fake_env(lu_fake *f, lu_str name, lu_str *out) {
+    bool found = false;
+    lu_str value = {0};
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_ENV && lu_fake_same(it->a, name)) {
+            found = true;
+            value = it->c;
+        }
+    }
+    if (found) value = lu_fake_dup(value);
+    lu_fake_unlock(f);
+    if (found) *out = value;
+    return found;
+}
+
+/* Processes: 0 nothing is faked (the real one runs), 1 answered (`code`), 2 panicked or cancelled. A fake program
+ * writes its output to ours, as the real one would. */
+static int lu_fake_run(lu_str program, const lu_str *args, int64_t nargs, int64_t *code, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return 0;
+    if (lu_cancel_io()) {
+        *err = (lu_error){0};
+        return 2;
+    }
+    lu_buf joined = {0};
+    for (int64_t i = 0; i < nargs; i++) {
+        if (i > 0) lu_buf_put(&joined, "", 1);
+        lu_buf_raw(&joined, args[i]);
+    }
+    bool found = false;
+    int64_t status = 0;
+    lu_str text = {0};
+    lu_fake_lock(f);
+    lu_fake_push_locked(f, LU_FK_RAN, program, (lu_str){0}, lu_buf_view(&joined), nargs);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_RUN && lu_fake_glob(it->a, program)) {
+            found = true;
+            status = it->n;
+            text = it->c;
+        }
+    }
+    if (found) text = lu_fake_dup(text);
+    lu_fake_unlock(f);
+    lu_buf_free(&joined);
+    if (!found) {
+        if (lu_fake_real_ok(f, "process")) return 0;
+        lu_fake_unfaked(f, "process", program, "`fake.run(...)` or `uses process(\"...\")`");
+        *err = (lu_error){0};
+        return 2;
+    }
+    if (text.len > 0) {
+        fwrite(text.ptr, 1, (size_t)text.len, stdout);
+        fflush(stdout);
+    }
+    lu_str_release(text);
+    *code = status;
+    return 1;
+}
+
+/* The replies a test gave the model `spec` (`fake.model`), as the JSON `std/ai` reads; "" if none. */
+static lu_str lu_fake_model(lu_str spec) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return (lu_str){0};
+    bool found = false;
+    lu_str replies = {0};
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_MODEL && lu_fake_glob(it->a, spec)) {
+            found = true;
+            replies = it->c;
+        }
+    }
+    if (found) replies = lu_fake_dup(replies);
+    lu_fake_unlock(f);
+    return replies;
+}
+
+/* `std/fake` adds an item to the fake of this test. */
+static void lu_fake_add(int64_t kind, lu_str a, lu_str b, lu_str c, int64_t n) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        lu_fake_say("a fake can only be set up inside a test");
+        return;
+    }
+    if (kind == LU_FK_FILE || kind == LU_FK_DIR) {
+        a = lu_fake_path(a);
+        f->fs_on = true;
+    } else if (kind == LU_FK_ENV) {
+        f->env_on = true;
+    }
+    lu_fake_lock(f);
+    lu_fake_push_locked(f, kind, a, b, c, n);
+    lu_fake_unlock(f);
+}
+
+/* How many items of a kind there are. */
+static int64_t lu_fake_len(int64_t kind) {
+    lu_fake *f = lu_fake_cur();
+    int64_t count = 0;
+    if (!f) return 0;
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == kind) count++;
+    }
+    lu_fake_unlock(f);
+    return count;
+}
+
+/* A field (0 a, 1 b, 2 c, 3 n as text) of the `index`-th item of a kind, in the order they came; with index -1,
+ * of the newest item of the kind whose `a` is `key` (a path). "" if there is none. */
+static lu_str lu_fake_get(int64_t kind, int64_t index, int64_t field, lu_str key) {
+    lu_fake *f = lu_fake_cur();
+    lu_str out = {0};
+    if (!f) return out;
+    lu_fake_lock(f);
+    lu_fake_item *hit = NULL;
+    int64_t at = 0;
+    lu_str want = lu_fake_path(key);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind != kind) continue;
+        if (index < 0) {
+            if (lu_fake_same(it->a, want)) hit = it;
+        } else if (at++ == index) {
+            hit = it;
+            break;
+        }
+    }
+    if (hit) {
+        if (field == 3) {
+            char digits[24];
+            int len = snprintf(digits, sizeof digits, "%lld", (long long)hit->n);
+            out = lu_fake_dup((lu_str){(const uint8_t *)digits, len, NULL});
+        } else {
+            out = lu_fake_dup(field == 0 ? hit->a : field == 1 ? hit->b : hit->c);
+        }
+    }
+    lu_fake_unlock(f);
+    return out;
+}
+
 static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_read(fk, path, out, err);
+    }
     char *cpath = lu_cstr(path);
     FILE *f = fopen(cpath, "rb");
     int saved = errno;
@@ -2148,6 +2682,10 @@ static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
 
 static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
     if (lu_fs_denied("fs.write", path, err)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_write(fk, path, content);
+    }
     char *cpath = lu_cstr(path);
     FILE *f = fopen(cpath, "wb");
     int saved = errno;
@@ -2166,6 +2704,10 @@ static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
 static bool lu_fs_exists(lu_str path) {
     if (memchr(path.ptr, 0, (size_t)path.len)) return false;
     if (lu_caps_deny("fs.read", path)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_exists(fk, path);
+    }
     struct stat st;
     char *cpath = lu_cstr(path);
     bool exists = stat(cpath, &st) == 0;
@@ -2578,6 +3120,10 @@ static int lu_compare_str(const void *a, const void *b) {
 /* Entry names, without `.` and `..`, sorted so the result is deterministic. */
 static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_list(fk, path, names, count, err);
+    }
     char *cpath = lu_cstr(path);
     DIR *dir = opendir(cpath);
     int saved = errno;
@@ -3658,6 +4204,10 @@ static bool lu_fs_stat(lu_str path, bool follow, int64_t **items, int64_t *count
 static bool lu_os_env(lu_str name, lu_str *out) {
     if (memchr(name.ptr, 0, (size_t)name.len)) return false; /* `SAFE\0SECRET` would match `SAFE*` and read `SAFE` */
     if (lu_caps_deny("env", name)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->env_on) return lu_fake_env(fk, name, out);
+    }
     char *cname = lu_cstr(name);
     const char *value = getenv(cname);
     lu_free(cname);
@@ -3734,6 +4284,10 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
     if (c) {
         *err = lu_caps_error(c, "run", program, "`process(\"...\")`");
         return false;
+    }
+    {
+        int faked = lu_fake_run(program, args, nargs, code, err);
+        if (faked) return faked == 1;
     }
 #ifdef LU_WASM
     (void)args;
@@ -4069,7 +4623,7 @@ static int64_t lu_cancel_reason(void) {
         int64_t f = __atomic_load_n(&t->flag, __ATOMIC_ACQUIRE);
         if (f) return f;
         if (t->deadline_ms) {
-            if (!now) now = lu_now_ms();
+            if (!now) now = lu_clock_ms(); /* a scope's deadline is on the clock of its test */
             if (now >= t->deadline_ms) return LU_CANCEL_TIME;
         }
     }
@@ -4079,6 +4633,10 @@ static int64_t lu_cancel_reason(void) {
 /* The nearest deadline on the chain of this task, or 0. */
 static int64_t lu_cancel_deadline(void) {
     if (__builtin_expect(__atomic_load_n(&lu_cancel_any, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    /* Under a fake clock the deadlines are fake time, which no real wait ends: advancing the
+     * clock wakes the waiters instead (`lu_fake_clock_op`), and they look at their chain. */
+    lu_fake *fk = lu_fake_cur();
+    if (fk && fk->clock_on) return 0;
     int64_t d = 0;
     for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
         if (t->deadline_ms && (!d || t->deadline_ms < d)) d = t->deadline_ms;
@@ -4136,7 +4694,7 @@ static bool lu_task_cancelled(void) {
     if (!lu_cancel_self) return false;
     for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
         if (__atomic_load_n(&t->flag, __ATOMIC_ACQUIRE)) return true;
-        if (t->deadline_ms && lu_now_ms() >= t->deadline_ms) return true;
+        if (t->deadline_ms && lu_clock_ms() >= t->deadline_ms) return true;
     }
     return false;
 }
@@ -4152,7 +4710,30 @@ static bool lu_cancel_armed(void) { return false; }
 static bool lu_cancel_io(void) { return false; }
 #endif
 
+static int64_t lu_fake_clock_op(int64_t op, int64_t ms);
+
+/* Under a fake clock a sleep takes no time: it moves the clock of the test forward by `ms` at once
+ * (a cancel or a deadline that has come stops it, as for a real sleep) and lets the others run. */
+static bool lu_fake_sleep(int64_t ms) {
+    lu_fake *f = lu_fake_cur();
+    if (!f || !f->clock_on) return false;
+#ifdef LU_UNWIND
+    if (lu_cancel_self && lu_catchable && lu_cancel_point()) return true;
+#endif
+    if (ms > 0) (void)lu_fake_clock_op(1, ms);
+#ifdef LU_UNWIND
+    if (lu_cancel_self && lu_catchable && lu_cancel_point()) return true;
+#endif
+#ifdef LU_WASM_TASKS
+    lu_sched_sleep(0);
+#elif !defined(LU_WASM)
+    sched_yield();
+#endif
+    return true;
+}
+
 static void lu_sleep_ms(int64_t ms) {
+    if (lu_fake_sleep(ms)) return;
 #ifdef LU_UNWIND
     /* A task sleeps on the same wait as everything else, so a cancel wakes it. */
     if (lu_cancel_self && lu_catchable) {
@@ -4637,15 +5218,40 @@ int main(int argc, char **argv) {
 /* A busy loop on the clock polls too. */
 static int64_t lu_time_now_ms(void) {
     LU_POLL();
-    return lu_now_ms();
+    return lu_clock_ms();
 }
 #elif defined(LU_WASM)
 static int64_t lu_task_id(void) { return 0; } /* one task */
 LU_NORETURN static void lu_stack_overflow(void) { lu_wpanic("stack overflow"); }
-static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
+static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #else
-static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
+static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #endif
+
+/* `fake.clock`, `fake.advance` and `fake.now_ms`: op 0 starts the fake clock at `ms`, 1 moves it
+ * forward by `ms` (and wakes the tasks that wait), 2 reads it. A test that never starts a clock
+ * reads 0 and moves nothing. */
+static int64_t lu_fake_clock_op(int64_t op, int64_t ms) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        lu_fake_say("a fake can only be set up inside a test");
+        return 0;
+    }
+    if (op == 0) {
+        __atomic_store_n(&f->clock_ms, ms, __ATOMIC_RELEASE);
+        __atomic_store_n(&f->clock_on, true, __ATOMIC_RELEASE);
+        return ms;
+    }
+    if (!f->clock_on) return 0;
+    if (op == 1) {
+        if (ms < 0) ms = 0;
+        return __atomic_add_fetch(&f->clock_ms, ms, __ATOMIC_ACQ_REL);
+    }
+    return __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+}
+
+/* The real time: what the runner times the tests with, whatever clock a test fakes. */
+static int64_t lu_real_ms(void) { return lu_now_ms(); }
 
 static void lu_task_start(void *(*run)(void *), void *arg) {
 #ifdef LU_WASM_TASKS
@@ -5832,6 +6438,10 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
         *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
         return false;
     }
+    {
+        int faked = lu_fake_http(method, url, body, has_body, out, err);
+        if (faked) return faked == 1;
+    }
 #ifdef LU_WASM
     (void)method;
     (void)headers;
@@ -6091,6 +6701,15 @@ static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
 static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err) {
     lu_no_sigpipe();
     if (lu_sock_denied(addr, listening ? "listen on" : "connect to", err)) return false;
+    {
+        /* A test connects to the real network only if its own `uses` says so (`fake.http` does not cover sockets). */
+        lu_fake *fk = lu_fake_cur();
+        if (fk && !listening && !lu_fake_real_ok(fk, "net")) {
+            lu_fake_unfaked(fk, "network access", addr, "`uses net(\"...\")`");
+            *err = (lu_error){0};
+            return false;
+        }
+    }
     char host[256], port[16];
     if (!lu_split_addr(addr, host, sizeof host, port, sizeof port)) {
         *err = lu_error_msg("not an address (host:port): ", addr);

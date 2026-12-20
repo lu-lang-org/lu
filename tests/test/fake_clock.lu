@@ -1,0 +1,84 @@
+// js: no, the fakes of effects are native only
+// The clock of a test: from `fake.clock` on, `time.now_ms`, `time.sleep` and the time
+// limits of scopes follow it. A sleep does not wait, it moves the clock forward, and a
+// time limit runs out when the clock gets there, so a minute of budget takes no time.
+import "std/fake"
+import "std/time"
+
+test fn the_clock_starts_where_the_test_says_and_sleep_moves_it() {
+    fake.clock(1000)
+    assert_eq(time.now_ms(), 1000)
+    time.sleep(250)
+    assert_eq(time.now_ms(), 1250)
+    time.sleep(2s)
+    assert_eq(time.now_ms(), 3250)
+    fake.advance(10s)
+    assert_eq(time.now_ms(), 13250)
+    assert_eq(fake.now_ms(), 13250)
+}
+
+test fn a_long_sleep_takes_no_time() {
+    let start = time.now_ms()
+    fake.clock(0)
+    time.sleep(1h)
+    assert_eq(time.now_ms(), 3600000)
+    assert(time.now_ms() != start)
+}
+
+test fn a_time_limit_runs_out_with_the_fake_clock() {
+    fake.clock(0)
+    var left = 1
+    scope(Limits{ time: 5s }) {
+        budget.check() or err {
+            left = 0
+        }
+        assert_eq(left, 1)
+        time.sleep(3s)
+        assert_eq(budget.left_time() ?? 0s, 2s)
+        time.sleep(3s)
+        budget.check() or err {
+            left = 0
+        }
+    }
+    assert_eq(left, 0)
+}
+
+test fn a_task_waiting_in_a_scope_is_cancelled_by_the_time_limit() {
+    fake.clock(0)
+    var message = ""
+    scope(Limits{ time: 200ms }) {
+        let slow = spawn {
+            time.sleep(60s)
+            return 1
+        }
+        let r = slow.join() or err {
+            message = err.message()
+            0
+        }
+        assert_eq(r, 0)
+    }
+    assert(message.len() > 0)
+    assert(time.now_ms() < 120000)
+}
+
+test fn a_cancelled_task_stops_at_its_sleep() {
+    fake.clock(0)
+    let t = spawn {
+        time.sleep(60s)
+        return 1
+    }
+    t.cancel()
+    let r = t.join() or err { 0 - 1 }
+    assert_eq(r, 0 - 1)
+}
+
+test fn a_test_without_a_fake_clock_sees_the_real_one() {
+    let a = time.now_ms()
+    assert(a > 1000000000)
+    fake.clock(5)
+    assert_eq(time.now_ms(), 5)
+}
+
+test fn the_clock_of_one_test_is_not_the_clock_of_another() {
+    assert(time.now_ms() > 1000000000)
+}

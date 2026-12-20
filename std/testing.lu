@@ -60,22 +60,24 @@ struct Testing__Runner {
     failures: []str
 }
 
+/// The real time: a test that fakes the clock (`fake.clock`) does not change how long it took.
 fn testing__clock() -> int {
-    return time.now_ms()
+    return sys.real_ms()
 }
 
-/// The first thing a test does in its task: it is test `i` for the tasks it spawns
-/// (the runtime numbers tests from 1, so that 0 is no test).
-fn testing__enter(i: int) {
-    sys.test_enter(i + 1)
+/// The first thing a test does in its task: it is test `i`, called `name`, for the tasks it
+/// spawns (the runtime numbers tests from 1, so that 0 is no test), and it gets the frame of
+/// fakes it will set up.
+fn testing__enter(i: int, name: str) {
+    sys.test_enter(i + 1, name)
 }
 
 fn testing__pass(start: int) -> Testing__Result {
-    return Testing__Result{ failed: false, failure: "", ms: time.now_ms() - start }
+    return Testing__Result{ failed: false, failure: "", ms: sys.real_ms() - start }
 }
 
 fn testing__fail(message: str, start: int) -> Testing__Result {
-    return Testing__Result{ failed: true, failure: message, ms: time.now_ms() - start }
+    return Testing__Result{ failed: true, failure: message, ms: sys.real_ms() - start }
 }
 
 /// The runner for the tests `names` (declared in `files` at `lines`), with the

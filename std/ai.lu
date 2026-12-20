@@ -1630,9 +1630,52 @@ fn Ai__run_tool(run: ?fn(Json) -> Untrusted[str]!, name: str, input: Json) -> st
 
 // ------------------------------------------------------------------ providers
 
+/// A reply as `fake.model` keeps it between the test and the runtime: the fields
+/// of a `ModelResponse` that a journal does not lose.
+struct Ai__FakeReply {
+    text: str
+    tool_calls: []Ai__RecCall
+    usage: ?Usage
+}
+
+/// The replies a test gives a model (`fake.model`), as the JSON the runtime keeps.
+fn Ai__fake_encode(replies: []ModelResponse) -> str {
+    var recs: []Ai__FakeReply = []
+    for r in replies {
+        let rec = Ai__to_rec(r.clone())
+        recs.push(Ai__FakeReply{ text: rec.text.clone(), tool_calls: rec.tool_calls.clone(), usage: r.usage.clone() })
+    }
+    return ai__to_json(recs).trust("the replies of a fake model are the test's own")
+}
+
+/// The model a test set up for `spec` with `fake.model`, if it did: it answers with
+/// the replies it was given, as the mock does. Each call to `ai.model` gets all of them.
+fn Ai__faked(spec: str) -> ?Model {
+    let json = sys.fake_model(spec)
+    if json == "" {
+        return none
+    }
+    let recs = ai__from_json[[]Ai__FakeReply](json) or err {
+        let bad: Model = Ai__NoModel{ reason: "fake.model: the replies of `{spec}` do not read: {err.message()}" }
+        return bad
+    }
+    var replies: []ModelResponse = []
+    for r in recs {
+        var reply = Ai__from_rec(Ai__RecResponse{ text: r.text.clone(), tool_calls: r.tool_calls.clone() })
+        reply.usage = r.usage.clone()
+        replies.push(reply)
+    }
+    let model: Model = mock__model(replies)
+    return model
+}
+
 /// The model for "provider/name": `anthropic/...`, `openai/...` or
 /// `ollama/...` (a local model). Credentials come from the environment.
+/// Under `lu test`, a model the test faked (`fake.model`) takes its place.
 fn ai__model(spec: str) -> Model {
+    if let faked = Ai__faked(spec) {
+        return faked
+    }
     let slash = spec.find("/") ?? -1
     let provider = if slash < 0 { spec } else { spec.slice(0, slash) }
     let name = if slash < 0 { "" } else { spec.slice(slash + 1, spec.len()) }

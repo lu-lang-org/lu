@@ -583,7 +583,18 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // observes in one of them is kept for the runner. `test_live` counts the tasks of a test
         // that have not ended, `test_panic` takes the panic kept for a test ("" if none) and
         // `test_late_tag` gives the test of a panic kept after its test was reported (0 if none).
-        "sys.test_enter" => FnSig{ params: [param("tag", Ty.Int)], ret: Ty.Unit }
+        "sys.test_enter" => FnSig{ params: [param("tag", Ty.Int), param("name", Ty.Str)], ret: Ty.Unit }
+        // The fakes of a test (`std/fake`, SPEC §13): plain data on the capability frame of the
+        // test. `fake_add` adds an item (a rule, a file, a log entry) of a kind, `fake_get` reads a
+        // field of one ("" if none), `fake_len` counts the items of a kind, `fake_clock` starts
+        // (0), moves (1) or reads (2) the fake clock, `fake_model` gives the replies a test set for a
+        // model ("" if none) and `real_ms` is the time of the real clock, which no fake changes.
+        "sys.fake_add" => FnSig{ params: [param("kind", Ty.Int), param("a", Ty.Str), param("b", Ty.Str), param("c", Ty.Str), param("n", Ty.Int)], ret: Ty.Unit }
+        "sys.fake_get" => FnSig{ params: [param("kind", Ty.Int), param("index", Ty.Int), param("field", Ty.Int), param("key", Ty.Str)], ret: Ty.Str }
+        "sys.fake_len" => FnSig{ params: [param("kind", Ty.Int)], ret: Ty.Int }
+        "sys.fake_clock" => FnSig{ params: [param("op", Ty.Int), param("ms", Ty.Int)], ret: Ty.Int }
+        "sys.fake_model" => FnSig{ params: [param("spec", Ty.Str)], ret: Ty.Str }
+        "sys.real_ms" => FnSig{ params: [], ret: Ty.Int }
         "sys.test_live" => FnSig{ params: [param("tag", Ty.Int)], ret: Ty.Int }
         "sys.test_panic" => FnSig{ params: [param("tag", Ty.Int)], ret: Ty.Str }
         "sys.test_late_tag" => FnSig{ params: [], ret: Ty.Int }

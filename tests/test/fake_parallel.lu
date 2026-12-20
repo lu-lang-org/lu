@@ -1,0 +1,65 @@
+// args: -j 4
+// js: no, the fakes of effects are native only
+// wasm: no, `http` is not available in WebAssembly
+// Tests that run at the same time do not see each other's fakes: each has its own
+// rules, files, variables and clock, and the tasks a test spawns see its own.
+import "std/fake"
+import "std/fs"
+import "std/http"
+import "std/os"
+import "std/time"
+
+/// A test that sets up the fakes with `n` in them, lets the others run, and checks
+/// that what it reads is still its own.
+fn isolated(n: int) -> ! {
+    fake.http("GET", "https://api.test/*", 200, "body {n}")
+    fake.file("file.txt", "file {n}")
+    fake.env("WHO", "test {n}")
+    fake.clock(n * 1000)
+    var round = 0
+    for round < 20 {
+        time.sleep(1)
+        assert_eq(http.get("https://api.test/x", [])?, "body {n}")
+        assert_eq(fs.read_file("file.txt")?, "file {n}")
+        assert_eq(os.env("WHO") ?? "none", "test {n}")
+        assert_eq(time.now_ms(), n * 1000 + round + 1)
+        let t = spawn {
+            return http.get("https://api.test/y", []) or err { "failed" }
+        }
+        assert_eq(t.join() or err { "failed" }, "body {n}")
+        round += 1
+    }
+    assert_eq(fake.requests().len(), 40)
+}
+
+test fn one() -> ! {
+    isolated(1)?
+}
+
+test fn two() -> ! {
+    isolated(2)?
+}
+
+test fn three() -> ! {
+    isolated(3)?
+}
+
+test fn four() -> ! {
+    isolated(4)?
+}
+
+test fn five() -> ! {
+    isolated(5)?
+}
+
+test fn six() -> ! {
+    isolated(6)?
+}
+
+test fn seven() -> ! {
+    isolated(7)?
+}
+
+test fn eight() -> ! {
+    isolated(8)?
+}

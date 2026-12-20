@@ -180,7 +180,7 @@ fn runner_source(module: str, tests: []TestCase) -> str {
     var i = 0
     for t in tests {
         out += "fn testing__t{i}() -> Testing__Result \{\n"
-        out += "    testing__enter({i})\n"
+        out += "    testing__enter({i}, {lu_literal(t.name)})\n"
         out += "    let start = testing__clock()\n"
         if t.fallible {
             out += "    {t.name}() or err \{\n        return testing__fail(err.message(), start)\n    \}\n"

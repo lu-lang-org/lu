@@ -6,3 +6,119 @@
 //
 // `fake.of[Store]()` is not here: the compiler writes the fake of an interface
 // (`Store__Fake`) for each one the program names.
+//
+// The fakes of effects are plain data in the runtime (`sys.fake_*`): the capability
+// frame of the test holds a list of items, and the runtime asks it before it touches
+// the network, a file, the environment, a process or the clock. The kinds of item are
+// numbers shared with `lu_rt.h`: 1 an HTTP rule, 2 a file, 3 a directory, 4 a program,
+// 5 a variable, 6 a model, 7 a request that was made, 8 a program that was run.
+import "std/ai"
+import "std/sys"
+import "std/time"
+
+/// A request that code under test made while an HTTP fake was installed.
+struct Fake__Request {
+    method: str
+    url: str
+    body: str
+}
+
+/// A program that code under test ran while a fake program was installed.
+struct Fake__Run {
+    program: str
+    args: []str
+}
+
+/// Answers the requests whose method and URL match (`*` stands for any text) with `status`
+/// and `body`. A status from 200 to 299 is a reply; any other makes `http` fail as a real
+/// server's answer does. The newest rule that matches wins.
+fn fake__http(method: str, url: str, status: int, body: str) {
+    sys.fake_add(1, method, url, body, status)
+}
+
+/// Makes the requests that match fail before an answer, as a network that is down does.
+fn fake__http_fail(method: str, url: str, message: str) {
+    sys.fake_add(1, method, url, message, -1)
+}
+
+/// The requests the code under test made, in order, whether or not a rule answered them.
+fn fake__requests() -> []Fake__Request {
+    var out: []Fake__Request = []
+    var i = 0
+    for i < sys.fake_len(7) {
+        out.push(Fake__Request{ method: sys.fake_get(7, i, 0, ""), url: sys.fake_get(7, i, 1, ""), body: sys.fake_get(7, i, 2, "") })
+        i += 1
+    }
+    return out
+}
+
+/// A file. From the first `fake.file` or `fake.dir` on, the file system of the test is
+/// only the fake's: what was not set up is not there, and writes stay in memory.
+fn fake__file(path: str, content: str) {
+    sys.fake_add(2, path, "", content, 0)
+}
+
+/// A directory, for one with nothing in it (a file makes the directories above it).
+fn fake__dir(path: str) {
+    sys.fake_add(3, path, "", "", 0)
+}
+
+/// What the code under test wrote to `path`, or `none` if it did not.
+fn fake__written(path: str) -> ?str {
+    if sys.fake_get(2, -1, 3, path) == "1" {
+        return sys.fake_get(2, -1, 2, path)
+    }
+    return none
+}
+
+/// A program: `os.run` of one whose name matches (`*` stands for any text) ends with `code`
+/// and writes `stdout` to the output of the test. The newest rule that matches wins.
+fn fake__run(program: str, code: int, stdout: str) {
+    sys.fake_add(4, program, "", stdout, code)
+}
+
+/// The programs the code under test ran, in order, with their arguments.
+fn fake__runs() -> []Fake__Run {
+    var out: []Fake__Run = []
+    var i = 0
+    for i < sys.fake_len(8) {
+        var args: []str = []
+        if sys.fake_get(8, i, 3, "") != "0" {
+            args = sys.fake_get(8, i, 2, "").split("\0")
+        }
+        out.push(Fake__Run{ program: sys.fake_get(8, i, 0, ""), args: args })
+        i += 1
+    }
+    return out
+}
+
+/// An environment variable. From the first `fake.env` on, the environment of the test is
+/// only the fake's: a variable that was not set up is not there.
+fn fake__env(name: str, value: str) {
+    sys.fake_add(5, name, "", value, 0)
+}
+
+/// Starts the clock of the test at `start_ms`. From then on `time.now_ms`, `time.sleep`
+/// and the time limits of budgets and scopes follow it: a sleep does not wait, it moves
+/// the clock forward by its length. `select`'s `after`, and waits for a lock or a
+/// channel, still run on real time.
+fn fake__clock(start_ms: int) {
+    sys.fake_clock(0, start_ms)
+}
+
+/// Moves the clock of the test forward.
+fn fake__advance(d: Duration) {
+    sys.fake_clock(1, d.ms())
+}
+
+/// The time of the clock of the test, in milliseconds (0 if it has no fake clock).
+fn fake__now_ms() -> int {
+    return sys.fake_clock(2, 0)
+}
+
+/// The model `ai.model(spec)` gives in this test, for the specs that match (`*` stands for
+/// any text): it answers with `replies`, one per call, like `mock.model`. Each call to
+/// `ai.model` gets all of them again.
+fn fake__model(spec: str, replies: []ModelResponse) {
+    sys.fake_add(6, spec, "", Ai__fake_encode(replies), 0)
+}

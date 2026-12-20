@@ -1,0 +1,40 @@
+// js: no, the fakes of effects are native only
+// `fake.model` makes `ai.model("...")` a scripted model, so an agent that builds its model
+// from a name is deterministic in a test: no provider, no key, no network.
+import "std/ai"
+import "std/ai/mock"
+import "std/fake"
+
+/// Looks a word up.
+fn define(
+    /// The word.
+    word: str,
+) -> str {
+    return "{word} is a word"
+}
+
+fn ask_the_model(question: str) -> str! {
+    let agent: Agent[str] = Agent{ model: ai.model("anthropic/claude-test"), instructions: "Define words.", tools: [ai.tool(define)] }
+    return agent.ask(question)
+}
+
+test fn an_agent_that_builds_its_model_by_name_is_scripted() -> ! {
+    fake.model("anthropic/*", [mock.tool_call("define", "\{\"word\": \"lu\"\}"), mock.text("lu is a word")])
+    assert_eq(ask_the_model("What is lu?")?, "lu is a word")
+}
+
+test fn each_call_to_model_starts_the_replies_again() -> ! {
+    fake.model("*", [mock.text("same")])
+    assert_eq(ask_the_model("one")?, "same")
+    assert_eq(ask_the_model("two")?, "same")
+}
+
+test fn the_usage_of_a_reply_is_kept() -> ! {
+    fake.model("*", [mock.usage(mock.text("counted"), 7, 3)])
+    let model = ai.model("anthropic/claude-test")
+    let reply = model.complete(ModelRequest{ system: "s", messages: [], tools: [], output_schema: none, max_tokens: 0 })?
+    assert_eq(reply.text, "counted")
+    let usage = reply.usage ?? Usage{ input_tokens: 0, output_tokens: 0, micro_usd: none }
+    assert_eq(usage.input_tokens, 7)
+    assert_eq(usage.output_tokens, 3)
+}

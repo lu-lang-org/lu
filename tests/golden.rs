@@ -195,9 +195,15 @@ fn error_cases() {
     for path in common::cases("errors") {
         let src = std::fs::read_to_string(&path).unwrap();
         let expected = common::header(&src, "error").unwrap_or_else(|| panic!("{} has no `// error:` header", common::name(&path)));
-        // `// mode: test`: the error is one of `lu test` (the fakes of `std/fake`).
-        let command = if common::header(&src, "mode").as_deref() == Some("test") { "test" } else { "check" };
-        let output = Command::new(common::lu()).arg(command).arg(&path).output().unwrap();
+        // `// mode: test`: the error is one of `lu test` (the fakes of `std/fake`), and
+        // `// mode: test-js` one of `lu test --js` (the fakes of effects are native only).
+        let mode = common::header(&src, "mode");
+        let flags: &[&str] = match mode.as_deref() {
+            Some("test") => &["test"],
+            Some("test-js") => &["test", "--js"],
+            _ => &["check"],
+        };
+        let output = Command::new(common::lu()).args(flags).arg(&path).output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         if output.status.success() {
             failures.push(format!("{}: compiled, but expected error `{expected}`", common::name(&path)));

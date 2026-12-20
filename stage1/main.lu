@@ -558,17 +558,23 @@ fn browser_js(c: Checked, runtime: str) -> str {
     for e in result.errors {
         var span = Span{ start: e.start, end: e.end }
         var message = e.message
+        var shown_help = help
         if let what = e.what {
             let site = r.user_site(e.key, span, what, c.program.std_from)
             span = site.span
             message = "`{site.what}` is not available in the browser"
+            // The fakes of effects (`std/fake`) are in the runtime of the native backends.
+            if site.what == "fake" || e.key.starts_with("sys.fake_") {
+                message = "the fakes of effects (`fake.http`, `fake.file`, `fake.clock`...) are not available in JavaScript"
+                shown_help = "run this test natively (`lu test`, `--llvm` or `--wasm`); `fake.of[...]` works everywhere"
+            }
         }
         let id = "{span.start}:{message}"
         if !seen.has(id) {
             seen.set(id, true)
             var hint: ?str = none
             if e.what.is_some() {
-                hint = help
+                hint = shown_help
             }
             diags.push(Diagnostic{ message: message, help: hint, start: span.start, end: span.end })
         }

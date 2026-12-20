@@ -1,0 +1,56 @@
+// js: no, the fakes of effects are native only
+// wasm: no, `http` is not available in WebAssembly
+// The network of a test is the fake's: `fake.http` answers by rule (the newest that
+// matches wins), the requests are recorded, and a request nothing answers is a panic
+// unless the test says it may use the real network.
+import "std/fake"
+import "std/http"
+
+fn get(url: str) -> str {
+    let body = http.get(url, []) or err {
+        return "error: {err.message()}"
+    }
+    return body
+}
+
+test fn a_rule_answers_and_the_request_is_recorded() {
+    fake.http("GET", "https://api.test/items", 200, "[1,2,3]")
+    assert_eq(get("https://api.test/items"), "[1,2,3]")
+    let seen = fake.requests()
+    assert_eq(seen.len(), 1)
+    assert_eq(seen[0].method, "GET")
+    assert_eq(seen[0].url, "https://api.test/items")
+}
+
+test fn the_newest_rule_that_matches_wins_and_stars_match_any_text() {
+    fake.http("*", "https://api.test/*", 200, "general")
+    fake.http("GET", "https://api.test/special", 200, "special")
+    assert_eq(get("https://api.test/special"), "special")
+    assert_eq(get("https://api.test/other"), "general")
+    assert_eq(get("https://api.test/"), "general")
+}
+
+test fn an_error_status_and_a_network_failure_fail_like_the_real_ones() {
+    fake.http("GET", "https://api.test/missing", 404, "no such item")
+    fake.http_fail("GET", "https://api.test/down", "connection refused")
+    assert_eq(get("https://api.test/missing"), "error: HTTP 404 from https://api.test/missing: no such item")
+    assert_eq(get("https://api.test/down"), "error: request failed: connection refused")
+}
+
+test fn a_post_records_its_body() {
+    fake.http("POST", "https://api.test/items", 201, "created")
+    let reply = http.post("https://api.test/items", [], "lu") or err {
+        return
+    }
+    assert_eq(reply, "created")
+    assert_eq(fake.requests()[0].body, "lu")
+}
+
+test fn a_spawned_task_sees_the_fakes_of_its_test() {
+    fake.http("GET", "https://api.test/*", 200, "from the task")
+    let t = spawn {
+        return get("https://api.test/x")
+    }
+    assert_eq(t.join() or err { "failed" }, "from the task")
+    assert_eq(fake.requests().len(), 1)
+}

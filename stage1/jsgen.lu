@@ -2311,6 +2311,15 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.test_enter" {
         return "$test_enter({v[0]})"
     }
+    // The fakes of effects (`std/fake`) are native only: the rest of `sys.fake_*` is not
+    // available here, so a test that sets one up is refused (`fake.of` is not one of them).
+    // `std/ai` asks for a faked model, and no test of a browser program has set one.
+    if key == "sys.fake_model" {
+        return "\"\""
+    }
+    if key == "sys.real_ms" {
+        return "$now()"
+    }
     if key == "sys.test_live" {
         return "$test_live({v[0]})"
     }

@@ -1,0 +1,56 @@
+// js: no, the fakes of effects are native only
+// wasm: no, `http` is not available in WebAssembly
+// A fake never lets through what `uses` forbids: the capabilities of the code under test
+// are checked before a fake answers, and the `uses` clause of a test is what lets it reach
+// the real network or a real process.
+import "std/fake"
+import "std/fs"
+import "std/http"
+import "std/os"
+
+fn fetch(url: str) -> str uses net("allowed.test") {
+    return http.get(url, []) or err { "error: {err.message()}" }
+}
+
+fn read(path: str) -> str uses fs.read("config") {
+    return fs.read_file(path) or err { "error: {err.message()}" }
+}
+
+fn run() -> int uses process("git") {
+    return os.run("git", ["status"]) or err { 0 - 1 }
+}
+
+test fn a_host_that_uses_does_not_name_is_denied_even_if_a_fake_answers() {
+    fake.http("*", "*", 200, "faked")
+    assert_eq(fetch("https://allowed.test/x"), "faked")
+    let denied = fetch("https://other.test/x")
+    assert(denied.starts_with("error:"))
+    assert(denied.contains("`fetch` is not allowed to connect to `https://other.test/x`"))
+    assert_eq(fake.requests().len(), 1)
+}
+
+test fn a_path_that_uses_does_not_name_is_denied_even_if_a_fake_has_it() {
+    fake.file("config/app", "ok")
+    fake.file("secrets/key", "no")
+    assert_eq(read("config/app"), "ok")
+    assert(read("secrets/key").starts_with("error:"))
+}
+
+test fn a_program_that_uses_does_not_name_is_denied_even_if_a_fake_stands_for_it() {
+    fake.run("*", 0, "")
+    assert_eq(run(), 0)
+    let ran = fake.runs()
+    assert_eq(ran.len(), 1)
+    let denied = os.run("rm", ["-rf", "x"]) or err { 0 - 1 }
+    assert_eq(denied, 0)
+}
+
+test fn the_clause_of_a_test_decides_what_may_be_real() uses net("api.test") {
+    fake.http("GET", "https://api.test/faked", 200, "faked")
+    assert_eq(http.get("https://api.test/faked", []) or err { "failed" }, "faked")
+    // No rule matches and the test names the host: the request is the real one (a name
+    // that never resolves), an error and not a panic.
+    let real = http.get("https://api.test/real", []) or err { "error: {err.message()}" }
+    assert(real.starts_with("error:"))
+    assert_eq(fake.requests().len(), 2)
+}

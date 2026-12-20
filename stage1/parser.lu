@@ -4,6 +4,9 @@
 struct ParseResult {
     program: ?Program
     error: ?Diagnostic
+    /// The `{` that open a map literal (true) or a struct literal (false), by
+    /// byte offset: `lu fmt` tells them from the braces of blocks.
+    lit_braces: map[int]bool
 }
 
 struct Parser {
@@ -16,6 +19,8 @@ struct Parser {
     no_struct_lit: bool
     /// `///` comments, by the offset of the token they document.
     docs: map[int]str
+    /// The `{` of map literals (true) and struct literals (false), by offset.
+    lit_braces: map[int]bool
     /// Set by `fail` when parsing stops at an error.
     diag: ?Diagnostic
 }
@@ -88,7 +93,7 @@ fn parse_at(src: str, base: int, next_id: int) -> Parsed {
     if let at = budget_use(p.tokens) {
         program.items.push(Item.Import("std/budget", at))
     }
-    return Parsed{ result: ParseResult{ program: program }, next_id: p.next_id }
+    return Parsed{ result: ParseResult{ program: program, lit_braces: p.lit_braces }, next_id: p.next_id }
 }
 
 /// Where a file first uses budgets (SPEC §10, "Budgets"): `scope(...)`, or the
@@ -1289,6 +1294,7 @@ fn (p: mut Parser) args() -> Args! {
 
 /// `{key: value, ...}`; `{}` is the empty map.
 fn (p: mut Parser) map_lit() -> Expr! {
+    p.lit_braces.set(p.tokens[p.pos].start, true)
     let start = p.expect(Kind.LBrace, "")?
     let saved = p.no_struct_lit
     p.no_struct_lit = false
@@ -1508,6 +1514,7 @@ fn (p: mut Parser) pattern() -> Pattern! {
 }
 
 fn (p: mut Parser) struct_lit(name: str, name_span: Span, type_args: own []TypeExpr) -> Expr! {
+    p.lit_braces.set(p.tokens[p.pos].start, false)
     p.expect(Kind.LBrace, "")?
     var fields: []FieldInit = []
     for {

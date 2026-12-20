@@ -339,6 +339,18 @@ fn (p: mut Parser) item() -> Item! {
         doc = p.doc()
     }
     let k = p.peek()
+    if k == Kind.Ident && p.tokens[p.pos].text == "extern" {
+        p.bump()
+        let abi = p.plain_string() ?? ""
+        if !p.at(Kind.Str) || abi != "C" {
+            return p.fail("expected `\"C\"` after `extern`", p.span())
+        }
+        p.bump()
+        var f = p.extern_fn_decl()?
+        f.doc = doc
+        f.is_pub = is_pub
+        return Item.Fn(f)
+    }
     if k == Kind.Fn {
         var f = p.fn_decl()?
         f.doc = doc
@@ -447,6 +459,23 @@ fn (p: mut Parser) fn_decl() -> FnDecl! {
     let caps = p.uses_clause()?
     let body = p.block()?
     return FnDecl{ name: name.name, name_span: name.span, caps: caps, type_params: type_params, receiver: receiver, params: params, ret: ret, body: body }
+}
+
+fn (p: mut Parser) extern_fn_decl() -> FnDecl! {
+    p.expect(Kind.Fn, "after `extern \"C\"`")?
+    let name = p.ident("extern function name")?
+    p.expect(Kind.LParen, "after the extern function name")?
+    var params: []Param = []
+    for !p.at(Kind.RParen) {
+        params.push(p.param()?)
+        if !p.eat(Kind.Comma) {
+            break
+        }
+    }
+    p.expect(Kind.RParen, "to close the extern parameter list")?
+    let ret = p.ret_type()?
+    p.end_of_statement()?
+    return FnDecl{ name: name.name, name_span: name.span, is_extern: true, params: params, ret: ret, body: Block{ stmts: [], span: name.span } }
 }
 
 /// An optional `-> T`, where `-> !` means "nothing, may fail" and `-> !E`
@@ -805,7 +834,7 @@ fn (p: mut Parser) stmt() -> Stmt! {
     } else if k == Kind.Select {
         return Stmt.Expr(p.select_expr()?)
     } else if k == Kind.Unsafe {
-        return p.unsupported("`unsafe`", p.span())
+        return Stmt.Expr(p.unsafe_expr()?)
     } else {
         s = p.expr_or_assign()?
     }
@@ -1192,6 +1221,9 @@ fn (p: mut Parser) primary() -> Expr! {
     if k == Kind.Try {
         return p.try_catch()
     }
+    if k == Kind.Unsafe {
+        return p.unsafe_expr()
+    }
     if k == Kind.LBrace {
         return p.map_lit()
     }
@@ -1248,6 +1280,13 @@ fn (p: mut Parser) scope_expr() -> Expr! {
     let body = p.block()?
     let span = join(start, body.span)
     return p.node(ExprKind.Scope(body), span)
+}
+
+fn (p: mut Parser) unsafe_expr() -> Expr! {
+    let start = p.expect(Kind.Unsafe, "")?
+    let body = p.block()?
+    let span = join(start, body.span)
+    return p.node(ExprKind.Unsafe(body), span)
 }
 
 /// The statement `scope(b) { ... }` (SPEC §10, "Budgets") as a `scope` whose body

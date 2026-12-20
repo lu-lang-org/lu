@@ -332,6 +332,7 @@ fn mentions(e: Expr, name: str) -> bool {
         }
         Spawn(closure) => block_mentions(closure.body, name)
         Scope(body) => block_mentions(body, name)
+        Unsafe(body) => block_mentions(body, name)
         ChanNew(item, cap) => {
             var any = false
             if let x = cap {
@@ -684,6 +685,7 @@ fn expr_breaks(e: Expr) -> bool {
         Send(channel, value) => expr_breaks(channel) || expr_breaks(value)
         Recv(channel) => expr_breaks(channel)
         Scope(body) => block_breaks(body)
+        Unsafe(body) => block_breaks(body)
         Select(arms) => {
             var any = false
             for arm in arms {

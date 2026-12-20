@@ -78,6 +78,8 @@ struct Checker {
     purity: Purity
     /// Declared type aliases awaiting resolution.
     alias_exprs: map[str]TypeExpr
+    /// Nesting depth of `unsafe { ... }` blocks.
+    in_unsafe: int
     /// Aliases currently being resolved (cycle detection).
     resolving_aliases: []str
     /// Nesting depth inside `defer` blocks.
@@ -582,7 +584,27 @@ fn (c: mut Checker) fn_sig(f: FnDecl) -> FnSig {
         type_params = c.type_params.clone()
         c.type_params = saved
     }
-    return FnSig{ type_params: type_params, params: params, ret: ret }
+    return FnSig{ type_params: type_params, params: params, ret: ret, is_extern: f.is_extern }
+}
+
+fn is_ffi_safe(t: Ty) -> bool {
+    return match t {
+        Int => true
+        I8 => true
+        I16 => true
+        I32 => true
+        U8 => true
+        U16 => true
+        U32 => true
+        U64 => true
+        F32 => true
+        F64 => true
+        Bool => true
+        Str => true
+        Unit => true
+        Bad => true
+        _ => false
+    }
 }
 
 fn is_builtin_type(name: str) -> bool {
@@ -1643,6 +1665,19 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
         }
         c.scopes.push({})
     }
+    if f.is_extern {
+        for p in params {
+            if !is_ffi_safe(p.ty) {
+                c.error("type `{show(p.ty)}` cannot be used in an extern \"C\" function", f.name_span)
+            }
+        }
+        if !is_ffi_safe(ret) {
+            c.error("type `{show(ret)}` cannot be used in an extern \"C\" function", f.name_span)
+        }
+        c.scopes.pop()
+        c.type_params = []
+        return
+    }
     c.ret = ret.clone()
     for p in params {
         c.add_local(p.name, Local{ ty: p.ty.clone(), kind: LocalKind.Param, mode: p.mode })
@@ -1912,6 +1947,9 @@ fn (c: mut Checker) check_stmt_expr(e: Expr, strict: bool) {
             c.check_value(e, none)
         }
         Scope(body) => {
+            c.check_value(e, none)
+        }
+        Unsafe(body) => {
             c.check_value(e, none)
         }
         Call(callee, callee_span, type_args, args) => {
@@ -3216,6 +3254,11 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Scope(body) => {
             c.check_scope(body)
             ty = Ty.Unit
+        }
+        Unsafe(body) => {
+            c.in_unsafe += 1
+            ty = c.check_value_block(body, expected)
+            c.in_unsafe -= 1
         }
     }
     return c.record(e, ty)
@@ -4727,6 +4770,9 @@ fn (c: mut Checker) check_call(e: Expr, callee: str, callee_span: Span, type_arg
         }
     }
     if let sig = c.info.fns.get(callee) {
+        if sig.is_extern && c.in_unsafe == 0 {
+            c.error_help("calling extern \"C\" function `{callee}` requires an `unsafe` block", callee_span, "wrap the call in `unsafe \{ ... \}`")
+        }
         // A guard the compiler adds around a function with `uses` is shown as the function.
         let what = "`{shown_fn(callee)}`"
         var operands: []Operand = []

@@ -112,7 +112,7 @@ fn expand_tools(program: Program, generated: int) -> Expansion {
                 }
                 gen.scopes = [names]
                 let body = gen.block(f.body)
-                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
+                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
             }
             _ => {
                 items.push(item.clone())
@@ -200,8 +200,8 @@ fn (g: mut ToolGen) check_capability(cap: Capability) {
     var needs_arg = false
     if cap.kind == "net" || cap.kind == "fs.read" || cap.kind == "fs.write" || cap.kind == "env" || cap.kind == "process" {
         needs_arg = true
-    } else if cap.kind != "exit" {
-        g.error_help("unknown capability `{cap.kind}`", cap.span, "the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")`, `process(\"name\")` and `exit`")
+    } else if cap.kind != "exit" && cap.kind != "ffi" {
+        g.error_help("unknown capability `{cap.kind}`", cap.span, "the capabilities are `net(\"host\")`, `fs.read(\"dir\")`, `fs.write(\"dir\")`, `env(\"NAME\")`, `process(\"name\")`, `ffi` and `exit`")
         return
     }
     if let arg = cap.arg {
@@ -571,6 +571,7 @@ fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
         }
         Recv(channel) => ExprKind.Recv(g.expr_of(channel))
         Scope(body) => ExprKind.Scope(g.block(body))
+        Unsafe(body) => ExprKind.Unsafe(g.block(body))
         Select(arms) => {
             var out: []SelectArm = []
             for arm in arms {
@@ -807,6 +808,9 @@ fn id_expr(e: Expr, m: int) -> int {
             }
         }
         Scope(b) => {
+            out = id_block(b, out)
+        }
+        Unsafe(b) => {
             out = id_block(b, out)
         }
         _ => {}

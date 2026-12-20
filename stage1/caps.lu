@@ -10,10 +10,11 @@ const FS_WRITE = 2
 const ENV = 3
 const EXIT = 4
 const PROCESS = 5
+const FFI = 6
 /// Closing a socket that is open already (`sys.close`, `sys.shutdown`): a release, not a use
 /// of a capability. No `uses` clause names it and it is never reported, but code that
 /// must be pure still cannot do it.
-const RELEASE = 6
+const RELEASE = 7
 
 fn is_socket_native(name: str) -> bool {
     return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "write" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
@@ -63,7 +64,8 @@ fn effect_doing(effect: int) -> str {
         2 => "write files"
         3 => "read the environment"
         5 => "run programs"
-        6 => "close a connection"
+        6 => "call C foreign functions"
+        7 => "close a connection"
         _ => "end the program"
     }
 }
@@ -75,7 +77,8 @@ fn effect_capability(effect: int) -> str {
         2 => "fs.write(\"dir\")"
         3 => "env(\"NAME\")"
         5 => "process(\"name\")"
-        6 => ""
+        6 => "ffi"
+        7 => ""
         _ => "exit"
     }
 }
@@ -95,6 +98,9 @@ fn effect_allowed_by(effect: int, cap: Capability) -> bool {
     }
     if effect == PROCESS {
         return cap.kind == "process"
+    }
+    if effect == FFI {
+        return cap.kind == "ffi"
     }
     return cap.kind == "exit"
 }
@@ -187,7 +193,7 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
         }
         let effects = found ?? []
         // Reported in the order of the effects.
-        for effect in 0..6 {
+        for effect in 0..7 {
             for es in effects {
                 if es.effect != effect {
                     continue
@@ -623,8 +629,16 @@ fn (w: mut Walker) expr(e: Expr) {
             w.expr(value)
         }
         Call(callee, callee_span, type_args, args) => {
-            if !w.info.fn_calls.has(e.id) && w.info.fns.has(callee) {
-                w.call(callee, shown_guard(callee), e.span)
+            if !w.info.fn_calls.has(e.id) {
+                if let sig = w.info.fns.get(callee) {
+                    if sig.is_extern {
+                        if !has_effect(w.effects, FFI) {
+                            w.effects.push(EffectSite{ effect: FFI, site: Site{ what: callee, span: e.span } })
+                        }
+                    } else {
+                        w.call(callee, shown_guard(callee), e.span)
+                    }
+                }
             }
             w.args(args)
         }
@@ -713,6 +727,9 @@ fn (w: mut Walker) expr(e: Expr) {
             }
         }
         Scope(b) => {
+            w.block(b)
+        }
+        Unsafe(b) => {
             w.block(b)
         }
     }

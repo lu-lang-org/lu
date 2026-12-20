@@ -1,0 +1,29 @@
+// js: no, extern "C" FFI is native-only
+// wasm: no, extern "C" FFI is native-only
+
+extern "C" fn abs(x: i32) -> i32
+extern "C" fn strcmp(a: str, b: str) -> i32
+extern "C" fn atoi(s: str) -> i32
+extern "C" fn atof(s: str) -> f64
+
+fn safe_cmp(a: str, b: str) -> i32 uses ffi {
+    return unsafe {
+        strcmp(a, b)
+    }
+}
+
+fn main() {
+    let a = unsafe { abs(-42) }
+    print(a)
+    print(safe_cmp("abc", "abc"))
+    let sub = "prefix:12345"[7..12]
+    let parsed = unsafe { atoi(sub) }
+    print(parsed)
+    let f = unsafe { atof("3.5") }
+    print(f)
+    let block_val = unsafe {
+        let x: i32 = -7
+        abs(x) + 3
+    }
+    print(block_val)
+}

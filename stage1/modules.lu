@@ -387,6 +387,7 @@ fn (r: mut ModRewriter) expr(e: Expr) -> Expr {
             ExprKind.Select(out)
         }
         Scope(body) => ExprKind.Scope(r.block(body))
+        Unsafe(body) => ExprKind.Unsafe(r.block(body))
     }
     return Expr{ id: e.id, kind: kind, span: e.span }
 }

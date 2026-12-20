@@ -581,6 +581,9 @@ fn (w: mut PureWalker) expr(e: Expr) {
         Scope(b) => {
             w.block(b)
         }
+        Unsafe(b) => {
+            w.block(b)
+        }
     }
 }
 
@@ -707,6 +710,7 @@ fn effect_of_capability(kind: str) -> int {
         "fs.write" => FS_WRITE
         "env" => ENV
         "process" => PROCESS
+        "ffi" => FFI
         _ => EXIT
     }
 }

@@ -610,6 +610,11 @@ fn (d: mut Dump) expr(e: Expr) {
             d.block(body)
             d.close()
         }
+        Unsafe(body) => {
+            d.open("unsafe {span}")
+            d.block(body)
+            d.close()
+        }
     }
 }
 

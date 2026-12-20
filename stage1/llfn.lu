@@ -584,6 +584,7 @@ fn expr_kind(e: Expr) -> str {
         Recv(channel) => { return "`recv`" }
         Select(arms) => { return "`select`" }
         Scope(body) => { return "`scope`" }
+        Unsafe(body) => { return "`unsafe`" }
     }
 }
 
@@ -1123,6 +1124,9 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         }
         Scope(body) => {
             return g.scope_expr(e, body)
+        }
+        Unsafe(body) => {
+            return g.unsafe_expr(e, body)
         }
         _ => {
             g.fail("{expr_kind(e)} expressions")
@@ -1680,6 +1684,9 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
         return ""
     }
     let sig = found ?? FnSig{ ret: Ty.Unit }
+    if sig.is_extern {
+        return g.extern_call(e, callee, sig, args)
+    }
     if sig.type_params.len() > 0 {
         g.fail("a generic function")
         return ""
@@ -1696,6 +1703,59 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
         return ""
     }
     return g.emit_call(e, "@lu_fn_{callee}", sig.ret, modes, tys, exprs)
+}
+
+fn (g: mut LGen) unsafe_expr(e: Expr, body: Block) -> str {
+    let t = g.ety(e)
+    if !has_value(t) {
+        g.block(body)
+        return ""
+    }
+    var slot = ""
+    if ll_scalar(t) != "" {
+        slot = g.alloca_ty(t)
+    } else {
+        slot = g.new_slot(t)
+    }
+    g.value_block(body, slot, t)
+    g.at = e.span.start
+    return g.load_v(slot, t)
+}
+
+fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> str {
+    var arg_parts: []str = []
+    var cstrs: []str = []
+    for i in 0..sig.params.len() {
+        let pt = sig.params[i].ty.clone()
+        if is_str(pt) {
+            let s = g.borrow(args[i].e)
+            g.at = e.span.start
+            let cs = g.call_rt_val("cstr", "ptr", "ptr {s}")
+            arg_parts.push("ptr {cs}")
+            cstrs.push(cs)
+        } else {
+            let v = g.ev(args[i].e)
+            arg_parts.push("{ll_ext_ty(pt)} {v}")
+        }
+    }
+    g.at = e.span.start
+    let rty = ll_ext_ty(sig.ret)
+    var res = ""
+    if rty == "void" {
+        g.ins("call void @{callee}({arg_parts.join(", ")})")
+    } else {
+        res = g.fresh()
+        g.ins("{res} = call {rty} @{callee}({arg_parts.join(", ")})")
+    }
+    for cs in cstrs {
+        g.call_rt("free", "ptr {cs}")
+    }
+    if is_str(sig.ret) {
+        let out = g.new_slot(Ty.Str)
+        g.call_rt("from_cstr", "ptr {out}, ptr {res}")
+        return out
+    }
+    return res
 }
 
 fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) -> str {

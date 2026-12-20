@@ -181,6 +181,25 @@ struct LGen {
 /// `{ i64, i1 }`, what the overflow intrinsics return.
 const OVF = "\{ i64, i1 \}"
 
+fn ll_ext_ty(t: Ty) -> str {
+    return match t {
+        Unit => "void"
+        Str => "ptr"
+        Bool => "i1"
+        I8 => "i8"
+        U8 => "i8"
+        I16 => "i16"
+        U16 => "i16"
+        I32 => "i32"
+        U32 => "i32"
+        Int => "i64"
+        U64 => "i64"
+        F32 => "float"
+        F64 => "double"
+        _ => "i64"
+    }
+}
+
 /// The IR types of a list and a map. Every list has the same type whatever its
 /// items are: a pointer to them, how many there are and how many fit.
 const LIST_T = "%lu_list"
@@ -220,7 +239,9 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     for item in program.items {
         match item {
             Fn(f) => {
-                g.function(f)
+                if !f.is_extern {
+                    g.function(f)
+                }
             }
             _ => {}
         }
@@ -275,6 +296,22 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     for f in rt_table(g.unwind) {
         if g.used.has(f.name) && !rt_inline(f.name) {
             ir.push(rt_decl(f))
+        }
+    }
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_extern {
+                    if let sig = g.info.fns.get(f.name) {
+                        var ps: []str = []
+                        for p in sig.params {
+                            ps.push(ll_ext_ty(p.ty))
+                        }
+                        ir.push("declare {ll_ext_ty(sig.ret)} @{f.name}({ps.join(", ")})\n")
+                    }
+                }
+            }
+            _ => {}
         }
     }
     ir.push("\nattributes #0 = \{ noreturn cold nounwind \}\n")

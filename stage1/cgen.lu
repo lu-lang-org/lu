@@ -1515,8 +1515,28 @@ fn (g: mut Gen) constructor(enum_name: str, v: VariantInfo) {
     g.line("\}")
 }
 
+fn c_extern_type(t: Ty) -> str {
+    return match t {
+        Str => "const char *"
+        Unit => "void"
+        _ => c_type(t)
+    }
+}
+
 /// With `declare_params`, also registers the receiver and parameters as locals.
 fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
+    if f.is_extern {
+        var params: []str = []
+        var ret = Ty.Unit
+        if let sig = g.info.fns.get(f.name) {
+            for p in sig.params {
+                params.push("{c_extern_type(p.ty)} l_{p.name}")
+            }
+            ret = sig.ret
+        }
+        let shown = if params.len() == 0 { "void" } else { params.join(", ") }
+        return "extern {c_extern_type(ret)} {f.name}({shown})"
+    }
     var names: []str = []
     var modes: []Mode = []
     var types: []Ty = []
@@ -1566,6 +1586,9 @@ fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
 }
 
 fn (g: mut Gen) function(f: FnDecl) {
+    if f.is_extern {
+        return
+    }
     g.bufs.push([])
     g.function_body(f)
     let body = g.bufs.pop() ?? []
@@ -2591,6 +2614,9 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         Scope(body) => {
             return g.scope_expr(body, line)
+        }
+        Unsafe(body) => {
+            return g.unsafe_expr(e, body)
         }
         Select(arms) => {
             return g.select_cases(arms, line)
@@ -3695,7 +3721,81 @@ fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
         operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone(), held: g.arg_held(a.e) })
     }
     let seq = g.call_operands(operands)
+    if let sig = g.info.fns.get(callee) {
+        if sig.is_extern {
+            return g.extern_call(callee, sig, seq)
+        }
+    }
     return wrap(seq.prelude, "lu_fn_{callee}({seq.cs.join(", ")})")
+}
+
+fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq) -> str {
+    var has_str_arg = false
+    for p in sig.params {
+        if is_str(p.ty) {
+            has_str_arg = true
+        }
+    }
+    let ret_str = is_str(sig.ret)
+    if !has_str_arg && !ret_str {
+        return wrap(seq.prelude, "{callee}({seq.cs.join(", ")})")
+    }
+    var stmts: []str = []
+    if seq.prelude != "" {
+        stmts.push(seq.prelude)
+    }
+    var call_args: []str = []
+    var frees: []str = []
+    for i in 0..sig.params.len() {
+        if is_str(sig.params[i].ty) {
+            let cs = g.fresh("t_cstr")
+            stmts.push("char *{cs} = lu_cstr({seq.cs[i]});")
+            call_args.push(cs)
+            frees.push("lu_free({cs});")
+        } else {
+            call_args.push(seq.cs[i])
+        }
+    }
+    let raw_call = "{callee}({call_args.join(", ")})"
+    if ret_str {
+        let rc = g.fresh("t_rcstr")
+        let rs = g.fresh("t_rstr")
+        stmts.push("const char *{rc} = {raw_call};")
+        for fl in frees {
+            stmts.push(fl)
+        }
+        stmts.push("lu_str {rs} = {rc} ? lu_str_new((int64_t)strlen({rc})) : LU_STR(\"\", 0);")
+        stmts.push("if ({rc} && {rs}.len > 0) memcpy((char *){rs}.ptr, {rc}, (size_t){rs}.len);")
+        return "(\{ {stmts.join(" ")} {rs}; \})"
+    }
+    if c_has_value(sig.ret) {
+        let rv = g.fresh("t_ffi")
+        stmts.push("{c_type(sig.ret)} {rv} = {raw_call};")
+        for fl in frees {
+            stmts.push(fl)
+        }
+        return "(\{ {stmts.join(" ")} {rv}; \})"
+    }
+    stmts.push("{raw_call};")
+    for fl in frees {
+        stmts.push(fl)
+    }
+    return "(\{ {stmts.join(" ")} \})"
+}
+
+fn (g: mut Gen) unsafe_expr(e: Expr, body: Block) -> str {
+    let ty = g.info.ty(e)
+    let has = c_has_value(ty)
+    let tmp = if has { g.fresh("t_unsafe") } else { "" }
+    let saved = g.begin_flat()
+    if has {
+        g.line("{c_type(ty)} {tmp};")
+        g.value_block(body, tmp)
+        g.line("{tmp};")
+    } else {
+        g.block(body)
+    }
+    return g.end_flat(saved)
 }
 
 /// `if` as a value: `({ T t; if (c) { ...; t = v; } else { ... } t; })`.

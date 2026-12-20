@@ -1,0 +1,11 @@
+// error: add `uses ffi`
+
+extern "C" fn abs(x: i32) -> i32
+
+fn restricted() -> i32 uses exit {
+    return unsafe { abs(-5) }
+}
+
+fn main() {
+    print(restricted())
+}

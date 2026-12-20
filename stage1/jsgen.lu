@@ -727,6 +727,10 @@ fn js_overrides() -> []str {
 }
 
 fn (g: mut JsGen) function(f: FnDecl) {
+    if f.is_extern {
+        g.line("function lu_fn_{f.name}() \{ throw new Error(\"extern \\\"C\\\" FFI is not supported in JavaScript\"); \}")
+        return
+    }
     let key = reach_fn_key(f)
     g.key = key
     g.yields = false
@@ -1513,6 +1517,17 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
                 g.line("$budget_pop();")
             }
             g.line("$scope_rethrow({p}, {g.site(e.span.start)});")
+            return "undefined"
+        }
+        Unsafe(body) => {
+            let ty = g.info.ty(e)
+            if js_has_value(ty) {
+                let t = g.fresh("t")
+                g.line("let {t};")
+                g.value_block(body, t)
+                return t
+            }
+            g.block(body)
             return "undefined"
         }
         Select(arms) => {

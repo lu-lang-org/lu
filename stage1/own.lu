@@ -882,6 +882,9 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             o.block(body)
             o.scope_borrows.pop()
         }
+        Unsafe(body) => {
+            o.block(body)
+        }
         Select(arms) => {
             // Every channel and value is evaluated first; a value to send may
             // have been sent, whichever case runs.

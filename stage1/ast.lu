@@ -95,6 +95,7 @@ struct FnDecl {
     name_span: Span
     doc: ?str
     is_pub: bool
+    is_extern: bool
     /// The `uses` clause, if any.
     caps: ?[]Capability
     type_params: []TypeParam
@@ -353,4 +354,5 @@ enum ExprKind {
     Recv(channel: Expr)
     Select(arms: []SelectArm)
     Scope(body: Block)
+    Unsafe(body: Block)
 }

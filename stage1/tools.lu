@@ -746,7 +746,7 @@ fn (g: mut ToolGen) assertion(callee: str, callee_span: Span, args: []Arg, span:
         let right_shown = g.expr(ExprKind.Str([StrSegment.Code(right_value)]), span)
         let left_text = g.string(shown[0], span)
         let right_text = g.string(shown[1], span)
-        message = g.call("assert__eq_message",[left_text, right_text, left_shown, right_shown], span)
+        message = g.call("assert__eq_message", [left_text, right_text, left_shown, right_shown], span)
     } else {
         message = g.expr(ExprKind.Str([StrSegment.Text("assert_ne failed: both are "), StrSegment.Code(left_value)]), span)
     }

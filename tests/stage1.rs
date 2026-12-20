@@ -1072,6 +1072,23 @@ fn fmt_check_and_stdout() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// The repository is formatted: `lu fmt --check` lists no file of `stage1`,
+/// `std`, `examples` or `tests` (the files that do not parse, the error cases
+/// of the lexer and the parser, are left out, and so are the ones that start
+/// with `// fmt: no`, which `lu fmt` skips by itself). Fix it with `lu fmt`.
+#[test]
+fn repo_is_fmt_clean() {
+    let files = parseable_repo_files();
+    assert!(files.len() > 500, "too few files: {}", files.len());
+    let mut unformatted = Vec::new();
+    for chunk in files.chunks(100) {
+        let out = Command::new(lu()).args(["fmt", "--check"]).args(chunk).current_dir(repo()).output().unwrap();
+        unformatted.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string));
+        assert!(out.status.code().is_some_and(|c| c <= 1), "lu fmt failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(unformatted.is_empty(), "{} files are not formatted; run `lu fmt` on them:\n{}", unformatted.len(), unformatted.join("\n"));
+}
+
 /// An expression nested 301 deep, the limit the compiler promises, formats on
 /// one line and still compiles.
 #[test]

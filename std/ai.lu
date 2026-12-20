@@ -1494,7 +1494,7 @@ struct Ai__Ticket {
 fn ai__approvals() -> Approvals {
     let waiting: map[str]Ai__Waiting = {}
     let retired: map[str]bool = {}
-    return Approvals{ waiting: Mutex(waiting), retired: Mutex(retired), requests:chan[ToolCall](64), count: Atomic(0) }
+    return Approvals{ waiting: Mutex(waiting), retired: Mutex(retired), requests: chan[ToolCall](64), count: Atomic(0) }
 }
 
 /// Registers a call that waits for a decision, under an id no other waiting

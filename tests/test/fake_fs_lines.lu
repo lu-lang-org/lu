@@ -62,7 +62,7 @@ test fn a_whole_file_closes_it_and_the_pipeline_composes() -> ! {
     fake.file("data/d.txt", "5\n1\n7\n3\n")
     let f = fs.open("data/d.txt")?
     var probe = f.clone()
-    var lines = f.lines().filter(fn(l: str) -> bool { return l != "1" })
+    var lines = iter.fallible(f.lines()).filter(fn(l: str) -> bool { return l != "1" })
     var n = 0
     for l in lines {
         n += l.len()

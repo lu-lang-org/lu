@@ -737,6 +737,41 @@ fn (c: Checker) meets(t: Ty, bound: Ty) -> ?str {
     }
 }
 
+/// Solves the inference variables in the arguments of the interface `iface` (`Iter[_]`) from
+/// the methods of the struct or enum `t`: `fn mut next() -> ?str` makes it `Iter[str]`.
+fn (c: mut Checker) infer_iface_args(t: Ty, iface: Ty) {
+    match iface {
+        Iface(name, args) => {
+            let tn = type_name(t) ?? ""
+            let info = c.info.interfaces.get(name) ?? InterfaceInfo{}
+            let env = param_map(info.params, args)
+            for im in info.methods {
+                if let decl = c.info.method(tn, im.name) {
+                    if decl.type_params.len() > type_args(t).len() {
+                        continue
+                    }
+                    let wanted = instantiate_sig(im.sig, env)
+                    let found = instantiate_method(decl, t)
+                    if wanted.params.len() != found.params.len() {
+                        continue
+                    }
+                    let saved = c.vars.clone()
+                    var ok = c.unify_types(wanted.ret, found.ret)
+                    for i in 0..wanted.params.len() {
+                        if !c.unify_types(wanted.params[i].ty, found.params[i].ty) {
+                            ok = false
+                        }
+                    }
+                    if !ok {
+                        c.vars = saved
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Whether the struct or enum `t` has every method of the interface.
 fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty) -> ?str {
     let iface = c.info.interfaces.get(iface_name) ?? InterfaceInfo{}
@@ -1857,6 +1892,17 @@ fn (c: Checker) iter_item(t: Ty) -> ?Ty {
 /// `for x in it` advances `it` in place, so it must be a `var` (or a `mut` parameter).
 fn (c: mut Checker) check_advance(iter: Expr) {
     let path = place_path(iter)
+    // The index would be evaluated again on every `next()`.
+    var indexed = false
+    for part in path {
+        if part == "[]" {
+            indexed = true
+        }
+    }
+    if indexed {
+        c.error_help("cannot advance `{show_path(path)}` in place: its position is evaluated again at every step", iter.span, "bind it first (`var it = xs[i]`, then `for x in it`), or take it with `for x in own`")
+        return
+    }
     if let local = c.lookup(path[0]) {
         let mutable = match local.kind {
             Var => true
@@ -1927,6 +1973,8 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                     if let item = c.iter_item(iter_ty) {
                         item_ty = item
                         advances = true
+                    } else if c.method_sig(iter_ty, "next").is_some() {
+                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`: its `next` is not an iterator step", iter.span, "`next` must be `fn mut next() -> ?T`: a `mut` receiver, no parameters, and an optional result")
                     } else {
                         c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, ITERABLE_HELP)
                     }
@@ -2546,9 +2594,44 @@ fn (c: mut Checker) expect_type(actual: Ty, expected: Ty, span: Span) {
     if !fits(actual, expected) {
         if (is_untrusted(actual) && !is_untrusted(expected) || has_untrusted(actual) && !has_untrusted(expected)) && !is_bad(actual) && !is_bad(expected) {
             c.error_help("expected `{show(expected)}`, found `{show(actual)}`", span, "untrusted data cannot decide an effect: check it with `.one_of(...)` or `.validate(f)`, or vouch for it with `.trust(\"why\")`")
+        } else if let help = fn_mode_help(actual, expected) {
+            c.error_help("expected `{show(expected)}`, found `{show(actual)}`", span, help)
         } else {
             c.error("expected `{show(expected)}`, found `{show(actual)}`", span)
         }
+    }
+}
+
+/// Two function types that differ only in the mode of a parameter (`own int` against
+/// `int`): says which one and how to write it.
+fn fn_mode_help(actual: Ty, expected: Ty) -> ?str {
+    match actual {
+        Fn(have, r1) => {
+            match expected {
+                Fn(want, r2) => {
+                    if have.len() != want.len() {
+                        return none
+                    }
+                    for i in 0..have.len() {
+                        if have[i].mode != want[i].mode && same(have[i].ty, want[i].ty) {
+                            let wanted = if want[i].mode == Mode.Own { "own " } else { "" }
+                            return "parameter {i + 1} is taken {mode_word(have[i].mode)}, but the function must take it {mode_word(want[i].mode)}: write `{wanted}{show(want[i].ty)}` as its type"
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return none
+}
+
+fn mode_word(m: Mode) -> str {
+    return match m {
+        Own => "as `own`"
+        Mut => "as `mut`"
+        Read => "as a borrow (no `own`)"
     }
 }
 
@@ -2763,7 +2846,11 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
         // error of a `T!I`.
         let boxable = is_struct(ty) || is_enum_ty(ty) || is_param(ty)
         if boxable && (is_iface(target) || is_optional(target) || is_result(target)) && is_user_iface(wrapped) {
-            if let reason = c.meets(ty, wrapped) {
+            // `Iter[_]` still to be solved: the methods of the value solve it.
+            if (is_struct(ty) || is_enum_ty(ty)) && has_vars(c.resolve_vars(wrapped)) {
+                c.infer_iface_args(ty, c.resolve_vars(wrapped))
+            }
+            if let reason = c.meets(ty, c.resolve_vars(wrapped)) {
                 // Not a success in `I!E`, but maybe the failure.
                 var failure = false
                 match target {
@@ -5166,8 +5253,6 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "`{method}` is a field; read it with `.{method}` without parentheses")
     } else if param != "" {
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "the bounds of `{param}` do not declare `{method}`; add an interface that has it: `{param}: SomeInterface`")
-    } else if method == "lines" && (type_name(recv_ty) ?? "") == "File" {
-        c.error_help("type `File` has no method `lines`", span, "`lines` is in `std/iter`: add `import \"std/iter\"`")
     } else if let help = weak_method_help(recv_ty) {
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, help)
     } else {
@@ -5516,9 +5601,23 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
             // closure takes what is already known (its parameter types).
             let hint: ?Ty = if is_closure { pty.clone() } else { none }
             let t = c.check_value(args[i].e, hint)
-            if !c.unify_value(pty, t) {
+            // A value for an interface with arguments to solve (`Iter[T]`): its methods solve them.
+            var boxed = false
+            if is_iface(pty) && is_user_iface(pty) && (is_struct(t) || is_enum_ty(t)) {
+                c.infer_iface_args(t, pty)
+                let solved = c.resolve_vars(pty)
+                if !has_vars(solved) && c.meets(t, solved).is_none() {
+                    c.set_coercion(args[i].e.id, Coercion.Dyn(solved.clone()))
+                    boxed = true
+                }
+            }
+            if !boxed && !c.unify_value(pty, t) {
                 let shown = c.resolve_vars(pty)
-                c.error("expected `{show(shown)}`, found `{show(t)}`", args[i].e.span)
+                if let help = fn_mode_help(t, shown) {
+                    c.error_help("expected `{show(shown)}`, found `{show(t)}`", args[i].e.span, help)
+                } else {
+                    c.error("expected `{show(shown)}`, found `{show(t)}`", args[i].e.span)
+                }
             }
         } else if mode == Mode.Mut {
             // No conversion: a `mut` argument must already have the parameter's exact type.

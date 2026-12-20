@@ -107,6 +107,49 @@ fn (f: File) path() -> str {
     return f.at
 }
 
+/// The lines of a file (`File.lines()`): an iterator (`for line in lines`), so it needs no
+/// import to be used in a loop. It owns the file and closes it when it is dropped. A line that
+/// is not UTF-8, or a read that fails, ends it, and `finish()` (or `error()`) gives the error.
+struct Lines {
+    f: File
+    message: ?str
+    done: bool
+}
+
+fn (l: mut Lines) next() -> ?str {
+    if l.done {
+        return none
+    }
+    let line = l.f.read_line() or err {
+        l.message = err.message()
+        l.done = true
+        return none
+    }
+    if line.is_none() {
+        l.done = true
+    }
+    return line
+}
+
+/// The error that ended the lines, if one did.
+fn (l: Lines) error() -> ?str {
+    return l.message
+}
+
+/// `!` with the error that ended the lines: `var lines = f.lines()`, the loop, then `lines.finish()?`.
+fn (l: Lines) finish() -> ! {
+    if let message = l.message {
+        return error(message)
+    }
+    return
+}
+
+/// The lines of a file, one at a time, without their `\n` (and `\r`). `iter.fallible(f.lines())`
+/// (`std/iter`) gives the adapters (`map`, `filter`, `take`...) with the error kept.
+fn (f: own File) lines() -> Lines {
+    return Lines{ f: f, message: none, done: false }
+}
+
 /// Opens a file for reading. Needs `fs.read`.
 fn fs__open(path: str) -> File! {
     let h = sys.file_open_read(path)?

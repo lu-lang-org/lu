@@ -11806,7 +11806,7 @@ function* m_20Iter__Take__T6Ticket_next(l_t_36) {
     if ((l_t_36.v.n <= 0)) {
         return null;
     }
-    l_t_36.v.n = $sub(l_t_36.v.n, 1, "<std>/iter.lu:434");
+    l_t_36.v.n = $sub(l_t_36.v.n, 1, "<std>/iter.lu:429");
     const t37 = l_t_36.v.inner;
     return (yield* t37.vt.next(t37));
 }
@@ -11876,7 +11876,7 @@ function f_iter__of__T6Ticket(l_xs_56) {
 
 function m_13Seq__T6Ticket_batch(l_s_62, l_n_63) {
     if ((l_n_63 < 1)) {
-        $panic("batch: the size must be at least 1", "<std>/iter.lu:653");
+        $panic("batch: the size must be at least 1", "<std>/iter.lu:648");
     }
     return ({ it: ({ d: ({ inner: l_s_62.it, n: l_n_63 }), vt: vt_15Iter__LT6Ticket_T21Iter__Batch__T6Ticket }), err: l_s_62.err });
 }
@@ -11886,7 +11886,7 @@ function* f_Iter__error(l_cell_64) {
     if (t65 !== null) {
         const l_c_66 = t65;
         const t67 = l_c_66.v;
-        (yield* $lock(t67, "<std>/iter.lu:59"));
+        (yield* $lock(t67, "<std>/iter.lu:62"));
         const t68 = t67.v;
         $unlock(t67);
         return t68;
@@ -12008,7 +12008,7 @@ function* f_Iter__record(l_cell_100, l_message_101) {
                 l_held_104.v = l_message_101;
             }
         });
-        (yield* $lock(t105, "<std>/iter.lu:67"));
+        (yield* $lock(t105, "<std>/iter.lu:70"));
         $mask(1);
         try { (yield* t106(t105)); } catch (e) { $poison(t105, e); throw e; }
         $mask(-1);
@@ -100454,6 +100454,7 @@ error: the function passed to `map` must return a value
 --- stderr
 error: expected `fn(mut int)`, found `fn(int)`
   --> tests/errors/closure_mode.lu:6:17
+  = help: parameter 1 is taken as a borrow (no `own`), but the function must take it as `mut`: write `int` as its type
 
 1 error found
 === tests/errors/closure_mut_arg.lu (exit 1)
@@ -101261,9 +101262,9 @@ error: integer literal is too large for `int`
 
 === tests/errors/iter_bad_next.lu (exit 1)
 --- stderr
-error: cannot iterate over a value of type `Countdown`
+error: cannot iterate over a value of type `Countdown`: its `next` is not an iterator step
   --> tests/errors/iter_bad_next.lu:13:14
-  = help: `for x in ...` works on lists, channels and iterators (a type with `fn mut next() -> ?T`); use `for i in a..b` for numbers
+  = help: `next` must be `fn mut next() -> ?T`: a `mut` receiver, no parameters, and an optional result
 
 1 error found
 === tests/errors/iter_body_move.lu (exit 1)
@@ -101289,11 +101290,25 @@ note: `Pages.next` is called here
   --> tests/errors/iter_caps.lu:23:17
 
 1 error found
+=== tests/errors/iter_closure_mode.lu (exit 1)
+--- stderr
+error: expected `fn(own int) -> _`, found `fn(int) -> int`
+  --> tests/errors/iter_closure_mode.lu:6:34
+  = help: parameter 1 is taken as a borrow (no `own`), but the function must take it as `own`: write `own int` as its type
+
+1 error found
 === tests/errors/iter_closure_mut.lu (exit 1)
 --- stderr
 error: cannot modify `seen` inside a closure that escapes
   --> tests/errors/iter_closure_mut.lu:6:51
   = help: a closure stored, returned or passed as `own` keeps its own copy of `seen`; only one passed directly to a function-typed parameter (`f: fn(...)`) can modify it
+
+1 error found
+=== tests/errors/iter_index_place.lu (exit 1)
+--- stderr
+error: cannot advance `xs[_]` in place: its position is evaluated again at every step
+  --> tests/errors/iter_index_place.lu:8:14
+  = help: bind it first (`var it = xs[i]`, then `for x in it`), or take it with `for x in own`
 
 1 error found
 === tests/errors/iter_let_place.lu (exit 1)
@@ -130786,11 +130801,11 @@ function* f_main() {
 function f_sum__T9Countdown(l_it_27) {
     let l_total_28 = 0;
     if (true) {
-        let l___it403_29 = l_it_27;
+        let l___it230_29 = l_it_27;
         for (;;) {
-            const t30 = { v: l___it403_29 };
+            const t30 = { v: l___it230_29 };
             const t31 = m_9Countdown_next(t30);
-            l___it403_29 = t30.v;
+            l___it230_29 = t30.v;
             if (t31 !== null) {
                 const l_x_32 = t31;
                 l_total_28 = $add(l_total_28, l_x_32, "tests/run/iter_dyn.lu:28");
@@ -130884,11 +130899,11 @@ function m_7Letters_next(l_l_57) {
 function* m_6Seq__s_collect(l_s_59) {
     let l_out_60 = [];
     if (true) {
-        let l___it442_61 = l_s_59;
+        let l___it269_61 = l_s_59;
         for (;;) {
-            const t62 = { v: l___it442_61 };
+            const t62 = { v: l___it269_61 };
             const t63 = (yield* m_6Seq__s_next(t62));
-            l___it442_61 = t62.v;
+            l___it269_61 = t62.v;
             if (t63 !== null) {
                 const l_x_64 = t63;
                 l_out_60.push(l_x_64);
@@ -130911,14 +130926,14 @@ function f_iter__seq__s(l_it_67) {
 function* m_6Seq__i_count(l_s_68) {
     let l_n_69 = 0;
     if (true) {
-        let l___it464_70 = l_s_68;
+        let l___it291_70 = l_s_68;
         for (;;) {
-            const t71 = { v: l___it464_70 };
+            const t71 = { v: l___it291_70 };
             const t72 = (yield* m_6Seq__i_next(t71));
-            l___it464_70 = t71.v;
+            l___it291_70 = t71.v;
             if (t72 !== null) {
                 const l_x_73 = t72;
-                l_n_69 = $add(l_n_69, 1, "<std>/iter.lu:691");
+                l_n_69 = $add(l_n_69, 1, "<std>/iter.lu:686");
             } else {
                 break;
             }
@@ -130938,11 +130953,11 @@ function f_iter__seq__i(l_it_76) {
 function* f_sum__T6Seq__i(l_it_77) {
     let l_total_78 = 0;
     if (true) {
-        let l___it485_79 = l_it_77;
+        let l___it312_79 = l_it_77;
         for (;;) {
-            const t80 = { v: l___it485_79 };
+            const t80 = { v: l___it312_79 };
             const t81 = (yield* m_6Seq__i_next(t80));
-            l___it485_79 = t80.v;
+            l___it312_79 = t80.v;
             if (t81 !== null) {
                 const l_x_82 = t81;
                 l_total_78 = $add(l_total_78, l_x_82, "tests/run/iter_dyn.lu:28");
@@ -130957,11 +130972,11 @@ function* f_sum__T6Seq__i(l_it_77) {
 function* m_6Seq__i_collect(l_s_83) {
     let l_out_84 = [];
     if (true) {
-        let l___it496_85 = l_s_83;
+        let l___it323_85 = l_s_83;
         for (;;) {
-            const t86 = { v: l___it496_85 };
+            const t86 = { v: l___it323_85 };
             const t87 = (yield* m_6Seq__i_next(t86));
-            l___it496_85 = t86.v;
+            l___it323_85 = t86.v;
             if (t87 !== null) {
                 const l_x_88 = t87;
                 l_out_84.push(l_x_88);
@@ -130987,8 +131002,8 @@ function m_11Iter__Range_next(l_r_94) {
     if ((l_r_94.v.cur >= l_r_94.v.end)) {
         return null;
     }
-    l_r_94.v.cur = $add(l_r_94.v.cur, 1, "<std>/iter.lu:148");
-    return $sub(l_r_94.v.cur, 1, "<std>/iter.lu:149");
+    l_r_94.v.cur = $add(l_r_94.v.cur, 1, "<std>/iter.lu:151");
+    return $sub(l_r_94.v.cur, 1, "<std>/iter.lu:152");
 }
 
 function m_13Iter__List__i_next(l_l_95) {
@@ -131083,7 +131098,7 @@ function* f_Iter__error(l_cell_123) {
     if (t124 !== null) {
         const l_c_125 = t124;
         const t126 = l_c_125.v;
-        (yield* $lock(t126, "<std>/iter.lu:59"));
+        (yield* $lock(t126, "<std>/iter.lu:62"));
         const t127 = t126.v;
         $unlock(t126);
         return t127;
@@ -131101,7 +131116,7 @@ function* f_Iter__record(l_cell_128, l_message_129) {
                 l_held_132.v = l_message_129;
             }
         });
-        (yield* $lock(t133, "<std>/iter.lu:67"));
+        (yield* $lock(t133, "<std>/iter.lu:70"));
         $mask(1);
         try { (yield* t134(t133)); } catch (e) { $poison(t133, e); throw e; }
         $mask(-1);
@@ -131194,7 +131209,7 @@ function* f_main() {
     $print((yield* f_gathered(m_6Seq__i_take(f_items(3), 5))));
     $print((yield* f_gathered(m_6Seq__i_chain(f_iter__range(0, 2), f_items(2)))));
     let t9;
-    const t10 = (yield* m_15Seq__T8Pair__ii_try_collect(f_Seq__zip__ii(f_iter__range(0, 100), f_items(2))));
+    const t10 = (yield* m_15Seq__T8Zip2__ii_try_collect(f_Seq__zip__ii(f_iter__range(0, 100), f_items(2))));
     if (t10.ok) {
         t9 = t10.v;
     } else {
@@ -131324,12 +131339,12 @@ function f_iter__range(l_a_55, l_b_56) {
     return ({ it: ({ d: ({ cur: l_a_55, end: l_b_56 }), vt: vt_7Iter__i_T11Iter__Range }), err: null });
 }
 
-function* m_15Seq__T8Pair__ii_try_collect(l_s_57) {
+function* m_15Seq__T8Zip2__ii_try_collect(l_s_57) {
     let l_rest_58 = l_s_57;
     let l_out_59 = [];
     for (;;) {
         const t60 = { v: l_rest_58 };
-        const t61 = (yield* m_15Seq__T8Pair__ii_next(t60));
+        const t61 = (yield* m_15Seq__T8Zip2__ii_next(t60));
         l_rest_58 = t60.v;
         if (t61 !== null) {
             const l_x_62 = t61;
@@ -131338,7 +131353,7 @@ function* m_15Seq__T8Pair__ii_try_collect(l_s_57) {
             break;
         }
     }
-    const t63 = (yield* m_15Seq__T8Pair__ii_finish(l_rest_58));
+    const t63 = (yield* m_15Seq__T8Zip2__ii_finish(l_rest_58));
     if (!t63.ok) {
         return t63;
     }
@@ -131347,7 +131362,7 @@ function* m_15Seq__T8Pair__ii_try_collect(l_s_57) {
 
 function f_Seq__zip__ii(l_s_64, l_other_65) {
     const l_out_66 = f_Iter__merge(l_s_64.err, l_other_65.err);
-    return ({ it: ({ d: ({ a: l_s_64.it, b: l_other_65.it, ea: l_s_64.err, eb: l_other_65.err, out: l_out_66 }), vt: vt_16Iter__T8Pair__ii_T13Iter__Zip__ii }), err: l_out_66 });
+    return ({ it: ({ d: ({ a: l_s_64.it, b: l_other_65.it, ea: l_s_64.err, eb: l_other_65.err, out: l_out_66 }), vt: vt_16Iter__T8Zip2__ii_T13Iter__Zip__ii }), err: l_out_66 });
 }
 
 function f_iter__of__i(l_xs_67) {
@@ -131430,7 +131445,7 @@ function* f_Iter__error(l_cell_96) {
     if (t97 !== null) {
         const l_c_98 = t97;
         const t99 = l_c_98.v;
-        (yield* $lock(t99, "<std>/iter.lu:59"));
+        (yield* $lock(t99, "<std>/iter.lu:62"));
         const t100 = t99.v;
         $unlock(t99);
         return t100;
@@ -131453,7 +131468,7 @@ function* m_13Iter__Take__i_next(l_t_106) {
     if ((l_t_106.v.n <= 0)) {
         return null;
     }
-    l_t_106.v.n = $sub(l_t_106.v.n, 1, "<std>/iter.lu:434");
+    l_t_106.v.n = $sub(l_t_106.v.n, 1, "<std>/iter.lu:429");
     const t107 = l_t_106.v.inner;
     return (yield* t107.vt.next(t107));
 }
@@ -131499,16 +131514,16 @@ function m_11Iter__Range_next(l_r_116) {
     if ((l_r_116.v.cur >= l_r_116.v.end)) {
         return null;
     }
-    l_r_116.v.cur = $add(l_r_116.v.cur, 1, "<std>/iter.lu:148");
-    return $sub(l_r_116.v.cur, 1, "<std>/iter.lu:149");
+    l_r_116.v.cur = $add(l_r_116.v.cur, 1, "<std>/iter.lu:151");
+    return $sub(l_r_116.v.cur, 1, "<std>/iter.lu:152");
 }
 
-function* m_15Seq__T8Pair__ii_next(l_s_117) {
+function* m_15Seq__T8Zip2__ii_next(l_s_117) {
     const t118 = l_s_117.v.it;
     return (yield* t118.vt.next(t118));
 }
 
-function* m_15Seq__T8Pair__ii_finish(l_s_119) {
+function* m_15Seq__T8Zip2__ii_finish(l_s_119) {
     const t120 = (yield* f_Iter__error(l_s_119.err));
     if (t120 !== null) {
         const l_message_121 = t120;
@@ -131648,7 +131663,7 @@ function* f_Iter__record(l_cell_161, l_message_162) {
                 l_held_165.v = l_message_162;
             }
         });
-        (yield* $lock(t166, "<std>/iter.lu:67"));
+        (yield* $lock(t166, "<std>/iter.lu:70"));
         $mask(1);
         try { (yield* t167(t166)); } catch (e) { $poison(t166, e); throw e; }
         $mask(-1);
@@ -131698,7 +131713,7 @@ function* m_15Iter__Filter__i_next(l_m_176) {
     return null;
 }
 
-const vt_16Iter__T8Pair__ii_T13Iter__Zip__ii = {
+const vt_16Iter__T8Zip2__ii_T13Iter__Zip__ii = {
     next: function* (o) { const b = { v: o.d }; const r = (yield* m_13Iter__Zip__ii_next(b)); o.d = b.v; return r; },
     clone: (d) => c_T13Iter__Zip__ii(d),
 };
@@ -131764,6 +131779,273 @@ error: `Guard` has a `drop` method, which the browser cannot run
   = help: JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches
 
 1 error found
+=== tests/run/iter_names.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function* f_main() {
+    const l_p_1 = ({ a: 1, b: 2 });
+    const l_f_2 = ({ name: "f.txt" });
+    const l_l_3 = ({ count: 3 });
+    $print((String($add(l_p_1.a, l_p_1.b, "tests/run/iter_names.lu:35")) + " " + l_f_2.name + " " + String(l_l_3.count)));
+    const l_pages_5 = (yield* m_6Seq__s_collect(f_Seq__map__ss(f_iter__seq__s(({ d: ({ n: 0 }), vt: vt_7Iter__s_T3Net })), $closure(function* (l_s_4) {
+        return (l_s_4 + "!");
+    }))));
+    $print(l_pages_5.join(" "));
+    if (true) {
+        let l___it51_6 = f_Seq__zip__is(f_iter__range(0, 2), f_iter__of__s(["x", "y"]));
+        for (;;) {
+            const t7 = { v: l___it51_6 };
+            const t8 = (yield* m_15Seq__T8Zip2__is_next(t7));
+            l___it51_6 = t7.v;
+            if (t8 !== null) {
+                const l_z_9 = t8;
+                $print((String(l_z_9.a) + l_z_9.b));
+            } else {
+                break;
+            }
+        }
+    }
+    if (true) {
+        let l___it68_10 = m_6Seq__s_enumerate(f_iter__of__s(["p", "q"]));
+        for (;;) {
+            const t11 = { v: l___it68_10 };
+            const t12 = (yield* m_21Seq__T13Enumerated__s_next(t11));
+            l___it68_10 = t11.v;
+            if (t12 !== null) {
+                const l_e_13 = t12;
+                $print((String(l_e_13.i) + l_e_13.v));
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+function* m_6Seq__s_collect(l_s_14) {
+    let l_out_15 = [];
+    if (true) {
+        let l___it148_16 = l_s_14;
+        for (;;) {
+            const t17 = { v: l___it148_16 };
+            const t18 = (yield* m_6Seq__s_next(t17));
+            l___it148_16 = t17.v;
+            if (t18 !== null) {
+                const l_x_19 = t18;
+                l_out_15.push(l_x_19);
+            } else {
+                break;
+            }
+        }
+    }
+    return l_out_15;
+}
+
+function f_Seq__map__ss(l_s_20, l_f_21) {
+    return ({ it: ({ d: ({ inner: l_s_20.it, f: l_f_21 }), vt: vt_7Iter__s_T13Iter__Map__ss }), err: l_s_20.err });
+}
+
+function f_iter__seq__s(l_it_22) {
+    return ({ it: l_it_22, err: null });
+}
+
+function m_3Net_next(l_n_23) {
+    l_n_23.v.n = $add(l_n_23.v.n, 1, "tests/run/iter_names.lu:24");
+    if ((l_n_23.v.n > 3)) {
+        return null;
+    }
+    return ("page " + String(l_n_23.v.n));
+}
+
+function f_Seq__zip__is(l_s_24, l_other_25) {
+    const l_out_26 = f_Iter__merge(l_s_24.err, l_other_25.err);
+    return ({ it: ({ d: ({ a: l_s_24.it, b: l_other_25.it, ea: l_s_24.err, eb: l_other_25.err, out: l_out_26 }), vt: vt_16Iter__T8Zip2__is_T13Iter__Zip__is }), err: l_out_26 });
+}
+
+function f_iter__range(l_a_27, l_b_28) {
+    return ({ it: ({ d: ({ cur: l_a_27, end: l_b_28 }), vt: vt_7Iter__i_T11Iter__Range }), err: null });
+}
+
+function f_iter__of__s(l_xs_29) {
+    let l_rest_30 = l_xs_29;
+    let l_reversed_31 = [];
+    for (;;) {
+        const t32 = l_rest_30;
+        const t33 = (t32.length > 0 ? t32.pop() : null);
+        if (t33 !== null) {
+            const l_x_34 = t33;
+            l_reversed_31.push(l_x_34);
+        } else {
+            break;
+        }
+    }
+    return ({ it: ({ d: ({ items: l_reversed_31 }), vt: vt_7Iter__s_T13Iter__List__s }), err: null });
+}
+
+function* m_15Seq__T8Zip2__is_next(l_s_35) {
+    const t36 = l_s_35.v.it;
+    return (yield* t36.vt.next(t36));
+}
+
+function m_6Seq__s_enumerate(l_s_37) {
+    return ({ it: ({ d: ({ inner: l_s_37.it, i: 0 }), vt: vt_22Iter__T13Enumerated__s_T18Iter__Enumerate__s }), err: l_s_37.err });
+}
+
+function* m_21Seq__T13Enumerated__s_next(l_s_38) {
+    const t39 = l_s_38.v.it;
+    return (yield* t39.vt.next(t39));
+}
+
+function* m_6Seq__s_next(l_s_40) {
+    const t41 = l_s_40.v.it;
+    return (yield* t41.vt.next(t41));
+}
+
+function* m_13Iter__Map__ss_next(l_m_42) {
+    const t43 = l_m_42.v.inner;
+    const t44 = (yield* t43.vt.next(t43));
+    if (t44 !== null) {
+        const l_x_45 = t44;
+        const t46 = l_m_42.v.f;
+        return (yield* t46(l_x_45));
+    }
+    return null;
+}
+
+function f_Iter__merge(l_a_47, l_b_48) {
+    if ((l_a_47 === null)) {
+        return l_b_48;
+    }
+    if ((l_b_48 === null)) {
+        return l_a_47;
+    }
+    return f_Iter__cell();
+}
+
+function* m_13Iter__Zip__is_next(l_z_49) {
+    const t50 = l_z_49.v.a;
+    const t51 = (yield* t50.vt.next(t50));
+    if (t51 !== null) {
+        const l_x_52 = t51;
+        const t53 = l_z_49.v.b;
+        const t54 = (yield* t53.vt.next(t53));
+        if (t54 !== null) {
+            const l_y_55 = t54;
+            return ({ a: l_x_52, b: l_y_55 });
+        }
+    }
+    (yield* f_Iter__sync(l_z_49.v.out, l_z_49.v.ea));
+    (yield* f_Iter__sync(l_z_49.v.out, l_z_49.v.eb));
+    return null;
+}
+
+function m_11Iter__Range_next(l_r_56) {
+    if ((l_r_56.v.cur >= l_r_56.v.end)) {
+        return null;
+    }
+    l_r_56.v.cur = $add(l_r_56.v.cur, 1, "<std>/iter.lu:151");
+    return $sub(l_r_56.v.cur, 1, "<std>/iter.lu:152");
+}
+
+function m_13Iter__List__s_next(l_l_57) {
+    const t58 = l_l_57.v.items;
+    return (t58.length > 0 ? t58.pop() : null);
+}
+
+function* m_18Iter__Enumerate__s_next(l_e_59) {
+    const t60 = l_e_59.v.inner;
+    const t61 = (yield* t60.vt.next(t60));
+    if (t61 !== null) {
+        const l_x_62 = t61;
+        l_e_59.v.i = $add(l_e_59.v.i, 1, "<std>/iter.lu:588");
+        return ({ i: $sub(l_e_59.v.i, 1, "<std>/iter.lu:589"), v: l_x_62 });
+    }
+    return null;
+}
+
+function f_Iter__cell() {
+    const l_nothing_63 = null;
+    return ({ v: new $Mutex(l_nothing_63) });
+}
+
+function* f_Iter__sync(l_to_64, l_from_65) {
+    const t66 = (yield* f_Iter__error(l_from_65));
+    if (t66 !== null) {
+        const l_message_67 = t66;
+        (yield* f_Iter__record(l_to_64, l_message_67));
+    }
+}
+
+function* f_Iter__error(l_cell_68) {
+    const t69 = l_cell_68;
+    if (t69 !== null) {
+        const l_c_70 = t69;
+        const t71 = l_c_70.v;
+        (yield* $lock(t71, "<std>/iter.lu:62"));
+        const t72 = t71.v;
+        $unlock(t71);
+        return t72;
+    }
+    return null;
+}
+
+function* f_Iter__record(l_cell_73, l_message_74) {
+    const t75 = l_cell_73;
+    if (t75 !== null) {
+        const l_c_76 = t75;
+        const t78 = l_c_76.v;
+        const t79 = $closure(function* (l_held_77) {
+            if ((l_held_77.v === null)) {
+                l_held_77.v = l_message_74;
+            }
+        });
+        (yield* $lock(t78, "<std>/iter.lu:70"));
+        $mask(1);
+        try { (yield* t79(t78)); } catch (e) { $poison(t78, e); throw e; }
+        $mask(-1);
+        $unlock(t78);
+    }
+}
+
+const vt_16Iter__T8Zip2__is_T13Iter__Zip__is = {
+    next: function* (o) { const b = { v: o.d }; const r = (yield* m_13Iter__Zip__is_next(b)); o.d = b.v; return r; },
+    clone: (d) => c_T13Iter__Zip__is(d),
+};
+const vt_22Iter__T13Enumerated__s_T18Iter__Enumerate__s = {
+    next: function* (o) { const b = { v: o.d }; const r = (yield* m_18Iter__Enumerate__s_next(b)); o.d = b.v; return r; },
+    clone: (d) => c_T18Iter__Enumerate__s(d),
+};
+const vt_7Iter__i_T11Iter__Range = {
+    next: function* (o) { const b = { v: o.d }; const r = m_11Iter__Range_next(b); o.d = b.v; return r; },
+    clone: (d) => c_T11Iter__Range(d),
+};
+const vt_7Iter__s_T13Iter__List__s = {
+    next: function* (o) { const b = { v: o.d }; const r = m_13Iter__List__s_next(b); o.d = b.v; return r; },
+    clone: (d) => c_T13Iter__List__s(d),
+};
+const vt_7Iter__s_T13Iter__Map__ss = {
+    next: function* (o) { const b = { v: o.d }; const r = (yield* m_13Iter__Map__ss_next(b)); o.d = b.v; return r; },
+    clone: (d) => c_T13Iter__Map__ss(d),
+};
+const vt_7Iter__s_T3Net = {
+    next: function* (o) { const b = { v: o.d }; const r = m_3Net_next(b); o.d = b.v; return r; },
+    clone: (d) => c_T3Net(d),
+};
+function c_T11Iter__Range(v) { return { cur: v.cur, end: v.end }; }
+function c_T13Iter__List__s(v) { return { items: c_Ls(v.items) }; }
+function c_T13Iter__Map__ss(v) { return { inner: c_T7Iter__s(v.inner), f: v.f }; }
+function c_T13Iter__Zip__is(v) { return { a: c_T7Iter__i(v.a), b: c_T7Iter__s(v.b), ea: v.ea, eb: v.eb, out: v.out }; }
+function c_T18Iter__Enumerate__s(v) { return { inner: c_T7Iter__s(v.inner), i: v.i }; }
+function c_T3Net(v) { return { n: v.n }; }
+function c_Ls(v) { return v.slice(); }
+function c_T7Iter__i(v) { return { d: v.vt.clone(v.d), vt: v.vt }; }
+function c_T7Iter__s(v) { return { d: v.vt.clone(v.d), vt: v.vt }; }
+
+$main(function* () { return (yield* f_main()); }, false);
+})();
 === tests/run/iter_protocol.lu (exit 0)
 // Generated by lu, the Lu compiler. Do not edit.
 (function () {
@@ -132111,11 +132393,11 @@ function* f_main() {
 function* m_6Seq__i_collect(l_s_29) {
     let l_out_30 = [];
     if (true) {
-        let l___it345_31 = l_s_29;
+        let l___it172_31 = l_s_29;
         for (;;) {
-            const t32 = { v: l___it345_31 };
+            const t32 = { v: l___it172_31 };
             const t33 = (yield* m_6Seq__i_next(t32));
-            l___it345_31 = t32.v;
+            l___it172_31 = t32.v;
             if (t33 !== null) {
                 const l_x_34 = t33;
                 l_out_30.push(l_x_34);
@@ -132157,7 +132439,7 @@ function* m_13Iter__Take__i_next(l_t_45) {
     if ((l_t_45.v.n <= 0)) {
         return null;
     }
-    l_t_45.v.n = $sub(l_t_45.v.n, 1, "<std>/iter.lu:434");
+    l_t_45.v.n = $sub(l_t_45.v.n, 1, "<std>/iter.lu:429");
     const t46 = l_t_45.v.inner;
     return (yield* t46.vt.next(t46));
 }
@@ -132264,7 +132546,7 @@ function* f_main() {
         let l___it185_10 = f_Seq__zip__si(f_iter__of__s(["x", "y", "z"]), f_iter__range(1, 10));
         for (;;) {
             const t11 = { v: l___it185_10 };
-            const t12 = (yield* m_15Seq__T8Pair__si_next(t11));
+            const t12 = (yield* m_15Seq__T8Zip2__si_next(t11));
             l___it185_10 = t11.v;
             if (t12 !== null) {
                 const l_p_13 = t12;
@@ -132362,11 +132644,11 @@ function f_show(l_xs_47) {
 function* m_6Seq__i_collect(l_s_52) {
     let l_out_53 = [];
     if (true) {
-        let l___it626_54 = l_s_52;
+        let l___it453_54 = l_s_52;
         for (;;) {
-            const t55 = { v: l___it626_54 };
+            const t55 = { v: l___it453_54 };
             const t56 = (yield* m_6Seq__i_next(t55));
-            l___it626_54 = t55.v;
+            l___it453_54 = t55.v;
             if (t56 !== null) {
                 const l_x_57 = t56;
                 l_out_53.push(l_x_57);
@@ -132418,14 +132700,14 @@ function f_iter__empty__i() {
 function* m_6Seq__i_count(l_s_71) {
     let l_n_72 = 0;
     if (true) {
-        let l___it663_73 = l_s_71;
+        let l___it490_73 = l_s_71;
         for (;;) {
-            const t74 = { v: l___it663_73 };
+            const t74 = { v: l___it490_73 };
             const t75 = (yield* m_6Seq__i_next(t74));
-            l___it663_73 = t74.v;
+            l___it490_73 = t74.v;
             if (t75 !== null) {
                 const l_x_76 = t75;
-                l_n_72 = $add(l_n_72, 1, "<std>/iter.lu:691");
+                l_n_72 = $add(l_n_72, 1, "<std>/iter.lu:686");
             } else {
                 break;
             }
@@ -132452,7 +132734,7 @@ function m_6Seq__i_skip(l_s_82, l_n_83) {
 
 function m_6Seq__i_step_by(l_s_84, l_n_85) {
     if ((l_n_85 < 1)) {
-        $panic("step_by: the step must be at least 1", "<std>/iter.lu:541");
+        $panic("step_by: the step must be at least 1", "<std>/iter.lu:536");
     }
     return ({ it: ({ d: ({ inner: l_s_84.it, n: l_n_85, first: true }), vt: vt_7Iter__i_T13Iter__Step__i }), err: l_s_84.err });
 }
@@ -132502,17 +132784,17 @@ function f_Seq__flat_map__ii(l_s_103, l_f_104) {
 
 function f_Seq__zip__si(l_s_107, l_other_108) {
     const l_out_109 = f_Iter__merge(l_s_107.err, l_other_108.err);
-    return ({ it: ({ d: ({ a: l_s_107.it, b: l_other_108.it, ea: l_s_107.err, eb: l_other_108.err, out: l_out_109 }), vt: vt_16Iter__T8Pair__si_T13Iter__Zip__si }), err: l_out_109 });
+    return ({ it: ({ d: ({ a: l_s_107.it, b: l_other_108.it, ea: l_s_107.err, eb: l_other_108.err, out: l_out_109 }), vt: vt_16Iter__T8Zip2__si_T13Iter__Zip__si }), err: l_out_109 });
 }
 
-function* m_15Seq__T8Pair__si_next(l_s_110) {
+function* m_15Seq__T8Zip2__si_next(l_s_110) {
     const t111 = l_s_110.v.it;
     return (yield* t111.vt.next(t111));
 }
 
 function m_6Seq__i_batch(l_s_112, l_n_113) {
     if ((l_n_113 < 1)) {
-        $panic("batch: the size must be at least 1", "<std>/iter.lu:653");
+        $panic("batch: the size must be at least 1", "<std>/iter.lu:648");
     }
     return ({ it: ({ d: ({ inner: l_s_112.it, n: l_n_113 }), vt: vt_8Iter__Li_T14Iter__Batch__i }), err: l_s_112.err });
 }
@@ -132524,11 +132806,11 @@ function* m_7Seq__Li_next(l_s_114) {
 
 function* m_6Seq__i_for_each(l_s_116, l_f_117) {
     if (true) {
-        let l___it819_118 = l_s_116;
+        let l___it646_118 = l_s_116;
         for (;;) {
-            const t119 = { v: l___it819_118 };
+            const t119 = { v: l___it646_118 };
             const t120 = (yield* m_6Seq__i_next(t119));
-            l___it819_118 = t119.v;
+            l___it646_118 = t119.v;
             if (t120 !== null) {
                 const l_x_121 = t120;
                 const t122 = l_f_117;
@@ -132547,11 +132829,11 @@ function m_6Seq__i_inspect(l_s_123, l_f_124) {
 function* m_6Seq__i_last(l_s_125) {
     let l_found_126 = null;
     if (true) {
-        let l___it836_127 = l_s_125;
+        let l___it663_127 = l_s_125;
         for (;;) {
-            const t128 = { v: l___it836_127 };
+            const t128 = { v: l___it663_127 };
             const t129 = (yield* m_6Seq__i_next(t128));
-            l___it836_127 = t128.v;
+            l___it663_127 = t128.v;
             if (t129 !== null) {
                 const l_x_130 = t129;
                 l_found_126 = l_x_130;
@@ -132566,17 +132848,17 @@ function* m_6Seq__i_last(l_s_125) {
 function* m_6Seq__i_nth(l_s_131, l_n_132) {
     let l_i_133 = 0;
     if (true) {
-        let l___it847_134 = l_s_131;
+        let l___it674_134 = l_s_131;
         for (;;) {
-            const t135 = { v: l___it847_134 };
+            const t135 = { v: l___it674_134 };
             const t136 = (yield* m_6Seq__i_next(t135));
-            l___it847_134 = t135.v;
+            l___it674_134 = t135.v;
             if (t136 !== null) {
                 const l_x_137 = t136;
                 if ((l_i_133 === l_n_132)) {
                     return l_x_137;
                 }
-                l_i_133 = $add(l_i_133, 1, "<std>/iter.lu:712");
+                l_i_133 = $add(l_i_133, 1, "<std>/iter.lu:707");
             } else {
                 break;
             }
@@ -132587,11 +132869,11 @@ function* m_6Seq__i_nth(l_s_131, l_n_132) {
 
 function* m_6Seq__i_any(l_s_138, l_f_139) {
     if (true) {
-        let l___it862_140 = l_s_138;
+        let l___it689_140 = l_s_138;
         for (;;) {
-            const t141 = { v: l___it862_140 };
+            const t141 = { v: l___it689_140 };
             const t142 = (yield* m_6Seq__i_next(t141));
-            l___it862_140 = t141.v;
+            l___it689_140 = t141.v;
             if (t142 !== null) {
                 const l_x_143 = t142;
                 const t144 = l_f_139;
@@ -132608,11 +132890,11 @@ function* m_6Seq__i_any(l_s_138, l_f_139) {
 
 function* m_6Seq__i_all(l_s_145, l_f_146) {
     if (true) {
-        let l___it874_147 = l_s_145;
+        let l___it701_147 = l_s_145;
         for (;;) {
-            const t148 = { v: l___it874_147 };
+            const t148 = { v: l___it701_147 };
             const t149 = (yield* m_6Seq__i_next(t148));
-            l___it874_147 = t148.v;
+            l___it701_147 = t148.v;
             if (t149 !== null) {
                 const l_x_150 = t149;
                 const t151 = l_f_146;
@@ -132629,11 +132911,11 @@ function* m_6Seq__i_all(l_s_145, l_f_146) {
 
 function* m_6Seq__i_find(l_s_152, l_f_153) {
     if (true) {
-        let l___it887_154 = l_s_152;
+        let l___it714_154 = l_s_152;
         for (;;) {
-            const t155 = { v: l___it887_154 };
+            const t155 = { v: l___it714_154 };
             const t156 = (yield* m_6Seq__i_next(t155));
-            l___it887_154 = t155.v;
+            l___it714_154 = t155.v;
             if (t156 !== null) {
                 const l_x_157 = t156;
                 const t158 = l_f_153;
@@ -132651,18 +132933,18 @@ function* m_6Seq__i_find(l_s_152, l_f_153) {
 function* m_6Seq__i_position(l_s_159, l_f_160) {
     let l_i_161 = 0;
     if (true) {
-        let l___it900_162 = l_s_159;
+        let l___it727_162 = l_s_159;
         for (;;) {
-            const t163 = { v: l___it900_162 };
+            const t163 = { v: l___it727_162 };
             const t164 = (yield* m_6Seq__i_next(t163));
-            l___it900_162 = t163.v;
+            l___it727_162 = t163.v;
             if (t164 !== null) {
                 const l_x_165 = t164;
                 const t166 = l_f_160;
                 if ((yield* t166(l_x_165))) {
                     return l_i_161;
                 }
-                l_i_161 = $add(l_i_161, 1, "<std>/iter.lu:764");
+                l_i_161 = $add(l_i_161, 1, "<std>/iter.lu:759");
             } else {
                 break;
             }
@@ -132674,11 +132956,11 @@ function* m_6Seq__i_position(l_s_159, l_f_160) {
 function* f_Seq__fold__ss(l_s_167, l_init_168, l_f_169) {
     let l_acc_170 = l_init_168;
     if (true) {
-        let l___it915_171 = l_s_167;
+        let l___it742_171 = l_s_167;
         for (;;) {
-            const t172 = { v: l___it915_171 };
+            const t172 = { v: l___it742_171 };
             const t173 = (yield* m_6Seq__s_next(t172));
-            l___it915_171 = t172.v;
+            l___it742_171 = t172.v;
             if (t173 !== null) {
                 const l_x_174 = t173;
                 const t175 = l_f_169;
@@ -132736,29 +133018,29 @@ function m_11Iter__Range_next(l_r_191) {
     if ((l_r_191.v.cur >= l_r_191.v.end)) {
         return null;
     }
-    l_r_191.v.cur = $add(l_r_191.v.cur, 1, "<std>/iter.lu:148");
-    return $sub(l_r_191.v.cur, 1, "<std>/iter.lu:149");
+    l_r_191.v.cur = $add(l_r_191.v.cur, 1, "<std>/iter.lu:151");
+    return $sub(l_r_191.v.cur, 1, "<std>/iter.lu:152");
 }
 
 function* m_13Iter__Take__i_next(l_t_192) {
     if ((l_t_192.v.n <= 0)) {
         return null;
     }
-    l_t_192.v.n = $sub(l_t_192.v.n, 1, "<std>/iter.lu:434");
+    l_t_192.v.n = $sub(l_t_192.v.n, 1, "<std>/iter.lu:429");
     const t193 = l_t_192.v.inner;
     return (yield* t193.vt.next(t193));
 }
 
 function m_10Iter__From_next(l_f_194) {
-    l_f_194.v.cur = $add(l_f_194.v.cur, 1, "<std>/iter.lu:162");
-    return $sub(l_f_194.v.cur, 1, "<std>/iter.lu:163");
+    l_f_194.v.cur = $add(l_f_194.v.cur, 1, "<std>/iter.lu:165");
+    return $sub(l_f_194.v.cur, 1, "<std>/iter.lu:166");
 }
 
 function m_15Iter__Repeat__i_next(l_r_195) {
     if ((l_r_195.v.n <= 0)) {
         return null;
     }
-    l_r_195.v.n = $sub(l_r_195.v.n, 1, "<std>/iter.lu:191");
+    l_r_195.v.n = $sub(l_r_195.v.n, 1, "<std>/iter.lu:194");
     return l_r_195.v.v;
 }
 
@@ -132776,20 +133058,20 @@ function* m_15Iter__Shared__i_next(l_s_201) {
     const t204 = l_s_201.v.items;
     const t205 = $closure(function* (l_xs_203) {
         if ((l_i_202 < l_xs_203.length)) {
-            return $at(l_xs_203, l_i_202, "<std>/iter.lu:257");
+            return $at(l_xs_203, l_i_202, "<std>/iter.lu:260");
         }
         return null;
     });
     const l_item_206 = (yield* t205(t204.v));
     if ((l_item_206 !== null)) {
-        l_s_201.v.i = $add(l_s_201.v.i, 1, "<std>/iter.lu:262");
+        l_s_201.v.i = $add(l_s_201.v.i, 1, "<std>/iter.lu:265");
     }
     return l_item_206;
 }
 
 function* m_13Iter__Skip__i_next(l_t_207) {
     while ((l_t_207.v.n > 0)) {
-        l_t_207.v.n = $sub(l_t_207.v.n, 1, "<std>/iter.lu:450");
+        l_t_207.v.n = $sub(l_t_207.v.n, 1, "<std>/iter.lu:445");
         const t208 = l_t_207.v.inner;
         const l_skipped_209 = (yield* t208.vt.next(t208));
         if ((l_skipped_209 === null)) {
@@ -133050,7 +133332,7 @@ function* f_Iter__error(l_cell_288) {
     if (t289 !== null) {
         const l_c_290 = t289;
         const t291 = l_c_290.v;
-        (yield* $lock(t291, "<std>/iter.lu:59"));
+        (yield* $lock(t291, "<std>/iter.lu:62"));
         const t292 = t291.v;
         $unlock(t291);
         return t292;
@@ -133093,7 +133375,7 @@ function* f_Iter__record(l_cell_302, l_message_303) {
                 l_held_306.v = l_message_303;
             }
         });
-        (yield* $lock(t307, "<std>/iter.lu:67"));
+        (yield* $lock(t307, "<std>/iter.lu:70"));
         $mask(1);
         try { (yield* t308(t307)); } catch (e) { $poison(t307, e); throw e; }
         $mask(-1);
@@ -133110,7 +133392,7 @@ const vt_11Iter__T3Job_T19Iter__Filter__T3Job = {
     next: function* (o) { const b = { v: o.d }; const r = (yield* m_19Iter__Filter__T3Job_next(b)); o.d = b.v; return r; },
     clone: (d) => c_T19Iter__Filter__T3Job(d),
 };
-const vt_16Iter__T8Pair__si_T13Iter__Zip__si = {
+const vt_16Iter__T8Zip2__si_T13Iter__Zip__si = {
     next: function* (o) { const b = { v: o.d }; const r = (yield* m_13Iter__Zip__si_next(b)); o.d = b.v; return r; },
     clone: (d) => c_T13Iter__Zip__si(d),
 };

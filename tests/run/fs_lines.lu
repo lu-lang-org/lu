@@ -28,8 +28,18 @@ fn main() -> ! {
     }
     // Lines of a pipeline: numbered, the long ones, collected.
     fs.write_file(path, "a\nbbb\ncc\ndddd\n")?
-    let long = fs.open(path)?.lines().filter(fn(l: str) -> bool { return l.len() > 1 }).collect()
+    let long = iter.fallible(fs.open(path)?.lines()).filter(fn(l: str) -> bool { return l.len() > 1 }).collect()
     print(long.join("+"))
+    // The adapters keep the error of the lines.
+    var w2 = fs.create(path)?
+    w2.write("ok\n")?
+    w2.write_bytes([255, 10])?
+    w2.close()?
+    let bad = iter.fallible(fs.open(path)?.lines()).map(fn(l: own str) -> str { return l + "!" }).try_collect() or err {
+        print("try_collect: {err.message().split(dir).join("<dir>")}")
+        []
+    }
+    print("{bad.len()}")
     fs.remove(path)?
     fs.remove_dir(dir)?
 }

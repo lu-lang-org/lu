@@ -1,0 +1,45 @@
+// `import "std/iter"` takes few names: a program's own `Pair`, `File` and `Lines` live beside it,
+// and an interface with arguments to solve (`Iter[T]`) is solved from the value given.
+import "std/iter"
+
+struct Pair {
+    a: int
+    b: int
+}
+
+struct File {
+    name: str
+}
+
+struct Lines {
+    count: int
+}
+
+/// An iterator of its own, over `str`.
+struct Net {
+    n: int
+}
+
+fn (n: mut Net) next() -> ?str {
+    n.n += 1
+    if n.n > 3 {
+        return none
+    }
+    return "page {n.n}"
+}
+
+fn main() {
+    let p = Pair{ a: 1, b: 2 }
+    let f = File{ name: "f.txt" }
+    let l = Lines{ count: 3 }
+    print("{p.a + p.b} {f.name} {l.count}")
+    // `Net` has `next() -> ?str`, so it is an `Iter[str]` without writing it.
+    let pages = iter.seq(Net{ n: 0 }).map(fn(s: own str) -> str { return s + "!" }).collect()
+    print(pages.join(" "))
+    for z in iter.range(0, 2).zip(iter.of(["x", "y"])) {
+        print("{z.a}{z.b}")
+    }
+    for e in iter.of(["p", "q"]).enumerate() {
+        print("{e.i}{e.v}")
+    }
+}

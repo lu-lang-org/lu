@@ -9,25 +9,28 @@
 // a channel) and a position. Functions are `iter.of`, `iter.range`, ...
 // (`iter__of`); `Iter__` names are internal.
 //
-// `File.lines()` is here, not in `std/fs`: the types of this file (`Seq`,
-// `Iter`, `Pair`) are in every program that imports it, and programs that
-// only use files should not have those names taken.
-
-import "std/fs"
+// This file imports nothing: the iterator protocol is structural, so `File.lines()`
+// (in `std/fs`) works in a `for` without it.
 
 /// Anything that gives items one by one: `none` once it is done.
 interface Iter[T] {
     fn mut next() -> ?T
 }
 
+/// An iterator that can fail: after it ends, `error()` says why (`File.lines()`).
+interface Iter__Failing[T] {
+    fn mut next() -> ?T
+    fn error() -> ?str
+}
+
 /// An item and its position (`enumerate`).
-struct Indexed[T] {
+struct Enumerated[T] {
     i: int
     v: T
 }
 
 /// Two items, one of each side (`zip`).
-struct Pair[A, B] {
+struct Zip2[A, B] {
     a: A
     b: B
 }
@@ -289,34 +292,26 @@ fn iter__seq[T](it: own Iter[T]) -> Seq[T] {
     return Seq{ it: it, err: none }
 }
 
-struct Iter__Lines {
-    f: File
+struct Iter__Checked[T] {
+    inner: Iter__Failing[T]
     cell: Shared[Mutex[?str]]
-    done: bool
 }
 
-fn (l: mut Iter__Lines) next() -> ?str {
-    if l.done {
-        return none
+fn (c: mut Iter__Checked[T]) next() -> ?T {
+    let item = c.inner.next()
+    if item.is_none() {
+        if let message = c.inner.error() {
+            Iter__record(c.cell, message)
+        }
     }
-    let line = l.f.read_line() or err {
-        Iter__record(l.cell, err.message())
-        l.done = true
-        return none
-    }
-    if line.is_none() {
-        l.done = true
-    }
-    return line
+    return item
 }
 
-/// The lines of a file, one at a time, without their `\n` (and `\r`). The sequence owns the file
-/// and closes it when it is dropped: at the end of the loop, or on `break`. A line that is not
-/// UTF-8, or a read that fails, ends it: `seq.finish()` gives the error. (Declared here, so
-/// `import "std/iter"` is needed to call it; `std/fs` does not take the names of `std/iter`.)
-fn (f: own File) lines() -> Seq[str] {
+/// A sequence over an iterator that can fail (one with `fn error() -> ?str` besides `next`, as
+/// `File.lines()`): its error is kept, and `finish()` and `try_collect()` give it.
+fn iter__fallible[T](it: own Iter__Failing[T]) -> Seq[T] {
     let cell = Iter__cell()
-    return Seq{ it: Iter__Lines{ f: f, cell: cell, done: false }, err: cell }
+    return Seq{ it: Iter__Checked{ inner: it, cell: cell }, err: cell }
 }
 
 // --------------------------------------------------------------- adapters
@@ -588,16 +583,16 @@ struct Iter__Enumerate[T] {
     i: int
 }
 
-fn (e: mut Iter__Enumerate[T]) next() -> ?Indexed[T] {
+fn (e: mut Iter__Enumerate[T]) next() -> ?Enumerated[T] {
     if let x = e.inner.next() {
         e.i += 1
-        return Indexed{ i: e.i - 1, v: x }
+        return Enumerated{ i: e.i - 1, v: x }
     }
     return none
 }
 
 /// Each item with its position, from 0.
-fn (s: own Seq[T]) enumerate() -> Seq[Indexed[T]] {
+fn (s: own Seq[T]) enumerate() -> Seq[Enumerated[T]] {
     return Seq{ it: Iter__Enumerate{ inner: s.it, i: 0 }, err: s.err }
 }
 
@@ -609,10 +604,10 @@ struct Iter__Zip[T, U] {
     out: ?Shared[Mutex[?str]]
 }
 
-fn (z: mut Iter__Zip[T, U]) next() -> ?Pair[T, U] {
+fn (z: mut Iter__Zip[T, U]) next() -> ?Zip2[T, U] {
     if let x = z.a.next() {
         if let y = z.b.next() {
-            return Pair{ a: x, b: y }
+            return Zip2{ a: x, b: y }
         }
     }
     // One of them ended, or failed: whichever it was, the error is the sequence's.
@@ -622,7 +617,7 @@ fn (z: mut Iter__Zip[T, U]) next() -> ?Pair[T, U] {
 }
 
 /// Items of both, in pairs, until either one ends (or fails).
-fn (s: own Seq[T]) zip[U](other: own Seq[U]) -> Seq[Pair[T, U]] {
+fn (s: own Seq[T]) zip[U](other: own Seq[U]) -> Seq[Zip2[T, U]] {
     let out = Iter__merge(s.err, other.err)
     return Seq{ it: Iter__Zip{ a: s.it, b: other.it, ea: s.err, eb: other.err, out: out }, err: out }
 }

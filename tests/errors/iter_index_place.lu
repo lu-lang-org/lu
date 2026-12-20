@@ -1,0 +1,12 @@
+// error: cannot advance `xs[_]` in place
+// The position of an indexed place is evaluated again at every step, so it could switch lists mid-loop.
+import "std/iter"
+
+fn main() {
+    var xs: []Seq[int] = [iter.range(0, 3), iter.range(10, 13)]
+    var i = 0
+    for x in xs[i] {
+        i += 1
+        print("{x}")
+    }
+}

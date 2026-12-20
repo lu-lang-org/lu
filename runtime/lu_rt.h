@@ -2673,8 +2673,8 @@ static bool lu_fs_append_file(lu_str path, lu_str content, lu_error *err) {
     return lu_fs_put(path, O_APPEND, content.ptr, content.len, err);
 }
 
-/* The bytes of a file, one number (0-255) each, in a block the caller frees with `lu_free`. */
-static bool lu_fs_read_bytes(lu_str path, int64_t **items, int64_t *count, lu_error *err) {
+/* The bytes of a file, in a block the caller frees with `lu_free`. */
+static bool lu_fs_read_bytes(lu_str path, uint8_t **items, int64_t *count, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
     if (lu_fs_nul("cannot read ", path, err)) return false;
     char *cpath = lu_cstr(path);
@@ -2707,32 +2707,15 @@ static bool lu_fs_read_bytes(lu_str path, int64_t **items, int64_t *count, lu_er
         len += r;
     }
     close(fd);
-    int64_t *out = lu_alloc((len > 0 ? len : 1) * (int64_t)sizeof(int64_t));
-    for (int64_t i = 0; i < len; i++) out[i] = buf[i];
-    lu_free(buf);
-    *items = out;
+    *items = buf;
     *count = len;
     return true;
 }
 
-/* Writes numbers as bytes; one that is not 0-255 is an error and nothing is written. */
-static bool lu_fs_write_bytes(lu_str path, const int64_t *items, int64_t n, lu_error *err) {
+/* Writes the bytes of a `[]byte`. */
+static bool lu_fs_write_bytes(lu_str path, const uint8_t *items, int64_t n, lu_error *err) {
     if (lu_fs_denied("fs.write", path, err)) return false;
-    for (int64_t i = 0; i < n; i++) {
-        if (items[i] < 0 || items[i] > 255) {
-            int64_t m = path.len + 96;
-            lu_str s = lu_str_new(m);
-            s.len = snprintf((char *)s.ptr, (size_t)m, "cannot write `%.*s`: item %lld is %lld, not a byte (0-255)", (int)path.len, (const char *)path.ptr,
-                             (long long)i, (long long)items[i]);
-            *err = (lu_error){s};
-            return false;
-        }
-    }
-    uint8_t *buf = lu_alloc(n > 0 ? n : 1);
-    for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)items[i];
-    bool ok = lu_fs_put(path, O_TRUNC, buf, n, err);
-    lu_free(buf);
-    return ok;
+    return lu_fs_put(path, O_TRUNC, items, n, err);
 }
 
 static bool lu_fs_create_dir(lu_str path, lu_error *err) {
@@ -3406,24 +3389,10 @@ static bool lu_file_write(int64_t h, lu_str path, lu_str text, lu_error *err) {
     return LU_FILE_DONE(f, lu_file_put(f, text.ptr, text.len, err));
 }
 
-static bool lu_file_write_bytes(int64_t h, lu_str path, const int64_t *items, int64_t n, lu_error *err) {
+static bool lu_file_write_bytes(int64_t h, lu_str path, const uint8_t *items, int64_t n, lu_error *err) {
     lu_file *f = lu_file_use(h, path, true, err);
     if (!f) return false;
-    for (int64_t i = 0; i < n; i++) {
-        if (items[i] < 0 || items[i] > 255) {
-            int64_t m = path.len + 96;
-            lu_str s = lu_str_new(m);
-            s.len = snprintf((char *)s.ptr, (size_t)m, "cannot write `%.*s`: item %lld is %lld, not a byte (0-255)", (int)path.len, (const char *)path.ptr,
-                             (long long)i, (long long)items[i]);
-            *err = (lu_error){s};
-            return LU_FILE_DONE(f, false);
-        }
-    }
-    uint8_t *buf = lu_alloc(n > 0 ? n : 1);
-    for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)items[i];
-    bool ok = lu_file_put(f, buf, n, err);
-    lu_free(buf);
-    return LU_FILE_DONE(f, ok);
+    return LU_FILE_DONE(f, lu_file_put(f, items, n, err));
 }
 
 static bool lu_file_flush(int64_t h, lu_str path, lu_error *err) {
@@ -3632,15 +3601,15 @@ static bool lu_file_read_in(lu_file *f, lu_str path, int64_t max, lu_str *out, l
     return true;
 }
 
-/* Up to `max` bytes as numbers 0-255 (fewer only at the end of the file), in a block the caller frees. */
-static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, int64_t **items, int64_t *count, lu_error *err);
-static bool lu_file_read_bytes(int64_t h, lu_str path, int64_t max, int64_t **items, int64_t *count, lu_error *err) {
+/* Up to `max` bytes (fewer only at the end of the file), in a block the caller frees. */
+static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, uint8_t **items, int64_t *count, lu_error *err);
+static bool lu_file_read_bytes(int64_t h, lu_str path, int64_t max, uint8_t **items, int64_t *count, lu_error *err) {
     lu_file *f = lu_file_use(h, path, false, err);
     if (!f) return false;
     return LU_FILE_DONE(f, lu_file_read_bytes_in(f, path, max, items, count, err));
 }
 
-static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, int64_t **items, int64_t *count, lu_error *err) {
+static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, uint8_t **items, int64_t *count, lu_error *err) {
     if (max <= 0) {
         *err = lu_durable_note("cannot read ", path, ": the count must be positive");
         return false;
@@ -3648,7 +3617,7 @@ static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, int64_t 
     int64_t avail = lu_file_want(f, max, err);
     if (avail < 0) return false;
     int64_t n = avail > max ? max : avail;
-    int64_t *out = lu_alloc((n > 0 ? n : 1) * (int64_t)sizeof(int64_t));
+    uint8_t *out = lu_alloc(n > 0 ? n : 1);
     for (int64_t i = 0; i < n; i++) out[i] = f->rbuf[f->rpos + i];
     f->rpos += n;
     *items = out;

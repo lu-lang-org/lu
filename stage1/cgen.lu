@@ -3930,17 +3930,17 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
             return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_fs_{name}({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
         }
         if name == "read_bytes" {
-            let ints = Ty.List(Ty.Int)
-            let l = c_type(ints)
-            let r = c_type(fallible(ints.clone()))
+            let bytes = Ty.List(Ty.U8)
+            let l = c_type(bytes)
+            let r = c_type(fallible(bytes.clone()))
             let n = g.fresh("t_count")
             let res = g.fresh("t_res")
-            return "(\{ int64_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_read_bytes({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+            return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_read_bytes({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
         }
         if name == "write_bytes" {
             let r = c_type(fallible(Ty.Unit))
             let data = g.fresh("t_data")
-            return "(\{ {c_type(Ty.List(Ty.Int))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_fs_write_bytes({cs[0]}, {data}.ptr, {data}.len, &{err}); ({r})\{{ok}, {err}\}; \})"
+            return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_fs_write_bytes({cs[0]}, {data}.ptr, {data}.len, &{err}); ({r})\{{ok}, {err}\}; \})"
         }
         if name == "append_file" || name == "create_dir" || name == "create_dir_all" || name == "remove" || name == "remove_dir" || name == "remove_all" || name == "rename" || name == "copy_file" {
             let r = c_type(fallible(Ty.Unit))
@@ -4191,12 +4191,12 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_file_read({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
     if name == "file_read_bytes" {
-        let ints = Ty.List(Ty.Int)
-        let l = c_type(ints)
-        let r = c_type(fallible(ints.clone()))
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let r = c_type(fallible(bytes.clone()))
         let n = g.fresh("t_count")
         let res = g.fresh("t_res")
-        return "(\{ int64_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_file_read_bytes({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+        return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_file_read_bytes({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
     }
     if name == "file_write" || name == "file_write_bytes" || name == "file_flush" || name == "file_sync" || name == "file_close" {
         let r = c_type(fallible(Ty.Unit))
@@ -4208,7 +4208,7 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         } else if name == "file_write_bytes" {
             let data = g.fresh("t_data")
             call = "lu_file_write_bytes({cs[0]}, {cs[1]}, {data}.ptr, {data}.len, &{err})"
-            return "(\{ {c_type(Ty.List(Ty.Int))} {data} = {cs[2]}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
+            return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[2]}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
         }
         return "(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
     }

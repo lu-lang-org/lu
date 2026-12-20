@@ -130,7 +130,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
             let wide = g.val("zext i1 {ops[i].v} to i64")
             args.push("i64 {wide}")
         } else if is_list && key != "http.get" && key != "http.post" {
-            // A list of numbers (`fs.write_bytes`) goes as its items and its length.
+            // A list of bytes (`fs.write_bytes`) goes as its items and its length.
             let data_p = g.gep_list(ops[i].v, 0)
             let data = g.val("load ptr, ptr {data_p}")
             let len_p = g.gep_list(ops[i].v, 1)

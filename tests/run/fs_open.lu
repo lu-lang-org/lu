@@ -7,7 +7,7 @@ fn scrub(message: str, dir: str) -> str {
     return message.split(dir).join("<dir>")
 }
 
-fn show(items: []int) -> str {
+fn show(items: []byte) -> str {
     var parts: []str = []
     for i in items {
         parts.push("{i}")
@@ -148,16 +148,16 @@ fn main() -> ! {
     raw.close()?
 
     // Bytes: every value, in chunks.
-    var all: []int = []
+    var all: []byte = []
     for i in 0..256 {
-        all.push(255 - i)
+        all.push((255 - i) as byte)
     }
     var bw = fs.create(path)?
     bw.write_bytes(all)?
     bw.write_bytes([])?
     bw.close()?
     var br = fs.open(path)?
-    var got: []int = []
+    var got: []byte = []
     var chunks = 0
     for true {
         let chunk = br.read_bytes(100)?
@@ -178,11 +178,10 @@ fn main() -> ! {
         }
     }
     print(same)
-    // An item that is not a byte is an error, and nothing of that call is added.
+    // Writes add to what was written.
     var bw2 = fs.create(path)?
     bw2.write_bytes([1, 2])?
-    bw2.write_bytes([3, 256, 4]) or err { print(scrub(err.message(), dir)) }
-    bw2.write_bytes([-1]) or err { print(scrub(err.message(), dir)) }
+    bw2.write_bytes([3, 4])?
     bw2.close()?
     print(show(fs.read_bytes(path)?))
 

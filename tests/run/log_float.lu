@@ -1,0 +1,49 @@
+// `log.float` and `log.uint`: the same text in every backend, in logfmt and in JSON.
+import "std/log"
+
+fn floats() -> []LogAttr {
+    let zero = 0.0
+    let one = 1.0
+    let tenth = 0.1
+    let nan = zero / zero
+    let inf = one / zero
+    let small: f32 = 1.5
+    // 2^53 - 1: the largest `uint` JavaScript keeps exactly. (In C, WebAssembly and LLVM the
+    // whole range of 64 bits is printed; JavaScript numbers are doubles.)
+    let big = 9007199254740991 as uint
+    return [
+        log.float("a", 0.1),
+        log.float("b", 2.0),
+        log.float("c", -0.25),
+        log.float("d", 123456.789),
+        log.float("third", one / 3.0),
+        log.float("sum", tenth + 0.2),
+        log.float("edge_lo", 0.0001),
+        log.float("below", 0.00001),
+        log.float("edge_hi", 100000000000000.0),
+        log.float("above", 1000000000000000.0),
+        log.float("huge", 2.5e20),
+        log.float("tiny", -1.5e-9),
+        log.float("neg_zero", -zero),
+        log.float("nan", nan),
+        log.float("inf", inf),
+        log.float("ninf", -inf),
+        log.float("f32", small as f64),
+        log.uint("big", big),
+        log.uint("zero", 0 as uint),
+    ]
+}
+
+fn main() -> ! {
+    let t = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.stdout()))
+    t.info("floats", floats())
+    let j = log.new(log.handler(log.json_format(LogOptions{ omit_time: true }), log.stdout()))
+    j.info("floats", floats())
+    // A float in a group.
+    j.info("group", [log.group("m", [log.float("x", 1.25), log.float("y", -inf_of())])])
+}
+
+fn inf_of() -> f64 {
+    let zero = 0.0
+    return 1.0 / zero
+}

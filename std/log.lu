@@ -23,6 +23,8 @@ const LOG_ERROR = 8
 enum LogValue {
     Str(s: str)
     Int(n: int)
+    Uint(n: uint)
+    Float(f: f64)
     Bool(b: bool)
     Dur(d: Duration)
     /// Milliseconds since 1970, printed as RFC 3339 in UTC.
@@ -147,6 +149,18 @@ fn log__str(k: str, v: str) -> LogAttr {
 /// `int` attribute.
 fn log__int(k: str, n: int) -> LogAttr {
     return LogAttr{ key: k, value: LogValue.Int(n) }
+}
+
+/// `uint` attribute: the full range, with no sign. Other sized integers go through `as int`.
+fn log__uint(k: str, n: uint) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Uint(n) }
+}
+
+/// `f64` attribute. Written with 15 significant digits and no trailing zeros (`0.1`, `2.5e+20`),
+/// the same in every backend. `NaN`, `Inf` and `-Inf` are bare words in text and strings in JSON.
+/// Another float type goes through `as f64`.
+fn log__float(k: str, f: f64) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Float(f) }
 }
 
 /// `bool` attribute.
@@ -1117,6 +1131,8 @@ fn Log__text_value(v: LogValue) -> str {
     return match v {
         Str(s) => Log__quote(s)
         Int(n) => "{n}"
+        Uint(n) => "{n}"
+        Float(f) => Log__float(f)
         Bool(b) => if b { "true" } else { "false" }
         Dur(d) => Log__duration(d)
         Time(ms) => Log__rfc3339(ms)
@@ -1176,6 +1192,8 @@ fn Log__json_value(v: LogValue) -> str {
     return match v {
         Str(s) => Log__escape(s)
         Int(n) => "{n}"
+        Uint(n) => "{n}"
+        Float(f) => Log__json_float(f)
         Bool(b) => if b { "true" } else { "false" }
         Dur(d) => "{d.ms()}"
         Time(ms) => Log__escape(Log__rfc3339(ms))
@@ -1311,6 +1329,92 @@ fn Log__fdiv(a: int, b: int) -> int {
         q -= 1
     }
     return q
+}
+
+/// A float as the logger writes it: 15 significant digits without trailing zeros, positional
+/// from `1e-4` up to (not including) `1e15` and `1.5e+20` / `2e-07` outside that (C's `%.15g`).
+/// `{f}` already is that in C, WebAssembly and LLVM, but JavaScript spells the exponent and
+/// the limits differently, so the digits are taken from it and written again here: one
+/// format in every backend. `NaN`, `Inf` and `-Inf` stay as they are, and `-0` is `0`.
+fn Log__float(f: f64) -> str {
+    let t = "{f}"
+    if t == "NaN" || t == "Inf" || t == "-Inf" {
+        return t
+    }
+    var s = t
+    var neg = false
+    if s.starts_with("-") {
+        neg = true
+        s = s.slice(1, s.len())
+    }
+    // The exponent written in the text, if any.
+    var exp = 0
+    let e_at = s.find("e") ?? -1
+    if e_at >= 0 {
+        var digits = s.slice(e_at + 1, s.len())
+        var e_neg = false
+        if digits.starts_with("-") {
+            e_neg = true
+        }
+        if digits.starts_with("-") || digits.starts_with("+") {
+            digits = digits.slice(1, digits.len())
+        }
+        exp = digits.parse_int() ?? 0
+        if e_neg {
+            exp = 0 - exp
+        }
+        s = s.slice(0, e_at)
+    }
+    // The digits as one run, and the power of ten they are multiplied by.
+    var whole = s
+    var frac = ""
+    let dot = s.find(".") ?? -1
+    if dot >= 0 {
+        whole = s.slice(0, dot)
+        frac = s.slice(dot + 1, s.len())
+    }
+    var d = whole + frac
+    var scale = exp - frac.len()
+    for d.starts_with("0") {
+        d = d.slice(1, d.len())
+    }
+    for d.ends_with("0") {
+        d = d.slice(0, d.len() - 1)
+        scale += 1
+    }
+    if d.is_empty() {
+        return "0"
+    }
+    let n = d.len()
+    // The power of ten of the first digit.
+    let p = scale + n - 1
+    var out = ""
+    if p < -4 || p >= 15 {
+        out = d.slice(0, 1)
+        if n > 1 {
+            out += "." + d.slice(1, n)
+        }
+        out += if p < 0 { "e-" } else { "e+" }
+        out += Log__pad(if p < 0 { 0 - p } else { p }, 2)
+    } else if p >= 0 {
+        if n <= p + 1 {
+            out = d + "0".repeat(p + 1 - n)
+        } else {
+            out = d.slice(0, p + 1) + "." + d.slice(p + 1, n)
+        }
+    } else {
+        out = "0." + "0".repeat(0 - p - 1) + d
+    }
+    return if neg { "-" + out } else { out }
+}
+
+/// A float in JSON: a number, or a string for `NaN`, `Inf` and `-Inf`, which JSON has no numbers for.
+fn Log__json_float(f: f64) -> str {
+    let t = Log__float(f)
+    if t == "NaN" || t == "Inf" || t == "-Inf" {
+        return Log__escape(t)
+    }
+    return t
 }
 
 fn Log__pad(n: int, width: int) -> str {

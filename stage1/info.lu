@@ -509,8 +509,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // M25: all path and content parameters are plain `str`: writing is a way out, so
         // untrusted text has to be checked or vouched for first.
         "fs.append_file" => FnSig{ params: [param("path", Ty.Str), param("content", Ty.Str)], ret: fallible(Ty.Unit) }
-        "fs.read_bytes" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.List(Ty.Int)) }
-        "fs.write_bytes" => FnSig{ params: [param("path", Ty.Str), param("data", Ty.List(Ty.Int))], ret: fallible(Ty.Unit) }
+        "fs.read_bytes" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.List(Ty.U8)) }
+        "fs.write_bytes" => FnSig{ params: [param("path", Ty.Str), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "fs.create_dir" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.create_dir_all" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.remove" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
@@ -540,9 +540,9 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.file_open_write" => FnSig{ params: [param("path", Ty.Str), param("append", Ty.Bool)], ret: fallible(Ty.Int) }
         "sys.file_read_line" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Optional(Ty.Str)) }
         "sys.file_read" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
-        "sys.file_read_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.List(Ty.Int)) }
+        "sys.file_read_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.List(Ty.U8)) }
         "sys.file_write" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Unit) }
-        "sys.file_write_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("data", Ty.List(Ty.Int))], ret: fallible(Ty.Unit) }
+        "sys.file_write_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.file_flush" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.file_sync" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.file_close" => FnSig{ params: [param("file", Ty.Int)], ret: fallible(Ty.Unit) }

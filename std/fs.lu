@@ -34,7 +34,7 @@ copy struct Metadata {
 /// The id is an unguessable 62-bit number that is never used again, and it must name a file that
 /// is open: a `File` written by hand, with an id made up, is "closed". (Lu does not hide the
 /// fields of a type from `std`, so this is what stands in for private fields.)
-/// Binary data is `[]int` with items 0-255. A `File` re-checks the capabilities of the
+/// Binary data is `[]byte`. A `File` re-checks the capabilities of the
 /// function that uses it, not of the one that opened it.
 struct File {
     h: int
@@ -69,8 +69,8 @@ fn (f: mut File) read(max: int) -> str! {
     return sys.file_read(f.h, f.at, max)
 }
 
-/// Up to `max` bytes as numbers 0-255 (fewer only at the end of the file); `[]` at the end.
-fn (f: mut File) read_bytes(max: int) -> []int! {
+/// Up to `max` bytes (fewer only at the end of the file); `[]` at the end.
+fn (f: mut File) read_bytes(max: int) -> []byte! {
     return sys.file_read_bytes(f.h, f.at, max)
 }
 
@@ -79,8 +79,8 @@ fn (f: mut File) write(text: str) -> ! {
     return sys.file_write(f.h, f.at, text)
 }
 
-/// Adds bytes (numbers 0-255; anything else is an error and nothing is added).
-fn (f: mut File) write_bytes(data: []int) -> ! {
+/// Adds bytes.
+fn (f: mut File) write_bytes(data: []byte) -> ! {
     return sys.file_write_bytes(f.h, f.at, data)
 }
 

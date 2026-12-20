@@ -1,0 +1,20 @@
+// A time limit on a `scope` cancels the tasks spawned inside it when it runs out: a task
+// that sleeps for a minute stops, `join()` says why, and the code after the scope goes
+// on (the budget does not interrupt the code that opened it).
+import "std/time"
+
+fn main() {
+    let start = time.now_ms()
+    scope(Limits{ time: 200ms }) {
+        let a = spawn {
+            time.sleep(60s)
+            return 1
+        }
+        let r = a.join() or err {
+            print("a: {err.message()}")
+            0
+        }
+        print("joined {r}")
+    }
+    print("after the scope: {time.now_ms() - start < 10000}")
+}

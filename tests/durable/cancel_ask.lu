@@ -1,0 +1,45 @@
+// run: first
+// run: second
+// An agent that is cancelled while its tool runs. In process 1 the task that asks is
+// cancelled: the tool (a task that inherits the cancel) stops, and the ask ends with
+// "task cancelled". Nothing is recorded for the turn that was cut short, so process 2
+// asks again from the model's answer on, and finishes the job.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+import "std/time"
+
+/// Does a slow job.
+fn slow(
+    /// Which job.
+    n: int,
+) -> str {
+    print("tool: slow {n}")
+    if os.args()[0] == "first" {
+        time.sleep(60s)
+    }
+    return "job {n} done"
+}
+
+fn agent(script: own []ModelResponse) -> Agent[str] {
+    return Agent{ model: mock.model(script), instructions: "Do the job.", tools: [ai.tool(slow)] }
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "job", "1")?
+    if os.args()[0] == "first" {
+        let script = [mock.tool_call("slow", "\{\"n\": 1\}"), mock.text("all done")]
+        let t = spawn {
+            return run.ask("work", agent(script), "Do job 1.") or err { "ask: {err.message()}" }
+        }
+        time.sleep(300ms)
+        t.cancel()
+        let said = t.join() or err { "cancelled: {err.message()}" }
+        print(said)
+        os.exit(0)
+    }
+    let said = run.ask("work", agent([mock.text("all done")]), "Do job 1.")?
+    print("answer: {said}")
+    run.finish()?
+}

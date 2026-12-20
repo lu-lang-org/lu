@@ -98,6 +98,8 @@ fn (l: Limits) budget__open() -> Budget {
 fn budget__enter(scoped: Budget__Scoped) {
     let b = scoped.budget__open()
     sys.budget_push(b.budget__cell)
+    // Only a scope's own budget gives its tasks a deadline (SPEC §9, "Cancellation").
+    sys.budget_deadline()
 }
 
 /// Fails if a budget that the task runs inside has run out, or its time is up.

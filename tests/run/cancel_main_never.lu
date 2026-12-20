@@ -1,0 +1,14 @@
+// `main` is never cancelled: `task.cancelled()` is false there and `task.check()` does
+// nothing. The same holds in a task that nobody cancelled.
+import "std/task"
+
+fn main() {
+    print(task.cancelled())
+    task.check()
+    let t = spawn {
+        task.check()
+        return task.cancelled()
+    }
+    print(t.join() or err { true })
+    print("end")
+}

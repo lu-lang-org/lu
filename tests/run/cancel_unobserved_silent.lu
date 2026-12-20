@@ -1,0 +1,20 @@
+// A task that nobody waits for and that was cancelled (here through its parent) ends
+// silently: nothing on stderr, and the program exits with 0.
+import "std/time"
+
+fn main() {
+    let ch = chan[int]()
+    let parent = spawn {
+        spawn {
+            let v = <-ch
+            print("not reached")
+        }
+        let w = <-ch
+        print("not reached")
+    }
+    time.sleep(40ms)
+    parent.cancel()
+    parent.join() or err { print("parent: {err.message()}") }
+    time.sleep(40ms)
+    print("end")
+}

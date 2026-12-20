@@ -1,0 +1,32 @@
+// js: no, serves HTTP
+// wasm: no, serves HTTP
+// A client that sends its request and then shuts down its sending side (end of file after a
+// complete request) still gets its answer: that is not a hang-up, and the handler is not
+// cancelled. The client is a Python script.
+import "std/http"
+import "std/os"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    time.sleep(300ms)
+    return http.text(200, "slow ok")
+}
+
+fn main() {
+    let server = spawn {
+        http.serve("127.0.0.1:18942", handle) or err { print("serve failed: {err.message()}") }
+    }
+    for attempt in 0..500 {
+        let body = http.get("http://127.0.0.1:18942/probe", []) or err {
+            time.sleep(10)
+            continue
+        }
+        print(body)
+        break
+    }
+    let script = "import socket; s=socket.create_connection((\"127.0.0.1\",18942)); s.sendall(b\"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\"); s.shutdown(socket.SHUT_WR); d=b\"\"\nwhile True:\n    c=s.recv(4096)\n    if not c: break\n    d+=c\nprint(d.split(b\"\\r\\n\")[0].decode())"
+    let code = os.run("python3", ["-I", "-c", script]) or err { -1 }
+    print("client exit {code}")
+    server.cancel()
+    server.join() or err { print("server: {err.message()}") }
+}

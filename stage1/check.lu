@@ -319,13 +319,13 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task"
                 if known || std_only {
                     // Imports apply to the whole module, so several files may import the same module.
                     let parts = path.split("/")
                     c.imports.set(parts[parts.len() - 1], true)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui`, `std/durable` and `std/budget`")
+                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui`, `std/durable`, `std/budget` and `std/task`")
                 }
             }
             Interface(i) => {
@@ -3463,7 +3463,7 @@ fn (c: mut Checker) check_ident(e: Expr, name: str) -> Ty {
         c.error_help("`{name}` is a type, not a value", span, "create a value with `{name}.Variant`")
     } else if c.imports.has(name) {
         c.error_help("`{name}` is not declared", span, "`{name}` is a module; call its functions with `{name}.function(...)`")
-    } else if name == "fs" || name == "os" || name == "io" {
+    } else if name == "fs" || name == "os" || name == "io" || name == "task" {
         c.error_help("`{name}` is not declared", span, "to use the standard module, add `import \"std/{name}\"`")
     } else {
         c.error("`{name}` is not declared", span)

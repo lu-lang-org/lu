@@ -1,0 +1,26 @@
+// js: no, runs a program
+// wasm: no, runs a program
+// A task waiting for a program started by `os.run` is a cancellation point: the program
+// is stopped (SIGTERM) and reaped, and the task unwinds at the call.
+import "std/os"
+import "std/time"
+
+fn main() {
+    let start = time.now_ms()
+    let t = spawn {
+        let code = os.run("sleep", ["60"]) or err {
+            print("not reached: {err.message()}")
+            1
+        }
+        print("not reached: {code}")
+        return code
+    }
+    time.sleep(100ms)
+    t.cancel()
+    let r = t.join() or err {
+        print("run: {err.message()}")
+        0
+    }
+    print("r {r}")
+    print("fast: {time.now_ms() - start < 20000}")
+}

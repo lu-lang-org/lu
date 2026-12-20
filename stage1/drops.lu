@@ -305,7 +305,14 @@ fn (g: mut Gen) drop_function(t: Ty) {
     match t {
         Struct(name, args) => {
             if g.info.method(name, "drop").is_some() {
+                // A drop is never a cancellation point.
+                if g.unwinds() {
+                    g.line("    lu_cancel_mask_enter();")
+                }
                 g.line("    {method_name(name, "drop")}(v);")
+                if g.unwinds() {
+                    g.line("    lu_cancel_mask_leave();")
+                }
             }
             if let s = g.info.structs.get(name) {
                 for f in s.fields {
@@ -318,7 +325,13 @@ fn (g: mut Gen) drop_function(t: Ty) {
         }
         Enum(name, args) => {
             if g.info.method(name, "drop").is_some() {
+                if g.unwinds() {
+                    g.line("    lu_cancel_mask_enter();")
+                }
                 g.line("    {method_name(name, "drop")}(v);")
+                if g.unwinds() {
+                    g.line("    lu_cancel_mask_leave();")
+                }
             }
             if let e = g.info.enums.get(name) {
                 for v in e.variants {
@@ -405,7 +418,7 @@ fn (g: mut Gen) drop_function(t: Ty) {
                 if kind == HandleKind.Task && g.unwinds() {
                     // The last count of a task that panicked and was not waited for, and
                     // that no scope took the panic of: nobody can see it any more.
-                    inside = "if ((*v)->panic) lu_pan_report((*v)->panic); "
+                    inside = "if ((*v)->panic) lu_pan_report((*v)->panic); lu_cancel_release((*v)->tok); "
                 }
                 g.line("    if (*v && lu_rc_release(&(*v)->rc)) \{ {value}{inside}lu_free(*v); \}")
             }

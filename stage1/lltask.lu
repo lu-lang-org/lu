@@ -66,8 +66,11 @@ fn (g: LGen) block_layout(t: Ty) -> Layout {
             parts.push(g.lay(inner))
         }
         if g.unwind {
-            // How the task ended, when it panicked (`llunwind.lu`): last, so that no index moves.
+            // How the task ended, when it panicked (`llunwind.lu`): last, so that no index moves;
+            // then its cancellation token and whether a panic of it cancels the scope's other tasks.
             parts.push(word)
+            parts.push(word)
+            parts.push(byte)
         }
         return g.seq_layout(parts)
     }
@@ -120,6 +123,18 @@ fn (g: mut LGen) blk_field(t: Ty, blk: str, idx: int) -> str {
 /// The field of a task block that holds the panic that ended it (a program that unwinds).
 fn (g: mut LGen) panic_field(t: Ty, blk: str) -> str {
     let idx = if has_value(handle_inner(t)) { 7 } else { 6 }
+    return g.blk_field(t, blk, idx)
+}
+
+/// The field of a task block that holds its cancellation token (a program that unwinds).
+fn (g: mut LGen) tok_field(t: Ty, blk: str) -> str {
+    let idx = if has_value(handle_inner(t)) { 8 } else { 7 }
+    return g.blk_field(t, blk, idx)
+}
+
+/// The field of a task block that says a panic of the task cancels its scope.
+fn (g: mut LGen) failfast_field(t: Ty, blk: str) -> str {
+    let idx = if has_value(handle_inner(t)) { 9 } else { 8 }
     return g.blk_field(t, blk, idx)
 }
 
@@ -235,6 +250,10 @@ fn (g: mut LGen) drop_handle(t: Ty, kind: HandleKind, inner: Ty) {
             g.open(say)
             g.call_rt("pan_report", "ptr {rec}")
             g.enter(after)
+            // The block gives up its count of the task's token.
+            let tp = g.tok_field(t, blk)
+            let tok = g.val("load ptr, ptr {tp}")
+            g.call_rt("cancel_release", "ptr {tok}")
         }
         g.call_rt("free", "ptr {blk}")
         g.enter(no)
@@ -266,9 +285,38 @@ fn (g: mut LGen) clone_handle(t: Ty, kind: HandleKind, inner: Ty) {
 
 // ------------------------------------------------------------------- tasks
 
+/// The key in `helpers_done` (a set that no one reads with a name like this) that
+/// tells the next `spawn_task` that its value is not used: in a `scope`, nobody
+/// holds that handle, so a panic of the task cancels the scope's other tasks.
+const FAILFAST_KEY = " failfast"
+
+/// Before `ev(e)` of an expression whose value is dropped at once.
+fn (g: mut LGen) mark_failfast(e: Expr) {
+    if !g.unwind || g.task_scopes.len() == 0 {
+        return
+    }
+    match e.kind {
+        Spawn(c) => {
+            g.helpers_done.set(FAILFAST_KEY, true)
+        }
+        _ => {}
+    }
+}
+
+/// Whether the spawn being generated was marked; read before anything else is
+/// generated, so the spawns in its body do not see the mark.
+fn (g: mut LGen) take_failfast() -> bool {
+    let on = g.helpers_done.get(FAILFAST_KEY) ?? false
+    if on {
+        g.helpers_done.set(FAILFAST_KEY, false)
+    }
+    return on
+}
+
 /// `spawn { ... }`: the task block, with the body (a function value whose
 /// environment the thread frees), and the thread that runs it.
 fn (g: mut LGen) spawn_task(e: Expr, c: Closure) -> str {
+    let failfast = g.take_failfast()
     let task_ty = g.ety(e)
     if !g.ty_ok(task_ty) {
         return "null"
@@ -298,6 +346,13 @@ fn (g: mut LGen) spawn_task(e: Expr, c: Closure) -> str {
     if g.unwind {
         let panic_p = g.panic_field(task_ty, blk)
         g.ins("store ptr null, ptr {panic_p}")
+        // Its token hangs from the innermost scope's, else the spawner's (`failfast` is
+        // set by `dropped_spawn`, for a task spawned as a statement).
+        let tok = g.call_rt_val("cancel_new", "ptr", "")
+        let tok_p = g.tok_field(task_ty, blk)
+        g.ins("store ptr {tok}, ptr {tok_p}")
+        let ff_p = g.failfast_field(task_ty, blk)
+        g.ins("store i8 {if failfast { 1 } else { 0 }}, ptr {ff_p}")
     }
     if scoped {
         let sc = g.task_scopes[g.task_scopes.len() - 1]
@@ -326,8 +381,11 @@ fn (g: mut LGen) taskrun_helper(t: Ty) {
     let call_p = g.gep_at(fn_ty, fv, 1)
     let target = g.val("load ptr, ptr {call_p}")
     if g.unwind {
-        // A panic in this thread is recorded from here on, not fatal.
-        g.call_rt("task_enter", "")
+        // A panic in this thread is recorded from here on, not fatal; and the thread
+        // is the task of the token its spawner made.
+        let tok_p = g.tok_field(t, "%p")
+        let tok = g.val("load ptr, ptr {tok_p}")
+        g.call_rt("task_enter", "ptr {tok}")
     }
     if has_value(inner) {
         let rp = g.blk_field(t, "%p", 6)
@@ -348,7 +406,9 @@ fn (g: mut LGen) taskrun_helper(t: Ty) {
         // also leaves the capability and budget frames its body had entered.
         let panic_p = g.panic_field(t, "%p")
         let taken_p = g.blk_field(t, "%p", 2)
-        g.call_rt("task_leave", "ptr {panic_p}, ptr {taken_p}")
+        let tok_slot = g.tok_field(t, "%p")
+        let ff_p = g.failfast_field(t, "%p")
+        g.call_rt("task_leave", "ptr {panic_p}, ptr {taken_p}, ptr {tok_slot}, ptr {ff_p}")
     }
     let scoped_p = g.blk_field(t, "%p", 3)
     let is_scoped = g.load(scoped_p, "i8")
@@ -368,6 +428,7 @@ fn (g: mut LGen) scope_expr(e: Expr, body: Block) -> str {
     g.ins("store %lu_scope zeroinitializer, ptr {sc}")
     if g.unwind {
         // The scope's token: the tasks spawned in it hang from it.
+        g.call_rt("scope_open", "ptr {sc}")
     }
     g.task_scopes.push(sc)
     // The locals of the body die after the tasks are done with them.
@@ -485,6 +546,8 @@ fn (g: mut LGen) recv_expr(e: Expr, channel: Expr) -> str {
     let some = g.val("icmp ne i64 {ok}, 0")
     let flag = g.gep_at(t, out, 0)
     g.store(flag, "i8", some)
+    // A receive is a cancellation point: a cancel ends it like a close, and the task leaves.
+    g.pan_check()
     return out
 }
 
@@ -680,6 +743,8 @@ fn (g: mut LGen) each_chan(name: str, name_span: Span, iter: Expr, body: Block) 
     g.leave_scope()
     g.jump(head)
     g.open(done)
+    // A cancel while it waited ended the receive like a close: the task leaves.
+    g.pan_check()
 }
 
 // ----------------------------------------------------------------- handles
@@ -739,6 +804,15 @@ fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret
         return ""
     }
     if kind == HandleKind.Task {
+        if method == "cancel" {
+            // Asks the task, and what it spawned, to stop; the handle is only read.
+            if g.unwind {
+                let tp = g.tok_field(recv_ty, blk)
+                let tok = g.val("load ptr, ptr {tp}")
+                g.call_rt("cancel_fire", "ptr {tok}, i64 1")
+            }
+            return ""
+        }
         if g.unwind {
             return g.task_wait_unwinding(recv_ty, inner, method == "join", ops[0].v, blk, site, ret)
         }
@@ -884,6 +958,8 @@ fn (g: mut LGen) handle_with(e: Expr, receiver: Expr, args: []Arg) -> str {
         // If `f` panicked the Mutex is poisoned (its value may be half changed) and
         // unlocked before the task leaves: the check comes after the unlock.
         g.checks = false
+        // No cancellation point fires inside the closure (`mutex_after` lifts the mask).
+        g.call_rt("cancel_mask_enter", "")
         let r = g.call_ptr(target, result, ["ptr {env}"], [arg])
         g.checks = true
         g.call_rt("mutex_after", "ptr {lock}")

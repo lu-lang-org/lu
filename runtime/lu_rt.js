@@ -21,6 +21,9 @@ class $Panic {
         this.site = site;
         // Where a `wait()` or a `scope` passed a panic of a task on (lines of text), or "".
         this.note = note || "";
+        // A task that was cancelled ends with one of these (SPEC §9, "Cancellation"):
+        // it is not a failure, so nobody reports it.
+        this.cancelled = false;
     }
 }
 
@@ -464,7 +467,107 @@ class $Task {
         this.scoped = false;
         // Spawned as a statement: there is no handle, so nobody can wait for it.
         this.detached = false;
+        // Spawned as a statement of a `scope`: its panic cancels the scope's other tasks.
+        this.failfast = false;
+        // Its cancellation token (`main` has none and cannot be cancelled), and the one tasks
+        // spawned now hang from: the innermost open scope's, else its own.
+        this.tok = null;
+        this.cur = null;
+        // Above 0 while it runs the function of `Mutex.with`: no cancellation point fires.
+        this.mask = 0;
+        // Parked in a wait that a cancel can end, and what takes it out of that wait.
+        this.parked = false;
+        this.unpark = null;
     }
+}
+
+// ------------------------------------------------------------------ cancellation
+// A token is `{flag, parent, deadline, timer}`: a task or a `scope`. A task is cancelled
+// when its token or one of its parents is (flag: 1 asked, 2 a task of the scope panicked,
+// 3 the code of the scope panicked, 4 the time budget ran out). It stops at the next
+// wait it makes (or `task.check()`), by a panic with `cancelled` set.
+
+const $CANCEL = { cancel: true };
+const $WHY = ["", "", ": a task of its scope panicked", ": the code of its scope panicked", ": the budget ran out of time"];
+// The tasks that wait where a cancel can end the wait.
+const $parked = new Set();
+
+function $tok(parent) {
+    return { flag: 0, parent, deadline: 0, timer: undefined };
+}
+
+// Why `t` is cancelled, or 0.
+function $why(t) {
+    for (let k = t ? t.tok : null; k; k = k.parent) {
+        if (k.flag) return k.flag;
+        if (k.deadline && Date.now() >= k.deadline) return 4;
+    }
+    return 0;
+}
+
+// Like `$why`, but 0 while the task is masked (inside `Mutex.with`).
+function $due(t) {
+    return t && t.mask > 0 ? 0 : $why(t);
+}
+
+function $cancel_panic(reason) {
+    const p = new $Panic("task cancelled" + $WHY[reason || 1], "", "");
+    p.cancelled = true;
+    return p;
+}
+
+// A cancellation point that waits for nothing.
+function $check() {
+    const r = $due($cur);
+    if (r) throw $cancel_panic(r);
+}
+
+function $cancelled() {
+    return $why($cur) !== 0;
+}
+
+// The running task waits where `undo` can take it out.
+function $park(undo) {
+    const t = $cur;
+    t.parked = true;
+    t.unpark = undo;
+    $parked.add(t);
+}
+
+// Asks the tasks under `tok` to stop: those that wait are woken with `$CANCEL`.
+function $fire(tok, reason) {
+    if (tok.flag) return;
+    tok.flag = reason;
+    for (const t of Array.from($parked)) {
+        if (!t.parked || t.mask > 0) continue;
+        for (let k = t.tok; k; k = k.parent) {
+            if (k === tok) {
+                const undo = t.unpark;
+                $wake(t, $CANCEL);
+                if (undo) undo();
+                break;
+            }
+        }
+    }
+}
+
+// `t.cancel()`.
+function $cancel(t) {
+    if (t.tok) $fire(t.tok, 1);
+}
+
+function $mask(n) {
+    if ($cur) $cur.mask += n;
+}
+
+// A `scope` opens: the tasks spawned from now on hang from its token. It is the array
+// of its tasks, with the token and the one that was current before.
+function $scope_open() {
+    const tasks = [];
+    tasks.prev = $cur.cur;
+    tasks.tok = $tok($cur.cur);
+    $cur.cur = tasks.tok;
+    return tasks;
 }
 
 // Tasks that panicked, are not in a scope and may still be waited for, in the order
@@ -488,6 +591,11 @@ let $pending = 0;
 let $live = false;
 
 function $wake(t, v) {
+    if (t.parked) {
+        t.parked = false;
+        t.unpark = null;
+        $parked.delete(t);
+    }
     t.resume = v;
     $readyQ.push(t);
     $kick();
@@ -499,6 +607,11 @@ function $kick() {
 
 function $spawn(body, scope) {
     const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "", $cur ? $cur.budget : null);
+    if ($cur) {
+        // The token of the task hangs from the innermost scope's, else its spawner's.
+        t.tok = $tok($cur.cur);
+        t.cur = t.tok;
+    }
     if (scope) {
         scope.push(t);
         t.scoped = true;
@@ -511,6 +624,7 @@ function $spawn(body, scope) {
 function $spawn_detached(body, scope) {
     const t = $spawn(body, scope);
     if (!scope) t.detached = true;
+    else t.failfast = true;
     return t;
 }
 
@@ -533,6 +647,8 @@ function $loop() {
                 // A panic ends the task it happens in; `main`'s ends the program.
                 if (e instanceof $Panic && t !== $mainTask) {
                     t.panic = e;
+                    // A task spawned as a statement of a scope: its panic stops the others.
+                    if (t.failfast && !e.cancelled && t.tok && t.tok.parent) $fire(t.tok.parent, 2);
                     $finish(t, undefined);
                     continue;
                 }
@@ -557,7 +673,8 @@ function $finish(t, v) {
     const waited = t.waiters.length > 0;
     for (const w of t.waiters) $wake(w, undefined);
     t.waiters = [];
-    if (t.panic && !t.scoped && !waited) {
+    // (A cancelled task is not a failure nobody saw: it is silent.)
+    if (t.panic && !t.panic.cancelled && !t.scoped && !waited) {
         // Nobody waits for it now: a task with no handle is reported at once, and one
         // with a handle if nobody has waited for it by the time `main` returns.
         if (t.detached) {
@@ -603,7 +720,10 @@ function $take_panic(t) {
 // What a `wait()` or a scope that passes the panic of a task on throws in the waiter.
 function $rethrow(p, where, in_scope) {
     const at = (in_scope ? "in a task of the scope that ended at " : "in a task waited for at ") + where;
-    return new $Panic(p.message, p.site, p.note ? p.note + "\n  " + at : at);
+    const q = new $Panic(p.message, p.site, p.note ? p.note + "\n  " + at : at);
+    // A waiter that is cancelled too stays cancelled (its child stopped because of it).
+    if (p.cancelled && $cancelled()) q.cancelled = true;
+    return q;
 }
 
 function $crash(e) {
@@ -641,25 +761,32 @@ function $main(entry, fallible) {
 
 // --------------------------------------------------------------------- waiting
 
-function* $task_done(t) {
+// With `cancellable` (`wait`, `join`), a task that was cancelled before the awaited one
+// ended leaves by a panic; the end of a `scope` is not a cancellation point.
+function* $task_done(t, cancellable) {
     if (!t.done) {
-        t.waiters.push($cur);
-        yield;
+        const me = $cur;
+        if (cancellable) $check();
+        t.waiters.push(me);
+        if (cancellable) $park(() => t.waiters.splice(t.waiters.indexOf(me), 1));
+        const v = yield;
+        if (v === $CANCEL) throw $cancel_panic($why(me));
     }
 }
 
 // `t.wait()`: a task that panicked passes its panic on to the waiter.
 function* $wait(t, site) {
-    yield* $task_done(t);
+    yield* $task_done(t, true);
     if (t.panic) throw $rethrow($take_panic(t), site, false);
     return t.result;
 }
 
 // `t.join()`: the panic of the task as an error.
 function* $join(t) {
-    yield* $task_done(t);
+    yield* $task_done(t, true);
     if (t.panic) {
         const p = $take_panic(t);
+        if (p.cancelled) return $fail($error(p.message));
         return $fail($error("task panicked: " + p.message + (p.site ? " (at " + p.site + ")" : "")));
     }
     return $ok(t.result);
@@ -668,13 +795,23 @@ function* $join(t) {
 // Waits for every task of a scope. Gives the first panic (in the order the tasks
 // were spawned) that nobody observed; the others are reported. With `all`, they all are.
 function* $scope_join(tasks, all) {
-    for (const t of tasks) yield* $task_done(t);
+    for (const t of tasks) yield* $task_done(t, false);
     let first = null;
     for (const t of tasks) {
         if (!t.panic) continue;
         const p = $take_panic(t);
+        if (p.cancelled) continue; // a cancelled task is not a panic nobody saw
         if (!first && !all) first = p;
         else $report(p);
+    }
+    // Its tasks are done: the scope's token is no longer the parent of new ones.
+    if (tasks.tok) {
+        if (tasks.tok.timer !== undefined) {
+            clearTimeout(tasks.tok.timer);
+            tasks.tok.timer = undefined;
+            $pending--;
+        }
+        $cur.cur = tasks.prev;
     }
     return first;
 }
@@ -689,10 +826,15 @@ function $scope_rethrow(p, site) {
 // ends the program at once) the scope's tasks finish first, as natively. They may
 // borrow what the scope's code owns.
 function* $scope_fail(tasks, e) {
-    if (e instanceof $Panic && $cur !== $mainTask) yield* $scope_join(tasks, true);
+    if (e instanceof $Panic && $cur !== $mainTask) {
+        // The scope's own code panicked: its tasks stop (a cancel of this task reaches them anyway).
+        if (!e.cancelled && tasks.tok) $fire(tasks.tok, 3);
+        yield* $scope_join(tasks, true);
+    }
 }
 
 function* $sleep(ms) {
+    $check();
     if (ms <= 0) {
         // Other tasks run first: one thread runs every task.
         $readyQ.push($cur);
@@ -701,11 +843,16 @@ function* $sleep(ms) {
     }
     const t = $cur;
     $pending++;
-    setTimeout(() => {
+    const timer = setTimeout(() => {
         $pending--;
         $wake(t, undefined);
     }, Math.min(ms, 2147483647));
-    yield;
+    $park(() => {
+        clearTimeout(timer);
+        $pending--;
+    });
+    const v = yield;
+    if (v === $CANCEL) throw $cancel_panic($why(t));
 }
 
 function $now() {
@@ -823,18 +970,30 @@ function $try_recv(ch) {
 }
 
 function* $send(ch, v, site) {
+    $check();
     if (ch.closed) $panic("send on a closed channel", site);
     if ($try_send(ch, v)) return;
-    ch.sendq.push({ t: $cur, sel: null, i: 0, v });
-    if ((yield) === $CLOSED) $panic("send on a closed channel", site);
+    const me = $cur;
+    const entry = { t: me, sel: null, i: 0, v };
+    ch.sendq.push(entry);
+    $park(() => ch.sendq.remove(entry));
+    const r = yield;
+    if (r === $CANCEL) throw $cancel_panic($why(me));
+    if (r === $CLOSED) $panic("send on a closed channel", site);
 }
 
 // The value, or $CLOSED once the channel is closed and empty.
 function* $recv(ch) {
+    $check();
     const r = $try_recv(ch);
     if (r !== $NOTREADY) return r;
-    ch.recvq.push({ t: $cur, sel: null, i: 0, v: undefined });
-    return yield;
+    const me = $cur;
+    const entry = { t: me, sel: null, i: 0, v: undefined };
+    ch.recvq.push(entry);
+    $park(() => ch.recvq.remove(entry));
+    const v = yield;
+    if (v === $CANCEL) throw $cancel_panic($why(me));
+    return v;
 }
 
 function $close(ch, site) {
@@ -851,6 +1010,7 @@ let $rotate = 0;
 // `{i, v}`: the case taken (`cases.length` for the timeout) and the value
 // received (or $CLOSED).
 function* $select(cases, timeout, site) {
+    $check();
     const n = cases.length;
     const start = n > 0 ? $rotate++ % n : 0;
     for (let k = 0; k < n; k++) {
@@ -885,7 +1045,18 @@ function* $select(cases, timeout, site) {
             }
         }, Math.min(timeout, 2147483647));
     }
+    $park(() => {
+        // Cancelled while it waits: every case leaves its channel's queue, and the timer stops.
+        sel.done = true;
+        if (sel.timer !== undefined) {
+            clearTimeout(sel.timer);
+            sel.timer = undefined;
+            $pending--;
+        }
+        for (let i = 0; i < n; i++) (cases[i].send ? cases[i].ch.sendq : cases[i].ch.recvq).remove(entries[i]);
+    });
     const r = yield;
+    if (r === $CANCEL) throw $cancel_panic($why(t));
     // The cases not taken leave their channels' queues.
     for (let i = 0; i < n; i++) {
         if (i !== r.i) (cases[i].send ? cases[i].ch.sendq : cases[i].ch.recvq).remove(entries[i]);
@@ -910,13 +1081,17 @@ class $Mutex {
 const $POISONED = "the Mutex is poisoned: a task panicked while holding it";
 
 function* $lock(m, site) {
+    $check();
     if (!m.locked) {
         m.locked = true;
         m.owner = $cur;
     } else {
         if (m.owner === $cur) $panic("the Mutex is already locked by this task", site);
-        m.q.push($cur);
-        yield; // the lock is handed over: this task owns it when it runs again
+        const me = $cur;
+        m.q.push(me);
+        $park(() => m.q.remove(me));
+        // The lock is handed over: this task owns it when it runs again.
+        if ((yield) === $CANCEL) throw $cancel_panic($why(me));
     }
     if (m.poisoned) {
         $unlock(m);
@@ -926,6 +1101,7 @@ function* $lock(m, site) {
 
 // `with` was left by an exception `e`: a panic poisons the Mutex; either way it is unlocked.
 function $poison(m, e) {
+    $mask(-1);
     if (e instanceof $Panic) m.poisoned = true;
     $unlock(m);
 }
@@ -1000,6 +1176,27 @@ function $budget_push(b) {
     const now = Date.now();
     if (b.active++ === 0) b.since = now;
     $cur.budget = { b, parent: $cur.budget };
+}
+
+// `scope(Limits{ time: d })` only (`budget__enter`, after the push): the tasks of the scope
+// that opens are cancelled when the time of its budget is up (SPEC §9, "Cancellation").
+// Other pushes (an agent's `limits`) do not touch the token of the scope they run in.
+function $budget_deadline() {
+    const f = $cur.budget;
+    if (!f) return;
+    const b = f.b;
+    const now = Date.now();
+    const left = b.lim_ms > 0 ? Math.max(0, b.lim_ms - $budget_elapsed(b, now)) : -1;
+    const sc = $cur.cur;
+    if (left >= 0 && sc && sc !== $cur.tok && !sc.deadline) {
+        sc.deadline = now + left;
+        $pending++;
+        sc.timer = setTimeout(() => {
+            sc.timer = undefined;
+            $pending--;
+            $fire(sc, 4);
+        }, Math.min(left, 2147483647));
+    }
 }
 
 function $budget_pop() {

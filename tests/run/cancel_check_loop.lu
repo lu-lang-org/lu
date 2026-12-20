@@ -1,0 +1,41 @@
+// js: no, a task that does not wait is not preempted in JavaScript, so a cancel never arrives
+// wasm: no, tasks are coroutines there: a loop that does not wait is not preempted
+// A loop that never waits stops with `task.check()`; one that looks at
+// `task.cancelled()` can finish cleanly instead.
+import "std/task"
+import "std/time"
+
+fn main() {
+    let started = chan[int](2)
+    let a = spawn {
+        started <- 1
+        var n = 0
+        for {
+            n += 1
+            task.check()
+        }
+        return n
+    }
+    let b = spawn {
+        started <- 1
+        var n = 0
+        for !task.cancelled() {
+            n += 1
+        }
+        return -1
+    }
+    let x = <-started
+    let y = <-started
+    time.sleep(50ms)
+    a.cancel()
+    b.cancel()
+    let ra = a.join() or err {
+        print("check: {err.message()}")
+        0
+    }
+    let rb = b.join() or err {
+        print("cancelled(): {err.message()}")
+        0
+    }
+    print("ra {ra} rb {rb}")
+}

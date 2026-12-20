@@ -529,6 +529,9 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // The key of the tool call a task runs (`durable.key()`); "" is none.
         "sys.task_key_set" => FnSig{ params: [param("key", Ty.Str)], ret: Ty.Unit }
         "sys.task_key" => FnSig{ params: [], ret: Ty.Str }
+        // Cancellation (`std/task`): whether this task was asked to stop, and a point where it stops.
+        "sys.task_cancelled" => FnSig{ params: [], ret: Ty.Bool }
+        "sys.task_check" => FnSig{ params: [], ret: Ty.Unit }
         // A text that no other call gives, for the header of a durable run.
         "sys.nonce" => FnSig{ params: [], ret: Ty.Str }
         // Budgets (`std/budget`). A budget is a handle (`Atomic[int]` to the compiler);
@@ -536,6 +539,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.budget_new" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int), param("ms", Ty.Int)], ret: Ty.Handle(HandleKind.Atomic, Ty.Int) }
         "sys.budget_push" => FnSig{ params: [param("budget", Ty.Handle(HandleKind.Atomic, Ty.Int))], ret: Ty.Unit }
         "sys.budget_pop" => FnSig{ params: [], ret: Ty.Unit }
+        "sys.budget_deadline" => FnSig{ params: [], ret: Ty.Unit }
         "sys.budget_check" => FnSig{ params: [], ret: Ty.Str }
         "sys.budget_charge" => FnSig{ params: [param("tokens", Ty.Int), param("micro_usd", Ty.Int)], ret: Ty.Str }
         "sys.budget_time" => FnSig{ params: [param("ms", Ty.Int), param("solo", Ty.Bool)], ret: Ty.Str }
@@ -676,6 +680,10 @@ fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
             // Like `wait`, but a panic in the task is an `Error`, not a panic in the waiter.
             if name == "join" {
                 return MethodSig{ recv_mode: Mode.Own, params: [], ret: fallible(inner.clone()) }
+            }
+            // Asks the task (and what it spawned) to stop; the handle is only read.
+            if name == "cancel" {
+                return read_method([], Ty.Unit)
             }
         }
         Mutex => {

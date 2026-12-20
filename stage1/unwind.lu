@@ -112,6 +112,26 @@ fn (g: mut Gen) caps_frame_close() {
     }
 }
 
+/// `c`, the C of a `spawn` whose value is not used: in a `scope`, nobody holds the
+/// handle of such a task, so its panic is the scope's, and the siblings are
+/// cancelled when it happens (SPEC §9, "Cancellation"). `spawn_task` wrote
+/// `failfast = false`; this turns it on.
+fn (g: Gen) failfast_spawn(e: Expr, c: str) -> str {
+    if !g.unwinds() || g.task_scopes.len() == 0 {
+        return c
+    }
+    match e.kind {
+        Spawn(closure) => {
+            let off = "->failfast = false;"
+            if let i = c.find(off) {
+                return c.slice(0, i) + "->failfast = true;" + c.slice(i + off.len(), c.len())
+            }
+        }
+        _ => {}
+    }
+    return c
+}
+
 /// Whether the program being generated unwinds.
 fn (g: Gen) unwinds() -> bool {
     return g.fn_ref_thunks.has(UNWIND_KEY)
@@ -344,6 +364,8 @@ fn (g: Gen) can_panic(e: Expr) -> bool {
             !is_float(lt) && ((op == "+" && !is_str(lt)) || op == "-" || op == "*" || op == "/" || op == "%")
         }
         Send(channel, value) => true
+        // A receive is a cancellation point (`lu_chan_recv` records the cancel and gives up).
+        Recv(channel) => true
         ChanNew(item, cap) => true
         _ => false
     }
@@ -440,11 +462,13 @@ fn (g: mut Gen) task_wait(recv_ty: Ty, inner: Ty, r: str, line: int) -> str {
     let t = g.fresh("t_handle")
     let release = "lu_drop_{type_key(recv_ty)}(&{t});"
     let rethrow = "if ({t}->panic) \{ lu_panic_rec *t_p = {t}->panic; {t}->panic = NULL; lu_pan_rethrow(t_p, {line}, false); \}"
+    // The wait is a cancellation point: a waiter that was cancelled before the task
+    // ended gives up the handle (the task goes on, and its result dies with it) and leaves.
     if c_has_value(inner) {
         let value = c_type(inner)
-        return g.unwinding("(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {value} t_v = \{0\}; {rethrow} else \{ t_v = {t}->result; \} {t}->taken = true; {release} t_v; \})", inner)
+        return g.unwinding("(\{ {c} {t} = {r}; lu_task_wait_c(&{t}->done); {value} t_v = \{0\}; if (!LU_PANICKING()) \{ {rethrow} else \{ t_v = {t}->result; \} {t}->taken = true; \} {release} t_v; \})", inner)
     }
-    return g.unwinding("(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {rethrow} {release} \})", inner)
+    return g.unwinding("(\{ {c} {t} = {r}; lu_task_wait_c(&{t}->done); if (!LU_PANICKING()) \{ {rethrow} \} {release} \})", inner)
 }
 
 /// `t.join()`: the result of the task, or the panic that ended it as an `Error`
@@ -455,10 +479,12 @@ fn (g: mut Gen) task_join(recv_ty: Ty, inner: Ty, r: str) -> str {
     let res = c_type(fallible(inner.clone()))
     let release = "lu_drop_{type_key(recv_ty)}(&{t});"
     let failed = "if ({t}->panic) \{ t_j = (({res})\{.ok = false, .err = ((lu_error)\{lu_pan_message({t}->panic)\})\}); {t}->panic = NULL; \}"
+    // Like `wait`, the join is a cancellation point (see `task_wait`).
+    let fallible_inner = fallible(inner.clone())
     if c_has_value(inner) {
-        return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {res} t_j; {failed} else \{ t_j = (({res})\{.ok = true, .value = {t}->result\}); \} {t}->taken = true; {release} t_j; \})"
+        return g.unwinding("(\{ {c} {t} = {r}; lu_task_wait_c(&{t}->done); {res} t_j = \{0\}; if (!LU_PANICKING()) \{ {failed} else \{ t_j = (({res})\{.ok = true, .value = {t}->result\}); \} {t}->taken = true; \} {release} t_j; \})", fallible_inner)
     }
-    return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {res} t_j; {failed} else \{ t_j = (({res})\{.ok = true\}); \} {release} t_j; \})"
+    return g.unwinding("(\{ {c} {t} = {r}; lu_task_wait_c(&{t}->done); {res} t_j = \{0\}; if (!LU_PANICKING()) \{ {failed} else \{ t_j = (({res})\{.ok = true\}); \} \} {release} t_j; \})", fallible_inner)
 }
 
 /// `xs.map(f)`, `filter`, `find`, `any` and `all` in a program that unwinds: the
@@ -521,11 +547,13 @@ fn (g: mut Gen) mutex_method(recv_ty: Ty, inner: Ty, method: str, cs: []str, lin
 /// unlocked; every later use of it panics.
 fn (g: mut Gen) mutex_with(head: str, t: str, result: Ty, call: str, line: int) -> str {
     let lock = "lu_mutex_lock(&{t}->mu, {line})"
-    let after = "if (LU_PANICKING()) lu_mutex_poison(&{t}->mu); lu_mutex_unlock(&{t}->mu);"
+    // No cancellation point fires inside the closure (the request stays pending until
+    // the lock is released), so a cancel never leaves the value half changed.
+    let after = "lu_cancel_mask_leave(); if (LU_PANICKING()) lu_mutex_poison(&{t}->mu); lu_mutex_unlock(&{t}->mu);"
     if !c_has_value(result) {
-        return g.unwinding("(\{ {head}if ({lock}) \{ {call}; {after} \} \})", result)
+        return g.unwinding("(\{ {head}if ({lock}) \{ lu_cancel_mask_enter(); {call}; {after} \} \})", result)
     }
-    return g.unwinding("(\{ {head}{c_type(result)} t_r = \{0\}; if ({lock}) \{ t_r = {call}; {after} \} t_r; \})", result)
+    return g.unwinding("(\{ {head}{c_type(result)} t_r = \{0\}; if ({lock}) \{ lu_cancel_mask_enter(); t_r = {call}; {after} \} t_r; \})", result)
 }
 
 /// A `scope` opens in a program that unwinds. The marker (`SCOPE_JOIN`) is a
@@ -534,7 +562,9 @@ fn (g: mut Gen) mutex_with(head: str, t: str, result: Ty, call: str, line: int) 
 /// may borrow) and ends the budget the scope opened.
 fn (g: mut Gen) scope_marker_push(sc: str, budget: bool) {
     let pop = if budget { " lu_budget_pop();" } else { "" }
-    g.cleanups.push(Cleanup{ key: SCOPE_JOIN, c_name: "", ty: Ty.Unit, after: "lu_scope_wait(&{sc});{pop}" })
+    // Leaving because the scope's own code panicked cancels its tasks (they would
+    // otherwise run to their end, or never end); any other way out only waits.
+    g.cleanups.push(Cleanup{ key: SCOPE_JOIN, c_name: "", ty: Ty.Unit, after: "lu_scope_unwound(&{sc}); lu_scope_wait(&{sc});{pop}" })
 }
 
 /// The end of a `scope` whose body ran to its end, in a program that unwinds:

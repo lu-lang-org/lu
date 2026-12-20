@@ -1,0 +1,58 @@
+// Cancelling the task that asks an agent stops what the ask is waiting for: a tool that
+// sleeps (its task inherits the cancel), or a model call that never answers. The ask
+// ends with "task cancelled" and the program does not wait for either.
+import "std/ai"
+import "std/time"
+
+/// Waits for a long time.
+fn wait_long() -> str {
+    time.sleep(60s)
+    return "late"
+}
+
+struct CallsTool {
+    n: Atomic[int]
+}
+
+fn (m: CallsTool) complete(request: ModelRequest) -> ModelResponse! {
+    if m.n.add(1) == 1 {
+        let input = json("\{\}")?
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: "a", name: "wait_long", input: input }] }
+    }
+    return ModelResponse{ text: "done", tool_calls: [] }
+}
+
+struct Silent {
+    n: Atomic[int]
+}
+
+fn (m: Silent) complete(request: ModelRequest) -> ModelResponse! {
+    time.sleep(60s)
+    return ModelResponse{ text: "late", tool_calls: [] }
+}
+
+fn main() {
+    let start = time.now_ms()
+    let with_tool: Agent[str] = Agent{
+        model: CallsTool{ n: Atomic(0) },
+        instructions: "Use the tool.",
+        tools: [ai.tool(wait_long)],
+    }
+    let a = spawn {
+        return with_tool.ask("go") or err { "tool: {err.message()}" }
+    }
+    let quiet: Agent[str] = Agent{
+        model: Silent{ n: Atomic(0) },
+        instructions: "Never answers.",
+        tools: [],
+    }
+    let b = spawn {
+        return quiet.ask("go") or err { "model: {err.message()}" }
+    }
+    time.sleep(200ms)
+    a.cancel()
+    b.cancel()
+    print(a.join() or err { "a: {err.message()}" })
+    print(b.join() or err { "b: {err.message()}" })
+    print("fast: {time.now_ms() - start < 20000}")
+}

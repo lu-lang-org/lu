@@ -1,0 +1,53 @@
+// A cancel does not interrupt `Mutex.with`: the closure runs to its end (even when it
+// waits), the lock is released, the Mutex is not poisoned, and the task stops at its
+// next wait. A task that waits for a Mutex another task holds is a cancellation point.
+import "std/time"
+
+fn main() {
+    let m = Mutex(0)
+    let ch = chan[int]()
+    let holder = spawn {
+        m.with(fn(v: mut int) {
+            let x = <-ch
+            v = 5 + (x ?? 0)
+        })
+        // The next wait: here the cancel is found.
+        time.sleep(10s)
+        return 1
+    }
+    time.sleep(40ms)
+    holder.cancel()
+    time.sleep(40ms)
+    ch <- 1
+    let r = holder.join() or err {
+        print("holder: {err.message()}")
+        0
+    }
+    print("value {m.get()} r {r}")
+
+    // Waiting for a lock that is held.
+    let n = Mutex(0)
+    let release = chan[int]()
+    let owner = spawn {
+        n.with(fn(v: mut int) {
+            let x = <-release
+            v = 1
+        })
+    }
+    time.sleep(40ms)
+    let waiter = spawn {
+        n.with(fn(v: mut int) {
+            v = 100
+        })
+        return 1
+    }
+    time.sleep(40ms)
+    waiter.cancel()
+    let w = waiter.join() or err {
+        print("waiter: {err.message()}")
+        0
+    }
+    release <- 1
+    owner.join() or err {}
+    print("n {n.get()} w {w}")
+}

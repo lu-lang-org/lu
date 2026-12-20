@@ -1,0 +1,23 @@
+// std/task: cancellation seen from inside a task (SPEC §9, "Cancellation"),
+// written in Lu over the primitives of `std/sys`.
+//
+// `t.cancel()` asks a task to stop; the task stops the next time it waits (a
+// channel, `select`, `time.sleep`, `wait()`, `join()`, a `Mutex`, a request) or
+// at a `task.check()`. These two functions are for the code that wants to know
+// sooner: a long loop that never waits, or a task that wants to tidy up first.
+
+import "std/sys"
+
+/// Whether this task was asked to stop (by `cancel()`, by the task or scope it was
+/// spawned under, or by a time budget that ran out). It never stops the task by
+/// itself, so the task can finish what it is doing. Always `false` in `main`.
+fn task__cancelled() -> bool {
+    return sys.task_cancelled()
+}
+
+/// A cancellation point that does nothing else: if this task was asked to stop, it
+/// stops here, as it would at its next wait. A no-op in `main`, and inside the
+/// function passed to `Mutex.with`.
+fn task__check() {
+    sys.task_check()
+}

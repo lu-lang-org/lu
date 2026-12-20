@@ -1,0 +1,29 @@
+// Cancelling a task that has finished does nothing: `join()` still gives its value. A
+// task that finishes before it reaches a wait is not cancelled either (`cancel` only
+// asks; the task stops at its next wait).
+import "std/time"
+
+fn main() {
+    let t = spawn {
+        return 42
+    }
+    time.sleep(30ms)
+    t.cancel()
+    let a = t.join() or err { -1 }
+    print("finished: {a}")
+
+    // Nothing in this task waits, so the cancel finds it already done.
+    let u = spawn {
+        var n = 0
+        for i in 0..1000 {
+            n += i
+        }
+        return n
+    }
+    u.cancel()
+    let b = u.join() or err {
+        print("stopped: {err.message()}")
+        -1
+    }
+    print("sum: {b}")
+}

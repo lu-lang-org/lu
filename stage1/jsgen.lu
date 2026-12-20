@@ -1411,7 +1411,8 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
         }
         Scope(body) => {
             let sc = g.fresh("t")
-            g.line("const {sc} = [];")
+            // The array of the scope's tasks, with its cancellation token (`$scope_open`).
+            g.line("const {sc} = $scope_open();")
             g.task_scopes.push(sc)
             // A panic in the scope's own code still waits for its tasks (they may
             // borrow what the code owns), and its budget ends after them.
@@ -1861,6 +1862,8 @@ fn (g: mut JsGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg,
         }
         let lock = g.yield_call("$lock({m}, {site})")
         g.effect(lock)
+        // No cancellation point fires inside the function (`$poison` or `$mask(-1)` lifts the mask).
+        g.line("$mask(1);")
         let call = g.yield_call("{f}({m})")
         let result = g.info.ty(e)
         // A panic inside poisons the Mutex (and releases it); the lock is not
@@ -1873,6 +1876,7 @@ fn (g: mut JsGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg,
         } else {
             g.line("try \{ {call}; \} catch (e) \{ $poison({m}, e); throw e; \}")
         }
+        g.line("$mask(-1);")
         g.line("$unlock({m});")
         return r
     }
@@ -1980,6 +1984,9 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
         return "$close({r}, {site})"
     }
     if kind == HandleKind.Task {
+        if method == "cancel" {
+            return "$cancel({r})"
+        }
         if method == "join" {
             return g.yield_call("$join({r})")
         }
@@ -2254,6 +2261,9 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.budget_push" {
         return "$budget_push({v[0]})"
     }
+    if key == "sys.budget_deadline" {
+        return "$budget_deadline()"
+    }
     if key == "sys.budget_pop" {
         return "$budget_pop()"
     }
@@ -2286,6 +2296,16 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     }
     if key == "sys.task_key" {
         return "$task_key()"
+    }
+    if key == "sys.hung_up" {
+        return "false"
+    }
+    if key == "sys.task_cancelled" {
+        return "$cancelled()"
+    }
+    if key == "sys.task_check" {
+        g.effect("$check()")
+        return "undefined"
     }
     // The crash point is a test hook of the native side: it does nothing here.
     if key == "sys.durable_crash_point" {

@@ -1,0 +1,21 @@
+// A panic in the code of a `scope` (not in one of its tasks) cancels the tasks of the
+// scope too: a task blocked on a channel stops, instead of the scope waiting for it
+// for ever. The panic reaches the task that holds the scope, which `join()` reports.
+import "std/time"
+
+fn main() {
+    let ch = chan[int]()
+    let outer = spawn {
+        scope {
+            spawn {
+                let v = <-ch
+                print("not reached")
+            }
+            time.sleep(30ms)
+            panic("body failed")
+        }
+        print("not reached either")
+    }
+    outer.join() or err { print("outer: {err.message().split(" (at ")[0]}") }
+    print("end")
+}

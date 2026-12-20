@@ -896,7 +896,7 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                     var scoped = " bool scoped; bool fin;"
                     if g.unwinds() {
                         // How the task ended, when it panicked (see `unwind.lu`).
-                        scoped += " lu_panic_rec *panic;"
+                        scoped += " lu_panic_rec *panic; lu_cancel *tok; bool failfast;"
                     }
                     g.line("struct {c}_s \{ {rc}bool done;{taken}{scoped} {body} body;{result} \};")
                     var run = if has { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
@@ -910,9 +910,11 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                         // This thread's panics are recorded, not fatal. A task that panicked
                         // returned a zero result, which nobody must drop; it also leaves
                         // the capability and budget frames its body had entered.
-                        run = "lu_catchable = true; {run}"
+                        // Its token is the one its spawner made (see `spawn_task`); a task that
+                        // ends with a panic of its own, spawned as a statement, cancels its scope.
+                        run = "lu_catchable = true; lu_cancel_enter(t->tok); {run}"
                         let drop_nothing = if has { " t->taken = true;" } else { "" }
-                        run += " if (lu_pan_cur) \{ t->panic = lu_pan_take();{drop_nothing} lu_caps_leave(lu_caps_base); lu_budget_leave(lu_budget_base); \}"
+                        run += " if (lu_pan_cur) \{ t->panic = lu_pan_take();{drop_nothing} lu_caps_leave(lu_caps_base); lu_budget_leave(lu_budget_base); if (t->failfast && t->panic->kind == 0) lu_cancel_fire(t->tok->parent, LU_CANCEL_SIBLING); \}"
                     }
                     finish = "lu_task_finish_then(&t->done, t->scoped ? &t->fin : NULL, lu_taskrel_{type_key(t)}, t);"
                     g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} {finish} return NULL; \}")
@@ -1778,8 +1780,9 @@ fn (g: mut Gen) discard(e: Expr) {
             g.line("\}")
         }
         _ => {
-            let c = g.expr(e)
+            var c = g.expr(e)
             let ty = g.info.final_ty(e)
+            c = g.failfast_spawn(e, c)
             if c_has_value(ty) {
                 if needs_drop(g.info, ty) && owned_rvalue(g.info, e) {
                     // The result is owned by no one: it dies at once.
@@ -1997,7 +2000,13 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 g.scopes.push({})
                 let x = g.declare(name, false)
                 g.line("    {c_type(received)} {x};")
-                g.line("    if (!lu_chan_recv({t_chan}, &{x})) break;")
+                if g.unwinds() {
+                    // A cancel while it waits ends the receive like a close, and the task leaves.
+                    let leave = g.leave_if_panicking()
+                    g.line("    if (!lu_chan_recv({t_chan}, &{x})) \{ {leave} break; \}")
+                } else {
+                    g.line("    if (!lu_chan_recv({t_chan}, &{x})) break;")
+                }
                 // What is received belongs to the loop body.
                 let mark = g.cleanups.len()
                 g.loops.push(mark)
@@ -2545,6 +2554,8 @@ fn (g: mut Gen) scope_expr(body: Block, line: int) -> str {
     let saved = g.begin_flat()
     g.line("lu_scope {sc} = \{0\};")
     if g.unwinds() {
+        // The scope's token: the tasks spawned in it hang from it (see `lu_scope_open`).
+        g.line("lu_scope_open(&{sc});")
     }
     g.task_scopes.push(sc)
     // The locals of the body die after the tasks are done with them.
@@ -3098,7 +3109,9 @@ fn (g: mut Gen) spawn_task(e: Expr, closure: Closure) -> str {
         count = "{t}->rc = {counts}; {t}->scoped = {scoped}; {t}->fin = false; "
     }
     if g.unwinds() {
-        count += "{t}->panic = NULL; "
+        // The token of the task hangs from the innermost scope's, else the spawner's.
+        // `failfast` is set by `discard`, for a task spawned as a statement.
+        count += "{t}->panic = NULL; {t}->tok = lu_cancel_new(lu_cancel_cur); {t}->failfast = false; "
     }
     if g.task_scopes.len() > 0 {
         let scope_c = g.task_scopes[g.task_scopes.len() - 1]
@@ -3296,6 +3309,13 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
     if kind == HandleKind.Task {
         // `wait()` takes the result and gives up the handle.
         let release = "lu_drop_{type_key(recv_ty)}(&{t});"
+        if method == "cancel" {
+            // Asks the task, and what it spawned, to stop; the handle is only read.
+            if g.unwinds() {
+                return "lu_cancel_fire(({r})->tok, LU_CANCEL_ASKED)"
+            }
+            return "((void)({r}))"
+        }
         if method == "join" {
             return g.task_join(recv_ty, inner, r)
         }
@@ -3939,7 +3959,8 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         return g.sys_call(name, cs, out, err, ok)
     }
     if key == "time.sleep" {
-        return "lu_sleep_ms({cs[0]})"
+        // A cancellation point: a task that is cancelled while it sleeps leaves here.
+        return g.unavailable_guard("lu_sleep_ms({cs[0]})", Ty.Unit)
     }
     if key == "time.now_ms" {
         return "lu_time_now_ms()"
@@ -4136,12 +4157,15 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
     return match name {
         "durable_close" => "lu_durable_close({cs[0]})"
         "durable_crash_point" => "lu_durable_crash_point({cs[0]}, {cs[1]}, {cs[2]})"
+        "task_cancelled" => "lu_task_cancelled()"
+        "task_check" => g.unavailable_guard("lu_task_check()", Ty.Unit)
         "task_key_set" => "lu_task_key_set({cs[0]})"
         "task_key" => "lu_task_key()"
         "nonce" => "lu_nonce()"
         "budget_new" => "lu_budget_new({cs[0]}, {cs[1]}, {cs[2]})"
         "budget_push" => "lu_budget_push({cs[0]})"
         "budget_pop" => "lu_budget_pop()"
+        "budget_deadline" => "lu_budget_scope_deadline()"
         "budget_check" => "lu_budget_check()"
         "budget_charge" => "lu_budget_charge({cs[0]}, {cs[1]})"
         "budget_time" => "lu_budget_time({cs[0]}, {cs[1]})"

@@ -1,6 +1,7 @@
 // The time of a budget counts while the tasks of its scope run (SPEC §10,
 // "Budgets"): the scope waits for them, and only then leaves the budget. A task
-// that nobody waits for is still inside the budget when its time is up.
+// that nobody waits for is still inside the budget when its time is up. (A task that
+// waits is cancelled when the time is up, SPEC §9, "Cancellation", so this one computes.)
 import "std/time"
 
 fn name(limit: ?Limit) -> str {
@@ -18,7 +19,11 @@ fn main() {
     let b = Budget(Limits{ time: 50ms })
     scope(b) {
         let t = spawn {
-            time.sleep(200)
+            let until = time.now_ms() + 200
+            var turns = 0
+            for time.now_ms() < until {
+                turns += 1
+            }
             budget.check() or err {
                 print("check failed: {err.message()}")
                 return

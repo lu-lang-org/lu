@@ -1,0 +1,29 @@
+// A task that is cancelled while it waits for a child it spawned (the cancel reaches the child
+// too, which may finish first) is cancelled, every time: it is not turned into a panic by the
+// child's cancel. `join()` says "task cancelled", never "task panicked".
+import "std/time"
+
+fn main() {
+    var ok = 0
+    var bad = 0
+    for i in 0..100 {
+        let p = spawn {
+            let c = spawn {
+                time.sleep(10s)
+                return 1
+            }
+            return c.wait()
+        }
+        time.sleep(1ms)
+        p.cancel()
+        let r = p.join() or err {
+            if err.message().starts_with("task cancelled") && !err.message().contains("panicked") {
+                ok += 1
+            } else {
+                bad += 1
+            }
+            0
+        }
+    }
+    print("cancelled {ok} other {bad}")
+}

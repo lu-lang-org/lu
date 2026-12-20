@@ -1,0 +1,26 @@
+// A send that waits for room is a cancellation point: when the task is cancelled
+// there, the value it was sending is dropped, once.
+import "std/time"
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn main() {
+    let full = chan[Guard](1)
+    full <- Guard{ name: "queued" }
+    let t = spawn {
+        full <- Guard{ name: "unsent" }
+        print("not reached")
+    }
+    time.sleep(30ms)
+    t.cancel()
+    t.join() or err {
+        print("send: {err.message()}")
+    }
+    print("main goes on")
+}

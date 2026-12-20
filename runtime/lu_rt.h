@@ -47,6 +47,7 @@
 #include <string.h>
 #ifndef LU_WASM
 #include <spawn.h>
+#include <poll.h>
 #endif
 #include <sys/stat.h>
 #ifndef LU_WASM
@@ -101,6 +102,9 @@ typedef struct {
     lu_str msg;
     int64_t site;
     lu_str note;
+    /* 0: a panic. 1: the task was cancelled (see "cancellation" below): it
+     * unwinds the same way, but `join` words it differently and nobody reports it. */
+    int64_t kind;
 } lu_panic_rec;
 /* Set while this task unwinds: the generated code checks it. */
 static __thread lu_panic_rec *lu_pan_cur = NULL;
@@ -684,6 +688,7 @@ static void lu_pan_record(const uint8_t *msg, int64_t len, int64_t line) {
     p->msg = lu_pan_copy(msg, len);
     p->site = line;
     p->note = (lu_str){0};
+    p->kind = 0;
     lu_pan_cur = p;
     __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
 }
@@ -700,6 +705,11 @@ static lu_panic_rec *lu_pan_take(void) {
  * end with 101. Takes the record. */
 static void lu_pan_report(lu_panic_rec *p) {
     if (!p) return;
+    /* A cancelled task is not a failure nobody saw: it is silent. */
+    if (p->kind == 1) {
+        lu_pan_free(p);
+        return;
+    }
     fflush(stdout);
     lu_pan_print("panic in task", p);
     fflush(stderr);
@@ -709,6 +719,7 @@ static void lu_pan_report(lu_panic_rec *p) {
 
 /* `wait()` on a task that panicked: the waiter panics with the same message
  * and site, and a note of where it waited. Takes the record. */
+static bool lu_task_cancelled(void);
 static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
     static const char *files[] = LU_FILES;
     /* A `wait` (or a scope) inside a `drop` that runs while the task unwinds: the same as any panic there. */
@@ -727,6 +738,10 @@ static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
     memcpy(w, at, (size_t)n);
     lu_str_release(p->note);
     p->note = note;
+    /* The waiter panics, even when the task it waited for was cancelled; unless the waiter is
+     * cancelled too (its child stopped because of it): then it is cancelled, as it would be
+     * had the child still been running. */
+    if (!(p->kind == 1 && lu_task_cancelled())) p->kind = 0;
     if (!lu_catchable) {
         lu_abnormal_exit = 1;
         fflush(stdout);
@@ -741,6 +756,12 @@ static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
  * (at <file>:<line>)". Takes the record. */
 static lu_str lu_pan_message(lu_panic_rec *p) {
     static const char *files[] = LU_FILES;
+    if (p->kind == 1) { /* "task cancelled[: why]" is the whole message */
+        lu_str m = p->msg;
+        p->msg = (lu_str){0};
+        lu_pan_free(p);
+        return m;
+    }
     char at[512];
     int n = 0;
     if (lu_pan_sited(p->site)) n = snprintf(at, sizeof at, " (at %s:%lld)", files[p->site >> 32], (long long)(p->site & 0xffffffff));
@@ -1381,6 +1402,9 @@ static __thread lu_bframe *lu_budget_top = NULL;
 static __thread lu_bframe *lu_budget_base = NULL;
 static int lu_budget_spin = 0;
 static int64_t lu_now_ms(void);
+#ifdef LU_UNWIND
+static void lu_cancel_scope_deadline(int64_t at_ms);
+#endif
 
 static void lu_budget_lock(void) {
     while (__atomic_exchange_n(&lu_budget_spin, 1, __ATOMIC_ACQUIRE)) {}
@@ -1456,6 +1480,23 @@ static void lu_budget_push(lu_atomic *h) {
     if (b->active++ == 0) b->since = now;
     lu_budget_unlock();
     lu_budget_top = f;
+}
+
+/* `scope(Limits{ time: d })` only (`budget__enter`, after the push): the tasks of the
+ * scope that is opening are cancelled when the time of its budget is up. Other pushes
+ * (an agent's `limits`) do not touch the token of the scope they run in. */
+static void lu_budget_scope_deadline(void) {
+#ifdef LU_UNWIND
+    lu_bframe *f = lu_budget_top;
+    if (!f) return;
+    lu_budget *b = f->b;
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    int64_t left = b->lim_ms > 0 ? b->lim_ms - lu_budget_elapsed(b, now) : -1;
+    if (b->lim_ms > 0 && left < 0) left = 0;
+    lu_budget_unlock();
+    if (left >= 0) lu_cancel_scope_deadline(now + left);
+#endif
 }
 
 /* The end of a scope. The frame dies unless a task still holds it. */
@@ -2418,6 +2459,29 @@ static lu_error lu_error_from_msg(const char *verb, lu_str what, const char *why
     return (lu_error){lu_buf_str(&b)};
 }
 
+static bool lu_cancel_armed(void);
+static bool lu_cancel_io(void);
+
+#ifndef LU_WASM
+/* After a cancel, with SIGTERM sent to the process group of `pid`: reaps `pid` (SIGKILL to
+ * the group after two seconds), then kills whatever of the group is left. */
+static void lu_reap_killed(pid_t pid, int *status) {
+    int64_t start = lu_now_ms();
+    bool hard = false;
+    for (;;) {
+        pid_t w = waitpid(pid, status, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) break;
+        if (!hard && lu_now_ms() - start > 2000) {
+            kill(-pid, SIGKILL);
+            hard = true;
+        }
+        struct timespec nap = {0, 1000000};
+        nanosleep(&nap, NULL);
+    }
+    kill(-pid, SIGKILL);
+}
+#endif
+
 /* Runs `program` (looked up in PATH when it has no slash) with `args`, waits
  * for it and gives its exit status; a program ended by a signal gives 128 plus
  * the signal number, as a shell does. Its standard streams are ours. */
@@ -2463,7 +2527,11 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
     sigaddset(&dfl, SIGPIPE);
     posix_spawnattr_setsigmask(&attr, &none);
     posix_spawnattr_setsigdefault(&attr, &dfl);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    /* A task that can be cancelled runs the program in a process group of its own, so that
+     * a cancel reaches what the program started too. */
+    bool armed = lu_cancel_armed();
+    if (armed) posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | (armed ? POSIX_SPAWN_SETPGROUP : 0));
     pid_t pid;
     int rc = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
@@ -2475,10 +2543,35 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
         return false;
     }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            *err = lu_error_from_errno("cannot wait for", program);
-            return false;
+    if (!armed) {
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) {
+                *err = lu_error_from_errno("cannot wait for", program);
+                return false;
+            }
+        }
+    } else {
+        /* A task under a token polls (the naps start short, so a quick program is not
+         * slowed down), and a cancel stops the program and what it started: SIGTERM to its
+         * process group, SIGKILL after two seconds. */
+        long nap_us = 100;
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                *err = lu_error_from_errno("cannot wait for", program);
+                return false;
+            }
+            if (lu_cancel_io()) {
+                kill(-pid, SIGTERM);
+                lu_reap_killed(pid, &status);
+                *err = (lu_error){0};
+                return false; /* the cancel is recorded: the check after the call leaves */
+            }
+            struct timespec nap = {0, nap_us * 1000};
+            nanosleep(&nap, NULL);
+            if (nap_us < 10000) nap_us *= 2;
         }
     }
     *code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
@@ -2653,7 +2746,200 @@ static int64_t lu_deadline(int64_t ms) {
     return lu_now_ms() + (ms < 0 ? 0 : ms > year ? year : ms);
 }
 
+#ifdef LU_UNWIND
+/* ------------------------------------------------------- cancellation */
+/*
+ * SPEC §9, "Cancellation". A cancelled task unwinds like a panicked one, with a
+ * record of kind 1, and only at a *cancellation point*: a wait of the runtime
+ * that calls `lu_cancel_point`, or `task.check()`. Nothing is interrupted
+ * in between. Every task and every `scope` has a token; a token is cancelled
+ * when it, or one of its parents, was fired or passed its deadline, so
+ * cancelling a task cancels what it spawned, and a scope's tasks can be
+ * cancelled without the scope's own code (whose chain starts at the task's
+ * token, not at the scope's).
+ */
+typedef struct lu_cancel {
+    int64_t rc;
+    struct lu_cancel *parent; /* counted */
+    int64_t flag;             /* atomic: 0, or the reason (LU_CANCEL_*) of the first request */
+    int64_t deadline_ms;      /* 0: none; a scope's time budget */
+} lu_cancel;
+
+enum { LU_CANCEL_NONE, LU_CANCEL_ASKED, LU_CANCEL_SIBLING, LU_CANCEL_SCOPE, LU_CANCEL_TIME };
+
+/* This task's token (NULL in `main`, which cannot be cancelled), and the token
+ * a task spawned now gets as its parent: the innermost open `scope`'s, else this task's. */
+static __thread lu_cancel *lu_cancel_self = NULL;
+static __thread lu_cancel *lu_cancel_cur = NULL;
+/* Above 0 while the task runs the closure of `Mutex.with`: no point fires there. */
+static __thread int64_t lu_cancel_mask = 0;
+/* Atomic: how many tokens were ever fired or given a deadline. While 0, every
+ * check is one load. */
+static int64_t lu_cancel_any = 0;
+
+static lu_cancel *lu_cancel_new(lu_cancel *parent) {
+    lu_cancel *t = lu_alloc(sizeof *t);
+    t->rc = 1;
+    t->parent = parent;
+    if (parent) __atomic_add_fetch(&parent->rc, 1, __ATOMIC_RELAXED);
+    t->flag = 0;
+    t->deadline_ms = 0;
+    return t;
+}
+
+static void lu_cancel_release(lu_cancel *t) {
+    while (t && __atomic_sub_fetch(&t->rc, 1, __ATOMIC_ACQ_REL) == 0) {
+        lu_cancel *parent = t->parent;
+        lu_free(t);
+        t = parent;
+    }
+}
+
+/* Asks the task or scope of `t`, and everything under it, to stop. Idempotent;
+ * the first reason stays. Every waiter wakes (the epoch) and looks at its chain. */
+static void lu_cancel_fire(lu_cancel *t, int64_t reason) {
+    if (!t) return;
+    int64_t none = 0;
+    if (!__atomic_compare_exchange_n(&t->flag, &none, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&lu_cancel_any, 1, __ATOMIC_ACQ_REL);
+    lu_lock();
+    lu_notify();
+    lu_unlock();
+}
+
+/* A deadline on a scope's token (before its tasks exist). */
+static void lu_cancel_set_deadline(lu_cancel *t, int64_t ms) {
+    t->deadline_ms = ms;
+    __atomic_add_fetch(&lu_cancel_any, 1, __ATOMIC_ACQ_REL);
+}
+
+/* The reason this task is cancelled, or 0: not now, while it is masked (inside
+ * `Mutex.with`, in a `drop` that runs during an unwind) or unwinding already. */
+static int64_t lu_cancel_reason(void) {
+    if (__builtin_expect(__atomic_load_n(&lu_cancel_any, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    if (!lu_catchable || lu_cancel_mask > 0 || lu_pan_hold || lu_pan_cur) return 0;
+    int64_t now = 0;
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        int64_t f = __atomic_load_n(&t->flag, __ATOMIC_ACQUIRE);
+        if (f) return f;
+        if (t->deadline_ms) {
+            if (!now) now = lu_now_ms();
+            if (now >= t->deadline_ms) return LU_CANCEL_TIME;
+        }
+    }
+    return 0;
+}
+
+/* The nearest deadline on the chain of this task, or 0. */
+static int64_t lu_cancel_deadline(void) {
+    if (__builtin_expect(__atomic_load_n(&lu_cancel_any, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    int64_t d = 0;
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        if (t->deadline_ms && (!d || t->deadline_ms < d)) d = t->deadline_ms;
+    }
+    return d;
+}
+
+/* Records a cancel as the record of this task's unwind. */
+static void lu_pan_cancel(int64_t reason) {
+    static const char *why[] = {"", "", ": a task of its scope panicked", ": the code of its scope panicked", ": the budget ran out of time"};
+    char msg[128];
+    int n = snprintf(msg, sizeof msg, "task cancelled%s", why[reason < 0 || reason > LU_CANCEL_TIME ? 0 : reason]);
+    lu_panic_rec *p = lu_alloc(sizeof *p);
+    p->msg = lu_pan_copy((const uint8_t *)msg, n);
+    p->site = 0;
+    p->note = (lu_str){0};
+    p->kind = 1;
+    lu_pan_cur = p;
+    __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
+}
+
+/* A cancellation point: true (the cancel is recorded) when this task must
+ * unwind now. The caller returns a harmless value, as after a panic. */
+static bool lu_cancel_point(void) {
+    int64_t r = lu_cancel_reason();
+    if (!r) return false;
+    lu_pan_cancel(r);
+    return true;
+}
+
+/* With the lock held: waits for a notification, or for the first deadline that
+ * ends the wait (the task's chain of tokens, and `deadline` when it is not 0).
+ * False when `deadline` is what ended it. */
+static bool lu_wait_c(int64_t deadline) {
+    int64_t cd = lu_cancel_deadline();
+    if (!cd && !deadline) {
+        lu_wait();
+        return true;
+    }
+    if (!cd || (deadline && deadline <= cd)) return lu_wait_until(deadline);
+    lu_wait_until(cd);
+    return true; /* the token's deadline: the caller looks at its chain */
+}
+
+static void lu_cancel_enter(lu_cancel *t) {
+    lu_cancel_self = lu_cancel_cur = t;
+    lu_cancel_mask = 0;
+}
+
+static void lu_cancel_mask_enter(void) { lu_cancel_mask++; }
+static void lu_cancel_mask_leave(void) { lu_cancel_mask--; }
+
+/* `task.cancelled()` and `task.check()`. */
+static bool lu_task_cancelled(void) {
+    if (!lu_cancel_self) return false;
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        if (__atomic_load_n(&t->flag, __ATOMIC_ACQUIRE)) return true;
+        if (t->deadline_ms && lu_now_ms() >= t->deadline_ms) return true;
+    }
+    return false;
+}
+static void lu_task_check(void) { (void)lu_cancel_point(); }
+/* A task that runs under a token waits for I/O in short slices, so a cancel ends the wait. */
+static bool lu_cancel_armed(void) { return lu_cancel_self && lu_catchable; }
+/* A cancellation point of blocking I/O: true when the task was cancelled (the cancel is recorded). */
+static bool lu_cancel_io(void) { return lu_cancel_armed() && lu_cancel_point(); }
+#else
+static bool lu_task_cancelled(void) { return false; }
+static void lu_task_check(void) {}
+static bool lu_cancel_armed(void) { return false; }
+static bool lu_cancel_io(void) { return false; }
+#endif
+
 static void lu_sleep_ms(int64_t ms) {
+#ifdef LU_UNWIND
+    /* A task sleeps on the same wait as everything else, so a cancel wakes it. */
+    if (lu_cancel_self && lu_catchable) {
+        if (lu_cancel_point()) return;
+        if (ms <= 0) {
+#ifdef LU_WASM_TASKS
+            lu_sched_sleep(0);
+#endif
+            return;
+        }
+        int64_t end = lu_deadline(ms);
+#ifdef LU_WASM_TASKS
+        lu_lock();
+        while (lu_now_ms() < end) {
+            if (lu_cancel_point()) break;
+            lu_wait_c(end);
+        }
+        lu_unlock();
+#else
+        /* Not on the shared condition variable (every notification would wake every
+         * sleeper): short naps, looking at the token between them. */
+        for (;;) {
+            int64_t left = end - lu_now_ms();
+            if (left <= 0) break;
+            if (lu_cancel_point()) break;
+            if (left > 10) left = 10;
+            struct timespec nap = {0, (long)left * 1000000};
+            nanosleep(&nap, NULL);
+        }
+#endif
+        return;
+    }
+#endif
 #ifdef LU_WASM_TASKS
     lu_sched_sleep(ms); /* other tasks run meanwhile; 0 only lets them run */
     return;
@@ -2786,6 +3072,8 @@ typedef struct {
 #ifdef LU_UNWIND
     lu_panic_rec *pan_cur, *pan_hold; /* and the panic it unwinds with */
     bool catchable;
+    lu_cancel *cancel_self, *cancel_cur; /* and its cancellation tokens */
+    int64_t cancel_mask;
 #endif
 } lu_wtask;
 
@@ -3011,6 +3299,9 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_pan_cur = t->pan_cur;
         lu_pan_hold = t->pan_hold;
         lu_catchable = t->catchable;
+        lu_cancel_self = t->cancel_self;
+        lu_cancel_cur = t->cancel_cur;
+        lu_cancel_mask = t->cancel_mask;
 #endif
         lu_depth = t->depth;
         lu_stack_floor = t->floor;
@@ -3032,8 +3323,13 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         t->pan_cur = lu_pan_cur;
         t->pan_hold = lu_pan_hold;
         t->catchable = lu_catchable;
+        t->cancel_self = lu_cancel_self;
+        t->cancel_cur = lu_cancel_cur;
+        t->cancel_mask = lu_cancel_mask;
         lu_pan_cur = lu_pan_hold = NULL;
         lu_catchable = false; /* the loop itself is not a task */
+        lu_cancel_self = lu_cancel_cur = NULL;
+        lu_cancel_mask = 0;
 #endif
         t->depth = lu_depth;
         if (t->parked) {
@@ -3173,6 +3469,20 @@ static void lu_task_join(bool *done) {
     lu_unlock();
 }
 
+#ifdef LU_UNWIND
+/* `wait()` and `join()` in a task that can be cancelled: a task that is done is
+ * never refused its result, but one that would have to wait gives up if this
+ * task is cancelled. Returns with the cancel recorded and `*done` false then. */
+static void lu_task_wait_c(bool *done) {
+    lu_lock();
+    while (!*done) {
+        if (lu_cancel_point()) break;
+        lu_wait_c(0);
+    }
+    lu_unlock();
+}
+#endif
+
 /* The tasks spawned directly inside a `scope`, joined at its end. In
  * `lu`'s C, a task also holds a count of its task block for the scope
  * (`lu_scope_add2`), released when the scope has seen it done. */
@@ -3185,8 +3495,31 @@ typedef struct {
     /* Takes the panic record of a task of the scope (NULL: it did not panic, or
      * somebody observed it). */
     lu_panic_rec *(**take)(void *);
+    /* The token its tasks hang from, and the one that was current before it opened. */
+    lu_cancel *tok, *prev;
 #endif
 } lu_scope;
+
+#ifdef LU_UNWIND
+/* The scope opens: tasks spawned from now on (by this task) are under its token. */
+static void lu_scope_open(lu_scope *s) {
+    s->prev = lu_cancel_cur;
+    s->tok = lu_cancel_new(lu_cancel_cur);
+    lu_cancel_cur = s->tok;
+}
+
+/* The code of the scope leaves with a panic that is its own (not the cancel of its
+ * task, which reaches the tasks through the chain anyway): the tasks stop too. */
+static void lu_scope_unwound(lu_scope *s) {
+    lu_panic_rec *p = lu_pan_hold ? lu_pan_hold : lu_pan_cur;
+    if (p && p->kind == 0) lu_cancel_fire(s->tok, LU_CANCEL_SCOPE);
+}
+
+/* `scope(Limits{ time: d })`: the budget gives the scope's token a deadline. */
+static void lu_cancel_scope_deadline(int64_t at_ms) {
+    if (lu_cancel_cur && lu_cancel_cur != lu_cancel_self && !lu_cancel_cur->deadline_ms) lu_cancel_set_deadline(lu_cancel_cur, at_ms);
+}
+#endif
 
 static void lu_scope_add2(lu_scope *s, bool *done, void *task, void (*release)(void *)) {
     if (s->len == s->cap) {
@@ -3237,7 +3570,8 @@ static void lu_scope_join(lu_scope *s
     for (int64_t i = 0; i < s->len; i++) {
         lu_panic_rec *p = s->take[i] ? s->take[i](s->task[i]) : NULL;
         if (!p) continue;
-        if (first && !*first) *first = p;
+        /* A cancelled task is not "the first panic": it is reported as nothing. */
+        if (first && !*first && p->kind == 0) *first = p;
         else lu_pan_report(p);
     }
 #endif
@@ -3255,6 +3589,14 @@ static void lu_scope_join(lu_scope *s
     s->take = NULL;
 #endif
     s->len = s->cap = 0;
+#ifdef LU_UNWIND
+    /* Its tasks are done: the scope's token is no longer the parent of new ones. */
+    if (s->tok) {
+        lu_cancel_cur = s->prev;
+        lu_cancel_release(s->tok);
+        s->tok = NULL;
+    }
+#endif
 }
 
 #ifdef LU_UNWIND
@@ -3368,13 +3710,29 @@ static void lu_chan_pop(lu_chan *c, void *out) {
 static void lu_chan_handoff(lu_chan *c) {
     if (c->cap > 0) return;
     int64_t mine = c->sent;
-    while (c->taken < mine) lu_wait();
+    while (c->taken < mine) {
+#ifdef LU_UNWIND
+        /* The value is in the channel already: it stays there. */
+        if (lu_cancel_point()) return;
+        lu_wait_c(0);
+#else
+        lu_wait();
+#endif
+    }
 }
 
 static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
     LU_POLL();
     lu_lock();
     for (;;) {
+#ifdef LU_UNWIND
+        /* Cancelled: the value never entered the channel, so it dies as on a closed one. */
+        if (lu_cancel_point()) {
+            lu_unlock();
+            if (c->drop_item) c->drop_item((void *)value);
+            return;
+        }
+#endif
         if (c->closed) {
             lu_unlock();
             /* The channel owns the value once `send` is called. */
@@ -3383,20 +3741,41 @@ static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
             return;
         }
         if (lu_chan_can_send(c)) break;
+#ifdef LU_UNWIND
+        lu_wait_c(0);
+#else
         lu_wait();
+#endif
     }
     lu_chan_push(c, value);
     lu_chan_handoff(c);
     lu_unlock();
 }
 
-/* False once the channel is closed and empty. */
+/* False once the channel is closed and empty (or the task was cancelled while it waited). */
 static bool lu_chan_recv(lu_chan *c, void *out) {
     LU_POLL();
     lu_lock();
+#ifdef LU_UNWIND
+    if (lu_cancel_point()) {
+        lu_unlock();
+        return false;
+    }
+#endif
     c->receivers++;
     lu_notify();
-    while (c->len == 0 && !c->closed) lu_wait();
+    while (c->len == 0 && !c->closed) {
+#ifdef LU_UNWIND
+        if (lu_cancel_point()) {
+            c->receivers--;
+            lu_unlock();
+            return false;
+        }
+        lu_wait_c(0);
+#else
+        lu_wait();
+#endif
+    }
     c->receivers--;
     bool ok = c->len > 0;
     if (ok) lu_chan_pop(c, out);
@@ -3437,6 +3816,13 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
     lu_lock();
     int64_t deadline = timeout >= 0 ? lu_deadline(timeout) : 0;
     for (;;) {
+#ifdef LU_UNWIND
+        /* Cancelled: no case ran, and the values to send are still the caller's, who drops them. */
+        if (lu_cancel_point()) {
+            lu_unlock();
+            return -1;
+        }
+#endif
         for (int64_t i = 0; i < n; i++) {
             if (!cases[i].send) cases[i].chan->receivers++;
         }
@@ -3468,11 +3854,22 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
                 }
             }
             if (chosen >= 0 || timed_out) break;
+#ifdef LU_UNWIND
+            if (lu_cancel_point()) {
+                for (int64_t j = 0; j < n; j++) {
+                    if (!cases[j].send) cases[j].chan->receivers--;
+                }
+                lu_unlock();
+                return -1;
+            }
+            timed_out = !lu_wait_c(timeout >= 0 ? deadline : 0);
+#else
             if (timeout >= 0) {
                 timed_out = !lu_wait_until(deadline);
             } else {
                 lu_wait();
             }
+#endif
         }
         for (int64_t i = 0; i < n; i++) {
             if (!cases[i].send) cases[i].chan->receivers--;
@@ -3492,11 +3889,22 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
         lu_chan_push(ch, c->data);
         int64_t mine = ch->sent;
         bool undo = false;
+        bool cancelled = false;
         while (ch->cap == 0 && ch->taken < mine) {
             if (ch->receivers == 0) {
                 undo = true; /* the receiver went elsewhere */
                 break;
             }
+#ifdef LU_UNWIND
+            if (lu_cancel_point()) {
+                undo = cancelled = true; /* the value is taken back, and dies with the caller's other cases */
+                break;
+            }
+            if (!lu_wait_c(timeout >= 0 ? deadline : 0) && ch->taken < mine) {
+                undo = true;
+                break;
+            }
+#else
             if (timeout >= 0) {
                 if (!lu_wait_until(deadline) && ch->taken < mine) {
                     undo = true;
@@ -3505,6 +3913,7 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
             } else {
                 lu_wait();
             }
+#endif
         }
         if (!undo) {
             lu_unlock();
@@ -3513,6 +3922,10 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
         ch->len--; /* the value nobody took */
         ch->sent--;
         lu_notify();
+        if (cancelled) {
+            lu_unlock();
+            return -1;
+        }
         if (timeout >= 0 && lu_now_ms() >= deadline) {
             lu_unlock();
             return n;
@@ -3543,10 +3956,18 @@ static void lu_mutex_destroy(lu_lock_t *l) { (void)l; }
 /* False (the lock is not held) when the call panicked. */
 static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
     LU_POLL();
+#ifdef LU_UNWIND
+    if (lu_cancel_point()) return false; /* cancelled: the lock is not taken */
+#endif
     while (l->held) {
         if (l->owner == lu_task_id()) { lu_panic("the Mutex is already locked by this task", line); return false; }
         lu_lock();
+#ifdef LU_UNWIND
+        if (lu_cancel_point()) { lu_unlock(); return false; }
+        lu_wait_c(0);
+#else
         lu_wait();
+#endif
         lu_unlock();
     }
     if (l->poisoned) { lu_panic(LU_POISONED, line); return false; }
@@ -3579,6 +4000,9 @@ static void lu_mutex_destroy(lu_lock_t *l) { pthread_mutex_destroy(&l->mu); }
 
 /* False (the lock is not held) when the call panicked. */
 static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
+#ifdef LU_UNWIND
+    if (lu_cancel_point()) return false; /* cancelled: the lock is not taken */
+#endif
     for (;;) {
         if (pthread_mutex_trylock(&l->mu) == 0) break;
         /* `held` and `owner` are written by the holder right after it locks `mu` and
@@ -3592,7 +4016,14 @@ static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
         }
         lu_lock();
         bool got = pthread_mutex_trylock(&l->mu) == 0;
+#ifdef LU_UNWIND
+        if (!got) {
+            if (lu_cancel_point()) { lu_unlock(); return false; }
+            lu_wait_c(0);
+        }
+#else
         if (!got) lu_wait();
+#endif
         lu_unlock();
         if (got) break;
     }
@@ -4212,19 +4643,72 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     lu_shell_quote(&cmd, url);
     lu_buf_cstr(&cmd, " 2>&1");
     lu_buf_put(&cmd, "", 1);
-    FILE *pipe = popen((const char *)cmd.ptr, "r");
+    /* `sh -c` in a process group of its own, its output through a pipe: a cancel kills the
+     * whole group (SIGTERM), so no curl is left behind. */
     lu_buf res = {0};
-    if (pipe) {
-        char chunk[4096];
-        size_t n;
-        while ((n = fread(chunk, 1, sizeof chunk, pipe)) > 0) lu_buf_put(&res, chunk, (int64_t)n);
+    int status = -1;
+    bool cancelled = false;
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        sigset_t none, dfl;
+        sigemptyset(&none);
+        sigemptyset(&dfl);
+        sigaddset(&dfl, SIGPIPE);
+        posix_spawnattr_setsigmask(&attr, &none);
+        posix_spawnattr_setsigdefault(&attr, &dfl);
+        posix_spawnattr_setpgroup(&attr, 0);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+        char *argv[] = {"sh", "-c", (char *)cmd.ptr, NULL};
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid;
+        int rc = posix_spawn(&pid, "/bin/sh", &fa, &attr, argv, environ);
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attr);
+        close(pfd[1]);
+        if (rc == 0) {
+            bool armed = lu_cancel_armed();
+            char chunk[4096];
+            for (;;) {
+                if (armed) {
+                    if (lu_cancel_io()) {
+                        kill(-pid, SIGTERM);
+                        cancelled = true;
+                        break;
+                    }
+                    struct pollfd p = {pfd[0], POLLIN, 0};
+                    int pr = poll(&p, 1, 50);
+                    if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
+                }
+                ssize_t n = read(pfd[0], chunk, sizeof chunk);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                lu_buf_put(&res, chunk, (int64_t)n);
+            }
+            close(pfd[0]);
+            if (cancelled) lu_reap_killed(pid, &status);
+            else while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        } else {
+            close(pfd[0]);
+        }
     }
-    int status = pipe ? pclose(pipe) : -1;
     lu_buf_free(&cmd);
     remove(hfile);
     lu_free(hfile);
     if (bfile) remove(bfile);
     lu_free(bfile);
+    if (cancelled) {
+        lu_buf_free(&res);
+        *err = (lu_error){0};
+        return false; /* the cancel is recorded: the check after the call leaves */
+    }
     lu_str text = lu_buf_view(&res);
     /* The last line is the status code. */
     int64_t nl = text.len;
@@ -4405,6 +4889,43 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 #endif
 }
 
+#ifndef LU_WASM
+/* A task under a token waits for a socket in slices of 100 ms, so a cancel ends the wait.
+ * 1: ready (or something the call itself reports), 0: cancelled (the cancel is recorded),
+ * 2: the read timeout of the socket (`sys.timeout`) went by. */
+static int lu_sock_ready(int fd, short events) {
+    if (!lu_cancel_armed()) return 1;
+    struct timeval tv = {0, 0};
+    socklen_t tl = sizeof tv;
+    int64_t limit = 0;
+    if (events == POLLIN && getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0) limit = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    int64_t start = lu_now_ms();
+    for (;;) {
+        if (lu_cancel_io()) return 0;
+        struct pollfd p = {fd, events, 0};
+        int r = poll(&p, 1, 100);
+        if (r > 0 || (r < 0 && errno != EINTR)) return 1;
+        if (limit > 0 && lu_now_ms() - start >= limit) return 2;
+    }
+}
+
+/* `recv` that a cancel ends (-2, the cancel is recorded). The data that is there is read at
+ * once, as without a token: the sliced wait only starts when there is nothing yet. */
+static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
+    if (!lu_cancel_armed()) return recv(fd, buf, n, flags);
+    for (;;) {
+        ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
+        if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
+        int ready = lu_sock_ready(fd, POLLIN);
+        if (ready == 0) return -2;
+        if (ready == 2) {
+            errno = EAGAIN; /* as the receive itself ends at the timeout */
+            return -1;
+        }
+    }
+}
+#endif
+
 static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
 #ifdef LU_WASM
     (void)fd;
@@ -4414,6 +4935,10 @@ static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
     return false;
 #else
     for (;;) {
+        if (lu_sock_ready((int)fd, POLLIN) == 0) {
+            *err = (lu_error){0};
+            return false;
+        }
         int c = accept((int)fd, NULL, NULL);
         if (c >= 0) {
             fcntl(c, F_SETFD, FD_CLOEXEC);
@@ -4443,9 +4968,17 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
 #else
     int64_t done = 0;
     while (done < data.len) {
-        ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), 0);
+        bool armed = lu_cancel_armed();
+        ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), armed ? MSG_DONTWAIT : 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (armed && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (lu_sock_ready((int)fd, POLLOUT) == 0) {
+                    *err = (lu_error){0};
+                    return false;
+                }
+                continue;
+            }
             *err = lu_sock_error("cannot write to the connection", (lu_str){0});
             return false;
         }
@@ -4468,7 +5001,11 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
 #else
     *got = 0;
     while (*got < n) {
-        ssize_t r = recv((int)fd, buf + *got, (size_t)(n - *got), 0);
+        ssize_t r = lu_sock_recv((int)fd, buf + *got, (size_t)(n - *got), 0);
+        if (r == -2) {
+            *err = (lu_error){0};
+            return false;
+        }
         if (r == 0) return true;
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -4485,6 +5022,62 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
  * "" when the peer closed before sending anything. */
 static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out, lu_error *err) {
     lu_buf b = {0};
+#ifndef LU_WASM
+    /* Looks at what is there (MSG_PEEK) and takes the bytes up to `end` and no more: a
+     * system call or two for a message, not one for each byte. */
+    for (;;) {
+        uint8_t tmp[4096];
+        ssize_t n = lu_sock_recv((int)fd, tmp, sizeof tmp, MSG_PEEK);
+        if (n == -2) {
+            *err = (lu_error){0};
+            lu_buf_free(&b);
+            return false;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+            lu_buf_free(&b);
+            return false;
+        }
+        if (n == 0) {
+            if (b.len == 0) {
+                *out = (lu_str){0};
+                return true;
+            }
+            *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+            lu_buf_free(&b);
+            return false;
+        }
+        ssize_t take = n;
+        bool found = false;
+        for (ssize_t i = 0; i < n; i++) {
+            lu_buf_put(&b, &tmp[i], 1);
+            if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
+                take = i + 1;
+                found = true;
+                break;
+            }
+            if (b.len > max) {
+                *err = lu_error_msg("the message is too long", (lu_str){0});
+                lu_buf_free(&b);
+                return false;
+            }
+        }
+        for (ssize_t got = 0; got < take;) {
+            ssize_t r = recv((int)fd, tmp + got, (size_t)(take - got), 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+                lu_buf_free(&b);
+                return false;
+            }
+            got += r;
+        }
+        if (found) break;
+    }
+    *out = lu_buf_str(&b);
+    return true;
+#endif
     for (;;) {
         uint8_t c;
         int64_t got;
@@ -4553,6 +5146,23 @@ static void lu_sock_timeout(int64_t fd, int64_t ms) {
 #else
     struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
     setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+}
+
+/* Whether the connection broke: a reset or another error of the socket. End of file is not
+ * a hang-up: a client that has sent its request and shut its sending side (`shutdown(WR)`)
+ * still waits for the answer, and a poll cannot tell that from a client that closed. */
+static bool lu_sock_hung_up(int64_t fd) {
+#ifdef LU_WASM
+    (void)fd;
+    return false;
+#else
+    struct pollfd p = {(int)fd, POLLIN, 0};
+    if (poll(&p, 1, 0) <= 0) return false;
+    if (p.revents & (POLLERR | POLLNVAL)) return true;
+    char c;
+    ssize_t n = recv((int)fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
 #endif
 }
 

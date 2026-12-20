@@ -866,6 +866,7 @@ A panic in a spawned task ends **that task only**. Nothing inside the task can c
 - A `scope` waits for all its tasks, even after one panicked, and then panics with the first panic of its tasks (in spawn order) that nobody waited for or joined; it reports the others on stderr.
 - A panic nobody can see any more (the task's handle was dropped, and the task is not in a scope that takes it) is printed on stderr as `panic in task: <message>`, the program goes on, and it exits with 101 when `main` returns.
 - Every runtime panic counts (an index out of bounds, an integer overflow, a send on a closed channel, a poisoned Mutex), and so does `panic(msg)`.
+- A task that was cancelled (§9, "Cancellation") unwinds the same way; `join()` and `wait()` say "task cancelled" instead of "task panicked", and nobody reports it.
 
 What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (the C and LLVM backends crash, as any native program does; give a deep recursion a thread of its own and a bigger stack with care); and the panics of the WebAssembly scheduler.
 
@@ -965,9 +966,22 @@ fn sum_parallel(nums: []int) -> int {
 - A `scope` cannot be left early: `return`, `break`, `continue` and a `?` that would leave it are errors inside it (inside a `try` within the scope, `?` is fine).
 - A variable that a task of the scope borrows cannot be moved until the scope ends. Calling a borrowed function (a function-typed parameter) counts as modifying it, since the closure behind it may modify what it borrows.
 
-A panic in a task of the scope does not stop the others: the scope waits for all of them, then panics with the first panic (in the order the tasks were spawned) that no `wait()` or `join()` saw; the other panics are reported on stderr. A panic in the scope's own code also waits for the tasks before it leaves the scope (so what they borrow is still alive). Keep the handle and `join()` it to deal with a task's panic inside the scope. There is no cancellation: the siblings of a task that panicked run to their end.
+A panic in a task of the scope does not stop the others: the scope waits for all of them, then panics with the first panic (in the order the tasks were spawned) that no `wait()` or `join()` saw; the other panics are reported on stderr. A panic in the scope's own code also waits for the tasks before it leaves the scope (so what they borrow is still alive). Keep the handle and `join()` it to deal with a task's panic inside the scope. Its siblings are cancelled when that task was spawned as a statement (see "Cancellation").
 
 A `scope` can also bound what the code inside it spends: `scope(Limits{ tokens: 50_000, time: 30s }) { ... }` (§10, "Budgets").
+
+### Cancellation
+
+`t.cancel()` asks a task to stop. It returns at once and does not consume the handle. Cancellation is cooperative: the task stops the next time it waits (a send or receive on a channel, `select`, `time.sleep`, `wait()` or `join()`, waiting for a `Mutex`, a request of `std/http` or a model call of `std/ai`, a socket, `os.run`) or calls `task.check()`. There it unwinds as a panic would (§8): every function returns at once and drops what it owns, and the scopes it leaves wait for their tasks. Nothing else is interrupted: code between two such points runs to its end, and a task inside `Mutex.with` is cancelled only after the lock is released, so cancellation never poisons a `Mutex`. The drops that run while a task unwinds are not cancelled themselves.
+
+Cancelling a task cancels every task it spawned, and theirs, detached or not.
+
+- `t.join()` gives the result if the task finished first, or an `Error` "task cancelled". `t.wait()` panics in the waiter with that message.
+- A cancelled task that nobody waits for is not reported and does not change the exit code.
+- Inside a task, `task.cancelled()` (`std/task`) says whether it was asked to stop, without stopping it; `task.check()` stops it there if so. `main` is never cancelled.
+- A `scope` cancels its tasks when its own code panics, and when a task spawned in it as a statement (its handle not kept) panics: the others stop at their next cancellation point, and the scope then panics with that panic. A task whose handle is kept is its owner's to `join()`; its panic does not stop the others. The code of the scope itself is not cancelled by the scope.
+- `scope(Limits{ time: d })` cancels its tasks when `d` has passed ("task cancelled: the budget ran out of time"). The scope's own code goes on, and the points that check a budget fail as before.
+- Every backend cancels at the same points; JavaScript runs no drops (§6). A loop that never waits is not stopped without `task.check()`, and in JavaScript and WebAssembly (where tasks do not run in parallel) it keeps the others from running.
 
 ### Shared mutable state
 
@@ -2124,7 +2138,7 @@ the budget ran out of time: 2m
 
 An agent loop that gets one of these errors fails its `ask` with it, and `stream` sends it as its `error` event. When a tool gets one from inside (an `http.get` that ran out of time, say), the model sees it as usual, and the model's next call fails too. So the tasks of the scope end soon after, and the scope waits for them as always. The code after the scope decides what to do with the work that finished: the results that tasks stored, `b.spent()` and `b.exceeded()`. Nothing done before the budget ran out is lost.
 
-A budget does not stop code that never reaches one of those points: a loop of pure computation, a channel receive, `t.wait()`, `time.sleep`, or `os.run`. A long loop of your own should call `budget.check()?`.
+A budget does not stop code that never reaches one of those points: a loop of pure computation, a channel receive, `t.wait()`, `time.sleep`, or `os.run`. A long loop of your own should call `budget.check()?`. It does not interrupt the code that opened it either; but a time limit cancels the tasks spawned inside its scope when it runs out (§9, "Cancellation"), so a task that waits on a channel or sleeps stops, and cancelling the task that asks an agent stops the model call in flight and the tools it runs.
 
 | `std/budget` | |
 |---|---|
@@ -2317,8 +2331,10 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
 | | `write(text)` | writes to stdout without a newline |
 | | `eprint(text)` | writes a line to stderr |
-| `std/time` | `sleep(ms)` | pauses the task |
+| `std/time` | `sleep(ms)` | pauses the task (a cancellation point, §9) |
 | | `now_ms()` | `int`, milliseconds since 1970 |
+| `std/task` | `cancelled()` | `bool`: whether this task was asked to stop (§9, "Cancellation"); `false` in `main` |
+| | `check()` | stops the task here if it was cancelled |
 | `std/http` | `get(url, headers)` | `str!`, the body; an error unless the status is 2xx |
 | | `post(url, headers, body)` | `str!`; `headers` are `"Name: value"` strings |
 | | `serve(addr, handler)` | `!`: serves HTTP on `addr` (`"127.0.0.1:8080"`, `":8080"`), each connection in its own task; `handler: own fn(Request) -> Response` |
@@ -2553,6 +2569,7 @@ Being honest about the cost of "no lifetimes":
 | Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
 | Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; break them with `Weak[T]`. |
 | Panics | Unwinding runs `drop` | A panic in `main` aborts; in a task it unwinds that task (drops run) and the waiter sees it (§8). Programs that spawn pay a check after each call that can panic (under 1 % of run time in the measurements; WebAssembly code of such a program grows by 17 to 61 %, see §8; a native recursion that clang used to turn into a loop (`1 + f(n - 1)`) now keeps its frames, about 48 bytes each). Nothing can catch a panic in the middle of a task. |
+| Cancellation | `CancellationToken` / dropping a future | Cooperative, at blocking points; a CPU loop without `task.check()` is not stopped. Native blocking reads poll every 100 ms while a task can be cancelled. |
 | Stack overflow in a task | Aborts (stack overflow) | Native: the process crashes. WebAssembly: the task panics. JavaScript: the whole program fails (the engine's error is not a panic). |
 
 ---
@@ -2612,8 +2629,8 @@ fn main() -> ! {
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
 - Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
 - String slicing semantics (byte offsets vs. rune indices).
-- Cancellation of tasks inside `scope` (cooperative tokens?).
-- **Panics in tasks:** recovering a poisoned `Mutex`; cancelling the siblings of a task that panicked in a `scope` (it needs cancellation points); closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
+- **Cancellation:** a task that outlives its spawner's cancellation (a shield or a root token); cancelling the producer of an `sse` stream when the client leaves; cancellation points in `fs` and `io.read_line`.
+- **Panics in tasks:** recovering a poisoned `Mutex`; closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
 - **Destruction:** a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
@@ -2694,3 +2711,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M19 | Panics local to a task (§8, "Panics"): a panic in a spawned task unwinds that task, running its drops, waiting for the tasks of the scopes it leaves and poisoning the Mutexes it held; `wait()` passes it on, `Task.join() -> T!` gives it as an error, a `scope` panics with its tasks' first unobserved panic, a panic nobody sees is reported and makes the exit code 101; `main` still aborts. Return-flag propagation in the C, WebAssembly and LLVM backends, compiled only into programs that spawn (a task that recurses too deep in WebAssembly panics); JavaScript ends the task the same way but runs no drops. `std/ai` turns a tool's panic into its error result, `std/http` answers 500, and a durable step that panics records nothing | Done |
 | M20 | Drops and capabilities (§6, "The `drop` method"; §10, "Capabilities"): a function is checked as if it called the `drop` of everything it can drop, through generic types, interface values and closure environments; drops during unwinding run with their own frame's capabilities (C, WebAssembly, LLVM); a tool's arguments and result die inside its limits; `sys.close` and `sys.shutdown` are releases; a function that builds a value whose `drop` reaches a capability is not pure | Done |
 | M21 | Numeric types, bytes and runes (§4): `i8`, `i16`, `i32`, `i64` (alias of `int`), `u8`/`byte`, `u16`, `u32`, `u64`/`uint`, `f32`, `f64`, and `rune`; float and rune literals; contextual integer/float literal typing with compile-time range checks; explicit `as` casts; checked overflow arithmetic on all integer types and IEEE-754 arithmetic on floats; `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul`; `str.bytes()`, `str.runes()`, `str.parse_float()`, `[]byte.to_str()`; JSON codecs and schemas for sized ints and floats; full parity across C, LLVM (with DWARF), WebAssembly, and JS backends | Done |
+| M22 | Cancellation (§9, "Cancellation"): `Task.cancel()`, `std/task` (`cancelled`, `check`); a token per task and scope, inherited by every task spawned under it; cancellation points at every wait (channels, `select`, `sleep`, `wait`/`join`, `Mutex` acquisition, sockets, curl, `os.run`), masked inside `Mutex.with` and drops; a cancelled task unwinds through the M19 path with a "cancelled" record that `join()` reports and nobody else does; a `scope` cancels its tasks on its own panic, on the panic of a task spawned as a statement, and when its time budget runs out; `std/ai` model calls and tools and `std/http` handlers (client hang-up, server shutdown) stop with their task; C, WebAssembly, LLVM and JavaScript | Done |

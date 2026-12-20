@@ -1602,6 +1602,12 @@ fn (h: Approvals) pending() -> []ToolCall {
 /// What a turn records for a tool whose task panicked: `msg` is the error `join()` gave
 /// ("task panicked: <message> (at <file>:<line>)").
 fn Ai__tool_panicked(msg: str) -> Ai__Took {
+    // A tool that was cancelled while the loop was not (only a deadline of a scope inside
+    // the tool does that) tells the model so.
+    if msg.starts_with("task cancelled") {
+        let reason = msg.slice(14, msg.len())
+        return Ai__Took{ text: "error: the tool was cancelled{reason}", ms: 0 }
+    }
     var why = msg.clone()
     if msg.starts_with("task panicked: ") {
         why = msg.slice(15, msg.len())

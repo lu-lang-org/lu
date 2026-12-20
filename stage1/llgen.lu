@@ -290,7 +290,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     let entry_at = g.meta.add("!DILocation(line: 0, scope: !{entry})")
     ir.push("define i32 @lu_ll_main() #1 !dbg !{entry} \{\n")
     // A `main` with a `uses` clause runs within its capabilities.
-    let main_fn = if g.info.fns.has("main__guard") { "lu_fn_main__guard" } else { "lu_fn_main" }
+    let main_fn = "lu_fn_{g.info.main_entry()}"
     if g.info.main_fallible {
         // A `main` that fails prints `error: <message>` and the exit code is 1.
         let rt = fallible(Ty.Unit)

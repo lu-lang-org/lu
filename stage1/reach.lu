@@ -259,11 +259,7 @@ fn (w: mut RefWalker) refs_of(e: Expr) {
 /// What the native side cannot do: `ui.render` only works in the browser,
 /// and `http.script` needs a `fn browser()`.
 fn native_problems(program: Program, info: Info) -> []Diagnostic {
-    var entry = "main"
-    if info.fns.has("main__guard") {
-        entry = "main__guard"
-    }
-    let r = reach(program, info, entry, [])
+    let r = reach(program, info, info.main_entry(), [])
     var diags: []Diagnostic = []
     if let site = r.call_into("ui__render", program.std_from) {
         diags.push(Diagnostic{ message: "`{site.what}` only works in the browser", help: "call it from `fn browser()`, which runs in the browser", start: site.span.start, end: site.span.end })
@@ -287,11 +283,7 @@ fn wasm_unavailable(what: str) -> bool {
 /// use the network. It is reported at the user's call that reaches it, so the
 /// code that is never reached does not count.
 fn wasm_problems(program: Program, info: Info) -> []Diagnostic {
-    var entry = "main"
-    if info.fns.has("main__guard") {
-        entry = "main__guard"
-    }
-    let r = reach(program, info, entry, [])
+    let r = reach(program, info, info.main_entry(), [])
     var seen: map[str]bool = {}
     var diags: []Diagnostic = []
     for n in r.natives {

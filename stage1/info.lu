@@ -330,6 +330,24 @@ struct ClosureInfo {
     task: bool
 }
 
+/// The function the native program (and the JavaScript one, when it has no
+/// `browser`) starts in: the runner of `lu test`, else `main` (or `main__guard`,
+/// when `main` has a `uses` clause).
+fn (i: Info) main_entry() -> str {
+    if i.fns.has("testing__main") {
+        return "testing__main"
+    }
+    if i.fns.has("main__guard") {
+        return "main__guard"
+    }
+    return "main"
+}
+
+/// Whether the program has a function to start in (`main_entry`).
+fn (i: Info) has_main() -> bool {
+    return i.fns.has("testing__main") || i.fns.has("main") || i.fns.has("main__guard")
+}
+
 /// The type of an expression before any conversion. The checker records it
 /// without `Untrusted` (see `erase_untrusted`).
 fn (i: Info) ty(e: Expr) -> Ty {
@@ -532,6 +550,15 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // Cancellation (`std/task`): whether this task was asked to stop, and a point where it stops.
         "sys.task_cancelled" => FnSig{ params: [], ret: Ty.Bool }
         "sys.task_check" => FnSig{ params: [], ret: Ty.Unit }
+        // The tasks of a test (`std/testing`, SPEC §13): the runner gives a test its number
+        // (its index plus one), the tasks the test spawns inherit it, and a panic nobody
+        // observes in one of them is kept for the runner. `test_live` counts the tasks of a test
+        // that have not ended, `test_panic` takes the panic kept for a test ("" if none) and
+        // `test_late_tag` gives the test of a panic kept after its test was reported (0 if none).
+        "sys.test_enter" => FnSig{ params: [param("tag", Ty.Int)], ret: Ty.Unit }
+        "sys.test_live" => FnSig{ params: [param("tag", Ty.Int)], ret: Ty.Int }
+        "sys.test_panic" => FnSig{ params: [param("tag", Ty.Int)], ret: Ty.Str }
+        "sys.test_late_tag" => FnSig{ params: [], ret: Ty.Int }
         // A text that no other call gives, for the header of a durable run.
         "sys.nonce" => FnSig{ params: [], ret: Ty.Str }
         // Budgets (`std/budget`). A budget is a handle (`Atomic[int]` to the compiler);

@@ -1,0 +1,25 @@
+test panic_isolated.lu:14 first_passes ... ok (N ms)
+drop in index_panics
+test panic_isolated.lu:18 index_panics ... FAILED (N ms)
+drop in the task
+test panic_isolated.lu:24 spawned_task_panics ... ok (N ms)
+drop in explicit_panic
+test panic_isolated.lu:36 explicit_panic ... FAILED (N ms)
+test panic_isolated.lu:41 division_panics ... FAILED (N ms)
+test panic_isolated.lu:46 last_passes ... ok (N ms)
+
+failures:
+
+index_panics:
+  index out of bounds: the index is 1 but the length is 0
+  at panic_isolated.lu:21
+
+explicit_panic:
+  boom
+  at panic_isolated.lu:38
+
+division_panics:
+  division by zero
+  at panic_isolated.lu:43
+
+result: FAILED. 3 passed, 3 failed, 0 filtered out (N ms)

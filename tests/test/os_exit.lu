@@ -1,0 +1,18 @@
+// exit: 1
+// stderr: os.exit(0) called in a test
+// js: no, os.exit in a test is not told apart from the runner's in JavaScript
+// A test that calls `os.exit` does not end the run as if it had passed: the
+// run fails, and says which exit it was.
+import "std/os"
+
+test fn passes_first() {
+    assert(true)
+}
+
+test fn exits_with_zero() {
+    os.exit(0)
+}
+
+test fn never_runs() {
+    print("never")
+}

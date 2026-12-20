@@ -1,0 +1,16 @@
+// A program's own `main` is not the entry of `lu test` (it stays checked, but
+// the runner is what runs); `lu run` runs `main` and leaves the tests out.
+import "std/os"
+
+fn answer() -> int {
+    return 42
+}
+
+fn main() {
+    print("main ran {answer()}")
+    os.exit(7)
+}
+
+test fn answers() {
+    assert_eq(answer(), 42)
+}

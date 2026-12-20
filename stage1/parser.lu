@@ -375,7 +375,31 @@ fn (p: mut Parser) item() -> Item! {
         return p.unsupported("`type` aliases", p.span())
     }
     if k == Kind.Test {
-        return p.unsupported("`test fn`", p.span())
+        p.bump()
+        if !p.at(Kind.Fn) {
+            return p.expected("`fn` after `test`")
+        }
+        var f = p.fn_decl()?
+        // A test has nothing to be given and nothing to give back but a failure.
+        var plain = f.receiver.is_none() && f.type_params.len() == 0 && f.params.len() == 0
+        if let r = f.ret {
+            match r.kind {
+                Result(value, err) => {
+                    if value.is_some() {
+                        plain = false
+                    }
+                }
+                _ => {
+                    plain = false
+                }
+            }
+        }
+        if !plain {
+            return p.fail_help("a test function takes no parameters and returns nothing or `!`", f.name_span, "write `test fn name() \{ ... \}` or `test fn name() -> ! \{ ... \}`")
+        }
+        f.doc = doc
+        f.is_test = true
+        return Item.Fn(f)
     }
     return p.expected("`fn`, `struct`, `enum`, `interface` or `const`")
 }

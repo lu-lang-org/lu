@@ -4,7 +4,7 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
+const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu test [--js|--wasm|--llvm] [--json] [-j N] [--filter text] [path ...]\n                                 run the `test fn`s of the modules (a file, a\n                                 directory, or `dir/...` for every module below it);\n                                 each test runs in its own task; --json prints one\n                                 JSON object per line; exit code 1 if a test fails\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build; `*_test.lu` files only in `lu test`.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
 
 /// Prints the usage and exits.
 fn usage() {
@@ -44,7 +44,7 @@ fn main() -> ! {
             let f = front(path, wasm)?
             let checked = compile(f)
             check_sides(checked)
-            if wasm && checked.info.fns.has("main") {
+            if wasm && checked.info.has_main() {
                 wasm_checks(checked)
             }
         }
@@ -135,6 +135,9 @@ fn main() -> ! {
         "run" => {
             run_command(args)?
         }
+        "test" => {
+            test_command(args)?
+        }
         _ => {
             io.eprint("error: unknown command `{command}`\n\n{USAGE}")
             os.exit(1)
@@ -221,7 +224,9 @@ struct Front {
 /// errors and exits if there are any. `wasm`: the module is for WebAssembly,
 /// which decides which files of a directory are part of it.
 fn front(path: str, wasm: bool) -> Front! {
-    var map = load_module(path, wasm)?
+    // Under `lu test` the program also has its `*_test.lu` files, its tests and the runner.
+    let testing = testing_mode()
+    var map = load_module(path, wasm, testing)?
     var parsed = parse_module(map)
     if let d = parsed.error {
         report(map, [d.clone()], false)
@@ -240,12 +245,19 @@ fn front(path: str, wasm: bool) -> Front! {
             }
         }
         var added = false
-        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task"] {
+        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing"] {
             var needed = false
             for i in imports {
                 if i == module || i.starts_with("{module}/") {
                     needed = true
                 }
+            }
+            // The message of `assert_eq`, which any program may call, and the runner of `lu test`.
+            if module == "std/assert" && uses_eq_assertion(map) {
+                needed = true
+            }
+            if module == "std/testing" && testing {
+                needed = true
             }
             let file = "<std>/{module.slice(4, module.len())}.lu"
             var present = false
@@ -268,9 +280,34 @@ fn front(path: str, wasm: bool) -> Front! {
             os.exit(1)
         }
     }
-    let program = parsed.program ?? Program{}
+    // The tests: `lu test` runs them from a generated `main`; every other command leaves them out.
+    let tests = find_tests(parsed.program.clone() ?? Program{}, map)
+    var runner_from = 9223372036854775807
+    if testing {
+        for t in tests {
+            if t.name == "main" {
+                report(map, [Diagnostic{ message: "a test cannot be named `main`", start: t.span.start, end: t.span.end }], true)
+                os.exit(1)
+            }
+        }
+        runner_from = map.next_base()
+        map.add("<tests>", runner_source(module_name(path), tests))
+        parsed = parse_module(map)
+        if let d = parsed.error {
+            report(map, [d.clone()], false)
+            os.exit(1)
+        }
+    }
+    var program = parsed.program ?? Program{}
+    if !testing {
+        program = without_tests(program)
+    }
+    var test_names: []str = []
+    for t in tests {
+        test_names.push(t.name)
+    }
     let generated = map.next_base()
-    let tools = expand_tools(program, generated)
+    let tools = expand_tools(program, generated, test_names, runner_from, map.files)
     if tools.diags.len() > 0 {
         report(map, tools.diags, true)
         os.exit(1)
@@ -374,7 +411,7 @@ fn instantiation_of(origins: map[str]Origin, d: Diagnostic) -> ?Origin {
 /// program with a `main` is checked as native code (and its browser part, if
 /// any, as JavaScript); one with only `browser` as JavaScript.
 fn check_sides(c: Checked) {
-    if c.info.fns.has("main") {
+    if c.info.has_main() {
         native_checks(c)
         if c.info.fns.has("browser") {
             browser_js(c, "")
@@ -403,10 +440,19 @@ fn wasm_checks(c: Checked) {
     }
 }
 
+/// The C runtime for a program: under `lu test`, with `LU_TESTING`, which makes
+/// `os.exit` in a test a panic of that test instead of the end of the runner.
+fn test_runtime(runtime: str) -> str {
+    if testing_mode() {
+        return "#define LU_TESTING 1\n" + runtime
+    }
+    return runtime
+}
+
 /// The native side as C, with the browser part inside for `http.script()`.
 /// `runtime` is the text of `lu_rt.h` and `js_runtime` that of `lu_rt.js`.
 fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
-    if !c.info.fns.has("main") && !c.info.fns.has("main__guard") {
+    if !c.info.has_main() {
         io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `lu build --js`")
         os.exit(1)
     }
@@ -416,13 +462,13 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
         script = browser_js(c, js_runtime)
     }
     // `LU_UNWIND=1` makes a panic in a task unwind in any program (see `unwind.lu`).
-    return generate_c(c.program, c.info.clone(), c.map, runtime, script, (os.env("LU_UNWIND") ?? "") == "1")
+    return generate_c(c.program, c.info.clone(), c.map, test_runtime(runtime), script, (os.env("LU_UNWIND") ?? "") == "1")
 }
 
 /// The native side as LLVM IR and the C file it is linked with (`--llvm`).
 /// Reports what the LLVM backend cannot generate yet and exits.
 fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
-    if !c.info.fns.has("main") && !c.info.fns.has("main__guard") {
+    if !c.info.has_main() {
         io.eprint("error: the program has no `main`, so it only runs in the browser\n  = help: build it with `lu build --js`")
         os.exit(1)
     }
@@ -431,7 +477,7 @@ fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    let out = generate_ll(c.program, c.info.clone(), c.map, runtime, script, dir, (os.env("LU_UNWIND") ?? "") == "1")
+    let out = generate_ll(c.program, c.info.clone(), c.map, test_runtime(runtime), script, dir, (os.env("LU_UNWIND") ?? "") == "1")
     if out.error != "" {
         io.eprint("error: the LLVM backend does not support {out.error} yet")
         os.exit(1)
@@ -441,6 +487,9 @@ fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
 
 /// The entry of a side: `name`, or `name__guard` when it has a `uses` clause.
 fn entry_fn(info: Info, name: str) -> ?str {
+    if name == "main" && info.fns.has("testing__main") {
+        return "testing__main"
+    }
     if info.fns.has("{name}__guard") {
         return "{name}__guard"
     }
@@ -503,7 +552,24 @@ fn browser_js(c: Checked, runtime: str) -> str {
 
 /// Prints diagnostics: the message, where it is, and a hint.
 /// A syntax error is reported alone, without a count.
-fn report(map: SourceMap, diags: []Diagnostic, count: bool) {
+fn report(map: SourceMap, all: []Diagnostic, count: bool) {
+    var diags: []Diagnostic = []
+    for d in all {
+        diags.push(assertion_help(map, d))
+    }
+    // `lu test --json`: one object for each error, on the standard output with the rest.
+    if json_output() {
+        for d in diags {
+            let i = map.file_index(d.start)
+            let at = line_col(map.files[i].src, d.start - map.files[i].base).split(":")
+            var line = "\{\"event\":\"compile_error\",\"file\":{json_text(map.files[i].path)},\"line\":{at[0]},\"col\":{at[1]},\"message\":{json_text(d.message)}"
+            if let help = d.help {
+                line += ",\"help\":{json_text(with_source(map.files[i], d, help))}"
+            }
+            print(line + "\}")
+        }
+        return
+    }
     for d in diags {
         let i = map.file_index(d.start)
         io.eprint("error: {d.message}")
@@ -522,6 +588,28 @@ fn report(map: SourceMap, diags: []Diagnostic, count: bool) {
         let s = if diags.len() == 1 { "" } else { "s" }
         io.eprint("{diags.len()} error{s} found")
     }
+}
+
+/// An error in the code that `assert_eq` or `assert_ne` stands for (it shows
+/// its values with `{}` and compares them with `==`) gets a help that says what
+/// they take.
+fn assertion_help(map: SourceMap, d: Diagnostic) -> Diagnostic {
+    if d.help.is_some() || !(d.message.starts_with("cannot interpolate") || d.message.starts_with("cannot apply")) {
+        return d.clone()
+    }
+    let file = map.files[map.file_index(d.start)].clone()
+    let at = d.start - file.base
+    if at < 0 || at > file.src.len() {
+        return d.clone()
+    }
+    let text = file.src.slice(at, file.src.len())
+    let eq = "assert_eq" + "("
+    let ne = "assert_ne" + "("
+    if !text.starts_with(eq) && !text.starts_with(ne) {
+        return d.clone()
+    }
+    let help = "assert_eq and assert_ne show their values with `\{\}`, so they take numbers, booleans, strings and durations: for other values, check what matters with `assert(a.x == b.x)`"
+    return Diagnostic{ message: d.message, help: help, start: d.start, end: d.end, note: d.note.clone(), note_at: d.note_at, owner: d.owner }
 }
 
 /// A hint with `@@expr@@` replaced by the source of the code the error is

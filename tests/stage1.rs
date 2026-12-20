@@ -581,6 +581,140 @@ fn driver_builds_and_runs() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// `lu test`: which modules a path names, the options, exit codes, errors as
+/// JSON, and what the other commands do with tests (leave them out).
+#[test]
+fn lu_test_driver() {
+    let dir = scratch("lu-test");
+    let write = |path: &str, text: &str| {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("tree/ok/ok_test.lu", "test fn passes() {\n    assert_eq(1, 1)\n}\n");
+    // A comment or a string that says `test fn ` does not make a module of tests, and neither does `assert_eq(`.
+    write("tree/nothing/lib.lu", "// a test fn is not here, nor is assert_eq(1, 1)\nfn main() {\n    print(\"not a test module: test fn x() assert_eq(2, 2)\")\n}\n");
+    write("tree/bad/bad.lu", "fn two() -> int {\n    return 2\n}\n\ntest fn fails() {\n    assert_eq(two(), 3)\n}\n");
+    write("tree/deep/er/er_test.lu", "test fn also_passes() {\n    assert(true)\n}\n");
+    let lu_test = |args: &[&str]| Command::new(lu()).arg("test").args(args).current_dir(&dir).output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut failures = Vec::new();
+
+    // `dir/...`: every module below it that has tests, each built and run, and the exit code of the worst.
+    let out = lu_test(&["tree/..."]);
+    let stdout = text(&out.stdout);
+    if out.status.code() != Some(1) || stdout.matches("result: ok. 1 passed").count() != 2 || stdout.matches("result: FAILED. 0 passed, 1 failed").count() != 1 || stdout.contains("not a test module") {
+        failures.push(format!("lu test tree/...: {:?}\n{stdout}\n{}", out.status.code(), text(&out.stderr)));
+    }
+    // A module on its own; no path means the current directory (`tree/ok` has one).
+    let out = lu_test(&["tree/ok"]);
+    if out.status.code() != Some(0) || !text(&out.stdout).contains("test ok_test.lu:1 passes ... ok") {
+        failures.push(format!("lu test tree/ok: {:?}\n{}", out.status.code(), text(&out.stdout)));
+    }
+    let out = Command::new(lu()).arg("test").current_dir(dir.join("tree/ok")).output().unwrap();
+    if out.status.code() != Some(0) || !text(&out.stdout).contains("1 passed") {
+        failures.push(format!("lu test (no path): {:?}\n{}", out.status.code(), text(&out.stdout)));
+    }
+
+    // Options: unknown ones and bad values are refused before anything is built.
+    for (args, want) in [(&["--nope"][..], "unknown option `--nope`"), (&["-j", "0", "tree/ok"], "`-j` takes how many tests"), (&["-j"], "`-j` needs a value"), (&["--filter"], "`--filter` needs a value"), (&["missing_dir/..."], "is not a directory")] {
+        let out = lu_test(args);
+        if out.status.code() != Some(1) || !text(&out.stderr).contains(want) {
+            failures.push(format!("lu test {args:?}: {:?}, expected `{want}`:\n{}", out.status.code(), text(&out.stderr)));
+        }
+    }
+
+    // A program that does not compile: the errors as usual, or as JSON, and exit code 1.
+    write("broken/broken_test.lu", "test fn wrong() {\n    let n: int = \"text\"\n}\n");
+    let out = lu_test(&["broken"]);
+    if out.status.code() != Some(1) || !text(&out.stderr).contains("broken_test.lu:2:18") {
+        failures.push(format!("lu test of a program that does not compile:\n{}", text(&out.stderr)));
+    }
+    let out = lu_test(&["--json", "broken"]);
+    let stdout = text(&out.stdout);
+    if out.status.code() != Some(1) || !stdout.starts_with("{\"event\":\"compile_error\",\"file\":\"broken/broken_test.lu\",\"line\":2,\"col\":18,\"message\":\"") || stdout.lines().count() != 1 {
+        failures.push(format!("lu test --json of a program that does not compile:\n{stdout}"));
+    }
+    // A syntax error in a test too, and in JSON a missing path.
+    write("syntax/syntax_test.lu", "test fn wrong(n: int) {\n}\n");
+    let out = lu_test(&["--json", "syntax"]);
+    if out.status.code() != Some(1) || !text(&out.stdout).contains("\"message\":\"a test function takes no parameters") {
+        failures.push(format!("lu test --json of a bad test function:\n{}", text(&out.stdout)));
+    }
+    let out = lu_test(&["--json", "nowhere.lu"]);
+    if out.status.code() != Some(1) || !text(&out.stdout).starts_with("{\"event\":\"compile_error\"") {
+        failures.push(format!("lu test --json of a file that is not there:\n{}{}", text(&out.stdout), text(&out.stderr)));
+    }
+
+    // The names a test cannot have, and calling one.
+    write("names/main_test.lu", "test fn main() {\n}\n");
+    write("calls/calls_test.lu", "test fn helper() {\n}\n\ntest fn calls_it() {\n    helper()\n}\n");
+    write("clash/clash.lu", "fn shared() {\n}\n\ntest fn shared() {\n}\n");
+    for (module, want) in [("names", "a test cannot be named `main`"), ("calls", "`helper` is a test function: only `lu test` runs it"), ("clash", "`shared` is declared more than once")] {
+        let out = lu_test(&[module]);
+        if out.status.code() != Some(1) || !text(&out.stderr).contains(want) {
+            failures.push(format!("lu test {module}: {:?}, expected `{want}`:\n{}", out.status.code(), text(&out.stderr)));
+        }
+    }
+
+    // Every other command leaves the tests, and the `*_test.lu` files, out.
+    let cases = tests().join("test");
+    let out = Command::new(lu()).arg("run").arg("main_kept.lu").current_dir(&cases).output().unwrap();
+    if out.status.code() != Some(7) || text(&out.stdout) != "main ran 42\n" {
+        failures.push(format!("lu run of a module with tests: {:?}\n{}", out.status.code(), text(&out.stdout)));
+    }
+    let exe = dir.join("module_dir_exe");
+    let built = Command::new(lu()).arg("build").arg("module_dir").arg("-o").arg(&exe).current_dir(&cases).output().unwrap();
+    let ran = Command::new(&exe).output();
+    if !built.status.success() || ran.map(|r| text(&r.stdout)).unwrap_or_default() != "hello world\n" {
+        failures.push(format!("lu build of a module with a `*_test.lu` file:\n{}", text(&built.stderr)));
+    }
+    let c = Command::new(lu()).arg("emit-c").arg("module_dir").current_dir(&cases).output().unwrap();
+    if !c.status.success() || text(&c.stdout).contains("fixture") || text(&c.stdout).contains("greets_nobody") {
+        failures.push("lu emit-c of a module with a `*_test.lu` file has its tests".to_string());
+    }
+    for program in ["main_kept.lu", "module_dir"] {
+        let out = Command::new(lu()).arg("check").arg(program).current_dir(&cases).output().unwrap();
+        if !out.status.success() {
+            failures.push(format!("lu check {program}:\n{}", text(&out.stderr)));
+        }
+    }
+    // `*_test.lu` is part of a directory only for `lu test`: alone, the helper is not there.
+    let out = Command::new(lu()).arg("check").arg("module_dir/lib.lu").current_dir(&cases).output().unwrap();
+    if !out.status.success() {
+        failures.push(format!("lu check module_dir/lib.lu:\n{}", text(&out.stderr)));
+    }
+
+    // The same tests reported as JSON, one object per line, by every module of a tree.
+    let out = lu_test(&["--json", "tree/..."]);
+    let stdout = text(&out.stdout);
+    if out.status.code() != Some(1) || stdout.lines().any(|l| !l.starts_with("{\"event\":\"") || !l.ends_with('}')) || stdout.matches("\"event\":\"summary\"").count() != 3 {
+        failures.push(format!("lu test --json tree/...:\n{stdout}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `-j N` runs N tests at once: the five tests of `tests/test/parallel.lu` sleep
+/// for 1.1 seconds together, and `-j 4` takes about half a second, where one at a
+/// time takes more than a second. The summary says how long the run took.
+#[test]
+fn lu_test_runs_tests_at_once() {
+    let cases = tests().join("test");
+    let elapsed = |jobs: &str| -> u64 {
+        let out = Command::new(lu()).args(["test", "-j", jobs, "parallel.lu"]).current_dir(&cases).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let last = stdout.lines().last().unwrap_or("").to_string();
+        let ms = last.rsplit('(').next().unwrap().trim_end_matches(" ms)").parse::<u64>().unwrap_or_else(|_| panic!("no time in `{last}`"));
+        assert!(stdout.contains("4 passed, 1 failed"), "{stdout}");
+        ms
+    };
+    let together = elapsed("4");
+    let alone = elapsed("1");
+    assert!(together < 900, "-j 4 took {together} ms");
+    assert!(alone >= 1100, "-j 1 took {alone} ms: the tests did not run one after the other");
+}
+
 /// A Lu string literal for arbitrary text.
 fn lu_literal(text: &str) -> String {
     let mut out = String::from("\"");
@@ -607,7 +741,7 @@ fn render_stdlib() -> String {
     let mut out = String::from(
         "// Generated from `std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
     );
-    let modules = ["http", "ai", "ui", "durable", "budget", "task"];
+    let modules = ["http", "ai", "ui", "durable", "budget", "task", "assert", "testing"];
     for m in modules {
         let src = std::fs::read_to_string(repo().join("std").join(format!("{m}.lu"))).unwrap();
         out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));

@@ -853,7 +853,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
     g.line("    lu_argc = argc;")
     g.line("    lu_argv = argv;")
     // A `main` with a `uses` clause runs within its capabilities.
-    let main_fn = if g.info.fns.has("main__guard") { "lu_fn_main__guard" } else { "lu_fn_main" }
+    let main_fn = "lu_fn_{g.info.main_entry()}"
     if g.info.main_fallible {
         let result = c_type(fallible(Ty.Unit))
         g.line("    {result} r = {main_fn}();")
@@ -4161,6 +4161,10 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "task_check" => g.unavailable_guard("lu_task_check()", Ty.Unit)
         "task_key_set" => "lu_task_key_set({cs[0]})"
         "task_key" => "lu_task_key()"
+        "test_enter" => "lu_test_enter({cs[0]})"
+        "test_live" => "lu_test_live({cs[0]})"
+        "test_panic" => "lu_test_panic({cs[0]})"
+        "test_late_tag" => "lu_test_late_tag()"
         "nonce" => "lu_nonce()"
         "budget_new" => "lu_budget_new({cs[0]}, {cs[1]}, {cs[2]})"
         "budget_push" => "lu_budget_push({cs[0]})"

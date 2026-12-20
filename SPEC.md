@@ -2267,7 +2267,7 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 ### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, streaming token by token, and `test fn`. (A timeout for an `ask` or an approval is a time limit of a budget.)
+- **Not yet:** `chat()` and `Conversation`, and streaming token by token. (`test fn` is available: see "Testing" in §13. A timeout for an `ask` or an approval is a time limit of a budget.)
 - `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu
@@ -2495,14 +2495,36 @@ A single `lu` binary, Go-style:
 | `lu caps module` | List what each function with `uses` and each tool may touch |
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu emit-ll [--shim] module` | Print the generated LLVM IR (`--shim`: the C file it is linked with) |
-| `lu test` | Run `test fn` functions |
+| `lu test [--js\|--wasm\|--llvm] [--json] [-j N] [--filter text] [path\|dir/...]` | Run the `test fn` functions of a module (the current directory by default), or of every module below a directory |
 | `lu fmt` | Canonical formatter (no configuration) |
 
-Built today: `run`, `build`, `check`, `caps`, `emit-c`, `emit-js`, `emit-ll`, and `lex` and `parse` (the token list and the syntax tree). `lu` is stage1 (§17): one binary with the C and JavaScript runtimes and the standard modules inside. It needs `cc` (or `$CC`) to build native programs and `node` to run JavaScript. A clean checkout builds it with a C compiler alone:
+Built today: `run`, `build`, `check`, `test`, `caps`, `emit-c`, `emit-js`, `emit-ll`, and `lex` and `parse` (the token list and the syntax tree). `lu` is stage1 (§17): one binary with the C and JavaScript runtimes and the standard modules inside. It needs `cc` (or `$CC`) to build native programs and `node` to run JavaScript. A clean checkout builds it with a C compiler alone:
 
 ```
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
+
+#### Testing
+
+A test is a function marked `test fn`. It takes no parameters and returns nothing or `!`; it may have a `uses` clause, which limits what the test can touch like any other function's. It cannot be named `main`, and only `lu test` can call it or name it (anywhere else the compiler reports "is a test function").
+
+```
+test fn adds() {
+    assert_eq(1 + 1, 2)
+}
+
+test fn reads_the_fixture() -> ! uses fs.read("./data/in.txt") {
+    let text = fs.read_file("./data/in.txt")?
+    assert(text.contains("ink"), "the fixture lost its ink")
+}
+```
+
+- **Files.** `*_test.lu` files of a module belong to it only under `lu test`; `run`, `build`, `check`, `emit-*` leave the tests and those files out. `lu test` does not run the module's own `main`: the entry is the generated runner (`testing__main`) and `main` stays the user's function, which a test may call, so a module that is a program can be tested.
+- **Assertions.** `assert(cond)` and `assert(cond, "message")`, `assert_eq(a, b)` and `assert_ne(a, b)` are built in: the compiler rewrites each call into a check that panics with the source text of the arguments (`assertion failed: n > 5: n must be above 5`), and the runtime adds `(at file:line)`. `assert_eq` and `assert_ne` show their values, so they take `int`, `bool`, `str` and `Duration`; for a string with line breaks the message shows the first differing line and how many more differ. They can be used in any program: `assert`, `assert_eq` and `assert_ne` are built-in functions in every program, not only under `lu test`, so declaring a function with one of those names is an error.
+- **Running.** One program is built for the module, with a generated `main` that runs each test in its own task and calls `join()`: a test that panics or returns an error fails, and the rest still run. A task a test spawns (and the tasks those spawn) belongs to that test: when the test is over, the runner gives the tasks it left running up to 100 ms to end, and a panic in one of them that nobody observed (no `join` or `wait`, no scope) fails the test, with the panic as its message. A task still running after that is not waited for; if it panics later the run fails (exit code 1) with the panic said under the name of its test (`late_panic` in `--json`). Failures are listed after the results with their message and place; the exit code is 0 when all pass and 1 otherwise (also for a compile error). `-j N` runs N tests at once (default 1) and still reports them in source order; `--filter text` runs the tests whose name contains it. A test that never returns stops the run: there is no timeout yet.
+- **Output.** `test file:line name ... ok (N ms)` for each test, the failures, and `result: ok. P passed, F failed, K filtered out (T ms)`. With `--json` each event is one object on a line: `start` (`module`, `tests`: how many the module has, and `filtered`: how many of them the filter leaves out), `test` (`name`, `file`, `line`, `status`, `ms`, and for a failure `kind` `panic` or `error`, `message` and `at`), `summary`, and `compile_error` (`file`, `line`, `col`, `message`, `help`) for a program that does not compile.
+- **Backends.** `--js`, `--wasm` and `--llvm` run the same tests. `os.exit` in a test aborts the whole run with exit code 101 and a message (C, LLVM and WebAssembly; not JavaScript). In JavaScript tasks do not unwind, so a test that panics in a `drop` is not isolated, and there are no drops to say when a task's handle is gone: a task a test spawned with a handle and did not wait for counts as unobserved once it has ended.
+- **Limits.** The place of a panic is `file:line` (no column). `dir/...` runs each module as its own program, with a summary each. `test fn` of an imported module is not run (only `std/` can be imported).
 
 #### The LLVM backend
 
@@ -2675,7 +2697,7 @@ cd tests && cargo test                                # the test suites
 
 The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` tests another one):
 
-- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`) and in WebAssembly (those without `// wasm: no`; skipped when the toolchain is missing) and through the LLVM backend (`--llvm`: those without `// llvm: no, <reason>`; skipped without a clang), with a subset built by each installed clang (`run_cases_with_each_clang`), the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics), and the WebAssembly error cases (`tests/wasm_errors`: fine natively, refused by `lu check --wasm` with `// error:` at `// at: <line>:<column>`; no toolchain needed).
+- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`) and in WebAssembly (those without `// wasm: no`; skipped when the toolchain is missing) and through the LLVM backend (`--llvm`: those without `// llvm: no, <reason>`; skipped without a clang), with a subset built by each installed clang (`run_cases_with_each_clang`), the `lu test` cases (`tests/test`: a `.lu` file or a module directory with its `.out`; headers `// exit:`, `// args:`, `// stderr:` and `// js|wasm|llvm: no, <reason>`; times are normalized to `N`), the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics), and the WebAssembly error cases (`tests/wasm_errors`: fine natively, refused by `lu check --wasm` with `// error:` at `// at: <line>:<column>`; no toolchain needed).
 - `pages`: pages and full-stack programs against a small DOM, with Node.
 - `memory`: no leaks, drop order, `LU_POISON`, and `LU_GMALLOC=1` on macOS.
 - `stage1`: valid programs are accepted; snapshots of `lex`, `parse`, `caps` and `emit-js` (`tests/snapshots`, `LU_UPDATE_SNAPSHOTS=1`) and of `moves` (`tests/moves`, `LU_UPDATE_MOVES=1`); the driver; the compiler frees its memory; the compiler built as WebAssembly (`lu.wasm`) emits the seed (skipped without the toolchain); the compiler built through LLVM emits the seed and its own IR (skipped without a clang); the IR is valid and its line tables right; and the generated files and the seed are current.
@@ -2712,3 +2734,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M20 | Drops and capabilities (§6, "The `drop` method"; §10, "Capabilities"): a function is checked as if it called the `drop` of everything it can drop, through generic types, interface values and closure environments; drops during unwinding run with their own frame's capabilities (C, WebAssembly, LLVM); a tool's arguments and result die inside its limits; `sys.close` and `sys.shutdown` are releases; a function that builds a value whose `drop` reaches a capability is not pure | Done |
 | M21 | Numeric types, bytes and runes (§4): `i8`, `i16`, `i32`, `i64` (alias of `int`), `u8`/`byte`, `u16`, `u32`, `u64`/`uint`, `f32`, `f64`, and `rune`; float and rune literals; contextual integer/float literal typing with compile-time range checks; explicit `as` casts; checked overflow arithmetic on all integer types and IEEE-754 arithmetic on floats; `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul`; `str.bytes()`, `str.runes()`, `str.parse_float()`, `[]byte.to_str()`; JSON codecs and schemas for sized ints and floats; full parity across C, LLVM (with DWARF), WebAssembly, and JS backends | Done |
 | M22 | Cancellation (§9, "Cancellation"): `Task.cancel()`, `std/task` (`cancelled`, `check`); a token per task and scope, inherited by every task spawned under it; cancellation points at every wait (channels, `select`, `sleep`, `wait`/`join`, `Mutex` acquisition, sockets, curl, `os.run`), masked inside `Mutex.with` and drops; a cancelled task unwinds through the M19 path with a "cancelled" record that `join()` reports and nobody else does; a `scope` cancels its tasks on its own panic, on the panic of a task spawned as a statement, and when its time budget runs out; `std/ai` model calls and tools and `std/http` handlers (client hang-up, server shutdown) stop with their task; C, WebAssembly, LLVM and JavaScript | Done |
+| M23 | Testing and formatting. S0: `lu test` (§13, "Testing"): `test fn`, `*_test.lu` files, `assert`, `assert_eq` and `assert_ne` with the source text of the expression, one task per test with its panic caught, text and `--json` output, `--filter`, `-j`. `lu fmt` is later | In progress (S0 done) |

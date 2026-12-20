@@ -97210,6 +97210,35 @@ note: `fetch` can send data out: `uses net("*")`
   --> tests/errors/agent_wide_source.lu:8:27
 
 1 error found
+=== tests/errors/assert_args.lu (exit 1)
+--- stderr
+error: `assert_eq` takes 2 arguments, but 1 were given
+  --> tests/errors/assert_args.lu:3:5
+
+1 error found
+=== tests/errors/assert_eq_struct.lu (exit 1)
+--- stderr
+error: cannot apply `!=` to `Point` and `Point`
+  --> tests/errors/assert_eq_struct.lu:9:5
+  = help: assert_eq and assert_ne show their values with `{}`, so they take numbers, booleans, strings and durations: for other values, check what matters with `assert(a.x == b.x)`
+
+error: cannot interpolate a value of type `Point`
+  --> tests/errors/assert_eq_struct.lu:9:5
+  = help: assert_eq and assert_ne show their values with `{}`, so they take numbers, booleans, strings and durations: for other values, check what matters with `assert(a.x == b.x)`
+
+2 errors found
+=== tests/errors/assert_not_bool.lu (exit 1)
+--- stderr
+error: expected `bool`, found `int`
+  --> tests/errors/assert_not_bool.lu:4:12
+
+1 error found
+=== tests/errors/assert_redefined.lu (exit 1)
+--- stderr
+error: `assert` is a built-in function and cannot be redefined
+  --> tests/errors/assert_redefined.lu:2:4
+
+1 error found
 === tests/errors/assign_let.lu (exit 1)
 --- stderr
 error: cannot modify `x`
@@ -98750,6 +98779,32 @@ note: `t` moved here
   --> tests/errors/task_wait_twice.lu:4:11
 
 1 error found
+=== tests/errors/test_fn_called.lu (exit 1)
+--- stderr
+error: `shared_setup` is a test function: only `lu test` runs it
+  --> tests/errors/test_fn_called.lu:7:5
+  = help: put what both need in a function that the test and the other code call
+
+1 error found
+=== tests/errors/test_fn_named.lu (exit 1)
+--- stderr
+error: `check_it` is a test function: only `lu test` runs it
+  --> tests/errors/test_fn_named.lu:7:15
+  = help: put what both need in a function that the test and the other code call
+
+1 error found
+=== tests/errors/test_fn_params.lu (exit 1)
+--- stderr
+error: a test function takes no parameters and returns nothing or `!`
+  --> tests/errors/test_fn_params.lu:2:9
+  = help: write `test fn name() { ... }` or `test fn name() -> ! { ... }`
+
+=== tests/errors/test_fn_result.lu (exit 1)
+--- stderr
+error: a test function takes no parameters and returns nothing or `!`
+  --> tests/errors/test_fn_result.lu:2:9
+  = help: write `test fn name() { ... }` or `test fn name() -> ! { ... }`
+
 === tests/errors/tool_net_any_host.lu (exit 1)
 --- stderr
 error: `fetch` can read any host, so its result must be untrusted

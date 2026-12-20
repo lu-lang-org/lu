@@ -105,6 +105,7 @@ typedef struct {
     /* 0: a panic. 1: the task was cancelled (see "cancellation" below): it
      * unwinds the same way, but `join` words it differently and nobody reports it. */
     int64_t kind;
+    int64_t test; /* the test whose task panicked (`lu test`), or 0 */
 } lu_panic_rec;
 /* Set while this task unwinds: the generated code checks it. */
 static __thread lu_panic_rec *lu_pan_cur = NULL;
@@ -620,6 +621,114 @@ static void lu_str_release(lu_str s) {
     lu_free(s.buf);
 }
 
+/* ------------------------------------------------- tasks of a test */
+/*
+ * Under `lu test` (SPEC §13) each test runs in a task that calls `lu_test_enter`
+ * with a number (its index plus one). Every task it spawns, transitively,
+ * starts with the same number (like the capability frames), so that a panic
+ * nobody observes (a task with no handle left, or one nobody waited for) is not
+ * lost: it is kept under the number of its test, and the runner asks for it
+ * (`lu_test_panic`) when the test is over. A panic that comes later is left
+ * in the list, and the runner finds it at the end (`lu_test_late_tag`).
+ * 0 is no test: such a panic goes to stderr and fails the process as always.
+ */
+static __thread int64_t lu_test_cur = 0;
+
+typedef struct lu_test_note {
+    int64_t tag;
+    lu_str msg;
+    struct lu_test_note *next;
+} lu_test_note;
+
+static lu_test_note *lu_test_notes = NULL;
+/* How many tasks started under each test number have not ended: a list of counters. */
+typedef struct lu_test_count {
+    int64_t tag, live;
+    struct lu_test_count *next;
+} lu_test_count;
+static lu_test_count *lu_test_counts = NULL;
+static int lu_test_flag = 0;
+
+static void lu_test_lock(void) {
+    while (__atomic_exchange_n(&lu_test_flag, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void lu_test_unlock(void) { __atomic_store_n(&lu_test_flag, 0, __ATOMIC_RELEASE); }
+
+static void lu_test_enter(int64_t tag) { lu_test_cur = tag; }
+
+/* A task of test `tag` started (+1) or ended (-1). */
+static void lu_test_live_add(int64_t tag, int64_t d) {
+    if (tag == 0) return;
+    lu_test_lock();
+    lu_test_count *c = lu_test_counts;
+    while (c && c->tag != tag) c = c->next;
+    if (!c) {
+        c = lu_alloc(sizeof *c);
+        c->tag = tag;
+        c->live = 0;
+        c->next = lu_test_counts;
+        lu_test_counts = c;
+    }
+    c->live += d;
+    lu_test_unlock();
+}
+
+static int64_t lu_test_live(int64_t tag) {
+    lu_test_lock();
+    lu_test_count *c = lu_test_counts;
+    while (c && c->tag != tag) c = c->next;
+    int64_t n = c ? c->live : 0;
+    lu_test_unlock();
+    return n;
+}
+
+/* Keeps the panic (owned message) of a task of test `tag`. */
+static void lu_test_note_add(int64_t tag, lu_str msg) {
+    lu_test_note *n = lu_alloc(sizeof *n);
+    n->tag = tag;
+    n->msg = msg;
+    n->next = NULL;
+    lu_test_lock();
+    lu_test_note **at = &lu_test_notes;
+    while (*at) at = &(*at)->next;
+    *at = n;
+    lu_test_unlock();
+}
+
+/* The first panic kept for test `tag` (its other panics are dropped); "" if none. */
+static lu_str lu_test_panic(int64_t tag) {
+    lu_str first = (lu_str){0};
+    bool have = false;
+    lu_test_lock();
+    lu_test_note **at = &lu_test_notes;
+    while (*at) {
+        lu_test_note *n = *at;
+        if (n->tag != tag) {
+            at = &n->next;
+            continue;
+        }
+        *at = n->next;
+        if (!have) {
+            first = n->msg;
+            have = true;
+        } else {
+            lu_str_release(n->msg);
+        }
+        lu_free(n);
+    }
+    lu_test_unlock();
+    return first;
+}
+
+/* The test of the first panic still kept, or 0. */
+static int64_t lu_test_late_tag(void) {
+    lu_test_lock();
+    int64_t tag = lu_test_notes ? lu_test_notes->tag : 0;
+    lu_test_unlock();
+    return tag;
+}
+
 #ifdef LU_UNWIND
 /* ------------------------------------------------- panics that unwind */
 /*
@@ -689,6 +798,7 @@ static void lu_pan_record(const uint8_t *msg, int64_t len, int64_t line) {
     p->site = line;
     p->note = (lu_str){0};
     p->kind = 0;
+    p->test = lu_test_cur;
     lu_pan_cur = p;
     __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
 }
@@ -701,6 +811,8 @@ static lu_panic_rec *lu_pan_take(void) {
     return p;
 }
 
+static lu_str lu_pan_message(lu_panic_rec *p);
+
 /* A panic nobody can observe any more: said on stderr, and the process will
  * end with 101. Takes the record. */
 static void lu_pan_report(lu_panic_rec *p) {
@@ -708,6 +820,12 @@ static void lu_pan_report(lu_panic_rec *p) {
     /* A cancelled task is not a failure nobody saw: it is silent. */
     if (p->kind == 1) {
         lu_pan_free(p);
+        return;
+    }
+    if (p->test) {
+        /* A task of a test: the panic fails that test (see "tasks of a test"). */
+        int64_t tag = p->test;
+        lu_test_note_add(tag, lu_pan_message(p));
         return;
     }
     fflush(stdout);
@@ -2442,6 +2560,17 @@ __attribute__((noreturn)) static void lu_os_exit(int64_t code) {
         fprintf(stderr, "panic: %.*s\n", (int)e.message.len, (const char *)e.message.ptr);
         exit(LU_PANIC_EXIT);
     }
+#if defined(LU_TESTING) && defined(LU_UNWIND)
+    /* Under `lu test` the tests run in tasks, and the runner (the main thread)
+     * is the code that ends the program with the result: a test that exits
+     * must not make the run look like it passed, so it fails the run. */
+    if (lu_catchable) {
+        lu_abnormal_exit = 1;
+        fflush(stdout);
+        fprintf(stderr, "panic: os.exit(%lld) called in a test\n", (long long)code);
+        exit(LU_PANIC_EXIT);
+    }
+#endif
     lu_abnormal_exit = 1;
     fflush(stdout);
     exit((int)code);
@@ -2958,6 +3087,7 @@ typedef struct {
     lu_caps *caps;
     lu_str key; /* the spawner's `durable.key()` */
     lu_bframe *budget; /* and its budgets */
+    int64_t test; /* and its test (`lu test`) */
 } lu_task_boot;
 
 static void *lu_task_boot_run(void *p) {
@@ -2967,10 +3097,14 @@ static void *lu_task_boot_run(void *p) {
     lu_task_key_cur = boot->key; /* so does the count of the key */
     lu_budget_base = boot->budget; /* and that of the budgets */
     lu_budget_top = lu_budget_base;
+    int64_t test = boot->test;
+    lu_test_cur = test;
     void *(*run)(void *) = boot->run;
     void *arg = boot->arg;
     lu_free(boot);
     void *result = run(arg);
+    lu_test_cur = 0;
+    lu_test_live_add(test, -1);
     lu_caps_thread_end(); /* the task normally did it in lu_task_finish */
     return result;
 }
@@ -3068,6 +3202,7 @@ typedef struct {
     void *arg;
     lu_caps *caps_top, *caps_base; /* these are per thread natively */
     lu_str key;                    /* so is the key of `durable.key()` */
+    int64_t test;                  /* and the test of `lu test` */
     lu_bframe *budget_top, *budget_base; /* and the budgets */
 #ifdef LU_UNWIND
     lu_panic_rec *pan_cur, *pan_hold; /* and the panic it unwinds with */
@@ -3293,6 +3428,7 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_caps_top = t->caps_top;
         lu_caps_base = t->caps_base;
         lu_task_key_cur = t->key;
+        lu_test_cur = t->test;
         lu_budget_top = t->budget_top;
         lu_budget_base = t->budget_base;
 #ifdef LU_UNWIND
@@ -3317,6 +3453,8 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         t->caps_top = lu_caps_top;
         t->caps_base = lu_caps_base;
         t->key = lu_task_key_cur;
+        t->test = lu_test_cur;
+        lu_test_cur = 0;
         t->budget_top = lu_budget_top;
         t->budget_base = lu_budget_base;
 #ifdef LU_UNWIND
@@ -3400,6 +3538,8 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->caps = lu_caps_retain(lu_caps_top);
     boot->key = lu_str_retain(lu_task_key_cur);
     boot->budget = lu_bframe_retain(lu_budget_top);
+    boot->test = lu_test_cur;
+    lu_test_live_add(lu_test_cur, 1);
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -3415,6 +3555,8 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->caps = lu_caps_retain(lu_caps_top);
     boot->key = lu_str_retain(lu_task_key_cur);
     boot->budget = lu_bframe_retain(lu_budget_top);
+    boot->test = lu_test_cur;
+    lu_test_live_add(lu_test_cur, 1);
     lu_lock();
     lu_awake++;
     lu_unlock();

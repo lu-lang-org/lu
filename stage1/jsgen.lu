@@ -2307,6 +2307,19 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
         g.effect("$check()")
         return "undefined"
     }
+    // The tasks of a test (`lu test`).
+    if key == "sys.test_enter" {
+        return "$test_enter({v[0]})"
+    }
+    if key == "sys.test_live" {
+        return "$test_live({v[0]})"
+    }
+    if key == "sys.test_panic" {
+        return "$test_panic({v[0]})"
+    }
+    if key == "sys.test_late_tag" {
+        return "$test_late_tag()"
+    }
     // The crash point is a test hook of the native side: it does nothing here.
     if key == "sys.durable_crash_point" {
         return "undefined"

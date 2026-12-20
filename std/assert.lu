@@ -1,0 +1,54 @@
+// std/assert: the message of a failed `assert_eq` (SPEC §13, "Testing"), written
+// in Lu.
+//
+// The compiler adds this file to programs that call `assert_eq`, which it turns
+// into a comparison that panics with `assert__eq_message`. Its names contain
+// `__`, which user code cannot declare.
+
+/// The message of a failed `assert_eq`: the two expressions as written and the
+/// two values (`left` and `right`, as text); strings with line breaks get the
+/// first line that differs instead.
+fn assert__eq_message(left_source: str, right_source: str, left: str, right: str) -> str {
+    let head = "assert_eq failed: `{left_source}` == `{right_source}`"
+    if left.contains("\n") || right.contains("\n") {
+        return head + "\n" + assert__diff(left, right)
+    }
+    return head + "\n  left:  {left}\n  right: {right}"
+}
+
+/// The first line where two texts differ (`-` is the left one's, `+` the right
+/// one's), and how many more lines differ.
+fn assert__diff(left: str, right: str) -> str {
+    let l = left.split("\n")
+    let r = right.split("\n")
+    var n = l.len()
+    if r.len() > n {
+        n = r.len()
+    }
+    var out = ""
+    var more = 0
+    var found = false
+    for i in 0..n {
+        let has_left = i < l.len()
+        let has_right = i < r.len()
+        if has_left && has_right && l[i] == r[i] {
+            continue
+        }
+        if found {
+            more += 1
+            continue
+        }
+        found = true
+        out = "  first difference at line {i + 1} (- left, + right):"
+        if has_left {
+            out += "\n  - " + l[i]
+        }
+        if has_right {
+            out += "\n  + " + r[i]
+        }
+    }
+    if more > 0 {
+        out += "\n  ... and {more} more lines that differ"
+    }
+    return out
+}

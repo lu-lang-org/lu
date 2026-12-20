@@ -47,12 +47,24 @@ struct ToolGen {
     functions: map[str]FnDecl
     /// The functions given to `ai.tool`, in order.
     tools: []str
+    /// The names of the `test fn`s, kept or left out of the program: only
+    /// `lu test` runs them.
+    tests: map[str]bool
+    /// Where the runner that `lu test` generates starts (a global offset): code
+    /// before it that names a test is an error.
+    runner_from: int
+    /// The source files, for the text of what an `assert` checks.
+    sources: []SourceFile
 }
 
-/// Expands `uses`. Generated declarations get offsets starting at
-/// `generated`, one byte each.
-fn expand_tools(program: Program, generated: int) -> Expansion {
-    var gen = ToolGen{ next_id: max_id(program) + 1, next_offset: generated }
+/// Expands `uses` and the assertions. Generated declarations get offsets
+/// starting at `generated`, one byte each. `tests` names the `test fn`s, and
+/// `runner_from` is where the code that runs them starts (see `ToolGen`).
+fn expand_tools(program: Program, generated: int, tests: []str, runner_from: int, sources: []SourceFile) -> Expansion {
+    var gen = ToolGen{ next_id: max_id(program) + 1, next_offset: generated, runner_from: runner_from, sources: sources.clone() }
+    for name in tests {
+        gen.tests.set(name, true)
+    }
     for item in program.items {
         match item {
             Import(path, span) => {
@@ -69,6 +81,9 @@ fn expand_tools(program: Program, generated: int) -> Expansion {
             Fn(f) => {
                 if f.receiver.is_none() {
                     functions.set(f.name, f.clone())
+                    if is_assertion(f.name) && f.name_span.start < program.std_from {
+                        gen.error("`{f.name}` is a built-in function and cannot be redefined", f.name_span)
+                    }
                 }
             }
             _ => {}
@@ -112,7 +127,7 @@ fn expand_tools(program: Program, generated: int) -> Expansion {
                 }
                 gen.scopes = [names]
                 let body = gen.block(f.body)
-                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
+                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body, is_test: f.is_test }))
             }
             _ => {
                 items.push(item.clone())
@@ -389,13 +404,7 @@ fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
         Duration(ms) => ExprKind.Duration(ms)
         Bool(b) => ExprKind.Bool(b)
         None => ExprKind.None
-        Ident(n) => {
-            if g.guarded.has(n) && !g.is_local(n) {
-                ExprKind.Ident("{n}__guard")
-            } else {
-                ExprKind.Ident(n)
-            }
-        }
+        Ident(n) => ExprKind.Ident(g.ident_name(n, e.span))
         TypePath(n, args) => ExprKind.TypePath(n, args.clone())
         Str(segments) => {
             var out: []StrSegment = []
@@ -437,11 +446,7 @@ fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
         }
         Call(callee, callee_span, type_args, args) => {
             let rewritten = g.args(args)
-            if g.guarded.has(callee) && !g.is_local(callee) {
-                ExprKind.Call("{callee}__guard", callee_span, type_args.clone(), rewritten)
-            } else {
-                ExprKind.Call(callee, callee_span, type_args.clone(), rewritten)
-            }
+            g.call_kind(callee, callee_span, type_args, rewritten, e.span)
         }
         Field(base, field, span) => ExprKind.Field(g.expr_of(base), field, span)
         MethodCall(receiver, method, method_span, args) => {
@@ -576,6 +581,179 @@ fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
         }
     }
     return Expr{ id: e.id, kind: kind, span: e.span }
+}
+
+/// The name a use of `n` has: the guard of a function with `uses`.
+fn (g: mut ToolGen) ident_name(n: str, span: Span) -> str {
+    g.check_test_use(n, span)
+    if g.guarded.has(n) && !g.is_local(n) {
+        return "{n}__guard"
+    }
+    return n
+}
+
+/// A test is never called or named: only `lu test` runs it (the code it
+/// generates is after `runner_from`).
+fn (g: mut ToolGen) check_test_use(name: str, span: Span) {
+    if g.tests.has(name) && !g.is_local(name) && span.start < g.runner_from {
+        g.error_help("`{name}` is a test function: only `lu test` runs it", span, "put what both need in a function that the test and the other code call")
+    }
+}
+
+/// A call as it is after the walk: through the guard of a function with `uses`,
+/// or the checks that `assert`, `assert_eq` and `assert_ne` stand for.
+fn (g: mut ToolGen) call_kind(callee: str, callee_span: Span, type_args: []TypeExpr, args: own []Arg, span: Span) -> ExprKind {
+    if !g.is_local(callee) {
+        g.check_test_use(callee, callee_span)
+        if is_assertion(callee) {
+            return g.assertion(callee, callee_span, args, span)
+        }
+        if g.guarded.has(callee) {
+            return ExprKind.Call("{callee}__guard", callee_span, type_args.clone(), args)
+        }
+    }
+    return ExprKind.Call(callee, callee_span, type_args.clone(), args)
+}
+
+// --------------------------------------------------------------- assertions
+
+fn is_assertion(name: str) -> bool {
+    return name == "assert" || name == "assert_eq" || name == "assert_ne"
+}
+
+/// The text of each argument of the call whose name is at `callee_span`, as
+/// written (the spans of the tree do not keep the parentheses of an argument).
+fn (g: ToolGen) argument_texts(callee_span: Span) -> []str {
+    for f in g.sources {
+        if f.base <= callee_span.start && callee_span.start <= f.base + f.src.len() {
+            return call_texts(f.src, callee_span.end - f.base)
+        }
+    }
+    return []
+}
+
+/// The arguments of the call whose `(` is at `open` in `src`, split at the commas
+/// that are not inside brackets or a string, with a line break and its
+/// indentation squashed to one space. Empty when `open` is not a `(`.
+fn call_texts(src: str, open: int) -> []str {
+    var parts: []str = []
+    if open >= src.len() || src.byte(open) != 40 {
+        return parts
+    }
+    var depth = 0
+    var i = open + 1
+    var start = i
+    for i < src.len() {
+        let c = src.byte(i)
+        if c == 34 {
+            i += 1
+            for i < src.len() && src.byte(i) != 34 {
+                if src.byte(i) == 92 {
+                    i += 1
+                }
+                i += 1
+            }
+        } else if c == 47 && i + 1 < src.len() && src.byte(i + 1) == 47 {
+            for i < src.len() && src.byte(i) != 10 {
+                i += 1
+            }
+        } else if c == 40 || c == 91 || c == 123 {
+            depth += 1
+        } else if c == 41 || c == 93 || c == 125 {
+            if depth == 0 {
+                // A comma after the last argument leaves nothing after it.
+                let last = squash(src.slice(start, i))
+                if !last.is_empty() {
+                    parts.push(last)
+                }
+                return parts
+            }
+            depth -= 1
+        } else if c == 44 && depth == 0 {
+            parts.push(squash(src.slice(start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    return []
+}
+
+/// The text on one line: each line trimmed, and joined with a space.
+fn squash(text: str) -> str {
+    var lines: []str = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if !t.is_empty() {
+            lines.push(t)
+        }
+    }
+    return lines.join(" ")
+}
+
+/// `assert(cond)` and `assert(cond, message)` become
+/// `if !(cond) { panic("assertion failed: <cond>[: message]") }`; `assert_eq`
+/// and `assert_ne` keep both values in a block of their own, then panic
+/// when they are (not) equal. The panic says where, as any panic does.
+fn (g: mut ToolGen) assertion(callee: str, callee_span: Span, args: []Arg, span: Span) -> ExprKind {
+    var ok = args.len() == 2
+    if callee == "assert" {
+        ok = args.len() == 1 || args.len() == 2
+    }
+    for a in args {
+        if a.mut_mark {
+            g.error("`{callee}` does not take `mut` arguments", a.e.span)
+            ok = false
+        }
+    }
+    if !ok {
+        let takes = if callee == "assert" { "1 or 2 arguments" } else { "2 arguments" }
+        g.error("`{callee}` takes {takes}, but {args.len()} were given", callee_span)
+        return ExprKind.Bool(true)
+    }
+    let texts = g.argument_texts(callee_span)
+    var shown: []str = []
+    for i in 0..args.len() {
+        shown.push(if texts.len() == args.len() { texts[i] } else { "<expression>" })
+    }
+    if callee == "assert" {
+        let cond = g.expr(ExprKind.Unary("!", args[0].e.clone()), span)
+        var segments: []StrSegment = []
+        if args.len() == 2 {
+            segments.push(StrSegment.Text("assertion failed: {shown[0]}: "))
+            segments.push(StrSegment.Code(args[1].e.clone()))
+        } else {
+            segments.push(StrSegment.Text("assertion failed: {shown[0]}"))
+        }
+        let message = g.expr(ExprKind.Str(segments), span)
+        let fail = Stmt.Expr(g.call("panic", [message], span))
+        return ExprKind.If(none, cond, Block{ stmts: [fail], span: span }, none)
+    }
+    let id = g.id()
+    let left = "l__{id}"
+    let right = "r__{id}"
+    // The values assert_eq and assert_ne take (numbers, booleans, strings, durations) are copies.
+    let keep_left = g.let_(left, args[0].e.clone())
+    let keep_right = g.let_(right, args[1].e.clone())
+    let left_ref = g.ident(left, span)
+    let right_ref = g.ident(right, span)
+    let op = if callee == "assert_eq" { "!=" } else { "==" }
+    let cond = g.expr(ExprKind.Binary(op, left_ref, right_ref), span)
+    var message: Expr = g.string("", span)
+    let left_value = g.ident(left, span)
+    if callee == "assert_eq" {
+        let right_value = g.ident(right, span)
+        let left_shown = g.expr(ExprKind.Str([StrSegment.Code(left_value)]), span)
+        let right_shown = g.expr(ExprKind.Str([StrSegment.Code(right_value)]), span)
+        let left_text = g.string(shown[0], span)
+        let right_text = g.string(shown[1], span)
+        message = g.call("assert__eq_message",[left_text, right_text, left_shown, right_shown], span)
+    } else {
+        message = g.expr(ExprKind.Str([StrSegment.Text("assert_ne failed: both are "), StrSegment.Code(left_value)]), span)
+    }
+    let fail = Stmt.Expr(g.call("panic", [message], span))
+    let check = Stmt.Expr(g.expr(ExprKind.If(none, cond, Block{ stmts: [fail], span: span }, none), span))
+    let always = g.expr(ExprKind.Bool(true), span)
+    return ExprKind.If(none, always, Block{ stmts: [keep_left, keep_right, check], span: span }, none)
 }
 
 fn (g: mut ToolGen) closure(c: Closure) -> Closure {

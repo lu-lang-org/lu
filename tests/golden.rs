@@ -17,6 +17,13 @@
 //!   only in JavaScript. The programs of `tests/drops` (their `drop`
 //!   methods print, so their output is the order in which values die) run
 //!   natively only.
+//! - `tests/test/*.lu` (and the module directories in it) are run with `lu test`
+//!   (and with `--llvm`, `--wasm` and `--js` when those are installed). Stdout,
+//!   with the milliseconds a test took replaced, must equal the `.out` file
+//!   (`expected.out` in a directory). Leading comment lines: `// exit: <code>`
+//!   (0 by default), `// args: <options of lu test>`, `// stderr: <text>`
+//!   that the standard error must contain, and `// js: no`, `// wasm: no` or
+//!   `// llvm: no` with a reason.
 //! - `tests/errors/*.lu` must fail to compile. The first line is
 //!   `// error: <text>`, and `<text>` must appear in the compiler output.
 //! - `tests/wasm_errors/*.lu` are fine natively but must fail with `lu check
@@ -243,4 +250,141 @@ fn rejects_non_lu_files() {
     let output = Command::new(common::lu()).args(["check", "main.txt"]).output().unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("is not a `.lu` file"));
+}
+
+/// The programs of `tests/test`: a `.lu` file, or a module directory (whose
+/// header is in its first file and whose output is `expected.out`).
+fn test_programs() -> Vec<common::Program> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    let mut programs = Vec::new();
+    for path in entries {
+        let name = common::name(&path);
+        if path.is_dir() {
+            let Some(first) = std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "lu")).min() else {
+                continue; // data for a case, not a module
+            };
+            programs.push(common::Program { id: format!("test/{name}"), header_file: first, out_file: path.join("expected.out"), path });
+        } else if path.extension().is_some_and(|e| e == "lu") {
+            programs.push(common::Program { id: format!("test/{name}"), header_file: path.clone(), out_file: path.with_extension("out"), path });
+        }
+    }
+    programs
+}
+
+/// Standard output as the `.out` files have it: how long each test took is
+/// `N` (text output) or `0` (JSON), since it changes from run to run.
+fn without_times(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if text[i..].starts_with("(") {
+            let digits = bytes[i + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && text[i + 1 + digits..].starts_with(" ms)") {
+                out.push_str("(N ms)");
+                i += digits + 5;
+                continue;
+            }
+        }
+        if text[i..].starts_with("\"ms\":") {
+            let digits = bytes[i + 5..].iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 {
+                out.push_str("\"ms\":0");
+                i += digits + 5;
+                continue;
+            }
+        }
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Runs every program of `tests/test` with `lu test` (and the flag that names a
+/// target, `llvm`, `wasm` or `js`), skipping those whose header says
+/// `// <target>: no`.
+fn run_test_cases(target: Option<&str>) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test");
+    let mut failures = Vec::new();
+    let mut ran = 0;
+    for program in test_programs() {
+        let src = program.source();
+        if target.is_some_and(|t| common::header(&src, t).is_some()) {
+            continue;
+        }
+        ran += 1;
+        let code: i32 = common::header(&src, "exit").map(|e| e.split_whitespace().next().unwrap().parse().unwrap()).unwrap_or(0);
+        let stderr_has = common::header(&src, "stderr");
+        let mut command = Command::new(common::lu());
+        command.arg("test");
+        if let Some(target) = target {
+            command.arg(format!("--{target}"));
+        }
+        // The path is relative to `tests/test`, where the programs find their data.
+        let relative = program.path.strip_prefix(&dir).unwrap();
+        command.args(program.args()).arg(relative).current_dir(&dir);
+        let expected = program.expected();
+        let problems = |output: &std::process::Output| {
+            let stdout = without_times(&String::from_utf8_lossy(&output.stdout));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let mut problems = Vec::new();
+            if stdout != expected {
+                problems.push(format!("stdout differs\n--- expected\n{expected}--- actual\n{stdout}"));
+            }
+            if output.status.code() != Some(code) {
+                problems.push(format!("expected exit code {code}, got {:?}", output.status.code()));
+            }
+            if let Some(text) = &stderr_has {
+                if !stderr.contains(text) {
+                    problems.push(format!("stderr does not contain `{text}`:\n{stderr}"));
+                }
+            }
+            problems
+        };
+        let mut found = problems(&command.output().unwrap());
+        if !found.is_empty() {
+            // Tests that wait on timers can see another order on a loaded machine.
+            found = problems(&command.output().unwrap());
+        }
+        if !found.is_empty() {
+            failures.push(format!("{}:\n{}", program.id, found.join("\n")));
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
+    assert!(ran >= 5, "only {ran} programs of tests/test ran");
+}
+
+#[test]
+fn test_cases() {
+    run_test_cases(None);
+}
+
+#[test]
+fn test_cases_in_javascript() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("note: Node is not installed; the JavaScript cases of `lu test` did not run");
+        return;
+    }
+    run_test_cases(Some("js"));
+}
+
+#[test]
+fn test_cases_in_wasm() {
+    if let Some(why) = wasm_unavailable() {
+        common::wasm_skip(&why, "the WebAssembly cases of `lu test`");
+        return;
+    }
+    run_test_cases(Some("wasm"));
+}
+
+#[test]
+fn test_cases_in_llvm() {
+    if let Some(why) = common::llvm_unavailable() {
+        eprintln!("note: {why}; the LLVM cases of `lu test` did not run");
+        return;
+    }
+    run_test_cases(Some("llvm"));
 }

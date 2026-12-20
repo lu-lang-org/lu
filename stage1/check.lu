@@ -337,8 +337,10 @@ fn (c: mut Checker) collect(program: Program) {
     c.order_types(program)
 
     // The entry points: `main`, and `browser` for the part that runs in the browser.
+    // Under `lu test` the entry is `testing__main`, the generated runner, and the
+    // program's own `main` is a function like any other.
     var entries = 0
-    for entry in ["main", "browser"] {
+    for entry in ["main", "browser", "testing__main"] {
         var entry_fn: ?FnDecl = none
         for item in program.items {
             match item {
@@ -363,6 +365,9 @@ fn (c: mut Checker) collect(program: Program) {
                 c.error_help("`{entry}` must take no parameters and return nothing or `!`", f.name_span, "write `fn {entry}()` or `fn {entry}() -> !`")
             }
             if entry == "main" {
+                c.info.main_fallible = fallible_entry
+            } else if entry == "testing__main" {
+                // It comes last: what the entry of the program returns is what it says.
                 c.info.main_fallible = fallible_entry
             }
         }

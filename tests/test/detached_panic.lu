@@ -1,0 +1,33 @@
+// exit: 1
+// A task a test spawned (or that one of its tasks spawned) belongs to that test:
+// a panic in it that nobody observes fails the test, whether the task has a
+// handle that was dropped or none at all. A panic that someone observes with
+// `join` is theirs, and the test goes on.
+test fn handle_dropped() {
+    let t = spawn {
+        panic("lost child")
+    }
+    assert(true)
+}
+
+test fn spawned_by_a_task() {
+    spawn {
+        spawn {
+            panic("lost grandchild")
+        }
+    }
+    assert(true)
+}
+
+test fn observed_is_fine() {
+    let t = spawn {
+        panic("seen")
+    }
+    t.join() or err {
+        assert(err.message().contains("seen"))
+    }
+}
+
+test fn after_a_failure_does_not_leak() {
+    assert(true)
+}

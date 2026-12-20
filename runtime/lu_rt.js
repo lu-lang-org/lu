@@ -358,6 +358,64 @@ function $task_key() {
     return $cur ? $cur.key : "";
 }
 
+// The tasks of a test (`lu test`, SPEC §13). The runner gives the task of a test its number
+// (its index plus one), the tasks it spawns inherit it, and the panic of one that nobody
+// observes is kept for the runner: `$test_panic` takes it when the test is over, and a panic
+// that comes later stays in `$test_notes` for `$test_late_tag`. JavaScript has no drops, so a
+// task with a handle that nobody waited for counts as unobserved from the moment it ends.
+const $test_notes = [];
+const $test_counts = new Map();
+
+function $test_live_add(tag, d) {
+    $test_counts.set(tag, ($test_counts.get(tag) || 0) + d);
+}
+
+function $test_enter(tag) {
+    if ($cur) $cur.test = tag;
+}
+
+function $test_live(tag) {
+    return $test_counts.get(tag) || 0;
+}
+
+function $task_panic_message(p) {
+    return "task panicked: " + p.message + (p.site ? " (at " + p.site + ")" : "");
+}
+
+function $test_panic(tag) {
+    let first = "";
+    let have = false;
+    for (let i = 0; i < $test_notes.length; ) {
+        if ($test_notes[i].tag !== tag) {
+            i++;
+            continue;
+        }
+        if (!have) {
+            first = $test_notes[i].msg;
+            have = true;
+        }
+        $test_notes.splice(i, 1);
+    }
+    for (const u of $unseen) {
+        if (u.test === tag && u.panic) {
+            const p = $take_panic(u);
+            if (!have) {
+                first = $task_panic_message(p);
+                have = true;
+            }
+        }
+    }
+    return first;
+}
+
+function $test_late_tag() {
+    if ($test_notes.length > 0) return $test_notes[0].tag;
+    for (const u of $unseen) {
+        if (u.test && u.panic) return u.test;
+    }
+    return 0;
+}
+
 function $lower(s) {
     return s.replace(/[A-Z]+/g, (m) => m.toLowerCase());
 }
@@ -449,9 +507,12 @@ function $keys(m) {
 // ------------------------------------------------------------------- scheduler
 
 class $Task {
-    constructor(gen, caps, key, budget) {
+    constructor(gen, caps, key, budget, test) {
         this.gen = gen;
         this.caps = caps;
+        // The test (`lu test`) the task belongs to: a task starts with its spawner's. 0 is none.
+        this.test = test || 0;
+        this.counted = 0;
         // The budgets the task runs within (`scope(...)`): a task starts with its spawner's.
         this.budget = budget || null;
         // The key of the tool call the task runs (`durable.key()`): a task starts with its spawner's.
@@ -606,12 +667,15 @@ function $kick() {
 }
 
 function $spawn(body, scope) {
-    const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "", $cur ? $cur.budget : null);
+    const t = new $Task(body(), $cur ? $cur.caps : null, $cur ? $cur.key : "", $cur ? $cur.budget : null, $cur ? $cur.test : 0);
     if ($cur) {
         // The token of the task hangs from the innermost scope's, else its spawner's.
         t.tok = $tok($cur.cur);
         t.cur = t.tok;
     }
+    // The count is by the test the task started under: the task of a test enters it later.
+    t.counted = t.test;
+    if (t.counted) $test_live_add(t.counted, 1);
     if (scope) {
         scope.push(t);
         t.scoped = true;
@@ -646,6 +710,7 @@ function $loop() {
             } catch (e) {
                 // A panic ends the task it happens in; `main`'s ends the program.
                 if (e instanceof $Panic && t !== $mainTask) {
+                    e.test = t.test;
                     t.panic = e;
                     // A task spawned as a statement of a scope: its panic stops the others.
                     if (t.failfast && !e.cancelled && t.tok && t.tok.parent) $fire(t.tok.parent, 2);
@@ -684,6 +749,7 @@ function $finish(t, v) {
             $unseen.add(t);
         }
     }
+    if (t.counted) $test_live_add(t.counted, -1);
     if (t === $mainTask) {
         // The handles of `main` died before it returned (or failed): what nobody saw is reported.
         for (const u of $unseen) {
@@ -705,6 +771,11 @@ function $panic_text(head, p) {
 
 // A panic nobody can observe any more: said on stderr, and the program ends with 101.
 function $report(p) {
+    if (p.test) {
+        // A task of a test: the panic fails that test (see `$test_panic`).
+        $test_notes.push({ tag: p.test, msg: $task_panic_message(p) });
+        return;
+    }
     $err_out($panic_text("panic in task", p));
     $unobserved++;
 }

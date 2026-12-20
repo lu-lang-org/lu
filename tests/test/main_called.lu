@@ -1,0 +1,18 @@
+// The `main` of the program is the user's function under `lu test` too: the
+// runner is not called `main`, so a test (or any code) can call it.
+fn main() {
+    print("the user's main ran")
+}
+
+fn run_main_twice() {
+    main()
+    main()
+}
+
+test fn calls_main() {
+    main()
+}
+
+test fn calls_it_through_a_helper() {
+    run_main_twice()
+}

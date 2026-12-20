@@ -200,7 +200,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" {
         var rt = name
         if name == "close" {
             rt = "sock_close"
@@ -212,7 +212,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.call_rt(rt, args.join(", "))
         return ""
     }
-    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" {
+    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" || name == "test_live" || name == "test_late_tag" {
         return g.call_rt_val(name, "i64", args.join(", "))
     }
     if name == "task_cancelled" {

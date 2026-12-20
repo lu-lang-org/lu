@@ -1,0 +1,528 @@
+// Multi-module loader, `lu.mod` manifest parser, and `pub` visibility prefixer (M23).
+
+struct LuMod {
+    root: str
+    name: str
+    requires: map[str]str
+}
+
+fn dir_of(path: str) -> str {
+    var slash = -1
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {
+            slash = i
+        }
+    }
+    if slash < 0 {
+        return "."
+    }
+    if slash == 0 {
+        return "/"
+    }
+    return path.slice(0, slash)
+}
+
+fn join_path(a: str, b: str) -> str {
+    if b.starts_with("/") {
+        return b
+    }
+    if a == "." || a == "" {
+        return b
+    }
+    if a.ends_with("/") {
+        return a + b
+    }
+    return "{a}/{b}"
+}
+
+fn module_alias(imp: str) -> str {
+    let parts = imp.split("/")
+    var last = parts[parts.len() - 1]
+    if last.ends_with(".lu") {
+        last = last.slice(0, last.len() - 3)
+    }
+    return last
+}
+
+fn is_std_import(imp: str) -> bool {
+    return imp.starts_with("std/")
+}
+
+fn parse_lu_mod(root: str, text: str) -> LuMod {
+    var m = LuMod{ root: root }
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line == "" || line.starts_with("//") || line.starts_with("#") {
+            continue
+        }
+        let parts = line.split(" ")
+        var toks: []str = []
+        for p in parts {
+            let t = p.trim()
+            if t != "" {
+                toks.push(t)
+            }
+        }
+        if toks.len() >= 2 && toks[0] == "module" {
+            m.name = toks[1]
+        } else if toks.len() >= 3 && toks[0] == "require" {
+            m.requires.set(toks[1], toks[2])
+        }
+    }
+    return m
+}
+
+fn find_lu_mod(start_dir: str) -> ?LuMod {
+    var dir = start_dir
+    for i in 0..16 {
+        let cand = join_path(dir, "lu.mod")
+        if fs.exists(cand) {
+            let text = fs.read_file(cand) or ""
+            return parse_lu_mod(dir, text)
+        }
+        let parent = dir_of(dir)
+        if parent == dir || parent == "." && dir == "." {
+            break
+        }
+        dir = parent
+    }
+    return none
+}
+
+fn resolve_import_target(imp: str, base_dir: str, manifest: ?LuMod) -> ?str {
+    var rel = ""
+    var root = base_dir
+    if imp.starts_with("./") || imp.starts_with("../") {
+        rel = imp
+    } else if let m = manifest {
+        if let req = m.requires.get(imp) {
+            root = m.root
+            rel = req
+        }
+    }
+    if rel == "" {
+        return none
+    }
+    let full = join_path(root, rel)
+    if fs.exists(full + ".lu") {
+        return full + ".lu"
+    }
+    if fs.exists(full) {
+        return full
+    }
+    return none
+}
+
+/// Rewrites internal references to `local_fns` inside a module to `{prefix}{name}`.
+struct ModRewriter {
+    prefix: str
+    local_fns: map[str]bool
+    locals: []map[str]bool
+}
+
+fn (r: ModRewriter) is_local(name: str) -> bool {
+    for sc in r.locals {
+        if sc.has(name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (r: mut ModRewriter) declare(name: str) {
+    if r.locals.len() > 0 {
+        r.locals[r.locals.len() - 1].set(name, true)
+    }
+}
+
+fn (r: mut ModRewriter) rename_fn(name: str) -> str {
+    if !r.is_local(name) && r.local_fns.has(name) {
+        return r.prefix + name
+    }
+    return name
+}
+
+fn (r: mut ModRewriter) block(b: Block) -> Block {
+    r.locals.push({})
+    var out: []Stmt = []
+    for s in b.stmts {
+        out.push(r.stmt(s))
+    }
+    r.locals.pop()
+    return Block{ stmts: out, span: b.span }
+}
+
+fn (r: mut ModRewriter) stmt(s: Stmt) -> Stmt {
+    return match s {
+        Let(name, name_span, mutable, ty, value) => {
+            let v = r.expr(value)
+            r.declare(name)
+            Stmt.Let(name, name_span, mutable, ty.clone(), v)
+        }
+        LetTuple(names, mutable, value) => {
+            let v = r.expr(value)
+            for b in names {
+                r.declare(b.name)
+            }
+            Stmt.LetTuple(names.clone(), mutable, v)
+        }
+        Assign(target, op, value) => {
+            let t = r.expr(target)
+            Stmt.Assign(t, op, r.expr(value))
+        }
+        Expr(e) => Stmt.Expr(r.expr(e))
+        Return(value, span) => {
+            var v: ?Expr = none
+            if let x = value {
+                v = r.expr(x)
+            }
+            Stmt.Return(v, span)
+        }
+        Break(span) => Stmt.Break(span)
+        Continue(span) => Stmt.Continue(span)
+        Defer(body, span) => Stmt.Defer(r.block(body), span)
+        For(kind, body) => {
+            r.locals.push({})
+            let k = match kind {
+                Infinite => ForKind.Infinite
+                Cond(cond) => ForKind.Cond(r.expr(cond))
+                Range(name, name_span, start, end) => {
+                    let a = r.expr(start)
+                    let b = r.expr(end)
+                    r.declare(name)
+                    ForKind.Range(name, name_span, a, b)
+                }
+                Each(name, name_span, owned, mutable, iter) => {
+                    let it = r.expr(iter)
+                    r.declare(name)
+                    ForKind.Each(name, name_span, owned, mutable, it)
+                }
+            }
+            let nb = r.block(body)
+            r.locals.pop()
+            Stmt.For(k, nb)
+        }
+    }
+}
+
+fn (r: mut ModRewriter) args(args: []Arg) -> []Arg {
+    var out: []Arg = []
+    for a in args {
+        out.push(Arg{ mut_mark: a.mut_mark, e: r.expr(a.e) })
+    }
+    return out
+}
+
+fn (r: mut ModRewriter) expr(e: Expr) -> Expr {
+    let kind = match e.kind {
+        Int(v) => ExprKind.Int(v)
+        Float(t) => ExprKind.Float(t)
+        Rune(cp) => ExprKind.Rune(cp)
+        Duration(ms) => ExprKind.Duration(ms)
+        Bool(b) => ExprKind.Bool(b)
+        None => ExprKind.None
+        TypePath(n, args) => ExprKind.TypePath(n, args.clone())
+        Ident(name) => ExprKind.Ident(r.rename_fn(name))
+        Cast(v, ty) => ExprKind.Cast(r.expr(v), ty.clone())
+        Str(segs) => {
+            var out: []StrSegment = []
+            for s in segs {
+                match s {
+                    Text(t) => { out.push(StrSegment.Text(t)) }
+                    Code(x) => { out.push(StrSegment.Code(r.expr(x))) }
+                }
+            }
+            ExprKind.Str(out)
+        }
+        List(items) => {
+            var out: []Expr = []
+            for x in items { out.push(r.expr(x)) }
+            ExprKind.List(out)
+        }
+        Tuple(items) => {
+            var out: []Expr = []
+            for x in items { out.push(r.expr(x)) }
+            ExprKind.Tuple(out)
+        }
+        Map(entries) => {
+            var out: []MapEntry = []
+            for en in entries {
+                let k = r.expr(en.key)
+                out.push(MapEntry{ key: k, value: r.expr(en.value) })
+            }
+            ExprKind.Map(out)
+        }
+        Propagate(inner) => ExprKind.Propagate(r.expr(inner))
+        Or(val, binding, handler) => {
+            let v = r.expr(val)
+            let h = match handler {
+                Value(x) => OrHandler.Value(r.expr(x))
+                Block(b) => {
+                    r.locals.push({})
+                    if let bn = binding { r.declare(bn.name) }
+                    let nb = r.block(b)
+                    r.locals.pop()
+                    OrHandler.Block(nb)
+                }
+            }
+            ExprKind.Or(v, binding, h)
+        }
+        TryCatch(body, binding, handler) => {
+            let nb = r.block(body)
+            r.locals.push({})
+            r.declare(binding.name)
+            let nh = r.block(handler)
+            r.locals.pop()
+            ExprKind.TryCatch(nb, binding, nh)
+        }
+        Index(base, idx) => {
+            let b = r.expr(base)
+            ExprKind.Index(b, r.expr(idx))
+        }
+        Slice(base, st, en) => {
+            let b = r.expr(base)
+            let s = r.expr(st)
+            ExprKind.Slice(b, s, r.expr(en))
+        }
+        Unary(op, operand) => ExprKind.Unary(op, r.expr(operand))
+        Binary(op, left, right) => {
+            let l = r.expr(left)
+            ExprKind.Binary(op, l, r.expr(right))
+        }
+        Call(callee, cspan, targs, args) => ExprKind.Call(r.rename_fn(callee), cspan, targs.clone(), r.args(args))
+        Field(base, name, nspan) => ExprKind.Field(r.expr(base), name, nspan)
+        MethodCall(recv, method, mspan, args) => {
+            let rv = r.expr(recv)
+            ExprKind.MethodCall(rv, method, mspan, r.args(args))
+        }
+        Match(scrut, arms) => {
+            let sv = r.expr(scrut)
+            var out: []Arm = []
+            for a in arms {
+                r.locals.push({})
+                match a.pattern.kind {
+                    Variant(n, hb, bs) => {
+                        for b in bs { r.declare(b.name) }
+                    }
+                    _ => {}
+                }
+                let ab = match a.body {
+                    Expr(x) => ArmBody.Expr(r.expr(x))
+                    Block(b) => ArmBody.Block(r.block(b))
+                }
+                r.locals.pop()
+                out.push(Arm{ pattern: a.pattern.clone(), body: ab })
+            }
+            ExprKind.Match(sv, out)
+        }
+        StructLit(name, targs, fields) => {
+            var out: []FieldInit = []
+            for f in fields {
+                out.push(FieldInit{ name: f.name, value: r.expr(f.value), span: f.span })
+            }
+            ExprKind.StructLit(name, targs.clone(), out)
+        }
+        If(binding, cond, then, otherwise) => {
+            let c = r.expr(cond)
+            r.locals.push({})
+            if let bn = binding { r.declare(bn.name) }
+            let nt = r.block(then)
+            r.locals.pop()
+            var no: ?Else = none
+            if let o = otherwise {
+                no = match o {
+                    Block(b) => Else.Block(r.block(b))
+                    If(x) => Else.If(r.expr(x))
+                }
+            }
+            ExprKind.If(binding, c, nt, no)
+        }
+        Closure(cl) => {
+            r.locals.push({})
+            for p in cl.params { r.declare(p.name) }
+            let nb = r.block(cl.body)
+            r.locals.pop()
+            ExprKind.Closure(Closure{ params: cl.params.clone(), escapes: cl.escapes, ret: cl.ret.clone(), body: nb })
+        }
+        Spawn(cl) => {
+            r.locals.push({})
+            for p in cl.params { r.declare(p.name) }
+            let nb = r.block(cl.body)
+            r.locals.pop()
+            ExprKind.Spawn(Closure{ params: cl.params.clone(), escapes: cl.escapes, ret: cl.ret.clone(), body: nb })
+        }
+        ChanNew(it, cap) => {
+            var nc: ?Expr = none
+            if let x = cap { nc = r.expr(x) }
+            ExprKind.ChanNew(it.clone(), nc)
+        }
+        Send(ch, val) => {
+            let c = r.expr(ch)
+            ExprKind.Send(c, r.expr(val))
+        }
+        Recv(ch) => ExprKind.Recv(r.expr(ch))
+        Select(arms) => {
+            var out: []SelectArm = []
+            for a in arms {
+                r.locals.push({})
+                let sk = match a.kind {
+                    Recv(bn, ch) => {
+                        let c = r.expr(ch)
+                        if let b = bn { r.declare(b.name) }
+                        SelectKind.Recv(bn, c)
+                    }
+                    Send(ch, val) => {
+                        let c = r.expr(ch)
+                        SelectKind.Send(c, r.expr(val))
+                    }
+                    After(ms) => SelectKind.After(r.expr(ms))
+                }
+                let ab = match a.body {
+                    Expr(x) => ArmBody.Expr(r.expr(x))
+                    Block(b) => ArmBody.Block(r.block(b))
+                }
+                r.locals.pop()
+                out.push(SelectArm{ kind: sk, body: ab, span: a.span })
+            }
+            ExprKind.Select(out)
+        }
+        Scope(body) => ExprKind.Scope(r.block(body))
+    }
+    return Expr{ id: e.id, kind: kind, span: e.span }
+}
+
+/// Loads user-imported modules (`./foo` or `lu.mod` requires), enforcing `pub` visibility.
+fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: mut Program) -> ?Diagnostic {
+    let entry_dir = if entry_path.ends_with(".lu") { dir_of(entry_path) } else { entry_path }
+    let manifest = find_lu_mod(entry_dir)
+    var loaded: map[str]bool = {}
+    var next_id = max_id(program) + 1
+    for true {
+        var pending: []str = []
+        var pending_spans: []Span = []
+        for item in program.items {
+            match item {
+                Import(imp, span) => {
+                    if !is_std_import(imp) && !loaded.has(imp) {
+                        pending.push(imp)
+                        pending_spans.push(span)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pending.len() == 0 {
+            break
+        }
+        var any_loaded = false
+        for pi in 0..pending.len() {
+            let imp = pending[pi]
+            let imp_span = pending_spans[pi]
+            if loaded.has(imp) {
+                continue
+            }
+            let target = resolve_import_target(imp, entry_dir, manifest.clone())
+            if target.is_none() {
+                // Leave unknown imports for `check.lu` to report cleanly.
+                loaded.set(imp, true)
+                continue
+            }
+            let mod_path = target ?? ""
+            let alias = module_alias(imp)
+            loaded.set(imp, true)
+            any_loaded = true
+            let sub_map = load_module(mod_path, wasm) or err {
+                return Diagnostic{ message: "cannot load module `{imp}`: {err.message()}", start: imp_span.start, end: imp_span.end }
+            }
+            var mod_items: []Item = []
+            for sf in sub_map.files {
+                let base = map.next_base()
+                map.add(sf.path, sf.src)
+                let p = parse_at(sf.src, base, next_id)
+                if let d = p.result.error {
+                    return d
+                }
+                next_id = p.next_id
+                for it in (p.result.program ?? Program{}).items {
+                    mod_items.push(it.clone())
+                }
+            }
+            var local_fns: map[str]bool = {}
+            for it in mod_items {
+                match it {
+                    Fn(f) => {
+                        if f.receiver.is_none() {
+                            local_fns.set(f.name, true)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let prefix = "{alias}__"
+            program.user_modules.set(alias, true)
+            var rw = ModRewriter{ prefix: prefix, local_fns: local_fns }
+            for it in mod_items {
+                match it {
+                    Fn(f) => {
+                        if f.receiver.is_none() {
+                            let full_name = prefix + f.name
+                            if !f.is_pub {
+                                program.private_fns.set(full_name, true)
+                            }
+                            rw.locals.push({})
+                            for p in f.params { rw.declare(p.name) }
+                            let nb = rw.block(f.body)
+                            rw.locals.pop()
+                            program.items.push(Item.Fn(FnDecl{
+                                name: full_name,
+                                name_span: f.name_span,
+                                doc: f.doc,
+                                is_pub: f.is_pub,
+                                caps: f.caps.clone(),
+                                type_params: f.type_params.clone(),
+                                receiver: none,
+                                params: f.params.clone(),
+                                ret: f.ret.clone(),
+                                body: nb
+                            }))
+                        } else {
+                            rw.locals.push({})
+                            if let rv = f.receiver { rw.declare(rv.name) }
+                            for p in f.params { rw.declare(p.name) }
+                            let nb = rw.block(f.body)
+                            rw.locals.pop()
+                            program.items.push(Item.Fn(FnDecl{
+                                name: f.name,
+                                name_span: f.name_span,
+                                doc: f.doc,
+                                is_pub: f.is_pub,
+                                caps: f.caps.clone(),
+                                type_params: f.type_params.clone(),
+                                receiver: f.receiver.clone(),
+                                params: f.params.clone(),
+                                ret: f.ret.clone(),
+                                body: nb
+                            }))
+                        }
+                    }
+                    _ => {
+                        program.items.push(it.clone())
+                    }
+                }
+            }
+        }
+        if !any_loaded {
+            break
+        }
+    }
+    return none
+}
+
+fn init_lu_mod(name: str) -> ! {
+    if fs.exists("lu.mod") {
+        return error("`lu.mod` already exists in this directory")
+    }
+    let content = "module {name}\nlu 0.1\n"
+    fs.write_file("lu.mod", content)?
+    print("created lu.mod (module {name})")
+}

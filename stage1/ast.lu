@@ -55,6 +55,10 @@ struct Program {
     /// The standard modules written in Lu: the offset each starts at and its
     /// import path (`std/http`).
     std_files: []StdFile
+    /// User-imported modules (by alias, e.g. `"math"`).
+    user_modules: map[str]bool
+    /// Non-`pub` functions in user-imported modules (prefixed `mod__fn`).
+    private_fns: map[str]bool
 }
 
 struct StdFile {
@@ -90,6 +94,7 @@ struct FnDecl {
     name: str
     name_span: Span
     doc: ?str
+    is_pub: bool
     /// The `uses` clause, if any.
     caps: ?[]Capability
     type_params: []TypeParam

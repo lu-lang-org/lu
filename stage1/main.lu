@@ -28,6 +28,10 @@ fn main() -> ! {
         "-h" => {
             print(USAGE)
         }
+        "init" => {
+            let name = if args.len() >= 2 { args[1] } else { "app" }
+            init_lu_mod(name)?
+        }
         "lex" => {
             let path = one_path(args)
             let src = fs.read_file(path)?
@@ -268,7 +272,11 @@ fn front(path: str, wasm: bool) -> Front! {
             os.exit(1)
         }
     }
-    let program = parsed.program ?? Program{}
+    var program = parsed.program ?? Program{}
+    if let d = load_user_modules(path, wasm, mut map, mut program) {
+        report(map, [d], false)
+        os.exit(1)
+    }
     let generated = map.next_base()
     let tools = expand_tools(program, generated)
     if tools.diags.len() > 0 {

@@ -82,6 +82,9 @@ struct Checker {
     resolving_aliases: []str
     /// Nesting depth inside `defer` blocks.
     in_defer: int
+    /// User-imported module aliases and their private functions.
+    user_modules: map[str]bool
+    private_fns: map[str]bool
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -175,7 +178,7 @@ fn check_expanded(program: Program, hints: own Hints) -> CheckResult {
 }
 
 fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> CheckResult {
-    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone() }
+    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }
     c.collect(program)
     c.purity = compute_purity(program, c.info, c.imports)
     // Constants first, so functions can use constants declared after them.
@@ -245,7 +248,7 @@ fn (c: mut Checker) error_help(message: str, span: Span, help: str) {
 fn (c: mut Checker) declare(names: mut map[str]Span, name: str, span: Span) {
     if is_builtin(name) {
         c.error("`{name}` is a built-in function and cannot be redefined", span)
-    } else if !c.allow_reserved && name.contains("__") && span.start < c.std_from {
+    } else if !c.allow_reserved && name.contains("__") && span.start < c.std_from && !c.is_user_mod_fn(name) {
         c.error("`{name}`: identifiers containing `__` are reserved for the compiler", span)
     } else if name == "Error" || name == "Json" || name == "Duration" || name == "Task" || name == "Untrusted" || name == "Mutex" || name == "Shared" || name == "Weak" || name == "Atomic" {
         c.error("`{name}` is a built-in type and cannot be redefined", span)
@@ -338,12 +341,13 @@ fn (c: mut Checker) collect(program: Program) {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
                 let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget"
-                if known || std_only {
+                let alias = module_alias(path)
+                let user_mod = c.user_modules.has(alias)
+                if known || std_only || user_mod {
                     // Imports apply to the whole module, so several files may import the same module.
-                    let parts = path.split("/")
-                    c.imports.set(parts[parts.len() - 1], true)
+                    c.imports.set(alias, true)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui`, `std/durable` and `std/budget`")
+                    c.error_help("unknown module `{path}`", span, "use a `std/*` module, a relative path `./...`, or a `lu.mod` dependency")
                 }
             }
             Interface(i) => {
@@ -3617,10 +3621,21 @@ fn (c: mut Checker) check_millis(e: Expr) {
     }
 }
 
+fn (c: Checker) is_user_mod_fn(name: str) -> bool {
+    if let i = name.find("__") {
+        let prefix = name.slice(0, i)
+        return c.user_modules.has(prefix)
+    }
+    return false
+}
+
 fn (c: mut Checker) check_module_call(e: Expr, module: str, name: str, span: Span, args: []Arg, expected: ?Ty) -> Ty {
-    // A module written in Lu (`std/ai`): `ai.model(x)` calls `ai__model`.
+    // A module written in Lu (`std/ai` or a user module): `ai.model(x)` calls `ai__model`.
     let lu_name = "{module}__{name}"
     if module_fn(module, name).is_none() && c.info.fns.has(lu_name) {
+        if c.private_fns.has(lu_name) {
+            c.error("`{module}.{name}` is private; mark it `pub` to use it from another module", span)
+        }
         c.info.lu_module_calls.set(e.id, lu_name)
         return c.check_call(e, lu_name, span, [], args, expected)
     }

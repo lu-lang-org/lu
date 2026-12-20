@@ -334,8 +334,7 @@ fn (p: Parser) doc() -> ?str {
 
 fn (p: mut Parser) item() -> Item! {
     var doc = p.doc()
-    // Lu0 compiles a single module, so `pub` is accepted and ignored.
-    p.eat(Kind.Pub)
+    let is_pub = p.eat(Kind.Pub)
     if doc.is_none() {
         doc = p.doc()
     }
@@ -343,6 +342,7 @@ fn (p: mut Parser) item() -> Item! {
     if k == Kind.Fn {
         var f = p.fn_decl()?
         f.doc = doc
+        f.is_pub = is_pub
         return Item.Fn(f)
     }
     if k == Kind.Struct || k == Kind.Copy {

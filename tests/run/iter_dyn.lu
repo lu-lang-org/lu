@@ -1,0 +1,99 @@
+// `Iter[T]` as a value and as a bound, and a `Seq` over an iterator of your own.
+import "std/iter"
+
+struct Countdown {
+    n: int
+}
+
+fn (c: mut Countdown) next() -> ?int {
+    if c.n <= 0 {
+        return none
+    }
+    c.n -= 1
+    return c.n + 1
+}
+
+struct Letters {
+    left: []str
+}
+
+fn (l: mut Letters) next() -> ?str {
+    return l.left.pop()
+}
+
+// A bound: static dispatch, any iterator of `int`.
+fn sum[I: Iter[int]](it: own I) -> int {
+    var total = 0
+    for x in own it {
+        total += x
+    }
+    return total
+}
+
+// The same, advanced in place.
+fn first_two[I: Iter[int]](it: mut I) -> []int {
+    var out: []int = []
+    for x in it {
+        out.push(x)
+        if out.len() == 2 {
+            break
+        }
+    }
+    return out
+}
+
+// A value: any iterator, boxed.
+fn drain(it: own Iter[int]) -> int {
+    var n = 0
+    for x in own it {
+        n += x
+    }
+    return n
+}
+
+fn pull(it: mut Iter[int]) -> int {
+    return it.next() ?? -1
+}
+
+fn main() {
+    print("{sum(Countdown{ n: 4 })}")
+    var c = Countdown{ n: 6 }
+    let two = first_two(mut c)
+    print("{two[0]} {two[1]} left {c.n}")
+    // A boxed iterator.
+    let boxed: Iter[int] = Countdown{ n: 3 }
+    print("{drain(boxed)}")
+    var shared_box: Iter[int] = Countdown{ n: 10 }
+    print("{pull(mut shared_box)} {pull(mut shared_box)}")
+    for x in shared_box {
+        print("rest {x}")
+        break
+    }
+    // A list of iterators.
+    var many: []Iter[int] = []
+    many.push(Countdown{ n: 2 })
+    many.push(iter.range(10, 13))
+    many.push(iter.of([100, 200]))
+    var totals: []int = []
+    for it in own many {
+        totals.push(drain(it))
+    }
+    print("{totals[0]} {totals[1]} {totals[2]}")
+    // `iter.seq` wraps an iterator of your own, and the adapters then work on it.
+    let words: Iter[str] = Letters{ left: ["c", "b", "a"] }
+    let up = iter.seq(words).map(fn(s: own str) -> str { return s + s }).collect()
+    print(up.join(","))
+    let odd: Iter[int] = Countdown{ n: 7 }
+    print("{iter.seq(odd).filter(fn(x: int) -> bool { return x % 2 == 1 }).count()}")
+    // A `Seq` is an iterator: it meets the bound and can be boxed.
+    print("{sum(iter.range(0, 5))}")
+    let boxed_seq: Iter[int] = iter.range(1, 4)
+    print("{drain(boxed_seq)}")
+    // `flat_map` over iterators of your own.
+    let nested = iter.range(1, 4).flat_map(fn(n: own int) -> Seq[int] { return iter.seq(boxed_from(n)) }).collect()
+    print("{nested.len()}")
+}
+
+fn boxed_from(n: int) -> Iter[int] {
+    return Countdown{ n: n }
+}

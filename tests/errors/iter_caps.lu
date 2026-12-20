@@ -1,0 +1,30 @@
+// error: `show` may use the network, but its `uses` clause does not allow it
+// The loop calls `next` of the iterator, which uses the network.
+import "std/fs"
+import "std/http"
+
+struct Pages {
+    n: int
+}
+
+fn (p: mut Pages) next() -> ?str {
+    let body = http.get("https://example.com/{p.n}", []) or err {
+        return none
+    }
+    p.n += 1
+    return body
+}
+
+fn start() -> Pages {
+    return Pages{ n: 0 }
+}
+
+fn show() uses fs.read("data") {
+    for page in start() {
+        print(page)
+    }
+}
+
+fn main() {
+    show()
+}

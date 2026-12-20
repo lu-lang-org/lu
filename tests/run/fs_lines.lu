@@ -1,0 +1,35 @@
+// js: no, uses files
+// `File.lines()` on real files: lines of any length, and a line that is not UTF-8 ends the
+// sequence with an error that `finish()` gives.
+import "std/fs"
+import "std/iter"
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-lines-")?
+    let path = "{dir}/f.txt"
+    fs.write_file(path, "alpha\r\nbeta\n\ngamma")?
+    var count = 0
+    for line in fs.open(path)?.lines() {
+        count += 1
+        print("{count}: [{line}]")
+    }
+    // A bad line in the middle: the lines before it are seen, then the error.
+    var w = fs.create(path)?
+    w.write("good\n")?
+    w.write_bytes([255, 254, 10])?
+    w.write("never\n")?
+    w.close()?
+    var seq = fs.open(path)?.lines()
+    for line in seq {
+        print("line {line}")
+    }
+    seq.finish() or err {
+        print("error: {err.message().split(dir).join("<dir>")}")
+    }
+    // Lines of a pipeline: numbered, the long ones, collected.
+    fs.write_file(path, "a\nbbb\ncc\ndddd\n")?
+    let long = fs.open(path)?.lines().filter(fn(l: str) -> bool { return l.len() > 1 }).collect()
+    print(long.join("+"))
+    fs.remove(path)?
+    fs.remove_dir(dir)?
+}

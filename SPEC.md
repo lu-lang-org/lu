@@ -241,6 +241,7 @@ for i in 0..10 { }       // range
 for x in items { }       // iteration
 for count < 10 { }       // while-style
 for { }                  // infinite
+for x in it { }          // any iterator: a type with fn mut next() -> ?T
 ```
 
 `if` and `match` are expressions:
@@ -366,6 +367,43 @@ for item in list { }          // read borrow of each element
 for mut item in list { }      // mutable borrow, `list` must be `var`
 for item in own list { }      // consumes the list, `item` is owned
 ```
+
+### Iterators
+
+An **iterator** of `T` is a value with a method `fn mut next() -> ?T`. It gives owned items, one per call, and `none` when it is done. An iterator never borrows: it owns what it walks, or holds a handle to it (`Shared`, a channel, a `File`) and a position.
+
+```lu
+struct Countdown { n: int }
+
+fn (c: mut Countdown) next() -> ?int {
+    if c.n <= 0 { return none }
+    c.n -= 1
+    return c.n + 1
+}
+
+var c = Countdown{ n: 5 }
+for x in c { if x == 4 { break } }   // advances `c` in place: 5, 4
+for x in c { }                       // goes on from there: 3, 2, 1
+for x in make() { }                  // a temporary: the loop owns it and drops it at the end
+for x in own c { }                   // moves `c` into the loop
+```
+
+`for x in it` calls `next` until `none`. The item `x` is owned, so it can be moved (`out.push(x)`).
+
+- When `it` is a temporary, the loop owns the iterator and drops it when the loop ends, however it ends (`break`, `return`, `?`, a panic).
+- When `it` is a place, the loop advances it in place: it must be `var` (or a `mut` parameter or field), and the body cannot use it, so the rest stays usable after a `break`.
+- `for x in own it` moves it into the loop.
+
+Structs, enums, interface values whose interface declares `fn mut next() -> ?T`, and type parameters with such a bound are all iterators. The compiler writes the loop out as a `for { if let x = it.next() { ... } else { break } }` while it expands generics (§7), so every backend runs it the same way, and the capabilities and purity of `next` count at the loop.
+
+`std/iter` provides `Iter[T]` (the interface), `Seq[T]` (a lazy pipeline over a boxed `Iter[T]`, itself an iterator), sources (`iter.of(own xs)`, `iter.shared(s)`, `iter.range`, `iter.from`, `iter.once`, `iter.empty`, `iter.repeat`, `iter.unfold`, `iter.recv(ch)`, `iter.seq(it)`), adapters (`map`, `filter`, `filter_map`, `flat_map`, `take`, `skip`, `take_while`, `skip_while`, `step_by`, `chain`, `enumerate`, `zip`, `batch`, `inspect`) and terminals (`collect`, `count`, `last`, `nth`, `fold`, `any`, `all`, `find`, `position`, `for_each`).
+
+- Nothing is computed until an item is asked for. A `Seq` dropped early drops what it holds: the list items it has not reached, a channel handle.
+- `iter.of(own xs)` takes the list (no copy); `iter.shared(s)` holds a `Shared[[]T]` and clones each item when it is asked for; `iter.of(xs.clone())` is the explicit copy.
+- Adapters keep their closures (`own fn`), so those closures escape and copy what they capture; use a `Shared` or an `Atomic`, or a terminal. Terminals run at once, so their closures may borrow and modify variables.
+- Pipelines are all `Seq[U]`, so one can be named in a signature: `fn evens() -> Seq[int]`.
+- `iter.recv(ch)` ends when the channel is closed and empty; waiting for an item is a cancellation point.
+- **Sources that can fail.** `iter.try_unfold(own state, own fn(mut S) -> ?T!)` is `unfold` with a step that may fail, and `f.lines()` (a `File`, with `import "std/iter"`) is the lines of a file. The sequence stops at the first error and keeps it in a cell that every adapter carries (`chain`, `zip` and `flat_map` join the cells of their parts: the first error of any part ends the sequence). Items before the error are seen as usual. `seq.finish()` is `!` with that error after the loop (`for x in seq { ... }`, then `seq.finish()?`), and `seq.try_collect()` is `[]T!`: the items, or the error. The error is not reported if nobody asks for it. `File.lines()` owns the file and closes it when the sequence is dropped (the end of the loop, `break`, `return`, `?` or a panic); a line that is not UTF-8 is the error.
 
 ### Closures
 
@@ -2396,6 +2434,7 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `fs.open_append(path)` | `File!` for writing at the end, created if missing |
 | `f.read_line()` | `?str!`: a line without its `\n` and `\r`, `none` at the end; an error if the line is not UTF-8 (``cannot read `p`: line 12 is not valid UTF-8``), and the next call goes on. **A line has no length limit**: a file that is one huge line is read into memory whole |
 | `f.read_line_max(n)` | as `read_line`, but a line of more than `n` bytes is an error (``cannot read `p`: the line is longer than n bytes``) and the rest of that line is skipped; `n` must be positive. Use it for input that is not trusted |
+| `f.lines()` | `Seq[str]` (`import "std/iter"`, §6 "Iterators"): the lines, lazily, as `read_line` reads them. It takes the file (`own`) and closes it when it is dropped; a bad line ends it, and `finish()` gives the error. Not in JavaScript, which has no `File` |
 | `f.read(max)` | `str!`: up to `max` bytes cut at a character boundary (a character cut by `max` is left for the next call; a `max` smaller than the first character gives that character); `""` at the end; `max` must be positive |
 | `f.read_bytes(max)` | `[]byte!`: up to `max` bytes, fewer only at the end of the file; `[]` at the end |
 | `f.write(text)`, `f.write_bytes(data)` | `!`; buffered (64 KiB) |
@@ -2743,7 +2782,7 @@ Being honest about the cost of "no lifetimes":
 |---|---|---|
 | Struct holding a reference | `struct Parser<'a> { src: &'a str }` | Not allowed. Own the data, or store an index/offset. |
 | Parent pointers in a tree | `Weak<RefCell<Node>>` | `Weak[Mutex[Node]]` to a `Shared[Mutex[Node]]`, or an arena + `int` ids. |
-| Lazy borrowing iterators | `iter().map().filter()` | Open question (§16). v0.1 offers `for` loops and eager `map`/`filter`. |
+| Lazy borrowing iterators | `iter().map().filter()` | Iterators never borrow: a type with `fn mut next() -> ?T`, and `std/iter` with `Seq[T]` (§6, "Iterators"). `for` loops and eager `map`/`filter` on lists stay. |
 | Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. A `str` slice shares its buffer instead. |
 | Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
 | Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; break them with `Weak[T]`. |
@@ -2806,14 +2845,14 @@ fn main() -> ! {
 - **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
-- Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
+- **Iterators (§6, "Iterators"), not yet:** `yield` generators as sugar for an `Iter[T]` (a state machine written by the expansion of generics); explicit type arguments on generic method calls (`s.map[int](f)`); adapters fused by monomorphisation (bounds on struct type parameters).
 - String slicing semantics (byte offsets vs. rune indices).
 - **Cancellation:** a task that outlives its spawner's cancellation (a shield or a root token); cancelling the producer of an `sse` stream when the client leaves; cancellation points in `fs` and `io.read_line`.
 - **Panics in tasks:** recovering a poisoned `Mutex`; closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
 - **Destruction:** a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
-- **Files (§11, "Files"), not yet:** `seek`; permissions (`chmod`); a lazy `lines()` iterator over a `File`; rejecting types with a `drop` in JSON and in durable steps; `fs.replace_file` (an atomic write: temp file, sync, rename, sync of the directory); file operations in the browser.
+- **Files (§11, "Files"), not yet:** `seek`; permissions (`chmod`); rejecting types with a `drop` in JSON and in durable steps; `fs.replace_file` (an atomic write: temp file, sync, rename, sync of the directory); file operations in the browser.
 
 ---
 
@@ -2895,3 +2934,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M23 | Testing and formatting. S0: `lu test` (§13, "Testing"): `test fn`, `*_test.lu` files, `assert`, `assert_eq` and `assert_ne` with the source text of the expression, one task per test with its panic caught, text and `--json` output, `--filter`, `-j`. S1-S2: `lu fmt` (§13, "Formatting"): a token formatter that keeps lines and comments, with `--check` and `--stdout`; the repository is fmt-clean and a test keeps it so. S3-S4: `std/fake` (§13, "Fakes"), only under `lu test`: `fake.of[Iface]()` writes a fake of an interface in Lu (typed recorded calls, `on_m`, `fail_m`, `calls_m`, `count_m`; every backend), and the fakes of effects are rules and files on the capability frame of each test (native backends): `fake.http`, `fake.file`, `fake.run`, `fake.env`, `fake.clock` (drives `time.now_ms`, `time.sleep` and time budgets) and `fake.model` (`ai.model`). Tests are hermetic: the real network and processes need `uses` on the test, and the capabilities are checked before a fake answers | Done |
 | M24 | `std/log` (§11, "Logging"): structured logging written in Lu, so it is the same in the C, JavaScript, WebAssembly and LLVM backends. A `Logger` is a copy handle over a handler, with `with`, `group`, `named`, `level`, `filter` and spans; typed attributes (`log.str`, `log.int`, `log.uint`, `log.float`, `log.dur`, `log.any`, `log.of`, `log.lazy`, ...); levels as `int`s; `RUST_LOG`-style filters resolved once per named logger; `emit_with`, which does not work out its attributes for a disabled level; a pipeline of formatter (logfmt, JSON, pretty) and sink (stderr, stdout, channel, function) with `fanout` and `memory()`; key redaction and `log.secret`; `Untrusted[str]` only through `log.untrusted`, escaped and marked. `lu_io_eprint` writes a line under the lock of stderr, so lines of different tasks do not mix | Done |
 | M25 | `std/fs` (§10 "Capabilities", §11 "Filesystem", "Files", `std/filepath`). S1: whole-file and directory operations (append, bytes, create/remove/rename/copy, temp files, `metadata`, `link_metadata`) with entry semantics for `remove`/`rename` (the last name is not followed), `remove_all` that never follows links, and the pure `std/filepath`. S2: link and mode handling in the runtime. S3: the compiler does not use the new APIs; `lu build stage1` costs the same. S4: `File` (read, write, append, buffer, `sync`, `close`; `drop` closes it as a release that purity does not count), caps re-checked on each operation, 62-bit never-reused ids, a lock per open file. After review: NUL bytes refused in every path before the capability check, `copy_file` private from the first byte, `remove_all` that continues past failures with one descriptor, `read_line_max`. C, LLVM and WebAssembly; JavaScript refuses | Done |
+| M26 | Lazy iterators (§6, "Iterators"): the `next` protocol, so `for x in it` works on any type with `fn mut next() -> ?T` (owned items; a temporary iterator is owned by the loop, a place is advanced in place, `own` consumes it), lowered during the expansion of generics so every backend runs it unchanged; methods with their own type parameters (§7); `std/iter` with `Iter[T]`, `Seq[T]` (adapters over a boxed iterator: one instantiation per item type), sources that never borrow (`of`, `shared`, `range`, `from`, `once`, `empty`, `repeat`, `unfold`, `recv`, `seq`), adapters and terminals. S3: sticky errors (`try_unfold`, `finish`, `try_collect`, carried by every adapter) and `File.lines()`, `examples/paginate.lu`. C, LLVM and WebAssembly; JavaScript runs everything but `File.lines()` | Done |

@@ -1,0 +1,88 @@
+// Every source, adapter and terminal of std/iter, and laziness.
+import "std/iter"
+
+struct Job {
+    name: str
+    cost: int
+}
+
+fn show(xs: []int) -> str {
+    var parts: []str = []
+    for x in xs {
+        parts.push("{x}")
+    }
+    return parts.join(",")
+}
+
+fn evens() -> Seq[int] {
+    return iter.from(0).filter(fn(x: int) -> bool { return x % 2 == 0 })
+}
+
+fn main() {
+    // Sources.
+    print(show(iter.of([3, 1, 2]).collect()))
+    print(show(iter.range(2, 6).collect()))
+    print(show(iter.from(5).take(3).collect()))
+    print(show(iter.once(7).collect()))
+    let nothing: Seq[int] = iter.empty()
+    print("{nothing.count()}")
+    print(show(iter.repeat(9, 3).collect()))
+    print(show(iter.unfold(1, fn(n: mut int) -> ?int {
+        if n > 40 {
+            return none
+        }
+        let out = n
+        n *= 3
+        return out
+    }).collect()))
+    let shared = Shared([10, 20, 30])
+    print(show(iter.shared(shared).collect()))
+    print("{shared.get().len()}")
+    // Adapters.
+    print(show(iter.range(0, 10).skip(2).take(3).collect()))
+    print(show(iter.range(0, 10).step_by(3).collect()))
+    print(show(iter.range(0, 10).take_while(fn(x: int) -> bool { return x < 4 }).collect()))
+    print(show(iter.range(0, 10).skip_while(fn(x: int) -> bool { return x < 7 }).collect()))
+    print(show(iter.range(0, 3).chain(iter.range(10, 12)).collect()))
+    print(show(iter.of(["a", "bb", "ccc"]).map(fn(s: own str) -> int { return s.len() }).collect()))
+    print(show(iter.range(0, 6).filter_map(fn(x: own int) -> ?int {
+        if x % 3 == 0 {
+            return none
+        }
+        return x * 10
+    }).collect()))
+    print(show(iter.range(1, 4).flat_map(fn(x: own int) -> Seq[int] { return iter.range(0, x) }).collect()))
+    for p in iter.of(["x", "y", "z"]).zip(iter.range(1, 10)) {
+        print("{p.a}{p.b}")
+    }
+    for b in iter.range(0, 7).batch(3) {
+        print(show(b))
+    }
+    var seen = 0
+    iter.range(0, 5).inspect(fn(x: int) {}).for_each(fn(x: own int) { seen += x })
+    print("{seen}")
+    // Terminals.
+    print("{iter.range(0, 5).count()}")
+    print("{iter.range(0, 5).last() ?? -1}")
+    print("{iter.range(0, 5).nth(3) ?? -1} {iter.range(0, 2).nth(3) ?? -1}")
+    print("{iter.range(0, 5).any(fn(x: int) -> bool { return x == 3 })} {iter.range(0, 5).all(fn(x: int) -> bool { return x < 3 })}")
+    print("{iter.range(0, 9).find(fn(x: int) -> bool { return x * x > 20 }) ?? -1}")
+    print("{iter.range(0, 9).position(fn(x: int) -> bool { return x * x > 20 }) ?? -1}")
+    let total = iter.of(["a", "bb", "ccc"]).fold("", fn(acc: own str, s: own str) -> str { return acc + s })
+    print(total)
+    // Items that are structs.
+    let jobs = iter.of([Job{ name: "a", cost: 4 }, Job{ name: "b", cost: 9 }, Job{ name: "c", cost: 1 }])
+    var names: []str = []
+    for j in jobs.filter(fn(j: Job) -> bool { return j.cost > 2 }) {
+        names.push(j.name)
+    }
+    print(names.join("+"))
+    // A pipeline in a signature, an infinite source, and laziness: only what
+    // `take(2)` pulls is computed.
+    print(show(evens().skip(1).take(3).collect()))
+    let calls = Atomic(0)
+    let lazy = iter.range(0, 100).inspect(fn(x: int) { calls.add(1) }).take(2)
+    print("before: {calls.get()}")
+    let first = lazy.collect()
+    print("after: {calls.get()} {first.len()}")
+}

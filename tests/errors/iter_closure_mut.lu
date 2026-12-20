@@ -1,0 +1,8 @@
+// error: cannot modify `seen` inside a closure that escapes
+import "std/iter"
+
+fn main() {
+    var seen = 0
+    let n = iter.range(0, 5).inspect(fn(x: int) { seen += x }).count()
+    print("{n} {seen}")
+}

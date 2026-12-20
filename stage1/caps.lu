@@ -526,6 +526,12 @@ fn (w: mut Walker) block(b: Block) {
                     }
                     Each(name, name_span, owned, iter) => {
                         w.expr(iter)
+                        // Over an iterator, each round calls its `next` method.
+                        if let t = type_name(w.info.ty(iter)) {
+                            if w.info.methods.has("{t}.next") {
+                                w.call("{t}.next", "{t}.next", iter.span)
+                            }
+                        }
                     }
                 }
                 w.block(body)

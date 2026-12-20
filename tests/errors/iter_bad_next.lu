@@ -1,0 +1,16 @@
+// error: cannot iterate over a value of type `Countdown`
+// `next` must be `fn (c: mut Countdown) next() -> ?T`: a read receiver is not an iterator.
+struct Countdown {
+    n: int
+}
+
+fn (c: Countdown) next() -> ?int {
+    return none
+}
+
+fn main() {
+    var it = Countdown{ n: 3 }
+    for x in it {
+        print("{x}")
+    }
+}

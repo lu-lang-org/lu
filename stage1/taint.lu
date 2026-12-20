@@ -921,6 +921,10 @@ fn (w: mut TaintWalker) block(b: Block) {
                         w.declare(name)
                     }
                     Each(name, name_span, owned, iter) => {
+                        // Over an iterator, each round calls `next`, which changes it in place.
+                        if !is_list(untrusted_inner(w.info.ty(iter))) && !is_any_handle(w.info.ty(iter)) {
+                            w.tools_written(iter)
+                        }
                         w.expr(iter)
                         w.declare(name)
                     }

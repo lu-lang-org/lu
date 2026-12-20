@@ -1,0 +1,84 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// When an iterator dies: at the end of the loop, on `break`, on `return`, with
+// `own`, on `?`, on a panic, and never early for a place.
+struct Tracked {
+    name: str
+    n: int
+}
+
+fn (t: mut Tracked) next() -> ?int {
+    if t.n <= 0 {
+        return none
+    }
+    t.n -= 1
+    return t.n
+}
+
+fn (t: mut Tracked) drop() {
+    print("drop {t.name}")
+}
+
+fn tracked(name: str, n: int) -> Tracked {
+    return Tracked{ name: name, n: n }
+}
+
+fn take_first(name: str) -> int {
+    for x in tracked(name, 5) {
+        return x
+    }
+    return -1
+}
+
+fn fails(name: str) -> int! {
+    for x in tracked(name, 3) {
+        if x == 1 {
+            return error("stop at {x}")
+        }
+    }
+    return 0
+}
+
+fn through(name: str) -> int! {
+    let n = fails(name)?
+    return n
+}
+
+fn boom() {
+    for x in tracked("panic", 3) {
+        if x == 1 {
+            panic("boom")
+        }
+    }
+}
+
+fn main() {
+    for x in tracked("end", 2) {
+        print("item {x}")
+    }
+    print("after end")
+    for x in tracked("break", 2) {
+        break
+    }
+    print("after break")
+    print("returned {take_first("ret")}")
+    let own_it = tracked("own", 1)
+    for x in own own_it {
+        print("item {x}")
+    }
+    print("after own")
+    print("{through("err") or err { -1 }}")
+    var held = tracked("held", 3)
+    for x in held {
+        break
+    }
+    print("held {held.n}")
+    let t = spawn {
+        boom()
+        return 1
+    }
+    let joined = t.join() or err {
+        print("joined with a panic")
+        return
+    }
+    print("done {joined}")
+}

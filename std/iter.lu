@@ -1,0 +1,774 @@
+// std/iter: lazy iterators (SPEC §6, "Iterators"), written in Lu.
+//
+// The compiler adds this file to programs that import `std/iter`. An iterator
+// of `T` is any type with `fn mut next() -> ?T`; `for x in it` calls it until
+// `none`. `Seq[T]` is a pipeline over a boxed `Iter[T]`: every adapter wraps
+// the iterator it takes in another one, so a pipeline is always a `Seq[U]`
+// (one instantiation per item type) and can be named in a signature. An
+// iterator never borrows: it owns what it walks, or holds a handle (`Shared`,
+// a channel) and a position. Functions are `iter.of`, `iter.range`, ...
+// (`iter__of`); `Iter__` names are internal.
+//
+// `File.lines()` is here, not in `std/fs`: the types of this file (`Seq`,
+// `Iter`, `Pair`) are in every program that imports it, and programs that
+// only use files should not have those names taken.
+
+import "std/fs"
+
+/// Anything that gives items one by one: `none` once it is done.
+interface Iter[T] {
+    fn mut next() -> ?T
+}
+
+/// An item and its position (`enumerate`).
+struct Indexed[T] {
+    i: int
+    v: T
+}
+
+/// Two items, one of each side (`zip`).
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+/// A lazy pipeline: nothing is computed until an item is asked for. It is an
+/// iterator itself, so `for x in seq` works. `err` is the sticky error of a
+/// fallible source (`try_unfold`), carried by every adapter.
+struct Seq[T] {
+    it: Iter[T]
+    err: ?Shared[Mutex[?str]]
+}
+
+fn (s: mut Seq[T]) next() -> ?T {
+    return s.it.next()
+}
+
+// ----------------------------------------------------------- sticky errors
+
+/// The cell of a fallible source: `none` while all is well, the message of the
+/// first error after it. (The source stops at that error.)
+fn Iter__cell() -> Shared[Mutex[?str]] {
+    let nothing: ?str = none
+    return Shared(Mutex(nothing))
+}
+
+/// The error a cell holds, if any.
+fn Iter__error(cell: ?Shared[Mutex[?str]]) -> ?str {
+    if let c = cell {
+        return c.get().get()
+    }
+    return none
+}
+
+/// Keeps an error in a cell, unless it has one already.
+fn Iter__record(cell: ?Shared[Mutex[?str]], message: str) {
+    if let c = cell {
+        c.get().with(fn(held: mut ?str) {
+            if held.is_none() {
+                held = message
+            }
+        })
+    }
+}
+
+/// Copies the error of one cell into another (the cell of a pipeline that has several sources).
+fn Iter__sync(to: ?Shared[Mutex[?str]], from: ?Shared[Mutex[?str]]) {
+    if let message = Iter__error(from) {
+        Iter__record(to, message)
+    }
+}
+
+/// The cell for a pipeline of two sources: one of theirs, or a new one when both have one.
+fn Iter__merge(a: ?Shared[Mutex[?str]], b: ?Shared[Mutex[?str]]) -> ?Shared[Mutex[?str]] {
+    if a.is_none() {
+        return b
+    }
+    if b.is_none() {
+        return a
+    }
+    return Iter__cell()
+}
+
+/// The error a fallible source stopped at, after the loop: `seq.finish()?`. A
+/// sequence without a fallible source has none. It does not read the rest of the items.
+fn (s: own Seq[T]) finish() -> ! {
+    if let message = Iter__error(s.err) {
+        return error(message)
+    }
+    return
+}
+
+/// The items, or the error a fallible source stopped at (the sequence is read to its end first).
+fn (s: own Seq[T]) try_collect() -> []T! {
+    var rest = s
+    var out: []T = []
+    for x in rest {
+        out.push(x)
+    }
+    rest.finish()?
+    return out
+}
+
+// ---------------------------------------------------------------- sources
+
+struct Iter__List[T] {
+    /// The items in reverse, so that `pop` gives them in order.
+    items: []T
+}
+
+fn (l: mut Iter__List[T]) next() -> ?T {
+    return l.items.pop()
+}
+
+/// The items of a list, which the sequence takes: nothing is copied, and the
+/// items not reached are dropped with the sequence.
+fn iter__of[T](xs: own []T) -> Seq[T] {
+    var rest = xs
+    var reversed: []T = []
+    for {
+        if let x = rest.pop() {
+            reversed.push(x)
+        } else {
+            break
+        }
+    }
+    return Seq{ it: Iter__List{ items: reversed }, err: none }
+}
+
+struct Iter__Range {
+    cur: int
+    end: int
+}
+
+fn (r: mut Iter__Range) next() -> ?int {
+    if r.cur >= r.end {
+        return none
+    }
+    r.cur += 1
+    return r.cur - 1
+}
+
+/// `a`, `a + 1`, ... up to but not including `b`.
+fn iter__range(a: int, b: int) -> Seq[int] {
+    return Seq{ it: Iter__Range{ cur: a, end: b }, err: none }
+}
+
+struct Iter__From {
+    cur: int
+}
+
+fn (f: mut Iter__From) next() -> ?int {
+    f.cur += 1
+    return f.cur - 1
+}
+
+/// `a`, `a + 1`, ... without end.
+fn iter__from(a: int) -> Seq[int] {
+    return Seq{ it: Iter__From{ cur: a }, err: none }
+}
+
+/// One item.
+fn iter__once[T](v: own T) -> Seq[T] {
+    return iter__of([v])
+}
+
+/// No items. The item type comes from the context: `let none_yet: Seq[int] = iter.empty()`.
+fn iter__empty[T]() -> Seq[T] {
+    let nothing: []T = []
+    return iter__of(nothing)
+}
+
+struct Iter__Repeat[T] {
+    v: T
+    n: int
+}
+
+fn (r: mut Iter__Repeat[T]) next() -> ?T {
+    if r.n <= 0 {
+        return none
+    }
+    r.n -= 1
+    return r.v.clone()
+}
+
+/// `n` copies of `v`.
+fn iter__repeat[T](v: own T, n: int) -> Seq[T] {
+    return Seq{ it: Iter__Repeat{ v: v, n: n }, err: none }
+}
+
+struct Iter__Unfold[S, T] {
+    state: S
+    f: fn(mut S) -> ?T
+}
+
+fn (u: mut Iter__Unfold[S, T]) next() -> ?T {
+    // The function is read while the state is borrowed: a copy of the function value.
+    let f = u.f
+    return f(mut u.state)
+}
+
+/// Items made by `f` from a state it changes, until it gives `none`: the way to
+/// write a pagination without a generator.
+fn iter__unfold[S, T](state: own S, f: own fn(mut S) -> ?T) -> Seq[T] {
+    return Seq{ it: Iter__Unfold{ state: state, f: f }, err: none }
+}
+
+struct Iter__TryUnfold[S, T] {
+    state: S
+    f: fn(mut S) -> ?T!
+    cell: Shared[Mutex[?str]]
+    done: bool
+}
+
+fn (u: mut Iter__TryUnfold[S, T]) next() -> ?T {
+    if u.done {
+        return none
+    }
+    let f = u.f
+    let item = f(mut u.state) or err {
+        Iter__record(u.cell, err.message())
+        u.done = true
+        return none
+    }
+    if item.is_none() {
+        u.done = true
+    }
+    return item
+}
+
+/// As `unfold`, with a function that can fail (a page of a service, `f: fn(mut Cursor) -> ?Page!`).
+/// The sequence stops at the first error and keeps it: `seq.finish()` gives it after the loop,
+/// `seq.try_collect()` instead of `collect()`.
+fn iter__try_unfold[S, T](state: own S, f: own fn(mut S) -> ?T!) -> Seq[T] {
+    let cell = Iter__cell()
+    return Seq{ it: Iter__TryUnfold{ state: state, f: f, cell: cell, done: false }, err: cell }
+}
+
+struct Iter__Shared[T] {
+    items: Shared[[]T]
+    i: int
+}
+
+fn (s: mut Iter__Shared[T]) next() -> ?T {
+    let i = s.i
+    let item = s.items.with(fn(xs: []T) -> ?T {
+        if i < xs.len() {
+            return xs[i].clone()
+        }
+        return none
+    })
+    if item.is_some() {
+        s.i += 1
+    }
+    return item
+}
+
+/// The items of a list that other owners keep: a handle, a position, and a
+/// copy of each item when it is asked for.
+fn iter__shared[T](xs: Shared[[]T]) -> Seq[T] {
+    return Seq{ it: Iter__Shared{ items: xs, i: 0 }, err: none }
+}
+
+struct Iter__Recv[T] {
+    ch: chan[T]
+}
+
+fn (r: mut Iter__Recv[T]) next() -> ?T {
+    return <-r.ch
+}
+
+/// What a channel receives, until it is closed and empty. Waiting for an item
+/// is a cancellation point.
+fn iter__recv[T](ch: chan[T]) -> Seq[T] {
+    return Seq{ it: Iter__Recv{ ch: ch }, err: none }
+}
+
+/// A sequence over an iterator of your own.
+fn iter__seq[T](it: own Iter[T]) -> Seq[T] {
+    return Seq{ it: it, err: none }
+}
+
+struct Iter__Lines {
+    f: File
+    cell: Shared[Mutex[?str]]
+    done: bool
+}
+
+fn (l: mut Iter__Lines) next() -> ?str {
+    if l.done {
+        return none
+    }
+    let line = l.f.read_line() or err {
+        Iter__record(l.cell, err.message())
+        l.done = true
+        return none
+    }
+    if line.is_none() {
+        l.done = true
+    }
+    return line
+}
+
+/// The lines of a file, one at a time, without their `\n` (and `\r`). The sequence owns the file
+/// and closes it when it is dropped: at the end of the loop, or on `break`. A line that is not
+/// UTF-8, or a read that fails, ends it: `seq.finish()` gives the error. (Declared here, so
+/// `import "std/iter"` is needed to call it; `std/fs` does not take the names of `std/iter`.)
+fn (f: own File) lines() -> Seq[str] {
+    let cell = Iter__cell()
+    return Seq{ it: Iter__Lines{ f: f, cell: cell, done: false }, err: cell }
+}
+
+// --------------------------------------------------------------- adapters
+
+struct Iter__Map[T, U] {
+    inner: Iter[T]
+    f: fn(own T) -> U
+}
+
+fn (m: mut Iter__Map[T, U]) next() -> ?U {
+    if let x = m.inner.next() {
+        return m.f(x)
+    }
+    return none
+}
+
+/// Each item through `f`. The function is kept by the sequence, so it copies what it uses.
+fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U] {
+    return Seq{ it: Iter__Map{ inner: s.it, f: f }, err: s.err }
+}
+
+struct Iter__Filter[T] {
+    inner: Iter[T]
+    f: fn(T) -> bool
+}
+
+fn (m: mut Iter__Filter[T]) next() -> ?T {
+    for {
+        if let x = m.inner.next() {
+            if m.f(x) {
+                return x
+            }
+        } else {
+            return none
+        }
+    }
+    return none
+}
+
+/// The items for which `f` is true.
+fn (s: own Seq[T]) filter(f: own fn(T) -> bool) -> Seq[T] {
+    return Seq{ it: Iter__Filter{ inner: s.it, f: f }, err: s.err }
+}
+
+struct Iter__FilterMap[T, U] {
+    inner: Iter[T]
+    f: fn(own T) -> ?U
+}
+
+fn (m: mut Iter__FilterMap[T, U]) next() -> ?U {
+    for {
+        if let x = m.inner.next() {
+            if let y = m.f(x) {
+                return y
+            }
+        } else {
+            return none
+        }
+    }
+    return none
+}
+
+/// The items `f` gives a value for.
+fn (s: own Seq[T]) filter_map[U](f: own fn(own T) -> ?U) -> Seq[U] {
+    return Seq{ it: Iter__FilterMap{ inner: s.it, f: f }, err: s.err }
+}
+
+struct Iter__FlatMap[T, U] {
+    inner: Iter[T]
+    f: fn(own T) -> Seq[U]
+    cur: Seq[U]
+    /// Where the error of a sequence `f` made goes: it ends everything.
+    out: Shared[Mutex[?str]]
+    done: bool
+}
+
+fn (m: mut Iter__FlatMap[T, U]) next() -> ?U {
+    for {
+        if m.done {
+            return none
+        }
+        if let y = m.cur.next() {
+            return y
+        }
+        Iter__sync(m.out, m.cur.err)
+        if Iter__error(m.out).is_some() {
+            m.done = true
+            return none
+        }
+        if let x = m.inner.next() {
+            m.cur = m.f(x)
+        } else {
+            m.done = true
+            return none
+        }
+    }
+    return none
+}
+
+/// The items of the sequences `f` makes, one after the other. An error of one of them ends the sequence.
+fn (s: own Seq[T]) flat_map[U](f: own fn(own T) -> Seq[U]) -> Seq[U] {
+    let out = s.err ?? Iter__cell()
+    return Seq{ it: Iter__FlatMap{ inner: s.it, f: f, cur: iter__empty(), out: out, done: false }, err: out }
+}
+
+struct Iter__Take[T] {
+    inner: Iter[T]
+    n: int
+}
+
+fn (t: mut Iter__Take[T]) next() -> ?T {
+    if t.n <= 0 {
+        return none
+    }
+    t.n -= 1
+    return t.inner.next()
+}
+
+/// At most the first `n` items.
+fn (s: own Seq[T]) take(n: int) -> Seq[T] {
+    return Seq{ it: Iter__Take{ inner: s.it, n: n }, err: s.err }
+}
+
+struct Iter__Skip[T] {
+    inner: Iter[T]
+    n: int
+}
+
+fn (t: mut Iter__Skip[T]) next() -> ?T {
+    for t.n > 0 {
+        t.n -= 1
+        let skipped = t.inner.next()
+        if skipped.is_none() {
+            t.n = 0
+            return none
+        }
+    }
+    return t.inner.next()
+}
+
+/// All but the first `n` items.
+fn (s: own Seq[T]) skip(n: int) -> Seq[T] {
+    return Seq{ it: Iter__Skip{ inner: s.it, n: n }, err: s.err }
+}
+
+struct Iter__TakeWhile[T] {
+    inner: Iter[T]
+    f: fn(T) -> bool
+    done: bool
+}
+
+fn (t: mut Iter__TakeWhile[T]) next() -> ?T {
+    if t.done {
+        return none
+    }
+    if let x = t.inner.next() {
+        if t.f(x) {
+            return x
+        }
+    }
+    t.done = true
+    return none
+}
+
+/// The items up to the first one for which `f` is false.
+fn (s: own Seq[T]) take_while(f: own fn(T) -> bool) -> Seq[T] {
+    return Seq{ it: Iter__TakeWhile{ inner: s.it, f: f, done: false }, err: s.err }
+}
+
+struct Iter__SkipWhile[T] {
+    inner: Iter[T]
+    f: fn(T) -> bool
+    started: bool
+}
+
+fn (t: mut Iter__SkipWhile[T]) next() -> ?T {
+    if t.started {
+        return t.inner.next()
+    }
+    for {
+        if let x = t.inner.next() {
+            if !t.f(x) {
+                t.started = true
+                return x
+            }
+        } else {
+            t.started = true
+            return none
+        }
+    }
+    return none
+}
+
+/// The items from the first one for which `f` is false.
+fn (s: own Seq[T]) skip_while(f: own fn(T) -> bool) -> Seq[T] {
+    return Seq{ it: Iter__SkipWhile{ inner: s.it, f: f, started: false }, err: s.err }
+}
+
+struct Iter__Step[T] {
+    inner: Iter[T]
+    n: int
+    first: bool
+}
+
+fn (t: mut Iter__Step[T]) next() -> ?T {
+    if t.first {
+        t.first = false
+        return t.inner.next()
+    }
+    for i in 1..t.n {
+        let skipped = t.inner.next()
+        if skipped.is_none() {
+            return none
+        }
+    }
+    return t.inner.next()
+}
+
+/// The first item, then every `n`th. `n` must be at least 1.
+fn (s: own Seq[T]) step_by(n: int) -> Seq[T] {
+    if n < 1 {
+        panic("step_by: the step must be at least 1")
+    }
+    return Seq{ it: Iter__Step{ inner: s.it, n: n, first: true }, err: s.err }
+}
+
+struct Iter__Chain[T] {
+    a: Iter[T]
+    b: Iter[T]
+    first: bool
+    done: bool
+    ea: ?Shared[Mutex[?str]]
+    eb: ?Shared[Mutex[?str]]
+    out: ?Shared[Mutex[?str]]
+}
+
+fn (c: mut Iter__Chain[T]) next() -> ?T {
+    if c.done {
+        return none
+    }
+    if c.first {
+        if let x = c.a.next() {
+            return x
+        }
+        c.first = false
+        // An error of the first one ends everything.
+        if Iter__error(c.ea).is_some() {
+            Iter__sync(c.out, c.ea)
+            c.done = true
+            return none
+        }
+    }
+    let y = c.b.next()
+    if y.is_none() {
+        Iter__sync(c.out, c.eb)
+        c.done = true
+    }
+    return y
+}
+
+/// The items of `self`, then those of `other`. An error of either one ends the sequence.
+fn (s: own Seq[T]) chain(other: own Seq[T]) -> Seq[T] {
+    let out = Iter__merge(s.err, other.err)
+    return Seq{ it: Iter__Chain{ a: s.it, b: other.it, first: true, done: false, ea: s.err, eb: other.err, out: out }, err: out }
+}
+
+struct Iter__Enumerate[T] {
+    inner: Iter[T]
+    i: int
+}
+
+fn (e: mut Iter__Enumerate[T]) next() -> ?Indexed[T] {
+    if let x = e.inner.next() {
+        e.i += 1
+        return Indexed{ i: e.i - 1, v: x }
+    }
+    return none
+}
+
+/// Each item with its position, from 0.
+fn (s: own Seq[T]) enumerate() -> Seq[Indexed[T]] {
+    return Seq{ it: Iter__Enumerate{ inner: s.it, i: 0 }, err: s.err }
+}
+
+struct Iter__Zip[T, U] {
+    a: Iter[T]
+    b: Iter[U]
+    ea: ?Shared[Mutex[?str]]
+    eb: ?Shared[Mutex[?str]]
+    out: ?Shared[Mutex[?str]]
+}
+
+fn (z: mut Iter__Zip[T, U]) next() -> ?Pair[T, U] {
+    if let x = z.a.next() {
+        if let y = z.b.next() {
+            return Pair{ a: x, b: y }
+        }
+    }
+    // One of them ended, or failed: whichever it was, the error is the sequence's.
+    Iter__sync(z.out, z.ea)
+    Iter__sync(z.out, z.eb)
+    return none
+}
+
+/// Items of both, in pairs, until either one ends (or fails).
+fn (s: own Seq[T]) zip[U](other: own Seq[U]) -> Seq[Pair[T, U]] {
+    let out = Iter__merge(s.err, other.err)
+    return Seq{ it: Iter__Zip{ a: s.it, b: other.it, ea: s.err, eb: other.err, out: out }, err: out }
+}
+
+struct Iter__Batch[T] {
+    inner: Iter[T]
+    n: int
+}
+
+fn (b: mut Iter__Batch[T]) next() -> ?[]T {
+    var out: []T = []
+    for out.len() < b.n {
+        if let x = b.inner.next() {
+            out.push(x)
+        } else {
+            break
+        }
+    }
+    if out.is_empty() {
+        return none
+    }
+    return out
+}
+
+/// Lists of `n` items (the last may be shorter): `n` items per request.
+fn (s: own Seq[T]) batch(n: int) -> Seq[[]T] {
+    if n < 1 {
+        panic("batch: the size must be at least 1")
+    }
+    return Seq{ it: Iter__Batch{ inner: s.it, n: n }, err: s.err }
+}
+
+struct Iter__Inspect[T] {
+    inner: Iter[T]
+    f: fn(T)
+}
+
+fn (i: mut Iter__Inspect[T]) next() -> ?T {
+    if let x = i.inner.next() {
+        i.f(x)
+        return x
+    }
+    return none
+}
+
+/// Calls `f` on each item as it goes by.
+fn (s: own Seq[T]) inspect(f: own fn(T)) -> Seq[T] {
+    return Seq{ it: Iter__Inspect{ inner: s.it, f: f }, err: s.err }
+}
+
+// -------------------------------------------------------------- terminals
+
+/// The items, in a list.
+fn (s: own Seq[T]) collect() -> []T {
+    var out: []T = []
+    for x in own s {
+        out.push(x)
+    }
+    return out
+}
+
+/// How many items there are.
+fn (s: own Seq[T]) count() -> int {
+    var n = 0
+    for x in own s {
+        n += 1
+    }
+    return n
+}
+
+/// The last item.
+fn (s: own Seq[T]) last() -> ?T {
+    var found: ?T = none
+    for x in own s {
+        found = x
+    }
+    return found
+}
+
+/// The item at position `n`, from 0.
+fn (s: own Seq[T]) nth(n: int) -> ?T {
+    var i = 0
+    for x in own s {
+        if i == n {
+            return x
+        }
+        i += 1
+    }
+    return none
+}
+
+/// `f` applied to a running value and each item. The function runs at once,
+/// so it may use and change what is around it.
+fn (s: own Seq[T]) fold[A](init: own A, f: fn(own A, own T) -> A) -> A {
+    var acc = init
+    for x in own s {
+        acc = f(acc, x)
+    }
+    return acc
+}
+
+/// Whether `f` is true for some item; it stops at the first.
+fn (s: own Seq[T]) any(f: fn(T) -> bool) -> bool {
+    for x in own s {
+        if f(x) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `f` is true for every item; it stops at the first one it is not.
+fn (s: own Seq[T]) all(f: fn(T) -> bool) -> bool {
+    for x in own s {
+        if !f(x) {
+            return false
+        }
+    }
+    return true
+}
+
+/// The first item for which `f` is true.
+fn (s: own Seq[T]) find(f: fn(T) -> bool) -> ?T {
+    for x in own s {
+        if f(x) {
+            return x
+        }
+    }
+    return none
+}
+
+/// The position of the first item for which `f` is true.
+fn (s: own Seq[T]) position(f: fn(T) -> bool) -> ?int {
+    var i = 0
+    for x in own s {
+        if f(x) {
+            return i
+        }
+        i += 1
+    }
+    return none
+}
+
+/// Runs `f` on each item. The function runs at once, so it may use and change what is around it.
+fn (s: own Seq[T]) for_each(f: fn(own T)) {
+    for x in own s {
+        f(x)
+    }
+}

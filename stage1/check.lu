@@ -40,6 +40,8 @@ struct Checker {
     loop_depth: int
     in_loop_header: bool
     iter_borrows: []IterBorrow
+    /// Some method declares type parameters of its own (see `check_generic_method`).
+    own_methods: bool
     /// Short names of imported modules (`fs` for `import "std/fs"`).
     imports: map[str]bool
     /// For each enclosing `try`: the errors its `?`s send to `catch`.
@@ -318,13 +320,13 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/fake"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake"
                 if known || std_only {
                     // Imports apply to the whole module, so several files may import the same module.
                     let parts = path.split("/")
                     c.imports.set(parts[parts.len() - 1], true)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui`, `std/durable`, `std/budget`, `std/task`, `std/log` and `std/filepath`")
+                    c.error_help("unknown module `{path}`", span, "Lu0 provides `std/fs`, `std/os`, `std/io`, `std/time`, `std/http`, `std/ai`, `std/ai/mock`, `std/ui`, `std/durable`, `std/budget`, `std/task`, `std/log`, `std/filepath` and `std/iter`")
                 }
             }
             Interface(i) => {
@@ -468,6 +470,9 @@ fn (c: Checker) receiver_type_params(receiver: Param) -> []TypeParam {
 fn (c: mut Checker) collect_method(f: FnDecl) {
     if let receiver = f.receiver {
         let recv_params = c.receiver_type_params(receiver)
+        if f.type_params.len() > 0 {
+            c.own_methods = true
+        }
         // The type parameters of the method itself come after the receiver's
         // (`fn (s: Seq[T]) map[U](...)`), and may have bounds.
         var all_params = recv_params.clone()
@@ -1824,6 +1829,49 @@ fn (c: mut Checker) check_call_stmt(e: Expr, strict: bool) {
     }
 }
 
+const ITERABLE_HELP = "`for x in ...` works on lists, channels and iterators (a type with `fn mut next() -> ?T`); use `for i in a..b` for numbers"
+
+/// The item type of an iterator: a type with a method `fn mut next() -> ?T`
+/// (a struct or enum, an interface value, or a type parameter whose bound has it).
+fn (c: Checker) iter_item(t: Ty) -> ?Ty {
+    if let name = type_name(t) {
+        if let raw = c.info.method(name, "next") {
+            if raw.type_params.len() > type_args(t).len() {
+                return none
+            }
+        }
+    }
+    if let m = c.method_sig(t, "next") {
+        if m.recv_mode == Mode.Mut && m.params.len() == 0 {
+            match m.ret {
+                Optional(inner) => {
+                    return inner.clone()
+                }
+                _ => {}
+            }
+        }
+    }
+    return none
+}
+
+/// `for x in it` advances `it` in place, so it must be a `var` (or a `mut` parameter).
+fn (c: mut Checker) check_advance(iter: Expr) {
+    let path = place_path(iter)
+    if let local = c.lookup(path[0]) {
+        let mutable = match local.kind {
+            Var => true
+            Param => local.mode == Mode.Mut
+            _ => false
+        }
+        if !mutable {
+            let shown = show_path(path)
+            c.error_help("cannot advance `{shown}`: `{path[0]}` is not `var`", iter.span, "declare it with `var`, take it as `mut`, or consume it with `for x in own {shown}`")
+            return
+        }
+    }
+    c.check_place(iter)
+}
+
 fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
     c.scopes.push({})
     // A `break` in the header would be ambiguous: is it for this loop or the
@@ -1845,12 +1893,15 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
         }
         Each(name, name_span, owned, iter) => {
             var iter_ty = c.check_value(iter, none)
-            // The length of an untrusted list says how often the body runs.
-            if is_untrusted(iter_ty) && is_list(untrusted_inner(iter_ty)) {
+            // The length of an untrusted list says how often the body runs, and an
+            // untrusted iterator decides when it ends.
+            if is_untrusted(iter_ty) && (is_list(untrusted_inner(iter_ty)) || c.iter_item(untrusted_inner(iter_ty)).is_some()) {
                 c.branch_error(iter)
                 iter_ty = untrusted_inner(iter_ty)
             }
             var item_ty = Ty.Bad
+            // An iterator (a type with `fn mut next() -> ?T`): the items are owned.
+            var advances = false
             match iter_ty {
                 List(item) => {
                     item_ty = item.clone()
@@ -1862,7 +1913,7 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                     } else if kind == HandleKind.Chan {
                         c.error("received values are already owned: write `for x in channel`", iter.span)
                     } else {
-                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, ITERABLE_HELP)
                     }
                 }
                 Bad => {}
@@ -1873,8 +1924,17 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                     c.error_help("cannot iterate over a map directly", iter.span, "iterate over `m.keys()` or `m.values()`")
                 }
                 _ => {
-                    c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+                    if let item = c.iter_item(iter_ty) {
+                        item_ty = item
+                        advances = true
+                    } else {
+                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, ITERABLE_HELP)
+                    }
                 }
+            }
+            // A place is advanced in place, unless the loop takes it (`own`).
+            if advances && !owned && place_path(iter).len() > 0 {
+                c.check_advance(iter)
             }
             if !owned && !is_any_handle(iter_ty) {
                 let path = place_path(iter)
@@ -4878,7 +4938,7 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     }
     // A method with type parameters of its own (`s.map(f)` on a `Seq[T]`): they
     // are solved from the arguments, as for a generic function.
-    if !untrusted_recv {
+    if c.own_methods && !untrusted_recv {
         if let tn = type_name(recv_ty) {
             if let raw = c.info.method(tn, method) {
                 if raw.type_params.len() > type_args(recv_ty).len() {
@@ -5106,6 +5166,8 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "`{method}` is a field; read it with `.{method}` without parentheses")
     } else if param != "" {
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, "the bounds of `{param}` do not declare `{method}`; add an interface that has it: `{param}: SomeInterface`")
+    } else if method == "lines" && (type_name(recv_ty) ?? "") == "File" {
+        c.error_help("type `File` has no method `lines`", span, "`lines` is in `std/iter`: add `import \"std/iter\"`")
     } else if let help = weak_method_help(recv_ty) {
         c.error_help("type `{show(recv_ty)}` has no method `{method}`", span, help)
     } else {

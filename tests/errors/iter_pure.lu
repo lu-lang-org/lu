@@ -1,0 +1,29 @@
+// error: `.validate` takes the name of a pure function
+// The loop calls `next`, which uses the network, so `first_page` is not pure.
+import "std/http"
+
+struct Pages {
+    n: int
+}
+
+fn (p: mut Pages) next() -> ?str {
+    let body = http.get("https://example.com/{p.n}", []) or err {
+        return none
+    }
+    p.n += 1
+    return body
+}
+
+fn first_page(label: str) -> ?str {
+    var pages = Pages{ n: 0 }
+    for page in pages {
+        return page
+    }
+    return none
+}
+
+fn check(label: Untrusted[str]) {
+    let page = label.validate(first_page)
+}
+
+fn main() {}

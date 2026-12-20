@@ -1,0 +1,73 @@
+// js: no, the fakes of effects are native only
+// `File.lines()` reads a line at a time and owns the file: it is closed when the
+// sequence is dropped, at the end of the loop or on an early `break`. (A clone of
+// the `File` made before is the probe: it finds "the file is closed" once it is.)
+import "std/fake"
+import "std/fs"
+import "std/iter"
+
+/// What reading a line from the probe says: the line, or the error.
+fn probe_says(probe: mut File) -> str {
+    let line = probe.read_line() or err {
+        return err.message()
+    }
+    return line ?? "end"
+}
+
+test fn lines_are_read_lazily_and_end_with_the_file() -> ! {
+    fake.file("data/a.txt", "one\r\ntwo\n\nlast")
+    let f = fs.open("data/a.txt")?
+    var seen: []str = []
+    for line in f.lines() {
+        seen.push("[{line}]")
+    }
+    assert_eq(seen.join(" "), "[one] [two] [] [last]")
+}
+
+test fn an_early_break_closes_the_file() -> ! {
+    fake.file("data/b.txt", "1\n2\n3\n4")
+    let f = fs.open("data/b.txt")?
+    var probe = f.clone()
+    var n = 0
+    for line in f.lines() {
+        n += 1
+        if line == "2" {
+            break
+        }
+    }
+    assert_eq(n, 2)
+    assert_eq(probe_says(mut probe), "cannot read `data/b.txt`: the file is closed")
+}
+
+fn first_with(path: str, wanted: str, probe: mut File) -> str! {
+    let f = fs.open(path)?
+    probe = f.clone()
+    for line in f.lines() {
+        if line == wanted {
+            return line
+        }
+    }
+    return error("no line {wanted}")
+}
+
+test fn a_loop_that_returns_closes_the_file() -> ! {
+    fake.file("data/c.txt", "x\ny\nz")
+    var probe = fs.open("data/c.txt")?
+    let found = first_with("data/c.txt", "y", mut probe)?
+    assert_eq(found, "y")
+    assert_eq(probe_says(mut probe), "cannot read `data/c.txt`: the file is closed")
+}
+
+test fn a_whole_file_closes_it_and_the_pipeline_composes() -> ! {
+    fake.file("data/d.txt", "5\n1\n7\n3\n")
+    let f = fs.open("data/d.txt")?
+    var probe = f.clone()
+    var lines = f.lines().filter(fn(l: str) -> bool { return l != "1" })
+    var n = 0
+    for l in lines {
+        n += l.len()
+    }
+    assert_eq(n, 3)
+    lines.finish()?
+    assert_eq(probe_says(mut probe), "cannot read `data/d.txt`: the file is closed")
+}

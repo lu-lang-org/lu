@@ -51,7 +51,7 @@ fn reach_fn_key(f: FnDecl) -> str {
 }
 
 fn is_std_module(name: str) -> bool {
-    return name == "fs" || name == "os" || name == "io" || name == "time" || name == "http" || name == "ai" || name == "mock" || name == "ui" || name == "durable" || name == "budget" || name == "task" || name == "log" || name == "filepath"
+    return name == "fs" || name == "os" || name == "io" || name == "time" || name == "http" || name == "ai" || name == "mock" || name == "ui" || name == "durable" || name == "budget" || name == "task" || name == "log" || name == "filepath" || name == "iter"
 }
 
 /// The text before the first `__` of a name, and the rest.
@@ -340,6 +340,12 @@ fn (w: mut RefWalker) block(b: Block) {
                     }
                     Each(name, name_span, owned, iter) => {
                         w.expr(iter)
+                        // Over an iterator, each round calls its `next` method.
+                        if let t = type_name(w.info.ty(iter)) {
+                            if w.info.methods.has("{t}.next") {
+                                w.refs.push(Ref{ key: "{t}.next", span: iter.span })
+                            }
+                        }
                     }
                 }
                 w.block(body)

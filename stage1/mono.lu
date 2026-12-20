@@ -796,18 +796,83 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
         Break(span) => Stmt.Break(span)
         Continue(span) => Stmt.Continue(span)
         For(kind, body) => {
-            let k = match kind {
-                Infinite => ForKind.Infinite
-                Cond(cond) => ForKind.Cond(m.expr(cond, env))
-                Range(name, name_span, start, end) => {
-                    let a = m.expr(start, env)
-                    ForKind.Range(name, name_span, a, m.expr(end, env))
+            var lowered: ?Stmt = none
+            match kind {
+                Each(name, name_span, owned, iter) => {
+                    lowered = m.iter_loop(name, name_span, owned, iter, body, env)
                 }
-                Each(name, name_span, owned, iter) => ForKind.Each(name, name_span, owned, m.expr(iter, env))
+                _ => {}
             }
-            Stmt.For(k, m.block(body, env))
+            if let loop = lowered {
+                loop
+            } else {
+                let k = match kind {
+                    Infinite => ForKind.Infinite
+                    Cond(cond) => ForKind.Cond(m.expr(cond, env))
+                    Range(name, name_span, start, end) => {
+                        let a = m.expr(start, env)
+                        ForKind.Range(name, name_span, a, m.expr(end, env))
+                    }
+                    Each(name, name_span, owned, iter) => ForKind.Each(name, name_span, owned, m.expr(iter, env))
+                }
+                Stmt.For(k, m.block(body, env))
+            }
         }
     }
+}
+
+/// `for x in it { body }` over an iterator (a type with `fn mut next() -> ?T`,
+/// SPEC §6, "Iterators") becomes a loop over `next`, so no code generator
+/// knows about it. A place that is not `own` is advanced in place; a
+/// temporary, or one the loop takes (`own`), moves into a variable of the
+/// loop, which drops it when the loop ends however it ends:
+///
+///     if true {
+///         var __it7 = make()
+///         for { if let x = __it7.next() { body } else { break } }
+///     }
+///
+/// (A plain block, not a `scope`: that one waits for tasks.) Lists and channels
+/// keep their own loops.
+fn (m: mut Mono) iter_loop(name: str, name_span: Span, owned: bool, iter: Expr, body: Block, env: map[str]Ty) -> ?Stmt {
+    let t = subst(m.info.ty(iter), env)
+    match t {
+        List(item) => {
+            return none
+        }
+        Handle(kind, item) => {
+            return none
+        }
+        Bad => {
+            return none
+        }
+        _ => {}
+    }
+    m.request_method_of(t, "next")
+    let span = iter.span
+    let source = m.expr(iter, env)
+    let is_place = place_path(iter).len() > 0
+    var held = false
+    var target = source.clone()
+    var var_name = ""
+    var var_span = span
+    if owned || !is_place {
+        held = true
+        var_name = "__it{m.fresh_id()}"
+        var_span = m.fresh_span()
+        target = m.ident(var_name, span)
+    }
+    let call = m.make(ExprKind.MethodCall(target, "next", span, []), span)
+    let then = m.block(body, env)
+    let step = m.make(ExprKind.If(Binding{ name: name, span: name_span }, call, then, Else.Block(Block{ stmts: [Stmt.Break(span)], span: span })), span)
+    let each = Stmt.For(ForKind.Infinite, Block{ stmts: [Stmt.Expr(step)], span: body.span })
+    if !held {
+        return each
+    }
+    let hold = Stmt.Let(var_name, var_span, true, none, source)
+    let inner = Block{ stmts: [hold, each], span: body.span }
+    let always = m.make(ExprKind.Bool(true), span)
+    return Stmt.Expr(m.make(ExprKind.If(none, always, inner, none), span))
 }
 
 // ------------------------------------------------------------- expressions
@@ -817,7 +882,7 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
 /// `s.map(f)` where `map` has type parameters of its own: a call of the
 /// function that instantiation became, with the receiver first.
 fn (m: mut Mono) own_method_call(e: Expr, receiver: Expr, method: str, args: []Arg, env: map[str]Ty) -> ?ExprKind {
-    if m.info.variant_refs.has(e.id) || m.info.module_calls.has(e.id) {
+    if m.own_methods.is_empty() || m.info.variant_refs.has(e.id) || m.info.module_calls.has(e.id) {
         return none
     }
     let t = untrusted_inner(subst(m.info.ty(receiver), env))

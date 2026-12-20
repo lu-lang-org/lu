@@ -1,0 +1,51 @@
+// `iter.recv(ch)`: a producer task feeds a pipeline; dropping the pipeline
+// early leaves the producer to be stopped; a consumer cancelled while it waits
+// in `next` stops there.
+import "std/iter"
+import "std/time"
+
+fn main() {
+    // The pipeline takes what it needs; the producer is still sending.
+    let ch = chan[int](2)
+    let producer = spawn {
+        for i in 0..1000 {
+            ch <- i
+        }
+        ch.close()
+        return 0
+    }
+    let firsts = iter.recv(ch).filter(fn(x: int) -> bool { return x % 2 == 0 }).take(3).collect()
+    print("{firsts[0]} {firsts[1]} {firsts[2]}")
+    producer.cancel()
+    let ended = producer.join() or err {
+        print("producer: {err.message()}")
+        -1
+    }
+    print("ended {ended}")
+    // A closed channel ends the sequence.
+    let words = chan[str](3)
+    words <- "a"
+    words <- "b"
+    words.close()
+    var joined: []str = []
+    for w in iter.recv(words) {
+        joined.push(w)
+    }
+    print(joined.join(","))
+    // A consumer that waits in `next` is a cancellation point.
+    let quiet = chan[int](1)
+    let consumer = spawn {
+        var n = 0
+        for x in iter.recv(quiet) {
+            n += x
+        }
+        return n
+    }
+    time.sleep(50ms)
+    consumer.cancel()
+    let total = consumer.join() or err {
+        print("consumer: {err.message()}")
+        -1
+    }
+    print("total {total}")
+}

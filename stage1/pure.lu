@@ -198,6 +198,40 @@ fn (w: mut PureWalker) touches(target: Expr) {
     }
 }
 
+/// `for x in iter` over an iterator calls its `next` method each round, and
+/// advances it in place. Without types here, any `next` of the program may
+/// run, unless the declared type of a variable says what it is.
+fn (w: mut PureWalker) iterates(iter: Expr, strict: bool) {
+    var head = ""
+    match iter.kind {
+        Ident(r) => {
+            if w.local(r) {
+                head = w.heads.get(r) ?? ""
+            }
+        }
+        List(items) => {
+            head = "#builtin"
+        }
+        _ => {}
+    }
+    if head == "#builtin" {
+        return
+    }
+    let keys = w.methods.get("next") ?? []
+    let narrow = "{head}.next"
+    for key in keys {
+        if head != "" && key == narrow {
+            // The loop advances the iterator in place.
+            w.touches(iter)
+            w.dep(narrow, narrow, iter.span.start, strict)
+            return
+        }
+    }
+    for key in keys {
+        w.dep(key, key, iter.span.start, strict)
+    }
+}
+
 fn (w: mut PureWalker) block(b: Block) {
     w.enter([])
     for s in b.stmts {
@@ -254,7 +288,9 @@ fn (w: mut PureWalker) stmt(s: Stmt) {
                     w.declare(name)
                 }
                 Each(name, name_span, owned, iter) => {
+                    let before = w.outer_reads
                     w.expr(iter)
+                    w.iterates(iter, w.outer_reads > before)
                     w.declare(name)
                 }
             }

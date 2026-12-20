@@ -1,0 +1,21 @@
+// error: cannot move `it` while iterating over it
+struct Countdown {
+    n: int
+}
+
+fn (c: mut Countdown) next() -> ?int {
+    if c.n <= 0 {
+        return none
+    }
+    c.n -= 1
+    return c.n
+}
+
+fn eat(c: own Countdown) {}
+
+fn main() {
+    var it = Countdown{ n: 3 }
+    for x in it {
+        eat(it)
+    }
+}

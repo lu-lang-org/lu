@@ -1,0 +1,24 @@
+fn sieve(limit: int) -> int {
+    var composite: []u8 = []
+    for i in 0..limit {
+        composite.push(0)
+    }
+    var count = 0
+    var p = 2
+    for p < limit {
+        if composite[p] == 0 {
+            count += 1
+            var m = p * p
+            for m < limit {
+                composite[m] = 1
+                m += p
+            }
+        }
+        p += 1
+    }
+    return count
+}
+
+fn main() {
+    print(sieve(1000000))
+}

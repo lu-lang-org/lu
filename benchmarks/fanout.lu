@@ -1,0 +1,17 @@
+fn main() {
+    var total = 0
+    for wave in 0..20 {
+        let ch = chan[int](100)
+        scope {
+            for i in 0..100 {
+                spawn {
+                    ch <- (wave * 100 + i)
+                }
+            }
+        }
+        for i in 0..100 {
+            total += (<-ch) ?? 0
+        }
+    }
+    print(total)
+}

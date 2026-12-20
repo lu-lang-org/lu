@@ -736,3 +736,18 @@ fn test_command(args: []str) -> ! {
     remove_dir(work)
     os.exit(code)
 }
+
+extern "C" fn getchar() -> i32
+
+/// Reads `n` bytes from standard input (used by `lu lsp`).
+fn stdin_read_bytes(n: int) -> str {
+    var bs: []byte = []
+    for i in 0..n {
+        let ch = unsafe { getchar() }
+        if ch < 0 {
+            break
+        }
+        bs.push(ch as byte)
+    }
+    return bs.to_str() or ""
+}

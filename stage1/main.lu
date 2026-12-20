@@ -44,19 +44,36 @@ fn main() -> ! {
             print_tokens(lex(src))
         }
         "check" => {
-            let wasm = args.len() == 3 && args[1] == "--wasm"
+            var wasm = false
+            var as_json = false
             var path = ""
-            if wasm {
-                path = args[2]
+            for i in 1..args.len() {
+                if args[i] == "--wasm" {
+                    wasm = true
+                } else if args[i] == "--json" {
+                    as_json = true
+                } else if path == "" {
+                    path = args[i]
+                } else {
+                    usage()
+                }
+            }
+            if path == "" {
+                usage()
+            }
+            if as_json {
+                check_json_command(path, wasm)?
             } else {
-                path = one_path(args)
+                let f = front(path, wasm)?
+                let checked = compile(f)
+                check_sides(checked)
+                if wasm && checked.info.fns.has("main") {
+                    wasm_checks(checked)
+                }
             }
-            let f = front(path, wasm)?
-            let checked = compile(f)
-            check_sides(checked)
-            if wasm && checked.info.fns.has("main") {
-                wasm_checks(checked)
-            }
+        }
+        "lsp" => {
+            lsp_command()
         }
         "emit-c" => {
             if args.len() < 2 || args.len() > 4 {

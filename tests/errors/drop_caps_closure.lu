@@ -1,0 +1,20 @@
+// error: `hold` may write files, but its `uses` clause does not allow it
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn make(log: own Log) -> fn() -> int {
+    return fn() -> int { return log.path.len() }
+}
+
+fn hold(f: own fn() -> int) uses fs.read("data") {}
+
+fn main() {
+    hold(make(Log{ path: "data/log.txt" }))
+}

@@ -28,8 +28,45 @@ fn (g: LGen) scope_marker(i: int, mark: int) -> int {
     return -1
 }
 
+/// The `tasks` of the marker that stands for a frame of capabilities
+/// (`ai__caps_push`), not for a scope: leaving through it pops the frame, so
+/// the frames above run their own drops with their own capabilities.
+const CAPS_FRAME = "caps"
+
+/// `ai__caps_push` in a program that unwinds.
+fn (g: mut LGen) caps_frame_open() {
+    if g.unwind {
+        g.cleanups.push(LCleanup{ addr: "", ty: Ty.Unit, tasks: CAPS_FRAME })
+    }
+}
+
+/// `ai__caps_pop`: the frame ended on its own, and leaving later must not pop it again.
+fn (g: mut LGen) caps_frame_close() {
+    if !g.unwind {
+        return
+    }
+    var at = g.cleanups.len() - 1
+    for at >= 0 {
+        if g.cleanups[at].tasks == CAPS_FRAME {
+            var kept: []LCleanup = []
+            for i in 0..g.cleanups.len() {
+                if i != at {
+                    kept.push(g.cleanups[i].clone())
+                }
+            }
+            g.cleanups = kept
+            return
+        }
+        at -= 1
+    }
+}
+
 /// Waits for the tasks of the scope that `c` marks, and ends the budget it opened.
 fn (g: mut LGen) join_scope(c: LCleanup) {
+    if c.tasks == CAPS_FRAME {
+        g.call_rt("caps_pop_free", "")
+        return
+    }
     g.call_rt("scope_wait", "ptr {c.tasks}")
     if c.budget {
         g.call_rt("budget_pop", "")

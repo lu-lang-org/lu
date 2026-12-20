@@ -1190,6 +1190,22 @@ fn (g: mut Gen) begin_temps() {
 fn (g: mut Gen) end_temps(live: bool) {
     let frame = g.temp_frames.pop() ?? TempFrame{}
     var check = false
+    // A frame of capabilities that the statement opened stays open after it.
+    var frames: []Cleanup = []
+    if g.unwinds() {
+        var rest: []Cleanup = []
+        for i in 0..g.cleanups.len() {
+            let c = g.cleanups[i].clone()
+            if i >= frame.mark && c.key == SCOPE_JOIN && c.after == CAPS_POP {
+                frames.push(c)
+            } else {
+                rest.push(c)
+            }
+        }
+        if frames.len() > 0 {
+            g.cleanups = rest
+        }
+    }
     if live {
         for l in g.drop_lines(frame.mark) {
             g.line(l)
@@ -1197,6 +1213,9 @@ fn (g: mut Gen) end_temps(live: bool) {
         check = g.cleanups_may_run_drop(frame.mark)
     }
     g.truncate_cleanups(frame.mark)
+    for c in frames {
+        g.cleanups.push(c.clone())
+    }
     if check {
         let leave = g.leave_if_panicking()
         g.line(leave)

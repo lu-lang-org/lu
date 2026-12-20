@@ -327,7 +327,26 @@ fn (g: mut LGen) begin_temps() {
 /// The statement ends: its temporaries die, unless the code jumped away before.
 fn (g: mut LGen) end_temps() {
     let frame = g.temp_frames.pop() ?? LFrame{}
+    // A frame of capabilities that the statement opened stays open after it.
+    var frames: []LCleanup = []
+    if g.unwind {
+        var rest: []LCleanup = []
+        for i in 0..g.cleanups.len() {
+            let c = g.cleanups[i].clone()
+            if i >= frame.mark && c.tasks == CAPS_FRAME {
+                frames.push(c)
+            } else {
+                rest.push(c)
+            }
+        }
+        if frames.len() > 0 {
+            g.cleanups = rest
+        }
+    }
     g.end_scope(frame.mark)
+    for c in frames {
+        g.cleanups.push(c.clone())
+    }
 }
 
 /// Whether a value of this type owns something that must be destroyed

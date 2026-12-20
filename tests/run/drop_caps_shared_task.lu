@@ -1,0 +1,37 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// env: LU_A=a LU_B=b
+// The last release of a `Shared` runs the `drop` of its value where the last
+// copy dies, with the capabilities of that place: not those of the function
+// that made the value, and not those of a task that only held a copy.
+import "std/os"
+
+struct Probe {
+    name: str
+}
+
+fn (p: mut Probe) drop() {
+    let a = os.env("LU_A") ?? "denied"
+    let b = os.env("LU_B") ?? "denied"
+    print("drop {p.name}: A={a} B={b}")
+}
+
+fn make() -> Shared[Probe] uses env("LU_A") {
+    return Shared(Probe{ name: "made in a limited function" })
+}
+
+fn hold() uses env("LU_A") {
+    let s = Shared(Probe{ name: "dies in a limited function" })
+    print("holding")
+}
+
+fn main() {
+    hold()
+    let s = make()
+    // The task owns a copy, which dies with the task, before this one.
+    let t = spawn {
+        let mine = s
+        return 1
+    }
+    print("task: {t.join() or err { -1 }}")
+    print("end")
+}

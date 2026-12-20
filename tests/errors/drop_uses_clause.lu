@@ -1,0 +1,12 @@
+// error: `uses` is only supported on functions that are not methods or generic
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() uses fs.write("out") {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn main() {}

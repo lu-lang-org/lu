@@ -1,0 +1,14 @@
+// error: a `Log` can be dropped here, and `Log.drop` may write files
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn finish(log: own Log) uses fs.read("data") {}
+
+fn main() {}

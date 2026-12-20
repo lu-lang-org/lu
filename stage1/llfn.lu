@@ -1330,9 +1330,12 @@ fn (g: mut LGen) call(e: Expr, callee: str, args: []Arg) -> str {
         return out
     }
     if callee == "ai__caps_push" {
-        return g.caps_push_call(e, args)
+        let pushed = g.caps_push_call(e, args)
+        g.caps_frame_open()
+        return pushed
     }
     if callee == "ai__caps_pop" {
+        g.caps_frame_close()
         g.call_rt("caps_pop_free", "")
         return ""
     }

@@ -1,0 +1,63 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// env: LU_A=a LU_B=b LU_C=c
+// A panic in a task unwinds three frames with different `uses` clauses. Each
+// frame drops what it owns, innermost first, with its own capabilities: a
+// limited function called from another has the capabilities both allow, so
+// `level2` sees A and B, `level1` sees A, B and C, and `level3` only A.
+import "std/os"
+
+struct Probe {
+    name: str
+}
+
+fn (p: mut Probe) drop() {
+    let a = os.env("LU_A") ?? "-"
+    let b = os.env("LU_B") ?? "-"
+    let c = os.env("LU_C") ?? "-"
+    print("drop {p.name}: {a}{b}{c}")
+}
+
+fn probe(name: str) -> Probe {
+    return Probe{ name: name }
+}
+
+fn fail(on: bool) -> int {
+    if on {
+        panic("failed")
+    }
+    return 1
+}
+
+fn level3(on: bool) -> int uses env("LU_A") {
+    let first = probe("first3")
+    let second = probe("second3")
+    return fail(on)
+}
+
+fn level2(on: bool) -> int uses env("LU_A"), env("LU_B") {
+    let a = probe("a2")
+    let n = level3(on)
+    let after = probe("after2")
+    return n
+}
+
+fn level1(on: bool) -> int uses env("LU_A"), env("LU_B"), env("LU_C") {
+    let a = probe("a1")
+    let xs = [probe("x0"), probe("x1")]
+    let n = level2(on)
+    return n + xs.len()
+}
+
+fn main() {
+    print("-- ok")
+    let a = spawn {
+        return level1(false)
+    }
+    print(a.join() or err { -1 })
+    print("-- unwinding")
+    let b = spawn {
+        return level1(true)
+    }
+    print(b.join() or err { -1 })
+    print("-- end")
+}

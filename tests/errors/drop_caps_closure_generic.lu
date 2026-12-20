@@ -1,0 +1,27 @@
+// error: `u` may write files, but its `uses` clause does not allow it
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn wrap[T](x: T) -> fn() -> int {
+    let y = x.clone()
+    return fn() -> int {
+        let z = y.clone()
+        return 1
+    }
+}
+
+fn u(mk: fn() -> fn() -> int) uses fs.read("d") {
+    let f = mk()
+}
+
+fn main() {
+    let l = Log{ path: "/tmp/never" }
+    u(fn() -> fn() -> int { return wrap(l.clone()) })
+}

@@ -1,0 +1,25 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// The capabilities of the place where a value dies apply to its `drop`, at the
+// level of the value: `work` may write under ./out, and the `Log` writes to
+// another place. A `drop` cannot fail, so it handles the error itself.
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {
+        print("drop: {err.message()}")
+    }
+}
+
+fn work() uses fs.write("./out") {
+    let log = Log{ path: "/tmp/lu-never-written/log.txt" }
+    print("working")
+}
+
+fn main() {
+    work()
+    print("done")
+}

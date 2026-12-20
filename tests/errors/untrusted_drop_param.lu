@@ -1,0 +1,19 @@
+// error: `clean` is called with untrusted data, so it must be pure, but it may write files
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn clean(log: own Log, count: int) -> int {
+    return count
+}
+
+fn main() {
+    let n: Untrusted[int] = 3
+    print(clean(Log{ path: "data/log.txt" }, n))
+}

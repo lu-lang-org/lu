@@ -2377,9 +2377,11 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 let t = g.fresh("t_fn")
                 let l = g.fresh("t_caps")
                 // The frame owns the list of capabilities, which nobody else holds.
+                g.caps_frame_open()
                 return "(\{ lu_str {t} = {fname}; {c_type(Ty.List(Ty.Str))} {l} = {caps}; lu_caps_push_own({t}, {l}.ptr, {l}.len); \})"
             }
             if callee == "ai__caps_pop" {
+                g.caps_frame_close()
                 return "lu_caps_pop_free()"
             }
             if (callee == "Mutex" || callee == "Shared" || callee == "Weak" || callee == "Atomic") && !g.info.fns.has(callee) {

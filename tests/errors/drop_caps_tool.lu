@@ -1,0 +1,21 @@
+// error: `save` is a tool without a `uses` clause, so it cannot write files
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+import "std/ai"
+
+/// Opens a log.
+fn save() -> Log {
+    return Log{ path: "data/log.txt" }
+}
+
+fn main() {
+    let t = ai.tool(save)
+}

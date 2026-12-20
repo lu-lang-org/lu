@@ -1,0 +1,29 @@
+// error: `t` may write files, but its `uses` clause does not allow it
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+struct Box[T] {
+    value: T
+}
+
+interface Boxed {
+    fn bname() -> str
+}
+
+fn (b: Box[T]) bname() -> str {
+    return "b"
+}
+
+fn t(n: own Boxed) uses fs.read("d") {}
+
+fn main() {
+    let n: Boxed = Box{ value: Log{ path: "/tmp/never" } }
+    t(n)
+}

@@ -1,0 +1,38 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// env: LU_A=a LU_B=b
+// A `drop` runs with the capabilities of the place where the value dies. When a
+// panic unwinds a task, each frame drops what it owns with its own capabilities
+// (`outer` allows LU_A, `inner` allows LU_B), as it would on a normal return.
+import "std/os"
+
+struct Probe {
+    name: str
+}
+
+fn (p: mut Probe) drop() {
+    let a = os.env("LU_A") ?? "denied"
+    let b = os.env("LU_B") ?? "denied"
+    print("drop {p.name}: A={a} B={b}")
+}
+
+fn inner(fail: bool) -> int uses env("LU_B") {
+    let p = Probe{ name: "inner" }
+    if fail {
+        panic("boom")
+    }
+    return 1
+}
+
+fn outer(fail: bool) -> int uses env("LU_A") {
+    let p = Probe{ name: "outer" }
+    return inner(fail) + 1
+}
+
+fn main() {
+    let ok = spawn { return outer(false) }
+    print("ok: {ok.join() or err { -1 }}")
+    let t = spawn { return outer(true) }
+    print("failed: {t.join() or err { -1 }}")
+    // The caps of the task that panicked do not leak into this one.
+    let p = Probe{ name: "main" }
+}

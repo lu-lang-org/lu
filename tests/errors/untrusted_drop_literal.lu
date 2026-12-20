@@ -1,0 +1,20 @@
+// error: `clean` is called with untrusted data, so it must be pure, but it may write files
+import "std/fs"
+
+struct Log {
+    path: str
+}
+
+fn (l: mut Log) drop() {
+    fs.write_file(l.path, "closed") or err {}
+}
+
+fn clean(path: str) -> int {
+    let log = Log{ path: path }
+    return log.path.len()
+}
+
+fn main() {
+    let name: Untrusted[str] = "../../etc/passwd"
+    print(clean(name))
+}

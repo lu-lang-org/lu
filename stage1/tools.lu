@@ -847,14 +847,21 @@ fn (g: mut ToolGen) tool(f: FnDecl, program: Program, items: mut []Item) {
     let text = g.expr(ExprKind.MethodCall(input_ref, "text", span, []), span)
     let decoded = g.expr(ExprKind.Call("ai__from_json", span, [named_type(args_name, span)], [Arg{ mut_mark: false, e: text }]), span)
     let propagated = g.expr(ExprKind.Propagate(decoded), span)
-    var stmts: []Stmt = [g.let_("a", propagated)]
     var call_args: []Arg = []
     for p in f.params {
         let a = g.ident("a", span)
         call_args.push(Arg{ mut_mark: false, e: g.expr(ExprKind.Field(a, p.name, span), span) })
     }
-    // The tool runs with its capabilities: none without a `uses` clause.
-    g.limited_call(f, call_args, span, mut stmts)
+    // The tool runs with its capabilities (none without a `uses` clause), and its
+    // arguments, its result and the text made of it all die inside them: they are
+    // the locals of `f__body`, which `f__run` calls between the push and the pop.
+    var stmts: []Stmt = []
+    let call = g.expr(ExprKind.Call(f.name, span, [], call_args), span)
+    if f.ret.is_some() {
+        stmts.push(g.let_("r", call))
+    } else {
+        stmts.push(Stmt.Expr(call))
+    }
     var ret_span = span
     var shape = 3
     // Whether the result has untrusted data in it.
@@ -888,7 +895,17 @@ fn (g: mut ToolGen) tool(f: FnDecl, program: Program, items: mut []Item) {
     }
     let untrusted_text = TypeExpr{ kind: TypeKind.App("Untrusted", [named_type("str", span)]), span: span }
     let fallible_str = TypeExpr{ kind: TypeKind.Result(untrusted_text, none), span: span }
-    items.push(g.function("{name}__run", [input], fallible_str, stmts, f.body.span))
+    let args_param = g.param("a", Mode.Own, named_type(args_name, span))
+    items.push(g.function("{name}__body", [args_param], fallible_str.clone(), stmts, f.body.span))
+    let moved_args = g.ident("a", span)
+    let body_call = g.expr(ExprKind.Call("{name}__body", span, [], [Arg{ mut_mark: false, e: moved_args }]), span)
+    var run_stmts: []Stmt = [g.let_("a", propagated)]
+    run_stmts.push(g.push_caps(f, span))
+    run_stmts.push(g.let_("t", body_call))
+    run_stmts.push(g.pop_caps(span))
+    let text_result = g.ident("t", span)
+    run_stmts.push(Stmt.Return(text_result, span))
+    items.push(g.function("{name}__run", [input], fallible_str, run_stmts, f.body.span))
 
     // f__tool() -> Tool
     let schema = g.expr(ExprKind.Call("ai__json_schema", span, [named_type(args_name, span)], []), span)

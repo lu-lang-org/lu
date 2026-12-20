@@ -10,13 +10,20 @@ const FS_WRITE = 2
 const ENV = 3
 const EXIT = 4
 const PROCESS = 5
+/// Closing a socket that is open already (`sys.close`, `sys.shutdown`): a release, not a use
+/// of a capability. No `uses` clause names it and it is never reported, but code that
+/// must be pure still cannot do it.
+const RELEASE = 6
 
-/// The effect of a standard library function, or -1.
 fn is_socket_native(name: str) -> bool {
-    return name == "listen" || name == "connect" || name == "accept" || name == "close" || name == "shutdown" || name == "timeout" || name == "read_until" || name == "read_n" || name == "write" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
+    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "write" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
 }
 
+/// The effect of a standard library function, or -1.
 fn effect_of(module: str, name: str) -> int {
+    if module == "sys" && (name == "close" || name == "shutdown") {
+        return RELEASE
+    }
     if module == "fs" {
         if name == "read_file" || name == "exists" || name == "list_dir" {
             return FS_READ
@@ -56,6 +63,7 @@ fn effect_doing(effect: int) -> str {
         2 => "write files"
         3 => "read the environment"
         5 => "run programs"
+        6 => "close a connection"
         _ => "end the program"
     }
 }
@@ -67,6 +75,7 @@ fn effect_capability(effect: int) -> str {
         2 => "fs.write(\"dir\")"
         3 => "env(\"NAME\")"
         5 => "process(\"name\")"
+        6 => ""
         _ => "exit"
     }
 }
@@ -196,12 +205,18 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
                 if l.caps.len() == 0 {
                     message = "`{l.name}` is a tool without a `uses` clause, so it cannot {effect_doing(effect)}"
                 }
+                var note = "`{es.site.what}` is called here"
+                if es.site.what.ends_with(".drop") {
+                    // Nobody calls a `drop`: the value dies where this function is.
+                    let dying = es.site.what.slice(0, es.site.what.len() - 5)
+                    note = "a `{dying}` can be dropped here, and `{es.site.what}` may {effect_doing(effect)}"
+                }
                 diags.push(Diagnostic{
                     message: message,
                     help: "add `uses {effect_capability(effect)}`",
                     start: l.span.start,
                     end: l.span.end,
-                    note: "`{es.site.what}` is called here",
+                    note: note,
                     note_at: es.site.span.start
                 })
             }
@@ -261,6 +276,10 @@ struct Walker {
     drops: map[str][]str
     /// Whether the program has any `drop` method.
     any_drop: bool
+    /// Inside an interface value or a function value: a type parameter that is
+    /// still open (a generic implementer, a closure made in a generic function)
+    /// may be any type, so it stands for every type with a `drop` method.
+    open_params: bool
 }
 
 /// The `drop` methods that destroying a value of type `t` may run (see
@@ -272,9 +291,151 @@ fn (w: mut Walker) drop_methods(t: Ty) -> []str {
     }
     var seen: map[str]bool = {}
     var found: []str = []
-    collect_drops(w.info, t, mut seen, mut found)
+    w.drops_reached(t, mut seen, mut found)
     w.drops.set(shown, found.clone())
     return found
+}
+
+/// Like `collect_drops` (which code generation uses), and complete for the
+/// check: it substitutes the arguments of a generic type before it looks at the
+/// fields, it follows an interface value to every type that could be inside
+/// it, and a function value to what the escaping closures of its type capture.
+fn (w: mut Walker) drops_reached(t: Ty, seen: mut map[str]bool, out: mut []str) {
+    if w.open_params {
+        match t {
+            Param(name) => {
+                if !seen.has("*any") {
+                    seen.set("*any", true)
+                    let order = w.info.type_order.clone()
+                    for tn in order {
+                        if w.info.method(tn, "drop").is_some() {
+                            out.push("{tn}.drop")
+                        }
+                    }
+                }
+                return
+            }
+            _ => {}
+        }
+    }
+    let shown = show(t)
+    if seen.has(shown) {
+        return
+    }
+    seen.set(shown, true)
+    match t {
+        List(item) => {
+            w.drops_reached(item, mut seen, mut out)
+        }
+        Map(key, value) => {
+            w.drops_reached(key, mut seen, mut out)
+            w.drops_reached(value, mut seen, mut out)
+        }
+        Untrusted(inner) => {
+            w.drops_reached(inner, mut seen, mut out)
+        }
+        Optional(inner) => {
+            w.drops_reached(inner, mut seen, mut out)
+        }
+        Result(value, err) => {
+            w.drops_reached(value, mut seen, mut out)
+            w.drops_reached(err, mut seen, mut out)
+        }
+        Handle(kind, inner) => {
+            w.drops_reached(inner, mut seen, mut out)
+        }
+        Struct(name, args) => {
+            if w.info.method(name, "drop").is_some() {
+                out.push("{name}.drop")
+            }
+            if let s = w.info.structs.get(name) {
+                let env = param_map(s.params, args)
+                for f in s.fields {
+                    w.drops_reached(subst(f.ty, env), mut seen, mut out)
+                }
+            }
+        }
+        Enum(name, args) => {
+            if w.info.method(name, "drop").is_some() {
+                out.push("{name}.drop")
+            }
+            if let e = w.info.enums.get(name) {
+                let env = param_map(e.params, args)
+                for v in e.variants {
+                    for f in v.fields {
+                        w.drops_reached(subst(f.ty, env), mut seen, mut out)
+                    }
+                }
+            }
+        }
+        Iface(name, args) => {
+            // Any type that has the methods of the interface can be inside it.
+            if let iface = w.info.interfaces.get(name) {
+                let order = w.info.type_order.clone()
+                for tn in order {
+                    var fits = true
+                    for m in iface.methods {
+                        if let have = w.info.method(tn, m.name) {
+                            // The signature too, when neither side is generic.
+                            if have.params.len() != m.sig.params.len() {
+                                fits = false
+                            } else if iface.params.len() == 0 && have.type_params.len() == 0 {
+                                if show(have.ret) != show(m.sig.ret) {
+                                    fits = false
+                                }
+                                for i in 0..have.params.len() {
+                                    if show(have.params[i].ty) != show(m.sig.params[i].ty) {
+                                        fits = false
+                                    }
+                                }
+                            }
+                        } else {
+                            fits = false
+                        }
+                    }
+                    if !fits {
+                        continue
+                    }
+                    // A generic implementer (`Box[T]`) may hold anything: its open
+                    // type parameters stand for every type with a `drop`.
+                    let was = w.open_params
+                    w.open_params = true
+                    if w.info.structs.has(tn) {
+                        w.drops_reached(Ty.Struct(tn, []), mut seen, mut out)
+                    } else {
+                        w.drops_reached(Ty.Enum(tn, []), mut seen, mut out)
+                    }
+                    w.open_params = was
+                }
+            }
+        }
+        Fn(params, ret) => {
+            // A closure that outlives its function owns what it captured, and it dies
+            // with the last copy, wherever that is.
+            for id in w.info.closures.keys() {
+                if let c = w.info.closures.get(id) {
+                    var same = c.escaping && c.params.len() == params.len() && show(c.ret) == show(ret)
+                    if same {
+                        for i in 0..params.len() {
+                            if show(c.params[i].ty) != show(params[i].ty) {
+                                same = false
+                            }
+                        }
+                    }
+                    if same {
+                        // Made in a generic function, a capture may have an open type.
+                        let was = w.open_params
+                        w.open_params = true
+                        for cap in c.captures {
+                            w.drops_reached(cap.ty, mut seen, mut out)
+                        }
+                        w.open_params = was
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Destroying a value runs its `drop` method, so a function that owns a value

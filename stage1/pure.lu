@@ -132,6 +132,18 @@ fn (w: mut PureWalker) dep(key: str, shown: str, at: int, strict: bool) {
     w.deps.push(Dep{ key: key, shown: shown, at: at, strict: strict })
 }
 
+/// A value of type `name` is built here: if the type has a `drop` method, it is
+/// part of what the function does (the value dies, and `Name.drop` runs).
+fn (w: mut PureWalker) built(name: str, at: int) {
+    let key = "{name}.drop"
+    for k in w.methods.get("drop") ?? [] {
+        if k == key {
+            w.dep(key, key, at, true)
+            return
+        }
+    }
+}
+
 fn (w: PureWalker) local(name: str) -> bool {
     for s in w.scopes {
         if s.has(name) {
@@ -401,6 +413,15 @@ fn (w: mut PureWalker) expr(e: Expr) {
                     return
                 }
             } else {
+                // `Enum.Variant(..)` builds a value that has a `drop` to run, if the enum does.
+                match receiver.kind {
+                    Ident(r) => {
+                        if !w.local(r) && !w.outer.has(r) {
+                            w.built(r, e.span.start)
+                        }
+                    }
+                    _ => {}
+                }
                 // The type of the receiver is not known here: any method with
                 // this name may run.
                 let before = w.outer_reads
@@ -460,6 +481,8 @@ fn (w: mut PureWalker) expr(e: Expr) {
             }
         }
         StructLit(name, type_args, fields) => {
+            // The value dies somewhere, and its `drop` runs there.
+            w.built(name, e.span.start)
             for f in fields {
                 w.expr(f.value)
             }
@@ -751,7 +774,11 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
             }
             for d in wk.deps {
                 if let why = bad.get(d.key) {
-                    bad.set(wk.key, Impurity{ tail: why.tail, note: "`{d.shown}` is called here", at: d.at })
+                    var note = "`{d.shown}` is called here"
+                    if d.key.ends_with(".drop") {
+                        note = "a `{d.key.slice(0, d.key.len() - 5)}` is built here, and `{d.key}` runs when it dies"
+                    }
+                    bad.set(wk.key, Impurity{ tail: why.tail, note: note, at: d.at })
                     changed = true
                     break
                 }

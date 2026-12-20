@@ -77,6 +77,41 @@ fn program_spawns(info: Info) -> bool {
     return false
 }
 
+/// What a frame of capabilities (`ai__caps_push`) does when a panic leaves the
+/// function before its `ai__caps_pop`: it pops, so the frames above run their own
+/// drops with their own capabilities (SPEC §6, "The `drop` method").
+const CAPS_POP = "lu_caps_pop_free();"
+
+/// `ai__caps_push` in a program that unwinds: the frame is a cleanup like a
+/// scope's marker, which the way out of the function runs before the drops of
+/// the locals above it.
+fn (g: mut Gen) caps_frame_open() {
+    if g.unwinds() {
+        g.cleanups.push(Cleanup{ key: SCOPE_JOIN, c_name: "", ty: Ty.Unit, after: CAPS_POP })
+    }
+}
+
+/// `ai__caps_pop`: the frame ended on its own, and leaving later must not pop it again.
+fn (g: mut Gen) caps_frame_close() {
+    if !g.unwinds() {
+        return
+    }
+    var at = g.cleanups.len() - 1
+    for at >= 0 {
+        if g.cleanups[at].key == SCOPE_JOIN && g.cleanups[at].after == CAPS_POP {
+            var kept: []Cleanup = []
+            for i in 0..g.cleanups.len() {
+                if i != at {
+                    kept.push(g.cleanups[i].clone())
+                }
+            }
+            g.cleanups = kept
+            return
+        }
+        at -= 1
+    }
+}
+
 /// Whether the program being generated unwinds.
 fn (g: Gen) unwinds() -> bool {
     return g.fn_ref_thunks.has(UNWIND_KEY)

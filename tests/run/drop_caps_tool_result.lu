@@ -1,0 +1,37 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// env: LU_A=a LU_B=b
+// A tool runs with its capabilities, and what it returns dies inside them: the
+// `drop` of the result runs before the tool's limits end, not after.
+import "std/ai"
+import "std/os"
+
+struct Probe {
+    name: str
+}
+
+fn (p: mut Probe) drop() {
+    let a = os.env("LU_A") ?? "denied"
+    let b = os.env("LU_B") ?? "denied"
+    print("drop {p.name}: A={a} B={b}")
+}
+
+/// Makes a probe.
+fn make_probe(label: str) -> Probe uses env("LU_A") {
+    return Probe{ name: label }
+}
+
+struct Caller {
+    called: Atomic[int]
+}
+
+fn (m: Caller) complete(request: ModelRequest) -> ModelResponse! {
+    if m.called.add(1) == 1 {
+        return ModelResponse{ text: "", tool_calls: [ToolCall{ id: "1", name: "make_probe", input: json("\{\"label\": \"result of the tool\"\}")? }] }
+    }
+    return ModelResponse{ text: "after the tool", tool_calls: [] }
+}
+
+fn main() -> ! {
+    let agent: Agent[str] = Agent{ model: Caller{ called: Atomic(0) }, instructions: "x", tools: [ai.tool(make_probe)] }
+    print(agent.ask("go")?)
+}

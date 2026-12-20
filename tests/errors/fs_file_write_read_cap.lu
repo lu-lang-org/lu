@@ -1,0 +1,8 @@
+// error: `log_line` may write files, but its `uses` clause does not allow it
+import "std/fs"
+
+fn log_line(f: mut File, text: str) -> ! uses fs.read("logs") {
+    f.write(text)?
+}
+
+fn main() {}

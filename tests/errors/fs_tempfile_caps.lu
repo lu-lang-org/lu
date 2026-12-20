@@ -1,0 +1,14 @@
+// error: a `TempFile` can be dropped here, and `TempFile.drop` may write files
+import "std/fs"
+
+struct TempFile {
+    path: str
+}
+
+fn (t: mut TempFile) drop() {
+    fs.remove(t.path) or err {}
+}
+
+fn hold(t: own TempFile) uses fs.read("data") {}
+
+fn main() {}

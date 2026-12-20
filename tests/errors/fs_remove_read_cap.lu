@@ -1,0 +1,8 @@
+// error: `tidy` may write files, but its `uses` clause does not allow it
+import "std/fs"
+
+fn tidy(path: str) -> ! uses fs.read("data") {
+    fs.remove(path)?
+}
+
+fn main() {}

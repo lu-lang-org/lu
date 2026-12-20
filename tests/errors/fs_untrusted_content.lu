@@ -1,0 +1,7 @@
+// error: expected `str`, found `Untrusted[str]`
+import "std/fs"
+
+fn main() {
+    let note: Untrusted[str] = "from outside"
+    fs.append_file("log.txt", note) or err {}
+}

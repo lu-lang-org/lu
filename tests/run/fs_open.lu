@@ -1,0 +1,311 @@
+// js: no, uses files
+// Open files: `File` for reading or writing, its buffer, its errors, and how it dies.
+import "std/fs"
+
+/// The message without the directory the test made.
+fn scrub(message: str, dir: str) -> str {
+    return message.split(dir).join("<dir>")
+}
+
+fn show(items: []int) -> str {
+    var parts: []str = []
+    for i in items {
+        parts.push("{i}")
+    }
+    return parts.join(",")
+}
+
+fn try_open(path: str, dir: str) -> str {
+    let f = fs.open(path) or err { return scrub(err.message(), dir) }
+    return "opened {f.path() == path}"
+}
+
+fn try_create(path: str, dir: str) -> str {
+    let f = fs.create(path) or err { return scrub(err.message(), dir) }
+    return "created {f.path() == path}"
+}
+
+/// Written and never flushed or closed by hand: the file dies at the end of the function.
+fn write_and_forget(path: str) -> ! {
+    var f = fs.create(path)?
+    f.write("kept ")?
+    f.write("by drop")?
+}
+
+/// A `?` that leaves early: the file is still closed, with what was written.
+fn leave_early(path: str, fail: bool) -> ! {
+    var f = fs.create(path)?
+    f.write("before the error")?
+    if fail {
+        return error("left early")
+    }
+    f.write(" and after")?
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-open-")?
+    let path = "{dir}/f.txt"
+
+    // Writing: buffered until flush, and flush, close and drop send it.
+    var w = fs.create(path)?
+    print(w.path() == path)
+    w.write("hello ")?
+    w.write("world")?
+    print(fs.read_file(path)?.len())
+    w.flush()?
+    print(fs.read_file(path)?)
+    w.write("!")?
+    w.sync()?
+    print(fs.read_file(path)?)
+    w.close()?
+    w.close()?
+    print("closed twice")
+
+    // Append goes to the end, and a missing file is created.
+    var a = fs.open_append(path)?
+    a.write(" more")?
+    a.close()?
+    print(fs.read_file(path)?)
+    var made = fs.open_append("{dir}/made.txt")?
+    made.write("new")?
+    made.close()?
+    print(fs.read_file("{dir}/made.txt")?)
+    // fs.create empties what was there.
+    var again = fs.create(path)?
+    again.close()?
+    print(fs.read_file(path)?.len())
+
+    // Dying flushes and closes.
+    write_and_forget(path)?
+    print(fs.read_file(path)?)
+    leave_early(path, true) or err { print(err.message()) }
+    print(fs.read_file(path)?)
+    leave_early(path, false)?
+    print(fs.read_file(path)?)
+
+    // Lines: \n and \r\n end them, the last one needs no end, and then `none`.
+    fs.write_file(path, "a\r\nb\n\nlast")?
+    var r = fs.open(path)?
+    var n = 0
+    for true {
+        let line = r.read_line()?
+        if line.is_none() {
+            break
+        }
+        n += 1
+        print("{n}: [{line ?? "?"}]")
+    }
+    print(r.read_line()?.is_none())
+    r.close()?
+    // A line that is not UTF-8 is an error, and the next one reads fine.
+    fs.write_bytes(path, [111, 107, 10, 255, 254, 10, 97, 103, 97, 105, 110, 10])?
+    var bad = fs.open(path)?
+    print(bad.read_line()? ?? "none")
+    let _ = bad.read_line() or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    print(bad.read_line()? ?? "none")
+    print(bad.read_line()? ?? "none")
+
+    // read(max) cuts at a character boundary and keeps the rest for the next call.
+    fs.write_file(path, "aé€😀z")?
+    var t = fs.open(path)?
+    for max in [2, 2, 4, 1, 10, 5] {
+        let piece = t.read(max)?
+        print("read({max}) = [{piece}] {piece.len()}")
+    }
+    t.close()?
+    // A piece that cuts across the end of what the system gave still joins up.
+    var long = ""
+    for i in 0..30000 {
+        long += "é"
+    }
+    fs.write_file(path, long)?
+    var big = fs.open(path)?
+    var total = 0
+    var pieces = 0
+    for true {
+        let piece = big.read(4097)?
+        if piece.is_empty() {
+            break
+        }
+        total += piece.len()
+        pieces += 1
+        if piece.len() % 2 != 0 {
+            print("cut a character")
+        }
+    }
+    print("{total} {pieces}")
+    big.close()?
+    // Text that is not UTF-8 is an error for `read`.
+    fs.write_bytes(path, [97, 255, 98])?
+    var raw = fs.open(path)?
+    let _ = raw.read(10) or err {
+        print(scrub(err.message(), dir))
+        ""
+    }
+    raw.close()?
+
+    // Bytes: every value, in chunks.
+    var all: []int = []
+    for i in 0..256 {
+        all.push(255 - i)
+    }
+    var bw = fs.create(path)?
+    bw.write_bytes(all)?
+    bw.write_bytes([])?
+    bw.close()?
+    var br = fs.open(path)?
+    var got: []int = []
+    var chunks = 0
+    for true {
+        let chunk = br.read_bytes(100)?
+        if chunk.len() == 0 {
+            break
+        }
+        chunks += 1
+        for b in chunk {
+            got.push(b)
+        }
+    }
+    br.close()?
+    print("{got.len()} {chunks} {got[0]} {got[255]}")
+    var same = true
+    for i in 0..256 {
+        if got[i] != all[i] {
+            same = false
+        }
+    }
+    print(same)
+    // An item that is not a byte is an error, and nothing of that call is added.
+    var bw2 = fs.create(path)?
+    bw2.write_bytes([1, 2])?
+    bw2.write_bytes([3, 256, 4]) or err { print(scrub(err.message(), dir)) }
+    bw2.write_bytes([-1]) or err { print(scrub(err.message(), dir)) }
+    bw2.close()?
+    print(show(fs.read_bytes(path)?))
+
+    // The modes do not mix, and a closed file says so.
+    var ro = fs.open(path)?
+    ro.write("x") or err { print(scrub(err.message(), dir)) }
+    ro.write_bytes([1]) or err { print(scrub(err.message(), dir)) }
+    ro.flush() or err { print(scrub(err.message(), dir)) }
+    var wo = fs.create("{dir}/wo.txt")?
+    let _ = wo.read_line() or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    let _ = wo.read(5) or err {
+        print(scrub(err.message(), dir))
+        ""
+    }
+    let _ = wo.read_bytes(5) or err {
+        print(scrub(err.message(), dir))
+        []
+    }
+    ro.close()?
+    wo.close()?
+    ro.write("x") or err { print(scrub(err.message(), dir)) }
+    let _ = ro.read_line() or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    wo.write("x") or err { print(scrub(err.message(), dir)) }
+    wo.flush() or err { print(scrub(err.message(), dir)) }
+    wo.sync() or err { print(scrub(err.message(), dir)) }
+    let _ = ro.read(1) or err {
+        print(scrub(err.message(), dir))
+        ""
+    }
+    let _ = ro.read_bytes(1) or err {
+        print(scrub(err.message(), dir))
+        []
+    }
+
+    // A copy of a File used after the original was closed is an error, not a second close, even
+    // when the slot of the original was taken by another file in the meantime.
+    var original = fs.create("{dir}/orig.txt")?
+    var twin = original.clone()
+    original.write("data")?
+    original.close()?
+    var other = fs.create("{dir}/other.txt")?
+    other.write("other data")?
+    twin.write("must not go anywhere") or err { print(scrub(err.message(), dir)) }
+    twin.close()?
+    other.write(" stays open")?
+    other.close()?
+    print(fs.read_file("{dir}/orig.txt")?)
+    print(fs.read_file("{dir}/other.txt")?)
+
+    // Counts must be positive, and what cannot be opened says why.
+    var c = fs.open(path)?
+    let _ = c.read(0) or err {
+        print(scrub(err.message(), dir))
+        ""
+    }
+    let _ = c.read_bytes(-1) or err {
+        print(scrub(err.message(), dir))
+        []
+    }
+    c.close()?
+    print(try_open("{dir}/missing", dir))
+    print(try_open(dir, dir))
+    print(try_open("{dir}/f.txt", dir))
+    print(try_create("{dir}/no/such/dir/f", dir))
+
+    // read_line has no limit; read_line_max(n) fails on a longer line and skips the rest of it.
+    fs.write_file(path, "ok\n0123456789\nabc\n12345\r\n123456\r\nxx")?
+    var lm = fs.open(path)?
+    for i in 0..7 {
+        let line = lm.read_line_max(5) or err {
+            print(scrub(err.message(), dir))
+            none
+        }
+        print("{i}: {line ?? "-"}")
+    }
+    lm.close()?
+    var huge = "x"
+    for i in 0..18 {
+        huge = huge + huge
+    }
+    fs.write_file(path, "{huge}\nafter\n{huge}")?
+    var lb = fs.open(path)?
+    let _ = lb.read_line_max(100) or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    print(lb.read_line_max(100)? ?? "none")
+    let _ = lb.read_line_max(100) or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    print(lb.read_line_max(100)? ?? "none")
+    lb.close()?
+    var ul = fs.open(path)?
+    print((ul.read_line()? ?? "none").len())
+    print(ul.read_line()? ?? "none")
+    print((ul.read_line()? ?? "none").len())
+    ul.close()?
+    var lz = fs.open(path)?
+    let _ = lz.read_line_max(0) or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    lz.close()?
+
+    // A File made by hand has no descriptor behind it: its id names nothing that is open.
+    var forged = File{ h: 1, at: "{dir}/f.txt" }
+    let _ = forged.read_line() or err {
+        print(scrub(err.message(), dir))
+        none
+    }
+    var forged2 = File{ h: 4611686018427387903, at: "{dir}/f.txt" }
+    forged2.write("x") or err { print(scrub(err.message(), dir)) }
+    forged2.close()?
+    forged.close()?
+    print(fs.read_file(path)?.len() > 0)
+
+    fs.remove_all(dir)?
+    print(fs.exists(dir))
+}

@@ -101,7 +101,8 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         }
         return out
     }
-    if module == "sys" || key == "http.get" || key == "http.post" {
+    // The natives of M25 (`std/fs`) that are not above go the way of the `sys` ones.
+    if module == "sys" || module == "fs" || key == "http.get" || key == "http.post" {
         return g.sys_call(e, key, name, sig, modes, tys, exprs)
     }
     g.fail("`{key}`")
@@ -117,12 +118,26 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
     g.at = e.span.start
     // A boolean goes to the runtime as a number.
     var args: []str = []
-    for op in ops {
-        if op.ty == "i1" {
-            let wide = g.val("zext i1 {op.v} to i64")
+    for i in 0..ops.len() {
+        var is_list = false
+        match tys[i] {
+            List(item) => {
+                is_list = true
+            }
+            _ => {}
+        }
+        if ops[i].ty == "i1" {
+            let wide = g.val("zext i1 {ops[i].v} to i64")
             args.push("i64 {wide}")
+        } else if is_list && key != "http.get" && key != "http.post" {
+            // A list of numbers (`fs.write_bytes`) goes as its items and its length.
+            let data_p = g.gep_list(ops[i].v, 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let len_p = g.gep_list(ops[i].v, 1)
+            let len = g.load(len_p, "i64")
+            args.push("ptr {data}, i64 {len}")
         } else {
-            args.push("{op.ty} {op.v}")
+            args.push("{ops[i].ty} {ops[i].v}")
         }
     }
     match sig.ret {
@@ -150,11 +165,23 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     has_body = "1"
                 }
                 ok = g.call_rt_val("http", "i64", "i64 {post}, ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {body}, i64 {has_body}, ptr {vp}, ptr {ep}")
-            } else if name == "ws_recv" {
+            } else if name == "ws_recv" || name == "file_read_line" {
                 // The optional text: whether there was one, and the text.
                 let some_p = g.gep_at(value, vp, 0)
                 let text_p = g.gep_at(value, vp, 1)
-                ok = g.call_rt_val("ws_recv", "i64", "{args.join(", ")}, ptr {some_p}, ptr {text_p}, ptr {ep}")
+                ok = g.call_rt_val(name, "i64", "{args.join(", ")}, ptr {some_p}, ptr {text_p}, ptr {ep}")
+            } else if key.starts_with("fs.") || name.starts_with("file_") || name == "fs_stat" {
+                // M24: the runtime function of the same name (`fs_` before a `fs` one),
+                // then where the value goes, if there is one, and the error.
+                var rt = name
+                if key.starts_with("fs.") {
+                    rt = "fs_{name}"
+                }
+                var tail = ""
+                if has_value(value) {
+                    tail = ", ptr {vp}"
+                }
+                ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
             } else {
                 var rt = name
                 var tail = ""
@@ -232,6 +259,9 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
     var rt = name
     if name == "lower" {
         rt = "lower_ascii"
+    }
+    if key.starts_with("fs.") {
+        rt = "fs_{name}"
     }
     let out = g.new_slot(Ty.Str)
     var all = ["ptr {out}"]

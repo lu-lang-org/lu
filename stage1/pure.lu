@@ -67,6 +67,8 @@ struct PureWalker {
     /// The declared type of some variables (see `type_head`). A name that is
     /// declared again loses it.
     heads: map[str]str
+    /// The function walked is a `drop` method.
+    in_drop: bool
 }
 
 /// What a declared type says about the methods its values can have: `#builtin`
@@ -407,7 +409,9 @@ fn (w: mut PureWalker) expr(e: Expr) {
             }
             if module != "" {
                 let effect = effect_of(module, method)
-                if effect >= 0 {
+                // A release (closing what the value owns) inside a `drop` method is not a
+                // capability, so a `drop` that only does that is pure.
+                if effect >= 0 && !(effect == RELEASE && w.in_drop) {
                     w.fail("may {effect_doing(effect)}", "`{module}.{method}` is called here", e.span.start)
                 }
                 let lu_name = "{module}__{method}"
@@ -706,6 +710,7 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
             Fn(f) => {
                 let key = caps_fn_key(f)
                 var w = base.unit([], false)
+                w.in_drop = f.receiver.is_some() && f.name == "drop"
                 // A guard (see `tools.lu`) is as pure as the function it guards.
                 if key.ends_with("__guard") && f.receiver.is_none() {
                     walks.push(FnWalk{ key: key })

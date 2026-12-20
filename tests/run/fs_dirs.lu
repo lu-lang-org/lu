@@ -1,0 +1,163 @@
+// js: no, uses files
+// Directories and moving files around.
+import "std/fs"
+import "std/time"
+
+fn kind_name(kind: FileKind) -> str {
+    return match kind {
+        File => "file"
+        Dir => "dir"
+        Link => "link"
+        Other => "other"
+    }
+}
+
+fn all_zero(n: int) -> []int {
+    var items: []int = []
+    for i in 0..n {
+        items.push(0)
+    }
+    return items
+}
+
+/// The message without the directory the test made.
+fn scrub(message: str, dir: str) -> str {
+    return message.split(dir).join("<dir>")
+}
+
+fn names(path: str) -> str {
+    let list = fs.list_dir(path) or err { return "error" }
+    return list.join(" ")
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-dirs-")?
+
+    // create_dir: one level, and an error when it exists.
+    fs.create_dir("{dir}/a")?
+    fs.create_dir("{dir}/a") or err {
+        print(scrub(err.message(), dir))
+    }
+    fs.create_dir("{dir}/x/y") or err {
+        print(scrub(err.message(), dir))
+    }
+
+    // create_dir_all: the parents too, and again is fine.
+    fs.create_dir_all("{dir}/p/q/r")?
+    fs.create_dir_all("{dir}/p/q/r")?
+    fs.create_dir_all("{dir}/p/q/r/")?
+    print(fs.exists("{dir}/p/q/r"))
+    fs.write_file("{dir}/file", "x")?
+    fs.create_dir_all("{dir}/file") or err {
+        print(scrub(err.message(), dir))
+    }
+    fs.create_dir_all("{dir}/file/inside") or err {
+        print(err.message().starts_with("cannot create"))
+    }
+
+    // list_dir: sorted names.
+    fs.write_file("{dir}/p/b.txt", "b")?
+    fs.write_file("{dir}/p/a.txt", "a")?
+    print(names("{dir}/p"))
+
+    // remove: a file; a directory is an error that says what to use.
+    fs.remove("{dir}/file")?
+    print(fs.exists("{dir}/file"))
+    fs.remove("{dir}/file") or err {
+        print(scrub(err.message(), dir))
+    }
+    fs.remove("{dir}/a") or err {
+        print(scrub(err.message(), dir))
+    }
+    fs.remove("{dir}/p/q/") or err {
+        print(scrub(err.message(), dir))
+    }
+
+    // remove_dir: only an empty directory.
+    fs.remove_dir("{dir}/p") or err {
+        print(scrub(err.message(), dir))
+    }
+    fs.remove_dir("{dir}/a")?
+    print(fs.exists("{dir}/a"))
+    fs.remove_dir("{dir}/p/a.txt") or err {
+        print(scrub(err.message(), dir))
+    }
+
+    // remove_all: a tree, a file, and what is not there.
+    fs.write_file("{dir}/p/q/r/deep.txt", "deep")?
+    fs.remove_all("{dir}/p")?
+    print(fs.exists("{dir}/p"))
+    fs.write_file("{dir}/lone", "x")?
+    fs.remove_all("{dir}/lone")?
+    print(fs.exists("{dir}/lone"))
+    fs.remove_all("{dir}/never-there")?
+    fs.remove_all("{dir}/never-there/deeper")?
+    // (`.` is refused: the same guard that refuses the root, which a test must not try)
+    fs.remove_all("{dir}/.") or err {
+        print(scrub(err.message(), dir))
+    }
+
+    // rename: a file, over a file, a directory, and a missing source.
+    fs.write_file("{dir}/one", "1")?
+    fs.write_file("{dir}/two", "2")?
+    fs.rename("{dir}/one", "{dir}/two")?
+    print(fs.read_file("{dir}/two")?)
+    print(fs.exists("{dir}/one"))
+    fs.create_dir("{dir}/d1")?
+    fs.write_file("{dir}/d1/f", "in d1")?
+    fs.rename("{dir}/d1", "{dir}/d2")?
+    print(fs.read_file("{dir}/d2/f")?)
+    fs.rename("{dir}/gone", "{dir}/there") or err {
+        print(scrub(err.message(), dir))
+    }
+
+    // copy_file: the bytes, over an existing file, and the errors.
+    fs.write_file("{dir}/src", "source text")?
+    fs.copy_file("{dir}/src", "{dir}/dst")?
+    print(fs.read_file("{dir}/dst")?)
+    fs.write_file("{dir}/long", "a much longer text than the source has")?
+    fs.copy_file("{dir}/src", "{dir}/long")?
+    print(fs.read_file("{dir}/long")?)
+    fs.copy_file("{dir}/src", "{dir}/src") or err {
+        print(scrub(err.message(), dir))
+    }
+    print(fs.read_file("{dir}/src")?)
+    fs.copy_file("{dir}/missing", "{dir}/dst2") or err {
+        print(scrub(err.message(), dir))
+    }
+    print(fs.exists("{dir}/dst2"))
+    fs.copy_file("{dir}/d2", "{dir}/dst3") or err {
+        print(scrub(err.message(), dir))
+    }
+    print(names(dir))
+
+    // metadata: the kind, the size and the time of the last change.
+    fs.write_file("{dir}/m.txt", "12345")?
+    let file = fs.metadata("{dir}/m.txt")?
+    print("{kind_name(file.kind)} {file.size}")
+    print(file.modified_ms > 0 && time.now_ms() - file.modified_ms < 600000)
+    let folder = fs.metadata(dir)?
+    print(kind_name(folder.kind))
+    print(kind_name(fs.metadata("{dir}/d2")?.kind))
+    fs.write_bytes("{dir}/empty", [])?
+    print(fs.metadata("{dir}/empty")?.size)
+    fs.write_bytes("{dir}/big", all_zero(70000))?
+    print(fs.metadata("{dir}/big")?.size)
+    // link_metadata of what is not a link says the same, and the errors name the path.
+    print(kind_name(fs.link_metadata("{dir}/m.txt")?.kind))
+    print(fs.link_metadata("{dir}/d2/")?.kind == FileKind.Dir)
+    let _ = fs.metadata("{dir}/nothing") or err {
+        print(scrub(err.message(), dir))
+        file
+    }
+    let _ = fs.link_metadata("{dir}/nothing") or err {
+        print(scrub(err.message(), dir))
+        file
+    }
+    // A Metadata is a copy type: it can be kept and compared.
+    let again = file
+    print(again.size == file.size && again.kind == file.kind)
+
+    fs.remove_all(dir)?
+    print(fs.exists(dir))
+}

@@ -447,9 +447,9 @@ fn add_child(parent: Shared[Mutex[Node]], name: str) -> Shared[Mutex[Node]] {
 Destruction is deterministic: a value is destroyed when its owner goes out of scope (or is overwritten), never later and never by a collector. Destroying a value runs its `drop` method, if the type has one, and then destroys its fields.
 
 ```lu
-struct File { fd: int }
+struct Fd { fd: int }
 
-fn (f: mut File) drop() {
+fn (f: mut Fd) drop() {
     close_fd(f.fd)
 }
 
@@ -1258,18 +1258,20 @@ fn delete_file(path: str) -> ! uses fs.write("./workspace") {
 | Capability | Allows |
 |---|---|
 | `net("host")` | HTTP requests to `host`; `"*.example.org"` also allows `example.org` and every subdomain, `"*"` any host |
-| `fs.read("dir")` | reading files in `dir` and below (`fs.read_file`, `fs.exists`, `fs.list_dir`) |
-| `fs.write("dir")` | writing files in `dir` and below, and reading them |
+| `fs.read("dir")` | reading in `dir` and below: `read_file`, `read_bytes`, `exists`, `list_dir`, `metadata`, `link_metadata`, `open`, the reads of a `File`, and the source of `copy_file` |
+| `fs.write("dir")` | everything `fs.read` allows, and changing `dir` and below: `write_file`, `append_file`, `write_bytes`, `create_dir`, `create_dir_all`, `remove`, `remove_dir`, `remove_all`, both sides of `rename`, the target of `copy_file`, `make_temp`, `make_temp_dir`, `create`, `open_append`, and the writes, `flush` and `sync` of a `File` |
 | `env("NAME")` | reading the environment variable `NAME`; `"PREFIX_*"` allows every name with the prefix |
 | `process("name")` | running the program `name` with `os.run`; `"*"` allows any program. `name` is compared with the program exactly as the call gives it, with no search of `PATH` and no path normalization: `process("cc")` allows `os.run("cc", ...)`, not `os.run("/usr/bin/cc", ...)` |
 | `exit` | ending the program with `os.exit` |
 
-Printing, the clock, `sleep` and spawning tasks need no capability.
+Printing, the clock, `sleep` and spawning tasks need no capability. `fs.temp_dir` needs none either (it only reads `$TMPDIR`). Closing a `File` (`close`, or its `drop`) is a release, like `sys.close`.
+
+**Directory entries.** Removing, renaming and `link_metadata` act on the directory entry, not on what it points at: the path's directory is resolved, and its last name is not followed. So `fs.remove("ws/link")` removes a link that points outside `ws` and needs `fs.write` where the link is (`ws`), while `fs.write_file("ws/link", ...)` writes where the link points, and is checked there. `remove_all` never follows a link it finds in the tree either: it removes the link.
 
 - A function **without** `uses` is not limited, except when the model calls it as a tool: a function given to `ai.tool` runs with its capabilities, so without a `uses` clause it is pure (it cannot touch the network, the filesystem, the environment or processes). What a model can trigger is limited by default.
 - **At compile time**, the compiler follows the calls of every function with a `uses` clause and of every function given to `ai.tool` (to functions and methods, at any depth) and reports any standard library operation their capabilities do not cover, with where it happens. Calls through interfaces and function values cannot be followed: the runtime covers those.
 - **At run time**, a function with a `uses` clause always runs with its capabilities, however it is called. An operation outside them fails with an error that names the function and the capability to add (`os.env` gives `none` and `fs.exists` gives `false`). The limits also apply to the tasks it spawns and to everything it calls, including agents and models; a limited function called from another one has the capabilities both allow. A closure keeps the capabilities of the place where it was created, wherever it is later called (and also gets those of where it is called), and a `main` with a `uses` clause runs within it. Paths are resolved like the operating system does, one name at a time: a symbolic link (even to a file that does not exist yet) is followed before a later `..` applies.
-- **Drops count.** A function that can drop a value (a local, a temporary, an `own` parameter, or a value inside a list, map, optional, `Shared`, channel, `Task`, interface value, closure environment or generic type) is checked as if it called that value's `drop`. So a function that holds a `TempFile` whose `drop` removes it needs `uses fs.write("dir")`, even though it never calls anything on it. The compiler says so where it happens: `` a `TempFile` can be dropped here, and `TempFile.drop` may write files ``. `sys.close` and `sys.shutdown` are releases and need no capability. A pure function (below, "Computing on untrusted data") may not build a value whose `drop` reaches a capability, and no function is pure in a program whose `drop` reaches one. A tool's arguments and result die inside the tool's limits. The check is conservative for interface and function values: an interface value counts as any type that has its methods (a generic one holding any type with a `drop`), and a function value as every escaping closure of its type.
+- **Drops count.** A function that can drop a value (a local, a temporary, an `own` parameter, or a value inside a list, map, optional, `Shared`, channel, `Task`, interface value, closure environment or generic type) is checked as if it called that value's `drop`. So a function that holds a `TempFile` whose `drop` removes it needs `uses fs.write("dir")`, even though it never calls anything on it. The compiler says so where it happens: `` a `TempFile` can be dropped here, and `TempFile.drop` may write files ``. `sys.close`, `sys.shutdown` and closing a `File` are releases and need no capability. A pure function (below, "Computing on untrusted data") may not build a value whose `drop` reaches a capability, and no function is pure in a program whose `drop` reaches one. A tool's arguments and result die inside the tool's limits. The check is conservative for interface and function values: an interface value counts as any type that has its methods (a generic one holding any type with a `drop`), and a function value as every escaping closure of its type.
 - `lu caps <module>` lists the capabilities of every function that declares them and of every function given to `ai.tool`.
 
 ### Untrusted data
@@ -1323,7 +1325,7 @@ Computation that has no effects is **lifted**: applied to untrusted values, it g
 
 A function is **pure** when it has no `uses` clause, reaches no capability (the same analysis as `uses`, at any depth), and takes no `mut` parameters and nothing that holds a handle, a function value or an interface value. The guarantee for a lifted call is the static analysis alone, which follows every call the program can make (running lifted calls with no capabilities, as a tool does, is in "Not yet"). Inside a pure function the parameter is a plain `Email`: the function can branch and loop on it freely, because nothing it does can leave it except its result, which is untrusted.
 
-The compiler works out purity once per program, before it checks any call: every function starts as pure, and the ones that fail the test are removed until nothing changes, so recursion and mutual recursion work. A function that calls an impure one is impure. Methods are followed by name, so a method called on a value whose type is not known yet counts as every method with that name. A method with a `mut` receiver is impure, except on an untrusted receiver: that is the one place where the receiver may change (it already holds untrusted data). Showing (`print`, `io.write`) is not an effect, so a pure function may print. A `drop` method that is not pure makes every function impure, because any function can run it.
+The compiler works out purity once per program, before it checks any call: every function starts as pure, and the ones that fail the test are removed until nothing changes, so recursion and mutual recursion work. A function that calls an impure one is impure. Methods are followed by name, so a method called on a value whose type is not known yet counts as every method with that name. A method with a `mut` receiver is impure, except on an untrusted receiver: that is the one place where the receiver may change (it already holds untrusted data). Showing (`print`, `io.write`) is not an effect, so a pure function may print. A `drop` method that reaches a capability makes every function impure, because any function can run it; a release (closing a file or a connection the value owns) inside a `drop` does not count, so the `drop` of a `File` is pure.
 
 - **Calls.** A call of a pure function or method with an untrusted argument, or on an untrusted receiver, gives `Untrusted[R]` (`Untrusted[R]!` when `R` is `T!`, and so on). Calling an impure function with an untrusted argument is an error whenever the parameter is a plain `T`. A parameter of type `Untrusted[T]` always takes it. As a bound, an interface accepts `Untrusted[X]` when `X` meets it, and the methods called through the bound are lifted when they are pure.
 - **Higher-order methods.** `map`, `filter`, `find`, `any` and `all` on an `Untrusted[[]T]` take a pure function (a closure, or the name of a pure function) that works on plain items. The function must not change anything outside it. The result is untrusted. `join` works on `[]Untrusted[str]` and gives an `Untrusted[str]`.
@@ -2318,12 +2320,34 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 
 ### Standard library (first modules)
 
+`std/fs` paths are `/`-separated: macOS, Linux and WebAssembly (Windows is not supported). `std/filepath` is pure Lu, lexical, and needs no capability; it runs in the browser too and lifts over `Untrusted[str]`. **`normalize` is lexical and does not follow links. Capabilities resolve paths like the system does (§10), so never use `normalize` to decide what a capability allows.**
+
 | Module | Function | Result |
 |---|---|---|
 | `std/fs` | `read_file(path)` | `str!`, an error if the file is not valid UTF-8 |
-| | `write_file(path, content)` | `!` |
-| | `exists(path)` | `bool` |
+| | `write_file(path, content)` | `!`, creates or truncates |
+| | `append_file(path, content)` | `!`, creates the file if it is missing; one `write(2)` on an `O_APPEND` descriptor, not synced |
+| | `read_bytes(path)` | `[]int!`, each item 0-255 (binary data is `[]int`: see "Files") |
+| | `write_bytes(path, data)` | `!`; an error, with nothing written, if an item is not 0-255 |
+| | `exists(path)` | `bool` (`false` when the capabilities deny it) |
 | | `list_dir(path)` | `[]str!`, names sorted |
+| | `create_dir(path)` | `!`; an error if it exists |
+| | `create_dir_all(path)` | `!`; creates the missing parents; fine if it is a directory already |
+| | `remove(path)` | `!`; a file, or a link (the link, not its target); a directory is an error that names `remove_dir` and `remove_all` |
+| | `remove_dir(path)` | `!`; an empty directory |
+| | `remove_all(path)` | `!`; a file, or a directory and everything in it; the links inside are removed, never followed; a path that is not there is fine; `/`, `.` and `..` are refused. It goes on past an entry it cannot remove and removes the rest, then fails naming the first one: ``cannot remove `dir/sub/x`: Permission denied (2 entries left)``. It holds one descriptor whatever the depth (it reopens the parent through `..` and checks it is the same directory); a tree deeper than 1000 levels is not entered below that. In WebAssembly it holds one per level |
+| | `rename(from, to)` | `!`; replaces `to` when it is a file; an error across file systems |
+| | `copy_file(from, to)` | `!`; copies the bytes and, except in WebAssembly, the permission bits; creates or truncates `to`, with the permissions of `from` from the first byte (a private file is never readable by others while it is copied); an error if the two are the same file |
+| | `temp_dir()` | `str`: `$TMPDIR` without a trailing `/`, else `/tmp` |
+| | `make_temp(dir, prefix)` | `str!`: a new empty file `dir/<prefix><12 random hex digits>`, mode 0600, made with `O_CREAT\|O_EXCL\|O_NOFOLLOW` (a name taken is retried) |
+| | `make_temp_dir(dir, prefix)` | `str!`: a new directory, mode 0700 |
+| `std/filepath` | `join(a, b)` | `str`: `b` if it is absolute, else `a/b` with one `/` between them (an empty side gives the other) |
+| | `base(p)` | the last name, ignoring trailing `/`: `"a/b.txt"` gives `"b.txt"`, `"/"` gives `"/"`, `""` gives `"."` |
+| | `dir(p)` | everything before the last name, normalized: `"a/b"` gives `"a"`, `"b"` gives `"."`, `"/b"` gives `"/"` |
+| | `ext(p)` | from the last `.` of `base(p)`, never a leading one: `"a.tar.gz"` gives `".gz"`, `".bashrc"` gives `""` |
+| | `stem(p)` | `base(p)` without `ext(p)` |
+| | `is_abs(p)` | `bool` |
+| | `normalize(p)` | lexical: collapses `//` and `.`, resolves `x/..`, keeps a leading `..` of a relative path, drops one at the root; `""` gives `"."` |
 | `std/os` | `args()` | `[]str`, the arguments after the program name |
 | | `env(name)` | `?str` |
 | | `exit(code)` | does not return |
@@ -2356,6 +2380,56 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | | `str(k, v)`, `int`, `bool`, `dur`, `time`, `json`, `any`, `err(e)`, `group(k, attrs)`, `of(k, v)`, `lazy(k, f)`, `untrusted(k, v)`, `secret(k, v)` | `LogAttr`s |
 | | `text(opts)`, `json_format(opts)`, `pretty(opts)`; `stderr()`, `stdout()`, `to_chan(c)`, `to_fn(f)`; `handler(formatter, sink)`, `fanout(handlers)`, `memory()` | the pieces of a pipeline |
 | | `filter(spec)`, `level_name(level)`, `resolve(attrs)` | a `LogFilter!` from `"info,db=debug,http=off"`; the name of a level; the attributes with `Lazy` values worked out (for a handler of your own) |
+
+### Files
+
+`std/fs` also has types, written in Lu: `FileKind` (`File`, `Dir`, `Link`, `Other`), `Metadata` (a `copy struct` with `kind`, `size` in bytes and `modified_ms`), and `File`, an open file. Their names are global like `Request`'s, so a program that imports `std/fs` cannot declare its own `File`, `Metadata` or `FileKind`.
+
+| Function / method | Result |
+|---|---|
+| `fs.metadata(path)` | `Metadata!`; follows links, so `kind` is never `Link`. Needs `fs.read` on the path |
+| `fs.link_metadata(path)` | `Metadata!`; does not follow the last name. Needs `fs.read` on the entry |
+| `fs.open(path)` | `File!` for reading |
+| `fs.create(path)` | `File!` for writing, created or emptied |
+| `fs.open_append(path)` | `File!` for writing at the end, created if missing |
+| `f.read_line()` | `?str!`: a line without its `\n` and `\r`, `none` at the end; an error if the line is not UTF-8 (``cannot read `p`: line 12 is not valid UTF-8``), and the next call goes on. **A line has no length limit**: a file that is one huge line is read into memory whole |
+| `f.read_line_max(n)` | as `read_line`, but a line of more than `n` bytes is an error (``cannot read `p`: the line is longer than n bytes``) and the rest of that line is skipped; `n` must be positive. Use it for input that is not trusted |
+| `f.read(max)` | `str!`: up to `max` bytes cut at a character boundary (a character cut by `max` is left for the next call; a `max` smaller than the first character gives that character); `""` at the end; `max` must be positive |
+| `f.read_bytes(max)` | `[]int!`: up to `max` numbers 0-255, fewer only at the end of the file; `[]` at the end |
+| `f.write(text)`, `f.write_bytes(data)` | `!`; buffered (64 KiB); `write_bytes` checks every item first |
+| `f.flush()` | `!`: the buffer goes to the system |
+| `f.sync()` | `!`: flush, then to the disk (`F_FULLFSYNC` on macOS, `fsync` elsewhere, as for durable journals) |
+| `f.close()` | `!`: flush and close; reports what that found. Closing twice is fine; every other operation on a closed file is an error (``cannot read `p`: the file is closed``) |
+| `f.path()` | `str`: the path it was opened with |
+
+- A `File` is for reading or for writing, not both: ``cannot write `p`: the file is open for reading``.
+- **Dying closes.** The `drop` of a `File` flushes and closes it, with the errors ignored (call `close` to see them). It runs wherever the value dies, a task that panics included. A `File` is not closed by `os.exit` or by a panic that ends the program, and what it had buffered is lost then.
+- **No double close.** A `File` holds an id of the runtime: a 62-bit number that is never used again (it is a counter from an unpredictable start, scrambled by a bijection, so it does not wrap in practice). A copy (`clone()`) used after the original was closed, or an id from before, gets "the file is closed" and never touches another file.
+- **Forged handles.** The fields of a std type are not hidden from user code (the compiler does not enforce `pub` on them), so `File{ h: 1, at: "x" }` can be written. It is "closed": an id names a file only while that file is open, the ids are unguessable, and no descriptor number is ever stored in a `File`. A `File` with another file's id is just a clone of it.
+- **Tasks.** A `File` and its clones can be used from different tasks. Each open file has a lock held for the whole of an operation, so a clone that reads while the original is closed in another task either finishes its read first or finds the file closed; nothing is read after free and nothing is closed twice. `close` waits for an operation in progress (a read on a pipe with no data holds it until some arrives).
+- **Paths with a NUL byte** are refused by every native that takes a path, before the capabilities are looked at (``cannot read `p`: the path contains a NUL byte``): the check resolves `..` over the whole string and the system stops at the NUL, so such a path could pass as one inside an allowed directory and open another. `os.env` refuses a name with a NUL for the same reason (it is "not set"), and `os.run` already did.
+- **Capabilities.** Opening checks `fs.read` or `fs.write` on the path. Each read and write checks again, against the capabilities of the function that does it and the path as it was resolved when the file was opened, so a `File` passed to a function with fewer capabilities fails there. Closing is a release (§10) and checks nothing, and the flush it ends with is not checked either: what a checked `write` took in is not lost when the file dies in a read-only function. The static check names the right operation: a `uses fs.read(...)` function that calls `f.write` is an error.
+- **Binary data is `[]int`**, each item 0-255 (`read_bytes`, `write_bytes`, `File.read_bytes`, `File.write_bytes`). An item outside the range is an error (``cannot write `p`: item 3 is 300, not a byte (0-255)``), never a panic. It costs 8 bytes an item, and a packed `bytes` type is in §16. `str` is UTF-8 by definition, so it cannot hold arbitrary bytes.
+- **Durable runs and budgets.** File operations are not journaled: code between steps runs again on resume, so writes belong inside a `step`, and a `File` must not be the result of a step (give its path). They are not charged to a budget and are not deadline checkpoints: a `read_line` on a pipe can block past a `time` limit.
+- **Untrusted data.** No file result is inferred untrusted. A file read returns plain text, and the author writes `Untrusted[...]` on their own function to make a source. Writing is a way out, so path and content parameters are plain `str`: untrusted text has to be checked or vouched for first.
+- **Not in the browser.** `fn browser()` cannot reach `std/fs` (the JavaScript backend is the browser part of a program): a path function is "not available in the browser", and a type with a `drop` is refused. `std/filepath` works there.
+- **WebAssembly.** All of `std/fs` compiles; only the directories the runner preopens are visible (`.`, `/tmp` and `$TMPDIR`), and elsewhere an operation fails with the system's "Capabilities insufficient". `rename` between two preopens fails like a rename across file systems. `copy_file` does not copy the permission bits (WASI has no `fchmod`), and a program cannot make symbolic links there, though `link_metadata` reads them.
+- **Temporary files.** A temporary file that must go away with a value is a type of the program, built over `make_temp` and `remove` (the one §10 "Drops count" refers to):
+
+```lu
+struct TempFile { path: str }
+
+fn (t: mut TempFile) drop() {
+    fs.remove(t.path) or err {}
+}
+
+fn scratch() -> ! uses fs.write("/tmp") {
+    let t = TempFile{ path: fs.make_temp(fs.temp_dir(), "lu-")? }
+    fs.write_file(t.path, "draft")?
+}                          // removed here
+```
+
+Std has no such type on purpose: a `drop` that reaches `fs.write` would make every function of every program that imports `std/fs` impure (§10, "Computing on untrusted data").
 
 ### HTTP servers
 
@@ -2705,6 +2779,7 @@ fn main() -> ! {
 - **Destruction:** a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
+- **Files (§11, "Files"), not yet:** a packed `bytes` type (8 times smaller than `[]int`, and no range errors); `seek`; permissions (`chmod`); a lazy `lines()` iterator over a `File`; rejecting types with a `drop` in JSON and in durable steps; `fs.replace_file` (an atomic write: temp file, sync, rename, sync of the directory); file operations in the browser.
 
 ---
 
@@ -2785,3 +2860,4 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M22 | Cancellation (§9, "Cancellation"): `Task.cancel()`, `std/task` (`cancelled`, `check`); a token per task and scope, inherited by every task spawned under it; cancellation points at every wait (channels, `select`, `sleep`, `wait`/`join`, `Mutex` acquisition, sockets, curl, `os.run`), masked inside `Mutex.with` and drops; a cancelled task unwinds through the M19 path with a "cancelled" record that `join()` reports and nobody else does; a `scope` cancels its tasks on its own panic, on the panic of a task spawned as a statement, and when its time budget runs out; `std/ai` model calls and tools and `std/http` handlers (client hang-up, server shutdown) stop with their task; C, WebAssembly, LLVM and JavaScript | Done |
 | M23 | Testing and formatting. S0: `lu test` (§13, "Testing"): `test fn`, `*_test.lu` files, `assert`, `assert_eq` and `assert_ne` with the source text of the expression, one task per test with its panic caught, text and `--json` output, `--filter`, `-j`. S1-S2: `lu fmt` (§13, "Formatting"): a token formatter that keeps lines and comments, with `--check` and `--stdout`; the repository is fmt-clean and a test keeps it so | In progress (lu test, lu fmt done; std/fake next) |
 | M24 | `std/log` (§11, "Logging"): structured logging written in Lu, so it is the same in the C, JavaScript, WebAssembly and LLVM backends. A `Logger` is a copy handle over a handler, with `with`, `group`, `named`, `level`, `filter` and spans; typed attributes (`log.str`, `log.int`, `log.dur`, `log.any`, `log.of`, `log.lazy`, ...); levels as `int`s; `RUST_LOG`-style filters resolved once per named logger; `emit_with`, which does not work out its attributes for a disabled level; a pipeline of formatter (logfmt, JSON, pretty) and sink (stderr, stdout, channel, function) with `fanout` and `memory()`; key redaction and `log.secret`; `Untrusted[str]` only through `log.untrusted`, escaped and marked. `lu_io_eprint` writes a line under the lock of stderr, so lines of different tasks do not mix | Done |
+| M25 | `std/fs` (§10 "Capabilities", §11 "Filesystem", "Files", `std/filepath`). S1: whole-file and directory operations (append, bytes, create/remove/rename/copy, temp files, `metadata`, `link_metadata`) with entry semantics for `remove`/`rename` (the last name is not followed), `remove_all` that never follows links, and the pure `std/filepath`. S2: link and mode handling in the runtime. S3: the compiler does not use the new APIs; `lu build stage1` costs the same. S4: `File` (read, write, append, buffer, `sync`, `close`; `drop` closes it as a release that purity does not count), caps re-checked on each operation, 62-bit never-reused ids, a lock per open file. After review: NUL bytes refused in every path before the capability check, `copy_file` private from the first byte, `remove_all` that continues past failures with one descriptor, `read_line_max`. C, LLVM and WebAssembly; JavaScript refuses | Done |

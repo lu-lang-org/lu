@@ -1,0 +1,33 @@
+// js: no, uses files
+// A `File` has a `drop` that closes it. That is a release, not a capability, so it does not make every
+// function impure: a pure function still lifts over `Untrusted` in a program that imports `std/fs`
+// and holds a `File` (SPEC §10, "Computing on untrusted data").
+import "std/fs"
+
+fn double(x: int) -> int {
+    return x * 2
+}
+
+fn describe(name: str) -> str {
+    return "[{name}]"
+}
+
+/// Takes a file and only lets it die.
+fn finished(f: own File, x: int) -> int {
+    return x + 1
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-pure-")?
+    var f = fs.create("{dir}/f.txt")?
+    f.write("held")?
+
+    let n: Untrusted[int] = 21
+    let name: Untrusted[str] = "from outside"
+    print(double(n))
+    print(describe(name))
+    print(finished(f, n))
+    print(fs.read_file("{dir}/f.txt")?)
+
+    fs.remove_all(dir)?
+}

@@ -1,0 +1,90 @@
+// js: no, uses files
+// env: TMPDIR=/tmp/
+// Temporary files and directories, and a `TempFile` of the user's own that a
+// `drop` method removes (SPEC §10, "Drops count").
+import "std/fs"
+
+struct TempFile {
+    path: str
+}
+
+fn (t: mut TempFile) drop() {
+    fs.remove(t.path) or err {}
+}
+
+/// Makes a temporary file, writes to it, and lets it die at the end: the file goes with it.
+fn scratch() -> str! uses fs.write("/tmp") {
+    let t = TempFile{ path: fs.make_temp(fs.temp_dir(), "lu-scratch-")? }
+    fs.write_file(t.path, "draft")?
+    print(fs.read_file(t.path)?)
+    return t.path
+}
+
+fn early(fail: bool) -> str! uses fs.write("/tmp") {
+    let t = TempFile{ path: fs.make_temp("/tmp", "lu-early-")? }
+    if fail {
+        return error("stopped early")
+    }
+    return t.path
+}
+
+/// Where a path is, without the random part.
+fn prefix_of(path: str, prefix: str) -> bool {
+    return path.starts_with(prefix) && path.len() == prefix.len() + 12
+}
+
+fn main() -> ! {
+    // The directory: $TMPDIR without its trailing slash.
+    print(fs.temp_dir())
+
+    // Files: new, empty, different each time.
+    var seen: map[str]bool = {}
+    for i in 0..40 {
+        let path = fs.make_temp(fs.temp_dir(), "lu-t-")?
+        if !prefix_of(path, "/tmp/lu-t-") {
+            print("odd name {path}")
+        }
+        if seen.has(path) {
+            print("repeated {path}")
+        }
+        seen.set(path, true)
+        if fs.read_file(path)? != "" {
+            print("not empty {path}")
+        }
+        fs.remove(path)?
+    }
+    print(seen.len())
+
+    // Directories: new and empty, and a prefix is only a name.
+    let d = fs.make_temp_dir("/tmp", "lu-d-")?
+    print(prefix_of(d, "/tmp/lu-d-"))
+    print(fs.list_dir(d)?.len())
+    fs.write_file("{d}/f", "x")?
+    fs.remove_all(d)?
+    print(fs.exists(d))
+    let bare = fs.make_temp("/tmp/", "")?
+    print(prefix_of(bare, "/tmp/"))
+    fs.remove(bare)?
+    let _ = fs.make_temp("/tmp", "a/b") or err {
+        print(err.message())
+        ""
+    }
+    let _ = fs.make_temp("/definitely/not/here", "x-") or err {
+        print(err.message().starts_with("cannot create `/definitely/not/here/x-"))
+        ""
+    }
+    let _ = fs.make_temp_dir("/definitely/not/here", "x-") or err {
+        print(err.message().ends_with("No such file or directory"))
+        ""
+    }
+
+    // A TempFile removes its file when it dies, on every way out.
+    let path = scratch()?
+    print(fs.exists(path))
+    let early_path = early(false)?
+    print(fs.exists(early_path))
+    let _ = early(true) or err {
+        print(err.message())
+        ""
+    }
+}

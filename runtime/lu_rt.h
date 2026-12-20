@@ -1978,6 +1978,40 @@ static char *lu_path_abs(lu_str path) {
     return out;
 }
 
+/* The absolute path of a directory entry: the directory of `path` is resolved
+ * like `lu_path_abs` does, and the last name is appended as it is, without
+ * following it when it is a symbolic link (SPEC §10: removing `ws/link` removes
+ * the link, a change in `ws`, wherever it points). `.`, `..` and an empty path
+ * name no entry of their own and resolve like any path. */
+static char *lu_path_abs_entry(lu_str path) {
+    int64_t end = path.len;
+    while (end > 1 && path.ptr[end - 1] == '/') end--;
+    int64_t slash = end;
+    while (slash > 0 && path.ptr[slash - 1] != '/') slash--;
+    lu_str base = {path.ptr + slash, end - slash};
+    bool plain = base.len == 0 || (base.len == 1 && base.ptr[0] == '.') || (base.len == 2 && base.ptr[0] == '.' && base.ptr[1] == '.');
+    if (plain) return lu_path_abs(path);
+    lu_str dir = slash == 0 ? LU_STR(".", 1) : (lu_str){path.ptr, slash};
+    char *d = lu_path_abs(dir);
+    size_t dn = strlen(d);
+    char *out = lu_alloc((int64_t)dn + base.len + 2);
+    memcpy(out, d, dn);
+    if (dn > 1) out[dn++] = '/';
+    memcpy(out + dn, base.ptr, (size_t)base.len);
+    out[dn + (size_t)base.len] = '\0';
+    lu_free(d);
+    return out;
+}
+
+/* `target` is absolute and resolved already (a name from `lu_path_abs` or `lu_path_abs_entry`). */
+static bool lu_path_within_abs(lu_str root, const char *t) {
+    char *r = lu_path_abs(root);
+    size_t n = strlen(r);
+    bool within = n == 1 /* "/" */ || (strncmp(r, t, n) == 0 && (t[n] == 0 || t[n] == '/'));
+    lu_free(r);
+    return within;
+}
+
 static bool lu_path_within(lu_str root, lu_str target) {
     char *r = lu_path_abs(root);
     char *t = lu_path_abs(target);
@@ -1988,11 +2022,13 @@ static bool lu_path_within(lu_str root, lu_str target) {
     return within;
 }
 
-/* The innermost frame that does not allow `kind` on `value`; NULL if all do. */
-static lu_caps *lu_caps_deny_in(lu_caps *top, const char *kind, lu_str value) {
+/* The innermost frame that does not allow `kind` on `value`; NULL if all do.
+ * `abs`, when it is not NULL, is `value` already resolved to an absolute path
+ * (a file that is open, a directory entry): a path check then does not walk it again. */
+static lu_caps *lu_caps_deny_res(lu_caps *top, const char *kind, lu_str value, const char *abs) {
     for (lu_caps *c = top; c; c = c->parent) {
         if (c->link) {
-            lu_caps *denied = lu_caps_deny_in(c->link, kind, value);
+            lu_caps *denied = lu_caps_deny_res(c->link, kind, value, abs);
             if (denied) return denied;
             continue;
         }
@@ -2010,15 +2046,15 @@ static lu_caps *lu_caps_deny_in(lu_caps *top, const char *kind, lu_str value) {
                 allowed = is && ((arg.len == 1 && arg.ptr[0] == '*') || (arg.len == value.len && memcmp(arg.ptr, value.ptr, (size_t)arg.len) == 0));
             else if (strcmp(kind, "fs.read") == 0) {
                 bool fs = is || (klen == 8 && memcmp(item.ptr, "fs.write", 8) == 0);
-                allowed = fs && lu_path_within(arg, value);
-            } else allowed = is && lu_path_within(arg, value);
+                allowed = fs && (abs ? lu_path_within_abs(arg, abs) : lu_path_within(arg, value));
+            } else allowed = is && (abs ? lu_path_within_abs(arg, abs) : lu_path_within(arg, value));
         }
         if (!allowed) return c;
     }
     return NULL;
 }
 
-static lu_caps *lu_caps_deny(const char *kind, lu_str value) { return lu_caps_deny_in(lu_caps_top, kind, value); }
+static lu_caps *lu_caps_deny(const char *kind, lu_str value) { return lu_caps_deny_res(lu_caps_top, kind, value, NULL); }
 
 /* "`f` is not allowed to read `x`: add `uses fs.read(...)`". */
 static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const char *cap) {
@@ -2029,8 +2065,38 @@ static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const 
     return (lu_error){m};
 }
 
+/* A path with a NUL byte is refused before anything else looks at it: the checks resolve `..`
+ * over the whole string, but the system stops at the NUL, so `a\0/../../b` would be judged as
+ * `b` and open `a`. Every native that takes a path goes through `lu_fs_denied` or
+ * `lu_fs_denied_entry`, so none can skip this. */
+static bool lu_fs_path_nul(const char *kind, lu_str path, lu_error *err) {
+    if (!memchr(path.ptr, 0, (size_t)path.len)) return false;
+    const char *verb = strcmp(kind, "fs.write") == 0 ? "cannot write to " : "cannot read ";
+    const char *why = ": the path contains a NUL byte";
+    int64_t n = (int64_t)strlen(verb) + path.len + (int64_t)strlen(why) + 8;
+    lu_str m = lu_str_new(n);
+    m.len = snprintf((char *)m.ptr, (size_t)n, "%s`%.*s`%s", verb, (int)path.len, (const char *)path.ptr, why);
+    *err = (lu_error){m};
+    return true;
+}
+
 static bool lu_fs_denied(const char *kind, lu_str path, lu_error *err) {
+    if (lu_fs_path_nul(kind, path, err)) return true;
     lu_caps *c = lu_caps_deny(kind, path);
+    if (!c) return false;
+    bool write = strcmp(kind, "fs.write") == 0;
+    *err = lu_caps_error(c, write ? "write" : "read", path, write ? "`fs.write(\"...\")`" : "`fs.read(\"...\")`");
+    return true;
+}
+
+/* Like `lu_fs_denied`, for what an operation does to the directory entry itself (SPEC §10):
+ * the last name of `path` is not followed. */
+static bool lu_fs_denied_entry(const char *kind, lu_str path, lu_error *err) {
+    if (lu_fs_path_nul(kind, path, err)) return true;
+    if (!lu_caps_top) return false;
+    char *abs = lu_path_abs_entry(path);
+    lu_caps *c = lu_caps_deny_res(lu_caps_top, kind, path, abs);
+    lu_free(abs);
     if (!c) return false;
     bool write = strcmp(kind, "fs.write") == 0;
     *err = lu_caps_error(c, write ? "write" : "read", path, write ? "`fs.write(\"...\")`" : "`fs.read(\"...\")`");
@@ -2098,6 +2164,7 @@ static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
 }
 
 static bool lu_fs_exists(lu_str path) {
+    if (memchr(path.ptr, 0, (size_t)path.len)) return false;
     if (lu_caps_deny("fs.read", path)) return false;
     struct stat st;
     char *cpath = lu_cstr(path);
@@ -2541,7 +2608,1086 @@ static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error
     return true;
 }
 
+/* ------------------------------------- std/fs: files, directories, temporaries */
+/*
+ * The path natives of `std/fs` (M25). Every one checks its capability first:
+ * `fs.read` or `fs.write` on the path as the system resolves it, except what acts on
+ * a directory entry itself (`remove`, `remove_dir`, `remove_all`, `rename`), which
+ * resolves the directory of the path and keeps its last name as it is. A path with a
+ * NUL byte is an error. Errors read "cannot <verb> `path`: <reason>".
+ */
+
+/* Whether `path` has a NUL byte; then `err` says so ("<before>`path`: the path contains a NUL byte"). */
+static bool lu_fs_nul(const char *before, lu_str path, lu_error *err) {
+    if (!memchr(path.ptr, 0, (size_t)path.len)) return false;
+    *err = lu_durable_note(before, path, ": the path contains a NUL byte");
+    return true;
+}
+
+/* A NUL-terminated copy of a path with its trailing slashes taken off (a lone "/" stays), so that
+ * a system call acts on the last name itself and does not follow it when it is a link. */
+static char *lu_cstr_entry(lu_str path) {
+    char *c = lu_cstr(path);
+    size_t n = strlen(c);
+    while (n > 1 && c[n - 1] == '/') c[--n] = '\0';
+    return c;
+}
+
+/* "cannot <what> `a` to `b`: <reason>" */
+static lu_error lu_error_from_errno2(const char *what, lu_str a, lu_str b) {
+    const char *reason = strerror(errno);
+    int64_t n = (int64_t)strlen(what) + a.len + b.len + (int64_t)strlen(reason) + 16;
+    lu_str m = lu_str_new(n);
+    m.len = snprintf((char *)m.ptr, (size_t)n, "%s `%.*s` to `%.*s`: %s", what, (int)a.len, (const char *)a.ptr, (int)b.len, (const char *)b.ptr, reason);
+    return (lu_error){m};
+}
+
+/* Writes bytes to a file opened with `flags` (plus `O_WRONLY`, `O_CREAT`, `O_CLOEXEC`). */
+static bool lu_fs_put(lu_str path, int flags, const uint8_t *p, int64_t n, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot write ", path, err)) return false;
+    char *cpath = lu_cstr(path);
+    int fd = open(cpath, flags | O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+    int saved = errno;
+    lu_free(cpath);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot write", path);
+        return false;
+    }
+    bool ok = lu_durable_write_all(fd, p, (size_t)n);
+    saved = errno;
+    if (close(fd) != 0 && ok) {
+        ok = false;
+        saved = errno;
+    }
+    if (!ok) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot write", path);
+    }
+    return ok;
+}
+
+/* Adds to the end of a file (created when it is missing): one `write` on an `O_APPEND` descriptor, not synced. */
+static bool lu_fs_append_file(lu_str path, lu_str content, lu_error *err) {
+    return lu_fs_put(path, O_APPEND, content.ptr, content.len, err);
+}
+
+/* The bytes of a file, one number (0-255) each, in a block the caller frees with `lu_free`. */
+static bool lu_fs_read_bytes(lu_str path, int64_t **items, int64_t *count, lu_error *err) {
+    if (lu_fs_denied("fs.read", path, err)) return false;
+    if (lu_fs_nul("cannot read ", path, err)) return false;
+    char *cpath = lu_cstr(path);
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    int saved = errno;
+    lu_free(cpath);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot read", path);
+        return false;
+    }
+    int64_t cap = 4096, len = 0;
+    uint8_t *buf = lu_alloc(cap);
+    for (;;) {
+        if (len == cap) {
+            buf = lu_realloc(buf, cap * 2);
+            cap *= 2;
+        }
+        ssize_t r = read(fd, buf + len, (size_t)(cap - len));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            saved = errno;
+            close(fd);
+            lu_free(buf);
+            errno = saved;
+            *err = lu_error_from_errno("cannot read", path);
+            return false;
+        }
+        if (r == 0) break;
+        len += r;
+    }
+    close(fd);
+    int64_t *out = lu_alloc((len > 0 ? len : 1) * (int64_t)sizeof(int64_t));
+    for (int64_t i = 0; i < len; i++) out[i] = buf[i];
+    lu_free(buf);
+    *items = out;
+    *count = len;
+    return true;
+}
+
+/* Writes numbers as bytes; one that is not 0-255 is an error and nothing is written. */
+static bool lu_fs_write_bytes(lu_str path, const int64_t *items, int64_t n, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    for (int64_t i = 0; i < n; i++) {
+        if (items[i] < 0 || items[i] > 255) {
+            int64_t m = path.len + 96;
+            lu_str s = lu_str_new(m);
+            s.len = snprintf((char *)s.ptr, (size_t)m, "cannot write `%.*s`: item %lld is %lld, not a byte (0-255)", (int)path.len, (const char *)path.ptr,
+                             (long long)i, (long long)items[i]);
+            *err = (lu_error){s};
+            return false;
+        }
+    }
+    uint8_t *buf = lu_alloc(n > 0 ? n : 1);
+    for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)items[i];
+    bool ok = lu_fs_put(path, O_TRUNC, buf, n, err);
+    lu_free(buf);
+    return ok;
+}
+
+static bool lu_fs_create_dir(lu_str path, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot create ", path, err)) return false;
+    char *c = lu_cstr(path);
+    int r = mkdir(c, 0777);
+    int saved = errno;
+    lu_free(c);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot create", path);
+        return false;
+    }
+    return true;
+}
+
+/* A directory and the ones above it that are missing; a path that is a directory already is fine. */
+static bool lu_fs_create_dir_all(lu_str path, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot create ", path, err)) return false;
+    char *c = lu_cstr(path);
+    size_t len = strlen(c);
+    bool ok = true;
+    int saved = 0;
+    for (size_t i = 1; i <= len && ok; i++) {
+        if (c[i] != '/' && c[i] != '\0') continue;
+        if (c[i - 1] == '/') continue;
+        char at = c[i];
+        c[i] = '\0';
+        if (mkdir(c, 0777) != 0 && errno != EEXIST) {
+            ok = false;
+            saved = errno;
+        }
+        c[i] = at;
+    }
+    if (ok) {
+        struct stat st;
+        if (stat(c, &st) != 0) {
+            ok = false;
+            saved = errno;
+        } else if (!S_ISDIR(st.st_mode)) {
+            ok = false;
+            saved = EEXIST;
+        }
+    }
+    lu_free(c);
+    if (!ok) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot create", path);
+    }
+    return ok;
+}
+
+/* A file or a symbolic link (the link, not its target). */
+static bool lu_fs_remove(lu_str path, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot remove ", path, err)) return false;
+    char *c = lu_cstr_entry(path);
+    struct stat st;
+    bool ok = true;
+    if (lstat(c, &st) == 0 && S_ISDIR(st.st_mode)) {
+        /* (macOS answers EPERM to unlink on a directory, and Linux EISDIR: one message for both) */
+        *err = lu_durable_note("cannot remove ", path, ": it is a directory (use `fs.remove_dir` or `fs.remove_all`)");
+        ok = false;
+    } else if (unlink(c) != 0) {
+        int saved = errno;
+        lu_free(c);
+        errno = saved;
+        *err = lu_error_from_errno("cannot remove", path);
+        return false;
+    }
+    lu_free(c);
+    return ok;
+}
+
+static bool lu_fs_remove_dir(lu_str path, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot remove ", path, err)) return false;
+    char *c = lu_cstr_entry(path);
+    int r = rmdir(c);
+    int saved = errno;
+    lu_free(c);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot remove", path);
+        return false;
+    }
+    return true;
+}
+
+/* Removes `name` in the directory `parent`: a directory with everything in it, anything else as it is.
+ * A link is removed and never followed (the directories are opened with `O_NOFOLLOW`), so the
+ * tree below the path is all that goes. A name that is not there is fine. */
+typedef struct {
+    char *first;       /* the path of the first entry that could not be removed */
+    int first_errno;
+    int64_t left;      /* how many entries could not be removed */
+} lu_rm;
+
+#define LU_RM_DEPTH 1000 /* a deeper tree is left alone below this level, with an error */
+
+static void lu_rm_fail(lu_rm *rm, const char *full, int err) {
+    rm->left++;
+    if (!rm->first) {
+        rm->first = strdup(full);
+        rm->first_errno = err;
+    }
+}
+
+/* Removes the entry `name` of the directory `*pfd` (`AT_FDCWD`: `name` is a path), whose path as
+ * the caller wrote it is `full`: a directory with everything in it, anything else as it is. A
+ * link is removed and never followed (directories open with `O_NOFOLLOW`). It goes on past an
+ * entry that fails, and says which ones in `rm`.
+ *
+ * Only one descriptor is open for the whole path: a directory closes its parent's descriptor
+ * (`*pfd`) while it works below it, and opens it again through `..` afterwards, checking that it
+ * is the same directory (device and inode). A tree deeper than `LU_RM_DEPTH` is not entered. If
+ * the parent cannot be recovered, `*pfd` is -1 and the caller stops. */
+static void lu_fs_rm_entry(int *pfd, const char *name, const char *full, int depth, lu_rm *rm) {
+    struct stat st;
+    if (fstatat(*pfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) lu_rm_fail(rm, full, errno);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlinkat(*pfd, name, 0) != 0 && errno != ENOENT) lu_rm_fail(rm, full, errno);
+        return;
+    }
+    if (depth >= LU_RM_DEPTH) {
+        lu_rm_fail(rm, full, ENAMETOOLONG);
+        return;
+    }
+#ifdef LU_WASM
+    bool detach = false; /* WASI does not let `..` leave the directory a descriptor names: a descriptor per level */
+#else
+    bool detach = *pfd != AT_FDCWD;
+#endif
+    dev_t pdev = 0;
+    ino_t pino = 0;
+    if (detach) {
+        struct stat ps;
+        if (fstat(*pfd, &ps) != 0) {
+            lu_rm_fail(rm, full, errno);
+            return;
+        }
+        pdev = ps.st_dev;
+        pino = ps.st_ino;
+    }
+    int cfd = openat(*pfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd < 0) {
+        lu_rm_fail(rm, full, errno);
+        return;
+    }
+    /* The names first, through a second descriptor that is closed with the listing: taking
+     * entries out while reading may skip some. */
+    int64_t cap = 16, n = 0;
+    char **names = malloc((size_t)cap * sizeof(char *));
+    int lfd = openat(cfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dir = lfd >= 0 ? fdopendir(lfd) : NULL;
+    if (lfd >= 0 && !dir) close(lfd);
+    if (!dir) {
+        lu_rm_fail(rm, full, errno);
+    } else {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            if (n == cap) {
+                cap *= 2;
+                names = realloc(names, (size_t)cap * sizeof(char *));
+            }
+            names[n++] = strdup(entry->d_name);
+        }
+        closedir(dir);
+    }
+    int64_t before = rm->left;
+    if (detach) {
+        close(*pfd);
+        *pfd = -1;
+    }
+    size_t flen = strlen(full);
+    for (int64_t i = 0; i < n; i++) {
+        if (cfd < 0) {
+            rm->left += n - i; /* the descriptor was lost below: the rest is left as it is */
+            break;
+        }
+        char *child = malloc(flen + strlen(names[i]) + 2);
+        sprintf(child, "%s/%s", full, names[i]);
+        lu_fs_rm_entry(&cfd, names[i], child, depth + 1, rm);
+        free(child);
+    }
+    for (int64_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    if (cfd < 0) return;
+    if (detach) {
+        int np = openat(cfd, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat ns;
+        if (np < 0 || fstat(np, &ns) != 0 || ns.st_dev != pdev || ns.st_ino != pino) {
+            if (np >= 0) close(np);
+            close(cfd);
+            lu_rm_fail(rm, full, np < 0 ? errno : EBUSY);
+            return; /* *pfd stays -1 */
+        }
+        *pfd = np;
+    }
+    close(cfd);
+    if (rm->left > before) return; /* something below stays, so the directory cannot go */
+    if (unlinkat(*pfd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) lu_rm_fail(rm, full, errno);
+}
+
+/* A file, or a directory and everything in it; a path that is not there is fine. */
+static bool lu_fs_remove_all(lu_str path, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot remove ", path, err)) return false;
+    char *c = lu_cstr_entry(path);
+    size_t n = strlen(c);
+    bool dots = strcmp(c, ".") == 0 || strcmp(c, "..") == 0 || (n >= 2 && strcmp(c + n - 2, "/.") == 0) || (n >= 3 && strcmp(c + n - 3, "/..") == 0);
+    char *abs = lu_path_abs_entry(path);
+    bool root = strcmp(abs, "/") == 0;
+    lu_free(abs);
+    if (dots || root) {
+        lu_free(c);
+        *err = lu_durable_note("cannot remove ", path, ": it is the root, `.` or `..`");
+        return false;
+    }
+    lu_rm rm = {0};
+    int top = AT_FDCWD;
+    lu_fs_rm_entry(&top, c, c, 0, &rm);
+    lu_free(c);
+    if (rm.left == 0) return true;
+    const char *reason = strerror(rm.first_errno);
+    int64_t cap = (int64_t)strlen(rm.first) + (int64_t)strlen(reason) + 64;
+    lu_str m = lu_str_new(cap);
+    m.len = snprintf((char *)m.ptr, (size_t)cap, "cannot remove `%s`: %s (%lld %s left)", rm.first, reason, (long long)rm.left,
+                     rm.left == 1 ? "entry" : "entries");
+    free(rm.first);
+    *err = (lu_error){m};
+    return false;
+}
+
+/* Moves a file or a directory; `to` is replaced when it is a file. The two names are entries. */
+static bool lu_fs_rename(lu_str from, lu_str to, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", from, err)) return false;
+    if (lu_fs_denied_entry("fs.write", to, err)) return false;
+    if (lu_fs_nul("cannot rename ", from, err) || lu_fs_nul("cannot rename ", to, err)) return false;
+    char *a = lu_cstr_entry(from);
+    char *b = lu_cstr_entry(to);
+    int r = rename(a, b);
+    int saved = errno;
+    lu_free(a);
+    lu_free(b);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno2("cannot rename", from, to);
+        return false;
+    }
+    return true;
+}
+
+/* Copies the bytes and, where the system has it, the permission bits. `to` is created or truncated. */
+static bool lu_fs_copy_file(lu_str from, lu_str to, lu_error *err) {
+    if (lu_fs_denied("fs.read", from, err)) return false;
+    if (lu_fs_denied("fs.write", to, err)) return false;
+    if (lu_fs_nul("cannot copy ", from, err) || lu_fs_nul("cannot copy ", to, err)) return false;
+    char *a = lu_cstr(from);
+    char *b = lu_cstr(to);
+    int in = open(a, O_RDONLY | O_CLOEXEC);
+    int saved = errno;
+    lu_free(a);
+    int out = -1;
+    bool ok = false;
+    struct stat si, so;
+    if (in < 0) {
+        errno = saved;
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    if (fstat(in, &si) != 0) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    if (!S_ISREG(si.st_mode)) {
+        *err = lu_durable_note("cannot copy ", from, ": it is not a regular file");
+        goto done;
+    }
+    /* Created with the permissions of the source, so a private file is never readable by others
+     * while it is being copied (the umask only takes more away). */
+    out = open(b, O_WRONLY | O_CREAT | O_CLOEXEC, si.st_mode & 0777);
+    if (out < 0) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    /* Truncating the source into itself would lose it. */
+    if (fstat(out, &so) == 0 && so.st_dev == si.st_dev && so.st_ino == si.st_ino) {
+        *err = lu_durable_note("cannot copy ", from, ": it is the same file as the destination");
+        goto done;
+    }
+#ifndef LU_WASM
+    /* A destination that was there keeps its old, maybe wider, permissions: set them before a byte
+     * of the source is written. */
+    if (fchmod(out, si.st_mode & 07777) != 0 && errno != EPERM) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+#endif
+    if (ftruncate(out, 0) != 0) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    {
+        uint8_t *buf = lu_alloc(65536);
+        bool good = true;
+        for (;;) {
+            ssize_t r = read(in, buf, 65536);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                good = r == 0;
+                break;
+            }
+            if (!lu_durable_write_all(out, buf, (size_t)r)) {
+                good = false;
+                break;
+            }
+        }
+        saved = errno;
+        lu_free(buf);
+        if (!good) {
+            errno = saved;
+            *err = lu_error_from_errno2("cannot copy", from, to);
+            goto done;
+        }
+    }
+    ok = true;
+done:
+    saved = errno;
+    if (in >= 0) close(in);
+    if (out >= 0 && close(out) != 0 && ok) {
+        ok = false;
+        *err = lu_error_from_errno2("cannot copy", from, to);
+    }
+    errno = saved;
+    lu_free(b);
+    return ok;
+}
+
+/* `$TMPDIR` without a trailing `/`, else `/tmp`. */
+static lu_str lu_fs_temp_dir(void) {
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) t = "/tmp";
+    size_t n = strlen(t);
+    while (n > 1 && t[n - 1] == '/') n--;
+    lu_str s = lu_str_new((int64_t)n);
+    memcpy((uint8_t *)s.ptr, t, n);
+    return s;
+}
+
+/* Hard to guess, not secret: `O_EXCL` is what makes a temporary name safe. */
+static uint64_t lu_fs_random(void) {
+    static uint64_t counter = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+#ifdef LU_WASM
+    uint64_t pid = 0;
+#else
+    uint64_t pid = (uint64_t)getpid();
+#endif
+    uint64_t x = (uint64_t)ts.tv_nsec * 0x9E3779B97F4A7C15ull ^ (uint64_t)ts.tv_sec ^ (pid << 20) ^ (n * 0xBF58476D1CE4E5B9ull) ^ (uint64_t)(uintptr_t)&ts;
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+}
+
+/* A new empty file (mode 0600) or directory (mode 0700) named `dir/<prefix><12 hex digits>`. */
+static bool lu_fs_make_temp_any(lu_str dir, lu_str prefix, bool is_dir, lu_str *out, lu_error *err) {
+    if (lu_fs_denied("fs.write", dir, err)) return false;
+    if (lu_fs_nul("cannot create ", dir, err) || lu_fs_nul("cannot create ", prefix, err)) return false;
+    if (memchr(prefix.ptr, '/', (size_t)prefix.len)) {
+        *err = lu_durable_note("cannot create ", prefix, ": the prefix has a `/` in it");
+        return false;
+    }
+    lu_str base = dir.len == 0 ? LU_STR(".", 1) : dir;
+    bool slash = base.ptr[base.len - 1] == '/';
+    int64_t total = base.len + (slash ? 0 : 1) + prefix.len + 12;
+    lu_str full = lu_str_new(total);
+    uint8_t *p = (uint8_t *)full.ptr;
+    memcpy(p, base.ptr, (size_t)base.len);
+    int64_t at = base.len;
+    if (!slash) p[at++] = '/';
+    if (prefix.len > 0) memcpy(p + at, prefix.ptr, (size_t)prefix.len);
+    at += prefix.len;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        uint64_t r = lu_fs_random();
+        for (int i = 0; i < 12; i++) p[at + i] = (uint8_t)"0123456789abcdef"[(r >> (i * 5)) & 15];
+        char *c = lu_cstr(full);
+        int fd = 0;
+        if (is_dir) {
+            fd = mkdir(c, 0700);
+        } else {
+            int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+            flags |= O_NOFOLLOW;
+#endif
+            fd = open(c, flags, 0600);
+        }
+        int saved = errno;
+        lu_free(c);
+        if (fd >= 0 && !is_dir) close(fd);
+        if (fd >= 0 || (is_dir && fd == 0)) {
+            *out = full;
+            return true;
+        }
+        errno = saved;
+        if (errno != EEXIST) break;
+    }
+    *err = lu_error_from_errno("cannot create", full);
+    lu_str_release(full);
+    return false;
+}
+
+static bool lu_fs_make_temp(lu_str dir, lu_str prefix, lu_str *out, lu_error *err) { return lu_fs_make_temp_any(dir, prefix, false, out, err); }
+
+static bool lu_fs_make_temp_dir(lu_str dir, lu_str prefix, lu_str *out, lu_error *err) { return lu_fs_make_temp_any(dir, prefix, true, out, err); }
+
+/* ---------------------------------------------------------- open files */
+/*
+ * `File` of `std/fs` (M25) is a struct of Lu that holds an id from this table. An id is a 62-bit
+ * serial that is never used twice: opening a file takes the next one (scrambled, so ids are not
+ * guessable and a `File{h: 7, at: ""}` written by hand finds nothing), and closing it takes the
+ * entry out of the table. A copy of the struct (`clone()`), or an id kept after `close`, finds "the
+ * file is closed": it never touches a file that opened later, and a descriptor is never closed twice.
+ * The table is plain malloc, as the journals are: an open file at the end of the process is not a
+ * leak (the process closes it; the buffered text of a file that is open when the program ends with
+ * `os.exit` or a panic is not written). Every descriptor is `O_CLOEXEC`.
+ *
+ * Every entry has its own lock, held for the whole of an operation, and entries are never freed
+ * (a closed one waits for the next open). So a clone that reads in one task while the original is
+ * closed in another is safe: `close` waits for the read to finish (a read on a pipe that has no
+ * data holds it until some arrives), and the read after it finds the file closed.
+ * Reads and writes check the capabilities of the frame that does them against the path as it was
+ * resolved when the file was opened; closing needs none (a release).
+ */
+
+#define LU_FILE_BUF 65536
+#define LU_FILE_ID_MASK ((((uint64_t)1) << 62) - 1)
+#define LU_FILE_MAX 1048576 /* open files at once */
+
+typedef struct lu_file {
+    pthread_mutex_t mu;
+    int fd;
+    uint64_t id;               /* 0 while the entry is free */
+    struct lu_file *hnext;     /* the next entry of the same bucket */
+    struct lu_file *next_free; /* the next free entry, while this one is free */
+    bool open;
+    bool writing;
+    char *path; /* as the program gave it, for messages */
+    char *abs;  /* resolved when it was opened, for the capability checks */
+    int64_t line;
+    uint8_t *rbuf;
+    int64_t rcap, rpos, rend;
+    bool eof;
+    uint8_t *wbuf;
+    int64_t wlen;
+} lu_file;
+
+static lu_file **lu_file_buckets = NULL; /* a chain per bucket, a power of two of them */
+static int64_t lu_file_nbuckets = 0, lu_file_live = 0;
+static lu_file *lu_file_free_list = NULL;
+static uint64_t lu_file_serial = 0;
+static pthread_mutex_t lu_files_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* The next id: a counter that starts somewhere unpredictable, times an odd number modulo 2^62
+ * (a bijection, so no id repeats before 2^62 opens, and none is 0). The table lock is held. */
+static uint64_t lu_file_next_id(void) {
+    if (lu_file_serial == 0) lu_file_serial = lu_fs_random() & LU_FILE_ID_MASK;
+    lu_file_serial = (lu_file_serial + 1) & LU_FILE_ID_MASK;
+    uint64_t id = (lu_file_serial * 0x9E3779B97F4A7C15ull) & LU_FILE_ID_MASK;
+    return id ? id : 1;
+}
+
+/* The entry of `h`, locked, if it is open: NULL otherwise. The entry is found under the table lock
+ * and then locked on its own, so the id is checked again once it is: `close` and `open` change it
+ * under that lock. Every caller that gets one unlocks it. */
+static lu_file *lu_file_get(int64_t h) {
+    if (h <= 0) return NULL;
+    uint64_t id = (uint64_t)h;
+    pthread_mutex_lock(&lu_files_mu);
+    lu_file *f = NULL;
+    if (lu_file_nbuckets) {
+        for (f = lu_file_buckets[id & (uint64_t)(lu_file_nbuckets - 1)]; f && f->id != id; f = f->hnext) {
+        }
+    }
+    pthread_mutex_unlock(&lu_files_mu);
+    if (!f) return NULL;
+    pthread_mutex_lock(&f->mu);
+    if (!f->open || f->id != id) {
+        pthread_mutex_unlock(&f->mu);
+        return NULL;
+    }
+    return f;
+}
+
+/* Puts `f` in the table (the table lock is held). */
+static void lu_file_link(lu_file *f) {
+    if (lu_file_live >= 2 * lu_file_nbuckets) {
+        int64_t nb = lu_file_nbuckets ? lu_file_nbuckets * 2 : 64;
+        lu_file **nbk = calloc((size_t)nb, sizeof(lu_file *));
+        for (int64_t i = 0; i < lu_file_nbuckets; i++) {
+            for (lu_file *e = lu_file_buckets[i], *next; e; e = next) {
+                next = e->hnext;
+                e->hnext = nbk[e->id & (uint64_t)(nb - 1)];
+                nbk[e->id & (uint64_t)(nb - 1)] = e;
+            }
+        }
+        free(lu_file_buckets);
+        lu_file_buckets = nbk;
+        lu_file_nbuckets = nb;
+    }
+    lu_file **b = &lu_file_buckets[f->id & (uint64_t)(lu_file_nbuckets - 1)];
+    f->hnext = *b;
+    *b = f;
+    lu_file_live++;
+}
+
+/* Takes `f` out of the table and makes it free (the table lock is held). */
+static void lu_file_unlink(lu_file *f) {
+    lu_file **b = &lu_file_buckets[f->id & (uint64_t)(lu_file_nbuckets - 1)];
+    while (*b != f) b = &(*b)->hnext;
+    *b = f->hnext;
+    lu_file_live--;
+    f->hnext = NULL;
+    f->id = 0;
+    f->next_free = lu_file_free_list;
+    lu_file_free_list = f;
+}
+
+/* Opens a file for reading, or for writing (truncating it, or at its end when `append`). */
+static bool lu_file_open(lu_str path, bool writing, bool append, int64_t *out, lu_error *err) {
+    if (lu_fs_denied(writing ? "fs.write" : "fs.read", path, err)) return false;
+    const char *verb = writing && !append ? "cannot create " : "cannot open ";
+    if (lu_fs_nul(verb, path, err)) return false;
+    char *c = lu_cstr(path);
+    int flags = (writing ? (O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC)) : O_RDONLY) | O_CLOEXEC;
+    int fd = open(c, flags, 0666);
+    int saved = errno;
+    lu_free(c);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno(writing && !append ? "cannot create" : "cannot open", path);
+        return false;
+    }
+    struct stat st;
+    if (!writing && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = EISDIR;
+        *err = lu_error_from_errno("cannot open", path);
+        return false;
+    }
+    char *abs = lu_path_abs(path);
+    char *abs_copy = strdup(abs);
+    lu_free(abs);
+    char *path_copy = malloc((size_t)path.len + 1);
+    if (path.len > 0) memcpy(path_copy, path.ptr, (size_t)path.len);
+    path_copy[path.len] = '\0';
+    pthread_mutex_lock(&lu_files_mu);
+    lu_file *f = lu_file_free_list;
+    if (f) {
+        lu_file_free_list = f->next_free;
+        f->next_free = NULL;
+    } else if (lu_file_live < LU_FILE_MAX) {
+        f = calloc(1, sizeof(lu_file));
+        pthread_mutex_init(&f->mu, NULL);
+    }
+    pthread_mutex_unlock(&lu_files_mu);
+    if (f) {
+        /* The entry is private to this call until it is linked: it is in no chain, and its old id was 0. */
+        pthread_mutex_lock(&f->mu);
+        f->fd = fd;
+        f->open = true;
+        f->writing = writing;
+        f->path = path_copy;
+        f->abs = abs_copy;
+        f->line = 0;
+        f->rpos = f->rend = 0;
+        f->eof = false;
+        f->wlen = 0;
+        pthread_mutex_lock(&lu_files_mu);
+        f->id = lu_file_next_id();
+        lu_file_link(f);
+        *out = (int64_t)f->id;
+        pthread_mutex_unlock(&lu_files_mu);
+        pthread_mutex_unlock(&f->mu);
+    }
+    if (!f) {
+        close(fd);
+        free(path_copy);
+        free(abs_copy);
+        *err = lu_durable_note("cannot open ", path, ": too many open files");
+        return false;
+    }
+    return true;
+}
+
+static bool lu_file_open_read(lu_str path, int64_t *out, lu_error *err) { return lu_file_open(path, false, false, out, err); }
+
+static bool lu_file_open_write(lu_str path, bool append, int64_t *out, lu_error *err) { return lu_file_open(path, true, append, out, err); }
+
+/* The open file for an operation, or NULL with `err` set: the file is closed, it is open the other
+ * way, or the frame that does this may not (SPEC §10). `verb` is "cannot read " or "cannot write ".
+ * The file comes back locked: the caller ends with `LU_FILE_DONE(f, result)`. */
+static lu_file *lu_file_use(int64_t h, lu_str path, bool write, lu_error *err) {
+    const char *verb = write ? "cannot write " : "cannot read ";
+    lu_file *f = lu_file_get(h);
+    if (!f) {
+        *err = lu_durable_note(verb, path, ": the file is closed");
+        return NULL;
+    }
+    if (f->writing != write) {
+        *err = lu_durable_note(verb, path, write ? ": the file is open for reading" : ": the file is open for writing");
+        pthread_mutex_unlock(&f->mu);
+        return NULL;
+    }
+    if (lu_caps_top) {
+        lu_caps *c = lu_caps_deny_res(lu_caps_top, write ? "fs.write" : "fs.read", path, f->abs);
+        if (c) {
+            *err = lu_caps_error(c, write ? "write" : "read", path, write ? "`fs.write(\"...\")`" : "`fs.read(\"...\")`");
+            pthread_mutex_unlock(&f->mu);
+            return NULL;
+        }
+    }
+    return f;
+}
+
+/* The result is worked out first, then the lock goes: the operation runs under it. */
+#define LU_FILE_DONE(f, ok) ({ bool lu_done_ = (ok); pthread_mutex_unlock(&(f)->mu); lu_done_; })
+
+/* Sends the buffered text to the system. What fails is dropped: the error is reported once. */
+static bool lu_file_flush_buf(lu_file *f, lu_error *err) {
+    if (f->wlen == 0) return true;
+    bool ok = lu_durable_write_all(f->fd, f->wbuf, (size_t)f->wlen);
+    int saved = errno;
+    f->wlen = 0;
+    if (!ok) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot write", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+    }
+    return ok;
+}
+
+static bool lu_file_put(lu_file *f, const uint8_t *p, int64_t n, lu_error *err) {
+    if (!f->wbuf) f->wbuf = malloc(LU_FILE_BUF);
+    if (f->wlen + n > LU_FILE_BUF && !lu_file_flush_buf(f, err)) return false;
+    if (n >= LU_FILE_BUF) {
+        if (!lu_durable_write_all(f->fd, p, (size_t)n)) {
+            *err = lu_error_from_errno("cannot write", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+            return false;
+        }
+        return true;
+    }
+    if (n > 0) memcpy(f->wbuf + f->wlen, p, (size_t)n);
+    f->wlen += n;
+    return true;
+}
+
+static bool lu_file_write(int64_t h, lu_str path, lu_str text, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_put(f, text.ptr, text.len, err));
+}
+
+static bool lu_file_write_bytes(int64_t h, lu_str path, const int64_t *items, int64_t n, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    for (int64_t i = 0; i < n; i++) {
+        if (items[i] < 0 || items[i] > 255) {
+            int64_t m = path.len + 96;
+            lu_str s = lu_str_new(m);
+            s.len = snprintf((char *)s.ptr, (size_t)m, "cannot write `%.*s`: item %lld is %lld, not a byte (0-255)", (int)path.len, (const char *)path.ptr,
+                             (long long)i, (long long)items[i]);
+            *err = (lu_error){s};
+            return LU_FILE_DONE(f, false);
+        }
+    }
+    uint8_t *buf = lu_alloc(n > 0 ? n : 1);
+    for (int64_t i = 0; i < n; i++) buf[i] = (uint8_t)items[i];
+    bool ok = lu_file_put(f, buf, n, err);
+    lu_free(buf);
+    return LU_FILE_DONE(f, ok);
+}
+
+static bool lu_file_flush(int64_t h, lu_str path, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_flush_buf(f, err));
+}
+
+/* Flushes, then waits until the bytes are on the disk (`F_FULLFSYNC` on macOS, as a durable journal does). */
+static bool lu_file_sync(int64_t h, lu_str path, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    if (!lu_file_flush_buf(f, err)) return LU_FILE_DONE(f, false);
+    if (!lu_durable_sync(f->fd)) {
+        *err = lu_error_from_errno("cannot sync", path);
+        return LU_FILE_DONE(f, false);
+    }
+    return LU_FILE_DONE(f, true);
+}
+
+/* Flushes and closes. A file that is closed already, or an id from before it was, is fine: the
+ * operation is the same for `close` and for `drop`, and it needs no capability. */
+static bool lu_file_close(int64_t h, lu_error *err) {
+    lu_file *f = lu_file_get(h);
+    if (!f) return true;
+    bool ok = true;
+    if (f->writing) ok = lu_file_flush_buf(f, err);
+    if (close(f->fd) != 0 && ok && f->writing) {
+        ok = false;
+        *err = lu_error_from_errno("cannot write", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+    }
+    free(f->path);
+    free(f->abs);
+    free(f->rbuf);
+    free(f->wbuf);
+    f->path = f->abs = NULL;
+    f->rbuf = f->wbuf = NULL;
+    f->rcap = f->rpos = f->rend = f->wlen = 0;
+    f->open = false;
+    f->fd = -1;
+    pthread_mutex_lock(&lu_files_mu); /* the entry's lock first, then the table's, always */
+    lu_file_unlink(f);
+    pthread_mutex_unlock(&lu_files_mu);
+    return LU_FILE_DONE(f, ok);
+}
+
+/* Reads more into the buffer: 1 if bytes came, 0 at the end of the file, -1 for an error (in `err`). */
+static int lu_file_fill(lu_file *f, lu_error *err) {
+    if (f->eof) return 0;
+    if (!f->rbuf) {
+        f->rcap = LU_FILE_BUF;
+        f->rbuf = malloc((size_t)f->rcap);
+    }
+    if (f->rpos == f->rend) f->rpos = f->rend = 0;
+    if (f->rend == f->rcap && f->rpos > 0) {
+        memmove(f->rbuf, f->rbuf + f->rpos, (size_t)(f->rend - f->rpos));
+        f->rend -= f->rpos;
+        f->rpos = 0;
+    }
+    if (f->rend == f->rcap) {
+        f->rcap *= 2;
+        f->rbuf = realloc(f->rbuf, (size_t)f->rcap);
+    }
+    ssize_t r;
+    do r = read(f->fd, f->rbuf + f->rend, (size_t)(f->rcap - f->rend)); while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        *err = lu_error_from_errno("cannot read", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+        return -1;
+    }
+    if (r == 0) {
+        f->eof = true;
+        return 0;
+    }
+    f->rend += r;
+    return 1;
+}
+
+/* Drops the rest of the current line (up to and with its `\n`), after a line that was too long. */
+static void lu_file_skip_line(lu_file *f) {
+    lu_error ignored = {0};
+    for (;;) {
+        const uint8_t *nl = f->rend > f->rpos ? memchr(f->rbuf + f->rpos, '\n', (size_t)(f->rend - f->rpos)) : NULL;
+        if (nl) {
+            f->rpos = nl - f->rbuf + 1;
+            return;
+        }
+        f->rpos = f->rend;
+        if (lu_file_fill(f, &ignored) <= 0) return;
+    }
+}
+
+/* A line without its `\n` (and `\r`); `some` is false at the end of the file. With `max` > 0 a line
+ * of more than `max` bytes is an error (and the rest of it is skipped); with 0 there is no limit,
+ * and a file of one huge line is read into memory whole. */
+static bool lu_file_read_line_in(lu_file *f, lu_str path, int64_t max, bool *some, lu_str *out, lu_error *err) {
+    int64_t off = 0, len = 0, used = 0;
+    for (;;) {
+        int64_t avail = f->rend - f->rpos;
+        const uint8_t *nl = avail > off ? memchr(f->rbuf + f->rpos + off, '\n', (size_t)(avail - off)) : NULL;
+        if (nl) {
+            len = nl - (f->rbuf + f->rpos);
+            used = len + 1;
+            break;
+        }
+        if (max > 0 && avail > max + 1) { /* more than `max` bytes and a possible `\r`, and no end yet */
+            lu_file_skip_line(f);
+            f->line++;
+            int64_t m = path.len + 96;
+            lu_str s = lu_str_new(m);
+            s.len = snprintf((char *)s.ptr, (size_t)m, "cannot read `%.*s`: the line is longer than %lld bytes", (int)path.len, (const char *)path.ptr, (long long)max);
+            *err = (lu_error){s};
+            return false;
+        }
+        off = avail;
+        int r = lu_file_fill(f, err);
+        if (r < 0) return false;
+        if (r == 0) {
+            avail = f->rend - f->rpos;
+            if (avail == 0) {
+                *some = false;
+                return true;
+            }
+            len = used = avail;
+            break;
+        }
+    }
+    const uint8_t *line = f->rbuf + f->rpos;
+    int64_t shown = len;
+    if (shown > 0 && line[shown - 1] == '\r') shown--;
+    f->line++;
+    if (max > 0 && shown > max) {
+        f->rpos += used;
+        int64_t m = path.len + 96;
+        lu_str s = lu_str_new(m);
+        s.len = snprintf((char *)s.ptr, (size_t)m, "cannot read `%.*s`: the line is longer than %lld bytes", (int)path.len, (const char *)path.ptr, (long long)max);
+        *err = (lu_error){s};
+        return false;
+    }
+    if (!lu_utf8_valid(line, shown)) {
+        f->rpos += used;
+        int64_t m = path.len + 64;
+        lu_str s = lu_str_new(m);
+        s.len = snprintf((char *)s.ptr, (size_t)m, "cannot read `%.*s`: line %lld is not valid UTF-8", (int)path.len, (const char *)path.ptr, (long long)f->line);
+        *err = (lu_error){s};
+        return false;
+    }
+    lu_str s = lu_str_new(shown);
+    if (shown > 0) memcpy((uint8_t *)s.ptr, line, (size_t)shown);
+    f->rpos += used;
+    *some = true;
+    *out = s;
+    return true;
+}
+
+static bool lu_file_read_line(int64_t h, lu_str path, int64_t max, bool *some, lu_str *out, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_read_line_in(f, path, max, some, out, err));
+}
+
+/* Fills the buffer until it holds more than `max` bytes, or the file ends; how many bytes are there. */
+static int64_t lu_file_want(lu_file *f, int64_t max, lu_error *err) {
+    for (;;) {
+        int64_t avail = f->rend - f->rpos;
+        if (avail > max) return avail;
+        int r = lu_file_fill(f, err);
+        if (r < 0) return -1;
+        if (r == 0) return f->rend - f->rpos;
+    }
+}
+
+/* Up to `max` bytes as text, cut at a character boundary. An incomplete character at the end of what is
+ * read waits for the next call, and `max` smaller than the first character gives that whole character. */
+static bool lu_file_read_in(lu_file *f, lu_str path, int64_t max, lu_str *out, lu_error *err);
+static bool lu_file_read(int64_t h, lu_str path, int64_t max, lu_str *out, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_read_in(f, path, max, out, err));
+}
+
+static bool lu_file_read_in(lu_file *f, lu_str path, int64_t max, lu_str *out, lu_error *err) {
+    if (max <= 0) {
+        *err = lu_durable_note("cannot read ", path, ": the count must be positive");
+        return false;
+    }
+    int64_t avail = lu_file_want(f, max, err);
+    if (avail < 0) return false;
+    int64_t n = avail > max ? max : avail;
+    const uint8_t *p = f->rbuf + f->rpos;
+    if (n < avail) {
+        while (n > 0 && (p[n] & 0xC0) == 0x80) n--;
+        if (n == 0) {
+            n = 1;
+            while (n < avail && (p[n] & 0xC0) == 0x80) n++;
+        }
+    }
+    if (!lu_utf8_valid(p, n)) {
+        f->rpos += n;
+        *err = lu_durable_note("cannot read ", path, ": the file is not valid UTF-8");
+        return false;
+    }
+    lu_str s = lu_str_new(n);
+    if (n > 0) memcpy((uint8_t *)s.ptr, p, (size_t)n);
+    f->rpos += n;
+    *out = s;
+    return true;
+}
+
+/* Up to `max` bytes as numbers 0-255 (fewer only at the end of the file), in a block the caller frees. */
+static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, int64_t **items, int64_t *count, lu_error *err);
+static bool lu_file_read_bytes(int64_t h, lu_str path, int64_t max, int64_t **items, int64_t *count, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_read_bytes_in(f, path, max, items, count, err));
+}
+
+static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, int64_t **items, int64_t *count, lu_error *err) {
+    if (max <= 0) {
+        *err = lu_durable_note("cannot read ", path, ": the count must be positive");
+        return false;
+    }
+    int64_t avail = lu_file_want(f, max, err);
+    if (avail < 0) return false;
+    int64_t n = avail > max ? max : avail;
+    int64_t *out = lu_alloc((n > 0 ? n : 1) * (int64_t)sizeof(int64_t));
+    for (int64_t i = 0; i < n; i++) out[i] = f->rbuf[f->rpos + i];
+    f->rpos += n;
+    *items = out;
+    *count = n;
+    return true;
+}
+
+/* What `std/fs`' `metadata` is made of:[kind (0 file, 1 directory, 2 link, 3 other), size, milliseconds
+ * since 1970 of the last change of the content], in a block the caller frees with `lu_free`. `follow`
+ * false is `link_metadata`: the last name is not followed, and the capability is checked on the entry. */
+static bool lu_fs_stat(lu_str path, bool follow, int64_t **items, int64_t *count, lu_error *err) {
+    if (follow ? lu_fs_denied("fs.read", path, err) : lu_fs_denied_entry("fs.read", path, err)) return false;
+    if (lu_fs_nul("cannot inspect ", path, err)) return false;
+    char *c = follow ? lu_cstr(path) : lu_cstr_entry(path);
+    struct stat st;
+    int r = follow ? stat(c, &st) : lstat(c, &st);
+    int saved = errno;
+    lu_free(c);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot inspect", path);
+        return false;
+    }
+#ifdef __APPLE__
+    struct timespec mt = st.st_mtimespec;
+#else
+    struct timespec mt = st.st_mtim;
+#endif
+    int64_t *out = lu_alloc(3 * (int64_t)sizeof(int64_t));
+    out[0] = S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3;
+    out[1] = (int64_t)st.st_size;
+    out[2] = (int64_t)mt.tv_sec * 1000 + (int64_t)(mt.tv_nsec / 1000000);
+    *items = out;
+    *count = 3;
+    return true;
+}
+
 static bool lu_os_env(lu_str name, lu_str *out) {
+    if (memchr(name.ptr, 0, (size_t)name.len)) return false; /* `SAFE\0SECRET` would match `SAFE*` and read `SAFE` */
     if (lu_caps_deny("env", name)) return false;
     char *cname = lu_cstr(name);
     const char *value = getenv(cname);

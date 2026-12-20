@@ -157,6 +157,32 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("fs_read_file", "lu_fs_read_file", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("fs_write_file", "lu_fs_write_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_list_dir", "lu_hl_fs_list_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        // std/fs (M25): a list of numbers goes as its items and its length.
+        rt_fn("fs_append_file", "lu_fs_append_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_read_bytes", "lu_hl_fs_read_bytes", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_write_bytes", "lu_fs_write_bytes", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("fs_create_dir", "lu_fs_create_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_create_dir_all", "lu_fs_create_dir_all", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_remove", "lu_fs_remove", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_remove_dir", "lu_fs_remove_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_remove_all", "lu_fs_remove_all", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_rename", "lu_fs_rename", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_copy_file", "lu_fs_copy_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        // The open files of std/fs (M25).
+        rt_fn("file_open_read", "lu_file_open_read", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_open_write", "lu_file_open_write", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_read_line", "lu_file_read_line", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_read", "lu_file_read", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_read_bytes", "lu_hl_file_read_bytes", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_write", "lu_file_write", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_write_bytes", "lu_file_write_bytes", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("file_flush", "lu_file_flush", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_sync", "lu_file_sync", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_close", "lu_file_close", RtTy.Bool, [RtTy.I64, RtTy.Ptr], false),
+        rt_fn("fs_stat", "lu_hl_fs_stat", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_temp_dir", "lu_fs_temp_dir", RtTy.Str, [], false),
+        rt_fn("fs_make_temp", "lu_fs_make_temp", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_make_temp_dir", "lu_fs_make_temp_dir", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("os_env", "lu_os_env", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("os_run", "lu_os_run", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("io_read_line", "lu_io_read_line", RtTy.Bool, [RtTy.Ptr], false),
@@ -506,6 +532,31 @@ fn shim_helpers() -> []str {
     c.push("    bool ok = lu_fs_list_dir(path, &names, &n, err);\n")
     c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &names[i], (int64_t)sizeof(lu_str));\n")
     c.push("    lu_free(names);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    // The numbers a runtime function reads (`fs.read_bytes`), into the list of the IR.
+    c.push("static bool lu_hl_fs_stat(lu_str path, int64_t follow, void *list, lu_error *err) \{\n")
+    c.push("    int64_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_fs_stat(path, follow != 0, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], (int64_t)sizeof(int64_t));\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_file_read_bytes(int64_t h, lu_str path, int64_t max, void *list, lu_error *err) \{\n")
+    c.push("    int64_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_file_read_bytes(h, path, max, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], (int64_t)sizeof(int64_t));\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_fs_read_bytes(lu_str path, void *list, lu_error *err) \{\n")
+    c.push("    int64_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_fs_read_bytes(path, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], (int64_t)sizeof(int64_t));\n")
+    c.push("    lu_free(items);\n")
     c.push("    return ok;\n")
     c.push("\}\n")
 

@@ -1,0 +1,20 @@
+// error: expected `LogValue`, found `Untrusted[LogValue]`
+import "std/log"
+
+struct Email {
+    subject: str
+}
+
+fn (e: Email) log_value() -> LogValue {
+    return LogValue.Str(e.subject)
+}
+
+// `log.of` takes the value the type chooses, which is untrusted here: only
+// `log.untrusted` takes untrusted text.
+fn show(l: Logger, u: Untrusted[Email]) {
+    l.info("x", [log.of("u", u)])
+}
+
+fn main() {
+    show(log.new(log.handler(log.text(LogOptions{}), log.stdout())), Email{ subject: "hi" })
+}

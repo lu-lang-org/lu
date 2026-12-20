@@ -1,0 +1,60 @@
+import "std/log"
+
+fn count(spec: str) {
+    let f = log.filter(spec) or err {
+        print("{spec} -> {err.message()}")
+        return
+    }
+    var rules: []str = []
+    for r in f.rules {
+        rules.push("{r.prefix}={r.level}")
+    }
+    print("{spec} -> default {f.default}, rules [{rules.join(" ")}]")
+}
+
+fn levels(l: Logger) {
+    var shown: []str = []
+    for level in [LOG_TRACE, LOG_DEBUG, LOG_INFO, LOG_WARN, LOG_ERROR] {
+        if l.enabled(level) {
+            shown.push(log.level_name(level))
+        }
+    }
+    print(if shown.is_empty() { "off" } else { shown.join(",") })
+}
+
+fn main() -> ! {
+    // Parsing: names, integers, `off`, spaces, and bad rules.
+    count("")
+    count("debug")
+    count("warn,db=debug,db.pool=off")
+    count(" info , http.client = ERROR ,, 5=3 ")
+    count("db=4")
+    count("db=loud")
+    count("loud")
+    count("=debug")
+    count("trace,warning=error")
+
+    // `named` finds the longest rule that matches `name` or `name.something`.
+    let spec = log.filter("warn,db=debug,db.pool=off,http=trace")?
+    let root = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.stdout())).filter(spec)
+    levels(root)
+    levels(root.named("db"))
+    levels(root.named("db").named("pool"))
+    levels(root.named("db").named("conn"))
+    levels(root.named("dbx"))
+    levels(root.named("http").named("client"))
+    levels(root.named("other"))
+    levels(root.level(LOG_ERROR))
+    levels(root.level(LOG_TRACE).named("db").named("pool"))
+    // The original keeps its filter and its level.
+    levels(root)
+
+    // A filter set on a named logger applies to its name.
+    levels(root.named("db").filter(log.filter("error,db=trace")?))
+
+    // Disabled records write nothing.
+    root.named("db").named("pool").error("hidden", [])
+    root.named("db").debug("shown", [])
+    root.debug("hidden", [])
+    root.warn("shown", [])
+}

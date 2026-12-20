@@ -1,0 +1,22 @@
+ -> default 0, rules []
+debug -> default -4, rules []
+warn,db=debug,db.pool=off -> default 4, rules [db=-4 db.pool=1000000]
+ info , http.client = ERROR ,, 5=3  -> default 0, rules [http.client=8 5=3]
+db=4 -> default 0, rules [db=4]
+db=loud -> log: bad filter rule `db=loud`: unknown level `loud`
+loud -> log: bad filter rule `loud`: unknown level `loud`
+=debug -> log: bad filter rule `=debug`: no logger name before `=`
+trace,warning=error -> default -8, rules [warning=8]
+WARN,ERROR
+DEBUG,INFO,WARN,ERROR
+off
+DEBUG,INFO,WARN,ERROR
+WARN,ERROR
+TRACE,DEBUG,INFO,WARN,ERROR
+WARN,ERROR
+ERROR
+TRACE,DEBUG,INFO,WARN,ERROR
+WARN,ERROR
+TRACE,DEBUG,INFO,WARN,ERROR
+level=DEBUG logger=db msg=shown
+level=WARN msg=shown

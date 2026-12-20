@@ -1,0 +1,29 @@
+-- json value
+ok level=INFO msg=json j="{\"a\":[1,2],\"b\":\"x y\",\"c\":{\"d\":null}}"
+ok {"level":"INFO","msg":"json","j":{"a":[1,2],"b":"x y","c":{"d":null}}}
+ok INF json  j="{\"a\":[1,2],\"b\":\"x y\",\"c\":{\"d\":null}}"
+-- controls
+ok level=INFO msg="a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g" v="a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g" "a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g"=v "g\u2028.k"="a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g"
+ok level=WARN logger="a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g" msg=named
+ok level="ODD\nLEVEL\u2028" msg="custom level"
+ok {"level":"INFO","msg":"a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g","v":"a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g","a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g":"v","g\u2028":{"k":"a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g"}}
+ok {"level":"WARN","logger":"a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g","msg":"named"}
+ok {"level":"ODD\nLEVEL\u2028","msg":"custom level"}
+ok INF "a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g"  v="a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g" "a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g"=v "g\u2028.k"="a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g"
+ok WRN "a\u007fb\u0085c\u0080d\u009fe\u2028f\u2029g" named
+ok "ODD\nLEVEL\u2028" custom level
+-- json strings
+ok level=INFO msg="json strings" j="{\"x\":\"\\u2028\\u0085\\u007f\"}"
+ok {"level":"INFO","msg":"json strings","j":{"x":"\u2028\u0085\u007f"}}
+ok INF json strings  j="{\"x\":\"\\u2028\\u0085\\u007f\"}"
+level=INFO msg=years first=0000-01-01T00:00:00.000Z before=0000-01-01T00:00:00.000Z min=0000-01-01T00:00:00.000Z last=9999-12-31T23:59:59.999Z after=9999-12-31T23:59:59.999Z max=9999-12-31T23:59:59.999Z
+-- reserved keys
+ok level=INFO msg=reserved attr.msg=m attr.level=l attr.time=t attr.logger=g attr.untrusted=u other=o attr.msg.x=1
+ok level=INFO msg="not at the top" grp.msg=m grp.level=l
+ok level=INFO msg=dur attr.time=1s
+ok {"level":"INFO","msg":"reserved","attr.msg":"m","attr.level":"l","attr.time":"t","attr.logger":"g","attr.untrusted":"u","other":"o","attr.msg":{"x":1}}
+ok {"level":"INFO","msg":"not at the top","grp":{"msg":"m","level":"l"}}
+ok {"level":"INFO","msg":"dur","attr.time_ms":1000}
+ok INF reserved  msg=m level=l time=t logger=g untrusted=u other=o msg.x=1
+ok INF not at the top  grp.msg=m grp.level=l
+ok INF dur  time=1s

@@ -123,7 +123,7 @@ pub fn programs(js: bool) -> Vec<Program> {
         .map(|p| Program { id: format!("run/{}", name(&p)), header_file: p.clone(), out_file: p.with_extension("out"), path: p })
         .collect();
     // Examples that run on their own: the expected output is in `tests/examples`.
-    for example in ["email_assistant", "durable_invoices", "budget_research", "weak_tree", "cancel_search"] {
+    for example in ["email_assistant", "durable_invoices", "budget_research", "weak_tree", "cancel_search", "log_agents"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("examples").join(format!("{example}.lu"));
         let out_file = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples").join(format!("{example}.out"));
         runs.push(Program { id: format!("examples/{example}.lu"), header_file: path.clone(), out_file, path });
@@ -223,7 +223,7 @@ pub fn llvm_unavailable() -> Option<String> {
 /// How many programs the LLVM harness must run at least (the ones with no
 /// `// llvm: no` header). A slice that makes more programs run raises it, so
 /// that a harness that silently runs nothing, or marks too much, is a failure.
-pub const LLVM_PROGRAMS_FLOOR: usize = 157;
+pub const LLVM_PROGRAMS_FLOOR: usize = 170;
 
 /// Whether a program of the golden suite also runs through the LLVM backend:
 /// it has no `// llvm: no, <reason>` header. The examples are left out (they are

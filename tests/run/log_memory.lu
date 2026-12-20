@@ -1,0 +1,71 @@
+import "std/log"
+
+struct Counter {
+    seen: Mutex[int]
+}
+
+fn (c: Counter) handle(r: LogRecord) {
+    c.seen.with(fn(n: mut int) { n += 1 })
+}
+
+fn main() {
+    let mem = log.memory()
+    let l = log.new(mem).named("app").with([log.str("env", "test")])
+    l.info("one", [log.int("a", 1)])
+    l.warn("two", [log.group("g", [log.int("b", 2)])])
+    l.debug("not enabled", [])
+    l.group("req").error("three", [log.int("id", 3)])
+
+    for r in mem.records() {
+        var keys: []str = []
+        for a in r.attrs {
+            keys.push(a.key)
+        }
+        print("{log.level_name(r.level)} {r.logger} {r.msg} [{keys.join(",")}] {r.time_ms > 0}")
+    }
+
+    // A copy of the memory handler sees the same records.
+    let again = mem
+    print(again.records().len())
+
+    // `fanout` gives each record to every handler, in order; a custom handler is any type with `handle`.
+    let a = log.memory()
+    let b = log.memory()
+    let seen = Mutex(0)
+    let counter = Counter{ seen: seen }
+    let both = log.new(log.fanout([log.handler(log.text(LogOptions{ omit_time: true }), log.stdout()), a, b, counter]))
+    both.info("hello", [log.int("n", 1)])
+    both.info("again", [])
+    print("{a.records().len()} {b.records().len()} {seen.get()}")
+    print(a.records()[1].msg)
+
+    // Two loggers on one handler.
+    let shared = log.memory()
+    let x = log.new(shared).named("x")
+    let y = log.new(shared).named("y")
+    x.info("1", [])
+    y.info("2", [])
+    x.info("3", [])
+    for r in shared.records() {
+        print("{r.logger}:{r.msg}")
+    }
+
+    // To a function and to a channel.
+    let lines = Mutex([""])
+    lines.set([])
+    let f = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.to_fn(fn(line: str) {
+        lines.with(fn(list: mut []str) { list.push(line) })
+    })))
+    f.info("to fn", [log.int("n", 1)])
+    f.info("again", [])
+    print(lines.get().join(" | "))
+
+    let c = chan[str](4)
+    let ch = log.new(log.handler(log.json_format(LogOptions{ omit_time: true }), log.to_chan(c)))
+    ch.info("to chan", [])
+    ch.warn("again", [])
+    c.close()
+    for line in c {
+        print(line)
+    }
+}

@@ -1,0 +1,65 @@
+// Structured logs for a worker pool and an agent (SPEC §11, "Logging").
+//
+// The records are JSON, one per line, on stderr; what the program prints on stdout
+// is its result. `LU_LOG` sets the filter in the syntax of `RUST_LOG`: the default
+// below shows everything of the workers, and from the rest only `info` and up.
+//
+//     lu run examples/log_agents.lu
+//     LU_LOG=warn lu run examples/log_agents.lu
+//     LU_LOG=debug,app.agent=off lu run examples/log_agents.lu
+//
+// The model is scripted, so that the program runs on its own.
+import "std/log"
+import "std/ai"
+import "std/ai/mock"
+import "std/os"
+
+struct User {
+    id: int
+    email: str
+}
+
+/// What a `User` logs about itself: never the email.
+fn (u: User) log_value() -> LogValue {
+    return LogValue.Group([log.int("id", u.id)])
+}
+
+fn work(l: Logger, id: int, jobs: chan[int], handled: Atomic[int]) {
+    let w = l.named("worker").with([log.int("worker", id)])
+    for job in jobs {
+        let span = w.span("job", [log.int("job", job)])
+        // The squares are only worked out when `app.worker` is at `debug`.
+        w.emit_with(LOG_DEBUG, "detail", fn() { return [log.any("squares", [job * job, job * job * job])] })
+        handled.add(1)
+        span.end()
+    }
+}
+
+fn main() -> ! {
+    let spec = os.env("LU_LOG") ?? "info,app.worker=debug"
+    let root = log.json_logger(LogOptions{}).filter(log.filter(spec)?).named("app")
+    root.info("start", [log.of("user", User{ id: 7, email: "a@b.c" }), log.secret("api_key", "sk-123")])
+
+    let jobs = chan[int](16)
+    let handled = Atomic(0)
+    scope {
+        for i in 0..3 {
+            spawn work(root, i, jobs, handled)
+        }
+        for j in 0..9 {
+            jobs <- j
+        }
+        jobs.close()
+    }
+
+    // The events of an agent, with the text that the model wrote marked as untrusted.
+    let agent: Agent[str] = Agent{ model: mock.model([mock.text("done")]), instructions: "Say done." }
+    let a = root.named("agent")
+    var events = 0
+    for e in agent.stream("go") {
+        a.info("event", [log.str("kind", e.kind), log.untrusted("text", e.text)])
+        events += 1
+    }
+    print("jobs handled: {handled.get()}")
+    print("agent events: {events}")
+}

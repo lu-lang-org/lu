@@ -1,0 +1,14 @@
+// error: expected `LogAttr`, found `Untrusted[LogAttr]`
+import "std/log"
+
+struct Email {
+    subject: str
+}
+
+fn show(l: Logger, u: Untrusted[Email]) {
+    l.info("mail", [log.str("subject", u.subject)])
+}
+
+fn main() {
+    show(log.new(log.handler(log.text(LogOptions{}), log.stdout())), Email{ subject: "hi" })
+}

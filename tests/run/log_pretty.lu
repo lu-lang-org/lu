@@ -1,0 +1,28 @@
+import "std/log"
+
+fn main() {
+    let plain = log.new(log.handler(log.pretty(LogOptions{ omit_time: true }), log.stdout())).level(LOG_TRACE)
+    plain.trace("starting", [])
+    plain.info("query done", [log.int("rows", 3), log.str("sql", "select 1"), log.dur("elapsed", 1500ms)])
+    plain.named("db").warn("slow", [log.group("req", [log.int("id", 42)])])
+    plain.error("a\nb", [log.str("note", "x=y")])
+    plain.emit(2, "custom", [])
+    plain.emit(-6, "below", [])
+
+    // Colors, when asked for: the level, the logger name and the keys.
+    let color = log.new(log.handler(log.pretty(LogOptions{ omit_time: true, color: true }), log.stdout())).level(LOG_TRACE)
+    color.trace("t", [log.int("a", 1)])
+    color.debug("d", [])
+    color.info("i", [])
+    color.warn("w", [])
+    color.named("db").error("e", [log.int("a", 1)])
+
+    // The time of day is first, in UTC.
+    let timed = log.new(log.handler(log.pretty(LogOptions{}), log.to_fn(fn(line: str) {
+        print(line.slice(2, 3))
+        print(line.slice(5, 6))
+        print(line.slice(8, 9))
+        print(line.slice(12, 18))
+    })))
+    timed.info("hi", [])
+}

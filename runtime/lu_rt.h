@@ -2736,8 +2736,10 @@ static void lu_io_write(lu_str s) {
 
 static void lu_io_eprint(lu_str s) {
     fflush(stdout);
+    flockfile(stderr); /* one line at a time, also from several tasks */
     if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stderr);
     fputc('\n', stderr);
+    funlockfile(stderr);
 }
 
 /* ---------------------------------------------------------------- hashing */

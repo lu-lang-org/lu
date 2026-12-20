@@ -1,0 +1,10 @@
+// error: `Plain` does not satisfy the bound `LogValuer` of `T` in `log__of`: it has no method `log_value`
+import "std/log"
+
+struct Plain {
+    id: int
+}
+
+fn main() {
+    log.info("plain", [log.of("p", Plain{ id: 1 })])
+}

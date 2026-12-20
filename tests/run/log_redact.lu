@@ -1,0 +1,167 @@
+import "std/log"
+
+fn text(o: own LogOptions) -> Logger {
+    return log.new(log.handler(log.text(o), log.stdout()))
+}
+
+/// A handler of its own: it gets the attributes as they were logged.
+struct RawHandler {}
+
+fn (h: RawHandler) handle(r: LogRecord) {
+    for a in r.attrs {
+        match a.value {
+            Str(s) => {
+                print("raw {a.key} = {s}")
+            }
+            Lazy(_) => {
+                print("raw {a.key} is lazy")
+            }
+            _ => {}
+        }
+    }
+    for a in log.resolve(r.attrs) {
+        match a.value {
+            Int(n) => {
+                print("resolved {a.key} = {n}")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() -> ! {
+    // Default keys: the end of the key, ignoring case. Groups under such a key go too.
+    let l = text(LogOptions{ omit_time: true })
+    l.info("default", [
+        log.str("password", "hunter2"),
+        log.str("Passwd", "x"),
+        log.str("client_secret", "x"),
+        log.str("access_token", "x"),
+        log.str("API_KEY", "x"),
+        log.str("apikey", "x"),
+        log.str("Authorization", "Bearer abc"),
+        log.str("cookie", "sid=1"),
+        log.group("password", [log.str("inner", "hidden")]),
+        log.group("auth", [log.str("token", "x"), log.str("user", "visible")]),
+        log.str("tokens", "visible"),
+        log.str("note", "the password is visible here"),
+        log.int("password_len", 7),
+    ])
+
+    // Keys are split into words (`-`, `.`, `_` and capitals), so spellings of the same key all match.
+    l.info("spellings", [
+        log.str("passwordHash", "x"),
+        log.str("apiKey", "x"),
+        log.str("X-Api-Key", "x"),
+        log.str("x-api-key", "x"),
+        log.str("api-key", "x"),
+        log.str("secret_key", "x"),
+        log.str("private_key", "x"),
+        log.str("PrivateKey", "x"),
+        log.str("access_key", "x"),
+        log.str("clientSecret", "x"),
+        log.str("session", "x"),
+        log.str("sessionId", "x"),
+        log.str("Set-Cookie", "x"),
+        log.str("keyboard", "visible"),
+        log.str("public_key", "visible"),
+        log.str("pass", "visible"),
+        log.group("outer", [log.group("sessionToken", [log.str("a", "hidden")]), log.group("inner", [log.str("userPassword", "x"), log.str("name", "visible")])]),
+    ])
+
+    // The same keys inside the objects of `Json` values, which also go on one line.
+    let doc = json("\{\n \"user\": \{ \"name\": \"ana\", \"apiKey\": \"k\", \"list\": [\{ \"Password\": [1, 2] \}, 3] \},\n \"x-api-key\": \{ \"a\": 1 \}, \"ok\": true \}")?
+    l.info("json", [log.json("doc", doc), log.any("any", ["Authorization", "visible"])])
+    log.new(log.handler(log.json_format(LogOptions{ omit_time: true }), log.stdout())).info("json", [log.json("doc", doc)])
+    let keyed: map[str]str = {"token": "t", "tokens": "visible"}
+    l.info("any", [log.any("map", keyed)])
+    text(LogOptions{ omit_time: true, redact: [] }).info("json no keys", [log.json("doc", doc)])
+
+    // `log.memory` redacts as the formatters do, with the default keys.
+    let mem = log.memory()
+    let m = log.new(mem)
+    m.info("kept", [log.str("password", "hunter2"), log.secret("x", "y"), log.json("doc", doc), log.lazy("v", fn() { return LogValue.Int(1) }), log.group("g", [log.str("apiKey", "k")])])
+    for r in mem.records() {
+        for a in r.attrs {
+            match a.value {
+                Str(s) => {
+                    print("{a.key} = {s}")
+                }
+                Json(d) => {
+                    print("{a.key} = {d.text()}")
+                }
+                Int(n) => {
+                    print("{a.key} = {n}")
+                }
+                Group(inner) => {
+                    match inner[0].value {
+                        Str(s) => {
+                            print("{a.key}.{inner[0].key} = {s}")
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // A custom handler gets the values as they were logged.
+    let raw = log.new(RawHandler{})
+    raw.info("raw", [log.str("password", "hunter2"), log.lazy("later", fn() { return LogValue.Int(1) })])
+
+    // A value under a redacted key is never worked out, in any format.
+    let guarded = text(LogOptions{ omit_time: true })
+    guarded.info("lazy", [
+        log.lazy("password", fn() {
+            print("COMPUTED password")
+            return LogValue.Str("x")
+        }),
+        log.group("secret", [log.lazy("inner", fn() {
+            print("COMPUTED inner")
+            return LogValue.Str("x")
+        })]),
+        log.lazy("visible", fn() {
+            print("computed visible")
+            return LogValue.Str("v")
+        }),
+    ])
+    log.new(log.handler(log.json_format(LogOptions{ omit_time: true }), log.stdout())).info("lazy", [log.lazy("apiKey", fn() {
+        print("COMPUTED apiKey")
+        return LogValue.Str("x")
+    })])
+
+    // `secret` never prints, whatever the key is; the same in JSON.
+    l.info("secret", [log.secret("anything", "sk-123"), log.str("after", "ok")])
+    let j = log.new(log.handler(log.json_format(LogOptions{ omit_time: true }), log.stdout()))
+    j.info("secret", [log.secret("anything", "sk-123"), log.str("password", "p"), log.int("n", 1)])
+
+    // `redact: []` turns key redaction off; `secret` still hides its value.
+    let open = text(LogOptions{ omit_time: true, redact: [] })
+    open.info("no keys", [log.str("password", "hunter2"), log.secret("s", "v")])
+
+    // Another list replaces the default one.
+    let custom = text(LogOptions{ omit_time: true, redact: ["ssn", "Card"] })
+    custom.info("own list", [log.str("ssn", "1"), log.str("credit_card", "2"), log.str("password", "visible")])
+
+    // `replace` runs after redaction, with the groups around the attribute, and may drop it.
+    let rep = text(LogOptions{
+        omit_time: true,
+        replace: fn(path: []str, a: LogAttr) -> ?LogAttr {
+            if a.key == "drop" {
+                return none
+            }
+            if a.key == "email" {
+                return LogAttr{ key: a.key, value: LogValue.Str("{path.join("/")}:***") }
+            }
+            return a.clone()
+        },
+    })
+    rep.info("replace", [
+        log.str("drop", "me"),
+        log.str("email", "a@b.c"),
+        log.group("g", [log.str("email", "q"), log.str("drop", "q"), log.group("h", [log.str("email", "r")])]),
+        log.group("only_drops", [log.str("drop", "x")]),
+        log.str("password", "still hidden"),
+    ])
+}

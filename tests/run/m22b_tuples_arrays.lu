@@ -1,0 +1,51 @@
+// M22b: Tuples (A, B), tuple destructuring `let (a, b)`, `.0`/`.1` indexing, and fixed-size arrays `[N]T`.
+
+fn divmod(a: int, b: int) -> (int, int) {
+    return (a / b, a % b)
+}
+
+fn make_pair(s: str, n: int) -> (str, int) {
+    return (s + "!", n * 2)
+}
+
+fn sum3(xs: [3]int) -> int {
+    var total = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+fn main() {
+    // Tuples & .0/.1 indexing
+    let p = divmod(17, 5)
+    print("{p.0} {p.1}")
+
+    // Tuple destructuring (including `_` and owned strings)
+    let (q, r) = divmod(23, 4)
+    print("{q} {r}")
+    let (msg, _) = make_pair("hi", 7)
+    print(msg)
+
+    // Nested tuple & contextual numeric typing
+    let triple: (u8, f64, str) = (42, 3.5, "ok")
+    let (tb, tf, ts) = triple
+    print("{tb} {tf} {ts}")
+
+    // Fixed-size arrays [N]T
+    var arr: [3]int = [10, 20, 30]
+    print("{arr.len()} {arr.is_empty()} {arr[0]} {arr[2]}")
+    arr[1] = 25
+    print(sum3(arr))
+
+    // for mut on fixed-size array
+    for mut x in arr {
+        x += 1
+    }
+    print("{arr[0]} {arr[1]} {arr[2]}")
+
+    // Fixed-size array of owned strings (tests drop & clone)
+    let names: [2]str = ["alpha", "beta"]
+    let names2 = names.clone()
+    print("{names[0]} {names2[1]}")
+}

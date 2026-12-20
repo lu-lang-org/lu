@@ -1153,6 +1153,16 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
         List(inner) => {
             return Ty.List(c.resolve_type(inner))
         }
+        Array(len, inner) => {
+            return Ty.Array(len, c.resolve_type(inner))
+        }
+        Tuple(items) => {
+            var out: []Ty = []
+            for x in items {
+                out.push(c.resolve_type(x))
+            }
+            return Ty.Tuple(out)
+        }
         Optional(inner) => {
             return Ty.Optional(c.resolve_type(inner))
         }
@@ -1380,6 +1390,14 @@ fn (c: mut Checker) resolve_alias(name: str, span: Span) -> Ty {
 fn (c: Checker) peek_type(t: TypeExpr) -> Ty {
     return match t.kind {
         List(inner) => Ty.List(c.peek_type(inner))
+        Array(len, inner) => Ty.Array(len, c.peek_type(inner))
+        Tuple(items) => {
+            var out: []Ty = []
+            for x in items {
+                out.push(c.peek_type(x))
+            }
+            Ty.Tuple(out)
+        }
         Optional(inner) => Ty.Optional(c.peek_type(inner))
         Result(value, err) => {
             var value_ty = Ty.Unit
@@ -1512,6 +1530,14 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
         Str => true
         Bad => true
         List(item) => true
+        Array(len, item) => c.has_zero(item, mut visiting)
+        Tuple(items) => {
+            var ok = true
+            for it in items {
+                ok = ok && c.has_zero(it, mut visiting)
+            }
+            ok
+        }
         Optional(inner) => true
         Untrusted(inner) => c.has_zero(inner, mut visiting)
         Map(key, value) => true
@@ -1731,6 +1757,45 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
                 c.declare_local(name, name_span, Local{ ty: local_ty, kind: kind, mode: Mode.Read })
             }
         }
+        LetTuple(names, mutable, value) => {
+            let vty = c.check_value(value, none)
+            let kind = if mutable { LocalKind.Var } else { LocalKind.Let }
+            match untrusted_inner(vty) {
+                Tuple(items) => {
+                    if items.len() != names.len() {
+                        c.error("tuple has {items.len()} elements, but {names.len()} names were given", value.span)
+                        for b in names {
+                            if b.name != "_" {
+                                c.declare_local(b.name, b.span, Local{ ty: Ty.Bad, kind: kind, mode: Mode.Read })
+                            }
+                        }
+                    } else {
+                        for i in 0..names.len() {
+                            let b = names[i]
+                            if b.name != "_" {
+                                let it = if is_untrusted(vty) { make_untrusted(items[i].clone()) } else { items[i].clone() }
+                                c.declare_local(b.name, b.span, Local{ ty: it, kind: kind, mode: Mode.Read })
+                            }
+                        }
+                    }
+                }
+                Bad => {
+                    for b in names {
+                        if b.name != "_" {
+                            c.declare_local(b.name, b.span, Local{ ty: Ty.Bad, kind: kind, mode: Mode.Read })
+                        }
+                    }
+                }
+                _ => {
+                    c.error("cannot destructure a value of type `{show(vty)}` as a tuple", value.span)
+                    for b in names {
+                        if b.name != "_" {
+                            c.declare_local(b.name, b.span, Local{ ty: Ty.Bad, kind: kind, mode: Mode.Read })
+                        }
+                    }
+                }
+            }
+        }
         Assign(target, op, value) => {
             c.check_assign(target, op, value)
         }
@@ -1904,14 +1969,20 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                     List(item) => {
                         item_ty = item.clone()
                     }
+                    Array(len, item) => {
+                        item_ty = item.clone()
+                    }
                     Bad => {}
                     _ => {
-                        c.error_help("cannot iterate mutably over a value of type `{show(iter_ty)}`", iter.span, "`for mut x in ...` works on mutable lists")
+                        c.error_help("cannot iterate mutably over a value of type `{show(iter_ty)}`", iter.span, "`for mut x in ...` works on mutable lists and arrays")
                     }
                 }
             } else {
                 match iter_ty {
                     List(item) => {
+                        item_ty = item.clone()
+                    }
+                    Array(len, item) => {
                         item_ty = item.clone()
                     }
                     // Receives until the channel is closed.
@@ -2973,6 +3044,25 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         List(items) => {
             ty = c.check_list(items, lit_expected, e.span)
         }
+        Tuple(items) => {
+            var exp_items: []Ty = []
+            if let exp = lit_expected {
+                match untrusted_inner(exp) {
+                    Tuple(xs) => {
+                        if xs.len() == items.len() {
+                            exp_items = xs.clone()
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            var out: []Ty = []
+            for i in 0..items.len() {
+                let hint: ?Ty = if i < exp_items.len() { exp_items[i].clone() } else { none }
+                out.push(c.check_value(items[i], hint))
+            }
+            ty = Ty.Tuple(out)
+        }
         Map(entries) => {
             ty = c.check_map(entries, lit_expected, e.span)
         }
@@ -3044,6 +3134,12 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             }
             match base_ty {
                 List(item) => {
+                    ty = item.clone()
+                    if is_untrusted(given_ty) || by_untrusted {
+                        ty = make_untrusted(item.clone())
+                    }
+                }
+                Array(len, item) => {
                     ty = item.clone()
                     if is_untrusted(given_ty) || by_untrusted {
                         ty = make_untrusted(item.clone())
@@ -3144,6 +3240,7 @@ fn (c: mut Checker) check_none(span: Span, expected: ?Ty) -> Ty {
 
 fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
     var item_ty: ?Ty = none
+    var arr_len = -1
     if let t = expected {
         // An `Untrusted[[]T]` (or `Untrusted[?[]T]`) list is inferred from its inner type.
         let u = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
@@ -3151,9 +3248,17 @@ fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
             List(item) => {
                 item_ty = item.clone()
             }
+            Array(n, item) => {
+                arr_len = n
+                item_ty = item.clone()
+            }
             Optional(inner) => {
                 match inner {
                     List(item) => {
+                        item_ty = item.clone()
+                    }
+                    Array(n, item) => {
+                        arr_len = n
                         item_ty = item.clone()
                     }
                     _ => {}
@@ -3163,8 +3268,14 @@ fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
         }
     }
     if let known = item_ty {
+        if arr_len >= 0 && items.len() != arr_len {
+            c.error("expected {arr_len} elements for `[{arr_len}]{show(known)}`, found {items.len()}", span)
+        }
         for item in items {
             c.check_against(item, known)
+        }
+        if arr_len >= 0 {
+            return Ty.Array(arr_len, known)
         }
         return Ty.List(known)
     }
@@ -4184,6 +4295,16 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
             } else {
                 c.error("struct `{name}` has no field `{field}`", field_span)
             }
+            return Ty.Bad
+        }
+        Tuple(items) => {
+            if let idx = field.parse_int() {
+                if idx >= 0 && idx < items.len() {
+                    let t = items[idx].clone()
+                    return if is_untrusted(given_ty) { make_untrusted(t) } else { t }
+                }
+            }
+            c.error("tuple `{show(base_ty)}` has no element `{field}`", field_span)
             return Ty.Bad
         }
         Bad => {

@@ -499,6 +499,14 @@ fn (g: mut JsGen) int_literal(v: int, span: Span) -> str {
 fn (g: JsGen) resolve(t: TypeExpr) -> Ty {
     return match t.kind {
         List(inner) => Ty.List(g.resolve(inner))
+        Array(len, inner) => Ty.Array(len, g.resolve(inner))
+        Tuple(items) => {
+            var out: []Ty = []
+            for x in items {
+                out.push(g.resolve(x))
+            }
+            Ty.Tuple(out)
+        }
         Optional(inner) => Ty.Optional(g.resolve(inner))
         Result(value, err) => {
             var value_ty = Ty.Unit
@@ -664,6 +672,14 @@ fn (g: JsGen) zero(t: Ty) -> str {
         Str => "\"\""
         Json => "\"\""
         List(item) => "[]"
+        Array(len, item) => "Array.from(\{ length: {len} \}, () => {g.zero(item)})"
+        Tuple(items) => {
+            var zs: []str = []
+            for it in items {
+                zs.push(g.zero(it))
+            }
+            "[{zs.join(", ")}]"
+        }
         Map(key, value) => "new Map()"
         Optional(inner) => "null"
         Untrusted(inner) => g.zero(inner)
@@ -856,6 +872,18 @@ fn (g: mut JsGen) stmt(s: Stmt) {
                 let l = g.declare(name, false)
                 let kw = if mutable { "let" } else { "const" }
                 g.line("{kw} {l} = {js};")
+            }
+        }
+        LetTuple(names, mutable, value) => {
+            let js = g.expr(value)
+            let tmp = g.temp(js)
+            let kw = if mutable { "let" } else { "const" }
+            for i in 0..names.len() {
+                let b = names[i]
+                if b.name != "_" {
+                    let l = g.declare(b.name, false)
+                    g.line("{kw} {l} = {tmp}[{i}];")
+                }
             }
         }
         Assign(target, op, value) => {
@@ -1384,6 +1412,10 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
             let values = g.operands(items)
             return "[{values.join(", ")}]"
         }
+        Tuple(items) => {
+            let values = g.operands(items)
+            return "[{values.join(", ")}]"
+        }
         Ident(name) => {
             if g.info.fn_refs.has(e.id) {
                 return g.fn_value(name)
@@ -1548,6 +1580,12 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
                 }
             }
             let b = g.expr(base)
+            match untrusted_inner(g.info.ty(base)) {
+                Tuple(items) => {
+                    return "{b}[{field}]"
+                }
+                _ => {}
+            }
             return "{b}.{field}"
         }
         Index(base, index) => {
@@ -2186,6 +2224,14 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
             }
             if method == "is_none" {
                 return "({r} === null)"
+            }
+        }
+        Array(len, item) => {
+            if method == "len" {
+                return "{len}"
+            }
+            if method == "is_empty" {
+                return if len == 0 { "true" } else { "false" }
             }
         }
         ErrorT => {

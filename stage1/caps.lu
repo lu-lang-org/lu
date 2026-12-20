@@ -476,6 +476,9 @@ fn (w: mut Walker) block(b: Block) {
             Let(name, name_span, mutable, ty, value) => {
                 w.expr(value)
             }
+            LetTuple(names, mutable, value) => {
+                w.expr(value)
+            }
             Assign(target, op, value) => {
                 w.expr(target)
                 w.expr(value)
@@ -565,6 +568,11 @@ fn (w: mut Walker) expr(e: Expr) {
             }
         }
         List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Tuple(items) => {
             for x in items {
                 w.expr(x)
             }

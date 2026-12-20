@@ -468,6 +468,7 @@ fn block_mentions(block: Block, name: str) -> bool {
 fn stmt_mentions(s: Stmt, name: str) -> bool {
     return match s {
         Let(declared, name_span, mutable, ty, value) => mentions(value, name)
+        LetTuple(names, mutable, value) => mentions(value, name)
         Assign(target, op, value) => mentions(target, name) || mentions(value, name)
         Expr(e) => mentions(e, name)
         Return(value, span) => {
@@ -572,6 +573,7 @@ fn block_breaks(block: Block) -> bool {
             // A nested loop owns its own breaks (none are allowed in headers).
             For(kind, body) => false
             Let(name, name_span, mutable, ty, value) => expr_breaks(value)
+            LetTuple(names, mutable, value) => expr_breaks(value)
             Assign(target, op, value) => expr_breaks(target) || expr_breaks(value)
             Expr(e) => expr_breaks(e)
             Return(value, span) => {

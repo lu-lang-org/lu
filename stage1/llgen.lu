@@ -532,6 +532,14 @@ fn ll_mem(t: Ty) -> str {
             "\{ i8, {ll_mem(value)}, {ll_mem(err)} \}"
         }
         List(item) => LIST_T
+        Array(len, item) => "[{len} x {ll_mem(item)}]"
+        Tuple(items) => {
+            var ps: []str = []
+            for it in items {
+                ps.push(ll_mem(it))
+            }
+            "\{ {ps.join(", ")} \}"
+        }
         Map(key, value) => MAP_T
         _ => ""
     }
@@ -567,6 +575,11 @@ fn (g: LGen) lay(t: Ty) -> Layout {
         Str => Layout{ size: 24, align: 8 }
         Json => Layout{ size: 24, align: 8 }
         List(item) => Layout{ size: 24, align: 8 }
+        Array(len, item) => {
+            let il = g.lay(item)
+            Layout{ size: len * il.size, align: il.align }
+        }
+        Tuple(items) => g.parts_layout(items)
         Map(key, value) => Layout{ size: 64, align: 8 }
         Struct(name, args) => g.struct_layout(name)
         Enum(name, args) => g.enum_layout(name)
@@ -686,6 +699,14 @@ fn (g: mut LGen) supported(t: Ty) -> bool {
         Json => true
         Untrusted(inner) => g.supported(inner)
         List(item) => g.supported(item)
+        Array(len, item) => g.supported(item)
+        Tuple(items) => {
+            var ok = true
+            for it in items {
+                ok = ok && g.supported(it)
+            }
+            ok
+        }
         Map(key, value) => (is_int(key) || is_str(key)) && g.supported(value)
         Struct(name, args) => args.len() == 0 && g.struct_supported(name)
         Enum(name, args) => args.len() == 0 && g.enum_supported(name)

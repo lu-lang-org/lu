@@ -213,6 +213,12 @@ fn (w: mut PureWalker) stmt(s: Stmt) {
                 w.heads.set(name, type_head(t))
             }
         }
+        LetTuple(names, mutable, value) => {
+            w.expr(value)
+            for b in names {
+                w.declare(b.name)
+            }
+        }
         Assign(target, op, value) => {
             w.expr(target)
             w.expr(value)
@@ -344,6 +350,11 @@ fn (w: mut PureWalker) expr(e: Expr) {
             }
         }
         List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Tuple(items) => {
             for x in items {
                 w.expr(x)
             }

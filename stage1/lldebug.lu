@@ -215,6 +215,14 @@ fn (g: mut LGen) di_type(t0: Ty) -> int {
         List(item) => g.di_list(key, t, item)
         Map(k, v) => g.di_map(key, t, k, v)
         Optional(inner) => g.di_parts(key, t, ["some", "value"], [Ty.Bool, inner.clone()])
+        Array(len, item) => g.di_voidptr(key, show(t))
+        Tuple(items) => {
+            var names: []str = []
+            for i in 0..items.len() {
+                names.push("f{i}")
+            }
+            g.di_parts(key, t, names, items)
+        }
         Result(value, err) => if is_unit(value) {
             g.di_parts(key, t, ["ok", "error"], [Ty.Bool, err.clone()])
         } else {

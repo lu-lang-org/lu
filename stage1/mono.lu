@@ -317,6 +317,14 @@ fn type_code(t: Ty) -> str {
         Json => "j"
         Duration => "d"
         List(item) => "L{type_code(item)}"
+        Array(len, item) => "A{len}_{type_code(item)}"
+        Tuple(items) => {
+            var codes = ""
+            for it in items {
+                codes += type_code(it)
+            }
+            "P{items.len()}{codes}"
+        }
         Optional(inner) => "O{type_code(inner)}"
         Untrusted(inner) => "U{type_code(inner)}"
         Result(value, err) => "R{type_code(value)}{type_code(err)}"
@@ -549,6 +557,14 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
             }
         }
         List(inner) => Ty.List(m.ty_of(inner, env))
+        Array(len, inner) => Ty.Array(len, m.ty_of(inner, env))
+        Tuple(items) => {
+            var out: []Ty = []
+            for x in items {
+                out.push(m.ty_of(x, env))
+            }
+            Ty.Tuple(out)
+        }
         Optional(inner) => Ty.Optional(m.ty_of(inner, env))
         Result(value, err) => {
             var v = Ty.Unit
@@ -599,6 +615,14 @@ fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
         Enum(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         Iface(name, args) => TypeKind.Named(if args.len() == 0 { name } else { m.request(name, args, false) })
         List(item) => TypeKind.List(m.type_expr_of(item, span))
+        Array(len, item) => TypeKind.Array(len, m.type_expr_of(item, span))
+        Tuple(items) => {
+            var out: []TypeExpr = []
+            for it in items {
+                out.push(m.type_expr_of(it, span))
+            }
+            TypeKind.Tuple(out)
+        }
         Optional(inner) => TypeKind.Optional(m.type_expr_of(inner, span))
         Untrusted(inner) => TypeKind.App("Untrusted", [m.type_expr_of(inner, span)])
         Result(value, err) => {
@@ -717,6 +741,7 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
             }
             Stmt.Let(name, name_span, mutable, t, m.expr(value, env))
         }
+        LetTuple(names, mutable, value) => Stmt.LetTuple(names.clone(), mutable, m.expr(value, env))
         Assign(target, op, value) => {
             let t = m.expr(target, env)
             Stmt.Assign(t, op, m.expr(value, env))
@@ -952,6 +977,13 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
                 out.push(m.expr(x, env))
             }
             ExprKind.List(out)
+        }
+        Tuple(items) => {
+            var out: []Expr = []
+            for x in items {
+                out.push(m.expr(x, env))
+            }
+            ExprKind.Tuple(out)
         }
         Map(entries) => {
             var out: []MapEntry = []

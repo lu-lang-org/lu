@@ -175,6 +175,8 @@ enum TypeKind {
     /// A generic type with arguments: `Stack[int]`.
     App(name: str, args: []TypeExpr)
     List(inner: TypeExpr)
+    Array(len: int, inner: TypeExpr)
+    Tuple(items: []TypeExpr)
     Optional(inner: TypeExpr)
     Map(key: TypeExpr, value: TypeExpr)
     /// `T!E`: the value type (none for `!E` alone) and the error type
@@ -196,6 +198,7 @@ struct Block {
 
 enum Stmt {
     Let(name: str, name_span: Span, mutable: bool, ty: ?TypeExpr, value: Expr)
+    LetTuple(names: []Binding, mutable: bool, value: Expr)
     /// `op` is `=`, `+=`, `-=`, `*=`, `/=` or `%=`.
     Assign(target: Expr, op: str, value: Expr)
     Expr(e: Expr)
@@ -316,6 +319,7 @@ enum ExprKind {
     Str(segments: []StrSegment)
     None
     List(items: []Expr)
+    Tuple(items: []Expr)
     Map(entries: []MapEntry)
     /// `fallible?`
     Propagate(inner: Expr)

@@ -35,6 +35,8 @@ enum Ty {
     /// A type parameter, inside its generic declaration.
     Param(name: str)
     List(item: Ty)
+    Array(len: int, item: Ty)
+    Tuple(items: []Ty)
     Optional(inner: Ty)
     /// `Untrusted[T]`: data from an untrusted source. Same value as `T`.
     Untrusted(inner: Ty)
@@ -146,6 +148,14 @@ fn same(a: Ty, b: Ty) -> bool {
         }
         List(item) => match b {
             List(other) => same(item, other)
+            _ => false
+        }
+        Array(len, item) => match b {
+            Array(olen, other) => len == olen && same(item, other)
+            _ => false
+        }
+        Tuple(items) => match b {
+            Tuple(other) => same_list(items, other)
             _ => false
         }
         Optional(inner) => match b {
@@ -385,6 +395,8 @@ fn has_untrusted(t: Ty) -> bool {
     return match t {
         Untrusted(inner) => true
         List(item) => has_untrusted(item)
+        Array(len, item) => has_untrusted(item)
+        Tuple(items) => any_ty(items, has_untrusted)
         Optional(inner) => has_untrusted(inner)
         Map(key, value) => has_untrusted(key) || has_untrusted(value)
         Result(value, err) => has_untrusted(value) || has_untrusted(err)
@@ -402,6 +414,14 @@ fn erase_untrusted(t: Ty) -> Ty {
     return match t {
         Untrusted(inner) => erase_untrusted(inner)
         List(item) => Ty.List(erase_untrusted(item))
+        Array(len, item) => Ty.Array(len, erase_untrusted(item))
+        Tuple(items) => {
+            var out: []Ty = []
+            for it in items {
+                out.push(erase_untrusted(it))
+            }
+            Ty.Tuple(out)
+        }
         Optional(inner) => Ty.Optional(erase_untrusted(inner))
         Map(key, value) => Ty.Map(erase_untrusted(key), erase_untrusted(value))
         Result(value, err) => Ty.Result(erase_untrusted(value), erase_untrusted(err))
@@ -465,6 +485,8 @@ fn has_vars(t: Ty) -> bool {
     return match t {
         Var(id) => true
         List(item) => has_vars(item)
+        Array(len, item) => has_vars(item)
+        Tuple(items) => any_ty(items, has_vars)
         Optional(inner) => has_vars(inner)
         Untrusted(inner) => has_vars(inner)
         Map(key, value) => has_vars(key) || has_vars(value)
@@ -489,6 +511,8 @@ fn has_bad(t: Ty) -> bool {
     return match t {
         Bad => true
         List(item) => has_bad(item)
+        Array(len, item) => has_bad(item)
+        Tuple(items) => any_ty(items, has_bad)
         Optional(inner) => has_bad(inner)
         Untrusted(inner) => has_bad(inner)
         Map(key, value) => has_bad(key) || has_bad(value)
@@ -525,6 +549,8 @@ fn subst(t: Ty, env: map[str]Ty) -> Ty {
         Enum(name, args) => Ty.Enum(name, subst_list(args, env))
         Iface(name, args) => Ty.Iface(name, subst_list(args, env))
         List(item) => Ty.List(subst(item, env))
+        Array(len, item) => Ty.Array(len, subst(item, env))
+        Tuple(items) => Ty.Tuple(subst_list(items, env))
         Optional(inner) => Ty.Optional(subst(inner, env))
         Untrusted(inner) => make_untrusted(subst(inner, env))
         Result(value, err) => Ty.Result(subst(value, env), subst(err, env))
@@ -689,6 +715,14 @@ fn show(t: Ty) -> str {
         Iface(name, args) => show_named(name, args)
         Param(name) => name
         List(item) => "[]{show(item)}"
+        Array(len, item) => "[{len}]{show(item)}"
+        Tuple(items) => {
+            var ps: []str = []
+            for it in items {
+                ps.push(show(it))
+            }
+            "({ps.join(", ")})"
+        }
         Optional(inner) => "?{show(inner)}"
         Untrusted(inner) => "Untrusted[{show(inner)}]"
         Map(key, value) => "map[{show(key)}]{show(value)}"
@@ -725,6 +759,14 @@ fn fits(actual: Ty, expected: Ty) -> bool {
     return match actual {
         List(a) => match expected {
             List(b) => fits(a, b)
+            _ => false
+        }
+        Array(la, a) => match expected {
+            Array(lb, b) => la == lb && fits(a, b)
+            _ => false
+        }
+        Tuple(a) => match expected {
+            Tuple(b) => fits_list(a, b)
             _ => false
         }
         Optional(a) => match expected {
@@ -812,6 +854,14 @@ fn type_key(t: Ty) -> str {
         Enum(name, args) => "T{name.len()}{name}"
         Iface(name, args) => "T{name.len()}{name}"
         List(item) => "L{type_key(item)}"
+        Array(len, item) => "A{len}_{type_key(item)}"
+        Tuple(items) => {
+            var keys = ""
+            for it in items {
+                keys += type_key(it)
+            }
+            "P{items.len()}{keys}"
+        }
         Optional(inner) => "O{type_key(inner)}"
         // The same value as its `T`: the same C type and the same generated code.
         Untrusted(inner) => type_key(inner)

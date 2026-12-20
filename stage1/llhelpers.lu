@@ -268,6 +268,18 @@ fn (g: mut LGen) drop_helper(t: Ty) {
             g.drop_at(v, inner)
             g.enter(done)
         }
+        Array(len, item) => {
+            for i in 0..len {
+                let p = g.val("getelementptr inbounds [{len} x {ll_mem(item)}], ptr %p, i64 0, i64 {i}")
+                g.drop_at(p, item)
+            }
+        }
+        Tuple(items) => {
+            for i in 0..items.len() {
+                let p = g.gep_at(t, "%p", i)
+                g.drop_at(p, items[i])
+            }
+        }
         Result(value, err) => {
             // A result with nothing in it (zeros) drops a zero error, which is nothing.
             let flag_p = g.gep_at(t, "%p", 0)
@@ -457,6 +469,20 @@ fn (g: mut LGen) clone_helper(t: Ty) {
             let to = g.gep_at(t, "%out", 1)
             g.clone_into(to, from, inner)
             g.enter(done)
+        }
+        Array(len, item) => {
+            for i in 0..len {
+                let from = g.val("getelementptr inbounds [{len} x {ll_mem(item)}], ptr %src, i64 0, i64 {i}")
+                let to = g.val("getelementptr inbounds [{len} x {ll_mem(item)}], ptr %out, i64 0, i64 {i}")
+                g.clone_into(to, from, item)
+            }
+        }
+        Tuple(items) => {
+            for i in 0..items.len() {
+                let from = g.gep_at(t, "%src", i)
+                let to = g.gep_at(t, "%out", i)
+                g.clone_into(to, from, items[i])
+            }
         }
         Result(value, err) => {
             let from_flag = g.gep_at(t, "%src", 0)

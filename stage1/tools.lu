@@ -327,6 +327,13 @@ fn (g: mut ToolGen) stmt(s: Stmt) -> Stmt {
             g.declare(name)
             Stmt.Let(name, name_span, mutable, ty.clone(), v)
         }
+        LetTuple(names, mutable, value) => {
+            let v = g.expr_of(value)
+            for b in names {
+                g.declare(b.name)
+            }
+            Stmt.LetTuple(names.clone(), mutable, v)
+        }
         Assign(target, op, value) => {
             let t = g.expr_of(target)
             Stmt.Assign(t, op, g.expr_of(value))
@@ -423,6 +430,13 @@ fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
                 out.push(g.expr_of(x))
             }
             ExprKind.List(out)
+        }
+        Tuple(items) => {
+            var out: []Expr = []
+            for x in items {
+                out.push(g.expr_of(x))
+            }
+            ExprKind.Tuple(out)
         }
         Map(entries) => {
             var out: []MapEntry = []
@@ -630,6 +644,7 @@ fn id_block(b: Block, m: int) -> int {
 fn id_stmt(s: Stmt, m: int) -> int {
     return match s {
         Let(name, name_span, mutable, ty, value) => id_expr(value, m)
+        LetTuple(names, mutable, value) => id_expr(value, m)
         Assign(target, op, value) => id_expr(value, id_expr(target, m))
         Expr(e) => id_expr(e, m)
         Return(value, span) => {

@@ -164,6 +164,8 @@ fn c_type(t: Ty) -> str {
         Enum(name, args) => "Lu_{name}"
         Iface(name, args) => "Lu_{name}"
         List(item) => "lu_{type_key(t)}"
+        Array(len, item) => "lu_{type_key(t)}"
+        Tuple(items) => "lu_{type_key(t)}"
         Optional(inner) => "lu_{type_key(t)}"
         Untrusted(inner) => c_type(inner)
         Map(key, value) => "lu_{type_key(t)}"
@@ -187,6 +189,8 @@ fn needs_clone_fn(t: Ty) -> bool {
         Enum(name, args) => true
         Iface(name, args) => true
         List(item) => true
+        Array(len, item) => true
+        Tuple(items) => true
         Optional(inner) => true
         Map(key, value) => true
         Result(value, err) => true
@@ -381,6 +385,20 @@ fn add_composite(t: Ty, set: mut map[str]Ty) {
                 add_composite(inner, mut set)
             }
         }
+        Array(len, item) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                add_composite(item, mut set)
+            }
+        }
+        Tuple(items) => {
+            if !set.has(type_key(t)) {
+                set.set(type_key(t), t.clone())
+                for it in items {
+                    add_composite(it, mut set)
+                }
+            }
+        }
         Untrusted(inner) => {
             add_composite(inner, mut set)
         }
@@ -512,6 +530,8 @@ fn value_nodes(t: Ty) -> []VNode {
         Struct(name, args) => [VNode{ user: true, name: name }]
         Enum(name, args) => [VNode{ user: true, name: name }]
         Optional(inner) => [VNode{ wrapper: t.clone() }]
+        Array(len, item) => [VNode{ wrapper: t.clone() }]
+        Tuple(items) => [VNode{ wrapper: t.clone() }]
         Result(value, err) => [VNode{ wrapper: t.clone() }]
         Untrusted(inner) => []
         // Lists and maps are defined first and hold only pointers.
@@ -583,6 +603,14 @@ fn (g: Gen) lookup(name: str) -> ?CLocal {
 fn (g: Gen) resolve(t: TypeExpr) -> Ty {
     return match t.kind {
         List(inner) => Ty.List(g.resolve(inner))
+        Array(len, inner) => Ty.Array(len, g.resolve(inner))
+        Tuple(items) => {
+            var out: []Ty = []
+            for x in items {
+                out.push(g.resolve(x))
+            }
+            Ty.Tuple(out)
+        }
         Optional(inner) => Ty.Optional(g.resolve(inner))
         Result(value, err) => {
             var value_ty = Ty.Unit
@@ -938,7 +966,14 @@ fn (g: mut Gen) value_type_definitions(composites: []Ty) {
         nodes.push(VNode{ user: true, name: name })
     }
     for t in composites {
-        if is_optional(t) || is_result(t) {
+        let is_val = match t {
+            Optional(inner) => true
+            Result(v, e) => true
+            Array(n, it) => true
+            Tuple(xs) => true
+            _ => false
+        }
+        if is_val {
             nodes.push(VNode{ wrapper: t.clone() })
         }
     }
@@ -954,6 +989,21 @@ fn (g: mut Gen) value_type_definitions(composites: []Ty) {
             match t {
                 Optional(inner) => {
                     g.line("struct {c_type(t)} \{ bool some; {c_type(inner)} value; \};")
+                }
+                Array(len, item) => {
+                    let c = c_type(t)
+                    let ic = c_type(item)
+                    let sz = if len > 0 { len } else { 1 }
+                    g.line("struct {c} \{ {ic} items[{sz}]; \};")
+                    g.line("static inline {ic} *{c}_at({c} *a, int64_t i, int64_t line) \{ if (i < 0 || i >= {len}) \{ lu_index_panic(i, {len}, line); return &a->items[0]; \} return &a->items[i]; \}")
+                    g.line("static inline {ic} {c}_get({c} a, int64_t i, int64_t line) \{ if (i < 0 || i >= {len}) \{ lu_index_panic(i, {len}, line); return a.items[0]; \} return a.items[i]; \}")
+                }
+                Tuple(items) => {
+                    var fs: []str = []
+                    for i in 0..items.len() {
+                        fs.push("{c_type(items[i])} f_{i};")
+                    }
+                    g.line("struct {c_type(t)} \{ {fs.join(" ")} \};")
                 }
                 Result(value, err) => {
                     if is_unit(value) {
@@ -992,6 +1042,16 @@ fn (g: Gen) node_deps(n: VNode) -> []VNode {
         match t {
             Optional(inner) => {
                 deps = value_nodes(inner)
+            }
+            Array(len, item) => {
+                deps = value_nodes(item)
+            }
+            Tuple(items) => {
+                for it in items {
+                    for d in own value_nodes(it) {
+                        deps.push(d)
+                    }
+                }
             }
             Result(value, err) => {
                 deps = value_nodes(value)
@@ -1246,6 +1306,18 @@ fn (g: mut Gen) clone_functions(types: []Ty) {
             Optional(inner) => {
                 if g.clone_needed(inner) {
                     g.line("    if (v.some) r.value = {g.clone_c(inner, "v.value")};")
+                }
+            }
+            Array(len, item) => {
+                if g.clone_needed(item) {
+                    g.line("    for (int64_t i = 0; i < {len}; i++) r.items[i] = {g.clone_c(item, "v.items[i]")};")
+                }
+            }
+            Tuple(items) => {
+                for i in 0..items.len() {
+                    if g.clone_needed(items[i]) {
+                        g.line("    r.f_{i} = {g.clone_c(items[i], "v.f_{i}")};")
+                    }
                 }
             }
             Result(value, err) => {
@@ -1585,6 +1657,30 @@ fn (g: mut Gen) stmt(s: Stmt) {
                 // The temporaries die before the variable starts to live.
                 g.end_temps(true)
                 g.own_local(name_span.start, c_name, t)
+            }
+        }
+        LetTuple(names, mutable, value) => {
+            let value_c = g.expr(value)
+            let vty = untrusted_inner(g.info.final_ty(value))
+            let tmp = g.fresh("t_tup")
+            g.line("{c_type(vty)} {tmp} = {value_c};")
+            g.end_temps(true)
+            match vty {
+                Tuple(items) => {
+                    for i in 0..names.len() {
+                        let b = names[i]
+                        if b.name == "_" {
+                            if needs_drop(g.info, items[i]) {
+                                g.line("\{ {drop_stmt(g.info, items[i], "{tmp}.f_{i}")} \}")
+                            }
+                        } else {
+                            let c_name = g.declare(b.name, false)
+                            g.line("{c_type(items[i])} {c_name} = {tmp}.f_{i};")
+                            g.own_local(b.span.start, c_name, items[i])
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         Assign(target, op, value) => {
@@ -2024,11 +2120,46 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             }
             let list_ty = g.info.ty(iter)
             var item = Ty.Bad
+            var arr_len = -1
             match list_ty {
                 List(i) => {
                     item = i.clone()
                 }
+                Array(n, i) => {
+                    arr_len = n
+                    item = i.clone()
+                }
                 _ => {}
+            }
+            if arr_len >= 0 {
+                let iter_c = if mutable { g.place(iter) } else { g.borrowed(iter) }
+                let t_arr = g.fresh("t_arr")
+                let t_i = g.fresh("t_i")
+                g.line("\{")
+                g.indent += 1
+                if mutable {
+                    g.line("{c_type(list_ty)} *{t_arr} = &{iter_c};")
+                } else {
+                    g.line("{c_type(list_ty)} {t_arr} = {iter_c};")
+                }
+                g.line("for (int64_t {t_i} = 0; {t_i} < {arr_len}; {t_i}++) \{")
+                g.scopes.push({})
+                let x = g.declare(name, mutable)
+                if mutable {
+                    g.line("    {c_type(item)} *{x} = &{t_arr}->items[{t_i}];")
+                } else {
+                    g.line("    {c_type(item)} {x} = {t_arr}.items[{t_i}];")
+                }
+                let mark = g.cleanups.len()
+                g.loops.push(mark)
+                g.block(body)
+                g.end_iteration(mark, body.stmts)
+                g.loops.pop()
+                g.scopes.pop()
+                g.line("\}")
+                g.indent -= 1
+                g.line("\}")
+                return
             }
             // A list that is a temporary dies with the statement.
             let iter_c = if owned { g.expr(iter) } else { g.borrowed(iter) }
@@ -2349,6 +2480,17 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         List(items) => {
             let list_ty = g.info.ty(e)
+            match untrusted_inner(list_ty) {
+                Array(n, item) => {
+                    let seq = g.sequenced_owned(items, [])
+                    let c = c_type(list_ty)
+                    if items.len() == 0 {
+                        return "(({c})\{0\})"
+                    }
+                    return wrap(seq.prelude, "(({c})\{\{{seq.cs.join(", ")}\}\})")
+                }
+                _ => {}
+            }
             if items.len() == 0 {
                 return "(({c_type(list_ty)})\{0\})"
             }
@@ -2363,6 +2505,11 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             let t = g.fresh("t_items")
             let l = c_type(list_ty)
             return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
+        }
+        Tuple(items) => {
+            let tup_ty = g.info.ty(e)
+            let seq = g.sequenced_owned(items, [])
+            return wrap(seq.prelude, "(({c_type(tup_ty)})\{{seq.cs.join(", ")}\})")
         }
         Ident(name) => {
             if g.info.fn_refs.has(e.id) {
@@ -2815,6 +2962,9 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
         }
         Optional(inner) => {
             return if method == "is_some" { "({r}).some" } else { "(!({r}).some)" }
+        }
+        Array(len, item) => {
+            return if method == "len" { "INT64_C({len})" } else { if len == 0 { "true" } else { "false" } }
         }
         ErrorT => {
             return "lu_str_retain(({r}).message)"

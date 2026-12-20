@@ -64,6 +64,14 @@ fn collect_drops(info: Info, t: Ty, seen: mut map[str]bool, out: mut []str) {
         Optional(inner) => {
             collect_drops(info, inner, mut seen, mut out)
         }
+        Array(len, item) => {
+            collect_drops(info, item, mut seen, mut out)
+        }
+        Tuple(items) => {
+            for it in items {
+                collect_drops(info, it, mut seen, mut out)
+            }
+        }
         Result(value, err) => {
             collect_drops(info, value, mut seen, mut out)
             collect_drops(info, err, mut seen, mut out)
@@ -110,6 +118,14 @@ fn needs_drop(info: Info, t: Ty) -> bool {
         Handle(kind, inner) => true
         Untrusted(inner) => needs_drop(info, inner)
         Optional(inner) => needs_drop(info, inner)
+        Array(len, item) => needs_drop(info, item)
+        Tuple(items) => {
+            var any = false
+            for it in items {
+                any = any || needs_drop(info, it)
+            }
+            any
+        }
         Result(value, err) => needs_drop(info, value) || needs_drop(info, err)
         Struct(name, args) => struct_needs_drop(info, name)
         Enum(name, args) => enum_needs_drop(info, name)
@@ -362,6 +378,20 @@ fn (g: mut Gen) drop_function(t: Ty) {
         Optional(inner) => {
             g.line("    if (v->some) \{ {drop_stmt(g.info, inner, "v->value")} \}")
         }
+        Array(len, item) => {
+            let d = drop_stmt(g.info, item, "v->items[i]")
+            if d != "" {
+                g.line("    for (int64_t i = 0; i < {len}; i++) \{ {d} \}")
+            }
+        }
+        Tuple(items) => {
+            for i in 0..items.len() {
+                let d = drop_stmt(g.info, items[i], "v->f_{i}")
+                if d != "" {
+                    g.line("    {d}")
+                }
+            }
+        }
         Fn(params, ret) => {
             g.line("    lu_env_release(v->env);")
         }
@@ -438,6 +468,18 @@ fn (g: mut Gen) dup_function(t: Ty) {
         }
         Optional(inner) => {
             g.line("    if (v.some) v.value = {dup_expr(g.info, inner, "v.value")};")
+        }
+        Array(len, item) => {
+            if needs_dup(g.info, item) {
+                g.line("    for (int64_t i = 0; i < {len}; i++) v.items[i] = {dup_expr(g.info, item, "v.items[i]")};")
+            }
+        }
+        Tuple(items) => {
+            for i in 0..items.len() {
+                if needs_dup(g.info, items[i]) {
+                    g.line("    v.f_{i} = {dup_expr(g.info, items[i], "v.f_{i}")};")
+                }
+            }
         }
         Fn(params, ret) => {
             g.line("    lu_env_retain(v.env);")

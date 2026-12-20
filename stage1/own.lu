@@ -492,6 +492,14 @@ fn (o: mut Owner) stmt(s: Stmt) {
                 o.declare(name, name_span.start, o.local_ty(name_span), Access.Owned)
             }
         }
+        LetTuple(names, mutable, value) => {
+            o.expr(value, true)
+            for b in names {
+                if b.name != "_" {
+                    o.declare(b.name, b.span.start, o.local_ty(b.span), Access.Owned)
+                }
+            }
+        }
         Assign(target, op, value) => {
             // `x = v` takes the value; `x += v` only reads it.
             o.expr(value, op == "=")
@@ -697,6 +705,11 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             }
         }
         List(items) => {
+            for x in items {
+                o.expr(x, true)
+            }
+        }
+        Tuple(items) => {
             for x in items {
                 o.expr(x, true)
             }

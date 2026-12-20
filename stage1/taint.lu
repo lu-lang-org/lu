@@ -49,6 +49,16 @@ fn type_has_untrusted(program: Program, t: TypeExpr, seen: mut []str) -> bool {
         List(inner) => {
             found = type_has_untrusted(program, inner, mut seen)
         }
+        Array(len, inner) => {
+            found = type_has_untrusted(program, inner, mut seen)
+        }
+        Tuple(items) => {
+            for x in items {
+                if type_has_untrusted(program, x, mut seen) {
+                    found = true
+                }
+            }
+        }
         Optional(inner) => {
             found = type_has_untrusted(program, inner, mut seen)
         }
@@ -141,6 +151,16 @@ fn type_carries_text(program: Program, t: TypeExpr, seen: mut []str) -> bool {
         List(inner) => {
             // A list can say whatever it likes with its items and its length (`[]int` encodes text).
             found = true
+        }
+        Array(len, inner) => {
+            found = type_carries_text(program, inner, mut seen)
+        }
+        Tuple(items) => {
+            for x in items {
+                if type_carries_text(program, x, mut seen) {
+                    found = true
+                }
+            }
         }
         Optional(inner) => {
             found = type_carries_text(program, inner, mut seen)
@@ -894,6 +914,12 @@ fn (w: mut TaintWalker) block(b: Block) {
                     w.lets.set(name, value.clone())
                 }
             }
+            LetTuple(names, mutable, value) => {
+                w.expr(value)
+                for b in names {
+                    w.declare(b.name)
+                }
+            }
             Assign(target, op, value) => {
                 w.assigned(target, value)
                 w.expr(target)
@@ -992,6 +1018,11 @@ fn (w: mut TaintWalker) expr(e: Expr) {
             }
         }
         List(items) => {
+            for x in items {
+                w.expr(x)
+            }
+        }
+        Tuple(items) => {
             for x in items {
                 w.expr(x)
             }

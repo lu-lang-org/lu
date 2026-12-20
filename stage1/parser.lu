@@ -679,10 +679,19 @@ fn (p: mut Parser) base_type() -> TypeExpr! {
     }
     if k == Kind.LBracket {
         let start = p.bump()
-        if !p.at(Kind.RBracket) {
-            return p.unsupported_help("fixed-size arrays", p.span(), "use a list: `[]T`")
+        if p.at(Kind.Int) {
+            let neg = p.tokens[p.pos].neg_value
+            let len_span = p.bump()
+            if neg == MIN_INT {
+                return p.fail("array length is too large", len_span)
+            }
+            let len = -neg
+            p.expect(Kind.RBracket, "after array length")?
+            let inner = p.base_type()?
+            let span = join(start, inner.span)
+            return TypeExpr{ kind: TypeKind.Array(len, inner), span: span }
         }
-        p.bump()
+        p.expect(Kind.RBracket, "in list type `[]T`")?
         let inner = p.base_type()?
         let span = join(start, inner.span)
         return TypeExpr{ kind: TypeKind.List(inner), span: span }
@@ -697,7 +706,19 @@ fn (p: mut Parser) base_type() -> TypeExpr! {
         return p.fail_help("nested optional types are not supported", p.span(), "use a single `?T`")
     }
     if k == Kind.LParen {
-        return p.unsupported("tuple types", p.span())
+        let start = p.bump()
+        var items: []TypeExpr = []
+        for !p.at(Kind.RParen) {
+            items.push(p.type_expr()?)
+            if !p.eat(Kind.Comma) {
+                break
+            }
+        }
+        let end = p.expect(Kind.RParen, "to close the tuple type")?
+        if items.len() < 2 {
+            return p.fail("tuple types must have at least two elements", join(start, end))
+        }
+        return TypeExpr{ kind: TypeKind.Tuple(items), span: join(start, end) }
     }
     if k == Kind.Fn {
         let start = p.bump()
@@ -817,7 +838,21 @@ fn (p: mut Parser) let_stmt() -> Stmt! {
     let mutable = p.peek() == Kind.Var
     p.bump()
     if p.at(Kind.LParen) {
-        return p.unsupported("tuple destructuring", p.span())
+        let start = p.bump()
+        var names: []Binding = []
+        for !p.at(Kind.RParen) {
+            names.push(p.ident("variable name")?)
+            if !p.eat(Kind.Comma) {
+                break
+            }
+        }
+        let end = p.expect(Kind.RParen, "to close tuple destructuring")?
+        if names.len() < 2 {
+            return p.fail("tuple destructuring requires at least two names", join(start, end))
+        }
+        p.expect(Kind.Assign, "to initialize the variables")?
+        let value = p.expr()?
+        return Stmt.LetTuple(names, mutable, value)
     }
     let name = p.ident("variable name")?
     var ty: ?TypeExpr = none
@@ -1009,6 +1044,14 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
         let k = p.peek()
         if k == Kind.Dot {
             p.bump()
+            if p.at(Kind.Int) {
+                let neg = p.tokens[p.pos].neg_value
+                let fspan = p.bump()
+                let fname = "{-neg}"
+                let span = join(e.span, fspan)
+                e = p.node(ExprKind.Field(e, fname, fspan), span)
+                continue
+            }
             let field = p.ident("field or method name after `.`")?
             if p.at(Kind.LParen) {
                 let a = p.args()?
@@ -1120,10 +1163,19 @@ fn (p: mut Parser) primary() -> Expr! {
         let saved = p.no_struct_lit
         p.no_struct_lit = false
         let inner = p.expr()?
-        p.no_struct_lit = saved
-        if p.at(Kind.Comma) {
-            return p.unsupported("tuples", p.span())
+        if p.eat(Kind.Comma) {
+            var items: []Expr = [inner]
+            for !p.at(Kind.RParen) {
+                items.push(p.expr()?)
+                if !p.eat(Kind.Comma) {
+                    break
+                }
+            }
+            p.no_struct_lit = saved
+            let end = p.expect(Kind.RParen, "to close the tuple")?
+            return p.node(ExprKind.Tuple(items), join(span, end))
         }
+        p.no_struct_lit = saved
         p.expect(Kind.RParen, "to close the parenthesis")?
         return inner
     }
@@ -1607,6 +1659,14 @@ fn looks_like_type(t: TypeExpr) -> bool {
             all
         }
         List(inner) => looks_like_type(inner)
+        Array(len, inner) => looks_like_type(inner)
+        Tuple(items) => {
+            var ok = true
+            for x in items {
+                ok = ok && looks_like_type(x)
+            }
+            ok
+        }
         Optional(inner) => looks_like_type(inner)
         Result(value, err) => {
             var ok = true

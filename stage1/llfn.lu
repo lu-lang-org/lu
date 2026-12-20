@@ -85,6 +85,33 @@ fn (g: mut LGen) stmt(s: Stmt) {
                 g.own_local(slot, t)
             }
         }
+        LetTuple(names, mutable, value) => {
+            let t = untrusted_inner(g.vty(value))
+            let v = g.ev(value)
+            g.end_temps()
+            match t {
+                Tuple(items) => {
+                    for i in 0..names.len() {
+                        let b = names[i]
+                        let fp = g.gep_at(t, v, i)
+                        if b.name == "_" {
+                            g.drop_at(fp, items[i])
+                        } else {
+                            let slot = g.alloca_ty(items[i])
+                            if ll_scalar(items[i]) != "" {
+                                let fv = g.load_v(fp, items[i])
+                                g.store_v(slot, items[i], fv)
+                            } else {
+                                g.copy_agg(slot, fp, items[i])
+                            }
+                            g.declare(b.name, LLocal{ addr: slot, ty: items[i].clone() })
+                            g.own_local(slot, items[i])
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         Assign(target, op, value) => {
             g.assign(target, op, value)
         }
@@ -412,8 +439,13 @@ fn (g: mut LGen) for_stmt(kind: ForKind, body: Block) {
 fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, body: Block) {
     g.at = name_span.start
     var item = Ty.Bad
+    var arr_len = -1
     match g.ety(iter) {
         List(x) => {
+            item = x.clone()
+        }
+        Array(n, x) => {
+            arr_len = n
             item = x.clone()
         }
         Handle(kind, inner) => {
@@ -426,6 +458,37 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         }
     }
     if !g.ty_ok(item) {
+        return
+    }
+    if arr_len >= 0 {
+        let arr = g.place_of(iter)
+        let idx = g.alloca("i64", 8)
+        g.at = name_span.start
+        g.store(idx, "i64", "0")
+        let head = g.label("each")
+        let inside = g.label("do")
+        let step = g.label("step")
+        let done = g.label("endeach")
+        g.enter(head)
+        let at = g.load(idx, "i64")
+        let more = g.val("icmp slt i64 {at}, {arr_len}")
+        g.term("br i1 {more}, label %{inside}, label %{done}")
+        g.open(inside)
+        let cell = g.val("getelementptr inbounds [{arr_len} x {ll_mem(item)}], ptr {arr}, i64 0, i64 {at}")
+        g.enter_scope()
+        g.declare(name, LLocal{ addr: cell, ty: item.clone() })
+        let mark = g.cleanups.len()
+        g.loops.push(LoopCtx{ brk: done, cont: step, mark: mark })
+        g.block(body)
+        g.end_scope(mark)
+        g.loops.pop()
+        g.leave_scope()
+        g.enter(step)
+        let again = g.load(idx, "i64")
+        let next = g.val("add nsw i64 {again}, 1")
+        g.store(idx, "i64", next)
+        g.term("br label %{head}")
+        g.open(done)
         return
     }
     let list_ty = Ty.List(item.clone())
@@ -497,6 +560,7 @@ fn expr_kind(e: Expr) -> str {
         Str(segments) => { return "string" }
         None => { return "`none`" }
         List(items) => { return "list" }
+        Tuple(items) => { return "tuple" }
         Map(entries) => { return "map" }
         Propagate(inner) => { return "`?`" }
         Or(value, binding, handler) => { return "`or`" }
@@ -705,7 +769,16 @@ fn (g: mut LGen) addr(e: Expr) -> str {
                 g.fail("an enum variant")
                 return "null"
             }
-            let bt = g.ety(base)
+            let bt = untrusted_inner(g.ety(base))
+            match bt {
+                Tuple(items) => {
+                    let b = g.place_of(base)
+                    let idx = name.parse_int() ?? 0
+                    g.at = e.span.start
+                    return g.gep_at(bt, b, idx)
+                }
+                _ => {}
+            }
             let sname = type_name(bt) ?? ""
             if !is_struct(bt) {
                 g.fail("a field of `{show(bt)}`")
@@ -717,8 +790,13 @@ fn (g: mut LGen) addr(e: Expr) -> str {
         }
         Index(base, index) => {
             var item = Ty.Bad
-            match g.ety(base) {
+            var arr_len = -1
+            match untrusted_inner(g.ety(base)) {
                 List(x) => {
+                    item = x.clone()
+                }
+                Array(n, x) => {
+                    arr_len = n
                     item = x.clone()
                 }
                 _ => {
@@ -729,6 +807,17 @@ fn (g: mut LGen) addr(e: Expr) -> str {
             let b = g.place_of(base)
             let i = g.ev(index)
             g.at = e.span.start
+            if arr_len >= 0 {
+                let outside = g.val("icmp uge i64 {i}, {arr_len}")
+                let failing = g.label("panic")
+                let fine = g.label("ok")
+                g.term("br i1 {outside}, label %{failing}, label %{fine}")
+                g.open(failing)
+                g.call_rt("index_panic", "i64 {i}, i64 {arr_len}, i64 {site_of(position(g.lt, e.span.start))}")
+                g.panic_exit()
+                g.open(fine)
+                return g.val("getelementptr inbounds [{arr_len} x {ll_mem(item)}], ptr {b}, i64 0, i64 {i}")
+            }
             let len_p = g.gep_list(b, 1)
             let len = g.load(len_p, "i64")
             let outside = g.val("icmp uge i64 {i}, {len}")
@@ -977,6 +1066,28 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         List(items) => {
             return g.list_lit(e, items)
         }
+        Tuple(items) => {
+            let t = untrusted_inner(g.ety(e))
+            let slot = g.new_slot(t)
+            var vals: []str = []
+            var held: []str = []
+            for x in items {
+                let v = g.ev(x)
+                g.hold_operand(v, g.vty(x), mut held)
+                vals.push(v)
+            }
+            g.release_operands(held)
+            match t {
+                Tuple(tys) => {
+                    for i in 0..vals.len() {
+                        let fp = g.gep_at(t, slot, i)
+                        g.store_v(fp, tys[i], vals[i])
+                    }
+                }
+                _ => {}
+            }
+            return slot
+        }
         Map(entries) => {
             return g.map_lit(e, entries)
         }
@@ -1083,8 +1194,13 @@ fn (g: mut LGen) list_lit(e: Expr, items: []Expr) -> str {
         return "null"
     }
     var item = Ty.Bad
-    match t {
+    var arr_len = -1
+    match untrusted_inner(t) {
         List(x) => {
+            item = x.clone()
+        }
+        Array(n, x) => {
+            arr_len = n
             item = x.clone()
         }
         _ => {}
@@ -1093,6 +1209,21 @@ fn (g: mut LGen) list_lit(e: Expr, items: []Expr) -> str {
     let n = items.len()
     if n == 0 {
         g.clear(slot, t)
+        return slot
+    }
+    if arr_len >= 0 {
+        var vals: []str = []
+        var held: []str = []
+        for x in items {
+            let v = g.ev(x)
+            g.hold_operand(v, g.vty(x), mut held)
+            vals.push(v)
+        }
+        g.release_operands(held)
+        for i in 0..n {
+            let fp = g.val("getelementptr inbounds [{arr_len} x {ll_mem(item)}], ptr {slot}, i64 0, i64 {i}")
+            g.store_v(fp, item, vals[i])
+        }
         return slot
     }
     // The items come first: a `?` among them leaves before anything is allocated.
@@ -1838,6 +1969,12 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
                 }
                 return g.val("xor i1 {some}, true")
             }
+        }
+        Array(len, item) => {
+            if method == "len" {
+                return "{len}"
+            }
+            return if len == 0 { "true" } else { "false" }
         }
         ErrorT => {
             if method == "message" {

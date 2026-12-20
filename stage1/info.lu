@@ -446,6 +446,14 @@ fn (i: Info) is_copy(t: Ty) -> bool {
         Optional(inner) => i.is_copy(inner)
         Untrusted(inner) => i.is_copy(inner)
         Result(value, err) => i.is_copy(value) && i.is_copy(err)
+        Array(len, item) => i.is_copy(item)
+        Tuple(items) => {
+            var ok = true
+            for it in items {
+                ok = ok && i.is_copy(it)
+            }
+            ok
+        }
         _ => false
     }
 }
@@ -621,6 +629,13 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
                 return read_method([], Ty.Bool)
             }
             return none
+        }
+        Array(len, item) => {
+            return match name {
+                "len" => read_method([], Ty.Int)
+                "is_empty" => read_method([], Ty.Bool)
+                _ => none
+            }
         }
         ErrorT => {
             if name == "message" {

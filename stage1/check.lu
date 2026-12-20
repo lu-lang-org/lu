@@ -467,11 +467,14 @@ fn (c: Checker) receiver_type_params(receiver: Param) -> []TypeParam {
 
 fn (c: mut Checker) collect_method(f: FnDecl) {
     if let receiver = f.receiver {
-        if f.type_params.len() > 0 {
-            c.error_help("methods cannot declare their own type parameters yet", f.type_params[0].span, "use a function instead, or the type parameters of the receiver")
-        }
         let recv_params = c.receiver_type_params(receiver)
-        let saved = c.enter_type_params(recv_params, false)
+        // The type parameters of the method itself come after the receiver's
+        // (`fn (s: Seq[T]) map[U](...)`), and may have bounds.
+        var all_params = recv_params.clone()
+        for p in f.type_params {
+            all_params.push(p.clone())
+        }
+        let saved = c.enter_type_params(all_params, f.type_params.len() > 0)
         let recv_ty = c.resolve_type(receiver.ty)
         if (is_struct(recv_ty) || is_enum_ty(recv_ty)) && type_args(recv_ty).len() != recv_params.len() {
             c.error_help("the receiver of a method must use type parameters", receiver.ty.span, "write it like `(s: Stack[T])`; methods for one instantiation, like `Stack[int]`, are not supported")
@@ -489,7 +492,10 @@ fn (c: mut Checker) collect_method_in_scope(f: FnDecl, receiver: Param, recv_ty:
                 c.error("`clone` is built in for every type and cannot be redefined", f.name_span)
                 return
             }
-            let sig = c.fn_sig(f)
+            // The method's own type parameters are already in scope, after the receiver's.
+            var plain = f.clone()
+            plain.type_params = []
+            let sig = c.fn_sig(plain)
             if f.name == "drop" {
                 c.check_drop_method(f, receiver, sig, type_name)
             }
@@ -503,9 +509,9 @@ fn (c: mut Checker) collect_method_in_scope(f: FnDecl, receiver: Param, recv_ty:
                 c.error("method `{f.name}` is declared more than once for `{type_name}`", f.name_span)
                 return
             }
-            var tps: []TypeParamInfo = []
-            for p in recv_params {
-                tps.push(TypeParamInfo{ name: p.name, bounds: [] })
+            let tps = c.type_params.clone()
+            if f.type_params.len() > 0 && f.name == "drop" {
+                c.error("the `drop` method cannot have type parameters", f.type_params[0].span)
             }
             c.info.methods.set(key, MethodSig{ recv_mode: receiver.mode, type_params: tps, params: sig.params, ret: sig.ret })
         } else if !is_bad(recv_ty) {
@@ -741,6 +747,9 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
                 if iface_borrows[i] && !(i < own_borrows.len() && own_borrows[i]) {
                     return "its method `{im.name}` declares parameter {i + 1} with a type parameter where `{iface_name}` takes a function; declare it with the function type"
                 }
+            }
+            if decl.type_params.len() > type_args(t).len() {
+                return "its method `{im.name}` has type parameters of its own, which an interface method cannot"
             }
             let found = instantiate_method(decl, t)
             if !same_sig(found, wanted) {
@@ -1550,6 +1559,10 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
         if let m = c.info.method(tn, f.name) {
             params = m.params
             ret = m.ret
+            // The type parameters of the method itself, with their bounds.
+            if f.type_params.len() > 0 {
+                c.type_params = m.type_params.clone()
+            }
         } else {
             return
         }
@@ -4863,6 +4876,17 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             return c.check_untrusted_method(e, receiver, recv_ty, method, span, args)
         }
     }
+    // A method with type parameters of its own (`s.map(f)` on a `Seq[T]`): they
+    // are solved from the arguments, as for a generic function.
+    if !untrusted_recv {
+        if let tn = type_name(recv_ty) {
+            if let raw = c.info.method(tn, method) {
+                if raw.type_params.len() > type_args(recv_ty).len() {
+                    return c.check_generic_method(e, receiver, recv_ty, raw, method, span, args)
+                }
+            }
+        }
+    }
     // `xs.map(f)`: the result type comes from `f`.
     var mapped = false
     var found: ?MethodSig = none
@@ -5090,6 +5114,57 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     return Ty.Bad
 }
 
+/// A call of a method that declares type parameters of its own, after the
+/// receiver's: the receiver's type arguments are known, the method's own are
+/// solved from the arguments (a function literal's `-> U` gives `U`). The
+/// expansion of generics (`mono.lu`) turns the call into one of a function.
+fn (c: mut Checker) check_generic_method(e: Expr, receiver: Expr, recv_ty: Ty, raw: MethodSig, method: str, span: Span, args: []Arg) -> Ty {
+    let tn = type_name(recv_ty) ?? ""
+    let what = "`{show(recv_ty)}.{method}`"
+    let names = param_names(raw.type_params)
+    let env = c.start_inst(what, names, [], span) ?? {}
+    let given = type_args(recv_ty)
+    for i in 0..given.len() {
+        if i < names.len() {
+            c.unify_types(env.get(names[i]) ?? Ty.Bad, given[i])
+        }
+    }
+    var params: []ParamSig = []
+    for p in raw.params {
+        params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
+    }
+    c.info.arg_modes.set(receiver.id, raw.recv_mode)
+    if raw.recv_mode == Mode.Mut {
+        c.check_place_help(receiver, "`{method}` modifies its receiver, so it needs a `var`")
+    }
+    let before = c.diags.len()
+    c.lift_args = true
+    c.check_args(what, span, params, fn_borrows(raw.params), args)
+    let args_untrusted = c.args_tainted
+    var operands: []Operand = [Operand{ is_mut: raw.recv_mode == Mode.Mut, e: receiver.clone() }]
+    for a in args {
+        operands.push(Operand{ is_mut: a.mut_mark, e: a.e.clone() })
+    }
+    c.check_exclusivity(operands, true)
+    if args_untrusted {
+        if let w = c.purity.impure.get("{tn}.{method}") {
+            c.impure_call_error(what, span, w)
+        }
+    }
+    var quiet = c.diags.len() > before
+    if !quiet {
+        for i in given.len()..names.len() {
+            if has_vars(c.resolve_vars(env.get(names[i]) ?? Ty.Bad)) && !quiet {
+                quiet = true
+                c.error_help("cannot infer the type parameter `{names[i]}` of {what}", span, "it must follow from the arguments: write the result type of a function you pass (`fn(x) -> int \{ ... \}`) or give an argument of that type")
+            }
+        }
+    }
+    let inst = c.finish_inst(e.id, what, raw.type_params, env, span, quiet)
+    let ret = subst(raw.ret, param_map(names, inst))
+    return if args_untrusted { lift(ret) } else { ret }
+}
+
 /// What to say when a method is called on a `Weak[T]` that does not exist.
 fn weak_method_help(recv_ty: Ty) -> ?str {
     match recv_ty {
@@ -5143,7 +5218,14 @@ fn (c: mut Checker) check_untrusted_method(e: Expr, receiver: Expr, recv_ty: Ty,
         var named = false
         var user: ?MethodSig = none
         if let tn = type_name(recv_ty) {
-            if c.info.method(tn, method).is_some() {
+            if let raw = c.info.method(tn, method) {
+                if raw.type_params.len() > type_args(recv_ty).len() {
+                    c.error_help("`{show(Ty.Untrusted(recv_ty.clone()))}.{method}` has type parameters of its own, which untrusted data cannot be given", span, "vouch for the value with `.trust(\"why\")` first")
+                    for a in args {
+                        c.check_value(a.e, none)
+                    }
+                    return Ty.Bad
+                }
                 user_key = "{tn}.{method}"
                 user = c.method_sig(recv_ty, method)
             }

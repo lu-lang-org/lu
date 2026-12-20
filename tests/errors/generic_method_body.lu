@@ -1,0 +1,17 @@
+// error: this value must have a JSON form, but `chan[int]` does not
+import "std/durable"
+
+struct Box[T] {
+    v: T
+}
+
+fn (b: Box[T]) keep[U](run: Run, make: fn() -> U!) -> U! {
+    return run.step("kept", make)
+}
+
+fn main() -> ! {
+    let run = durable.run(durable.files("runs"), "a", "1")?
+    let b = Box{ v: 1 }
+    let numbers = b.keep(run, fn() -> []int! { return [1, 2] })?
+    let events = b.keep(run, fn() -> chan[int]! { return chan[int](1) })?
+}

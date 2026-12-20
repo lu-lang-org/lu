@@ -1,0 +1,13 @@
+// error: cannot infer the type parameter `U` of `Box[int].make`
+struct Box[T] {
+    v: T
+}
+
+fn (b: Box[T]) make[U]() -> []U {
+    return []
+}
+
+fn main() {
+    let a = Box{ v: 1 }
+    let c = a.make()
+}

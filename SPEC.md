@@ -591,6 +591,8 @@ fn (u: own User) into_name() -> str {  // consuming receiver
 
 Receivers are not marked at the call site (`user.birthday()`); the compiler requires `user` to be a `var`.
 
+A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. Interface methods cannot be generic, and a type whose method has type parameters of its own does not meet an interface that declares a method of that name.
+
 ### Enums and match
 
 Enums are sum types. Each variant has no payload or a list of named fields. Values are built with the enum name: `Shape.Circle(2.0)`, `Shape.Empty`.

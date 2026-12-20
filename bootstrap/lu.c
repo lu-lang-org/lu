@@ -43555,7 +43555,7 @@ static bool lu_fn_same_tokens(lu_str l_a_15674, lu_str l_b_15675) {
 static bool lu_m_3Fmt_ender(Lu_Fmt l_f_15699, int64_t l_i_15700) {
     LU_STACK_CHECK();
     Lu_Kind l_k_15701 = lu_LT4Kind_get((l_f_15699).f_kinds, l_i_15700, 34359738498);
-    if (((((((((l_k_15701).tag == (lu_mk_4Kind_Ident()).tag) || ((l_k_15701).tag == (lu_mk_4Kind_Int()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_Duration()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_Str()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_True()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_False()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_None()).tag))) {
+    if (((((((((((l_k_15701).tag == (lu_mk_4Kind_Ident()).tag) || ((l_k_15701).tag == (lu_mk_4Kind_Int()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_Float()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_Rune()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_Duration()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_Str()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_True()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_False()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_None()).tag))) {
         return true;
     }
     if (((((l_k_15701).tag == (lu_mk_4Kind_RParen()).tag) || ((l_k_15701).tag == (lu_mk_4Kind_RBracket()).tag)) || ((l_k_15701).tag == (lu_mk_4Kind_RBrace()).tag))) {

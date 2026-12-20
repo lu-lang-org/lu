@@ -146,6 +146,16 @@ fn c_param(mode: Mode, t: Ty, name: str) -> str {
 fn c_type(t: Ty) -> str {
     return match t {
         Int => "int64_t"
+        I8 => "int8_t"
+        I16 => "int16_t"
+        I32 => "int32_t"
+        U8 => "uint8_t"
+        U16 => "uint16_t"
+        U32 => "uint32_t"
+        U64 => "uint64_t"
+        F32 => "float"
+        F64 => "double"
+        Rune => "uint32_t"
         Duration => "int64_t"
         Bool => "bool"
         Str => "lu_str"
@@ -605,18 +615,8 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
             Ty.Handle(kind, g.resolve(args[0]))
         }
         Named(name) => {
-            if name == "Error" {
-                Ty.ErrorT
-            } else if name == "int" {
-                Ty.Int
-            } else if name == "bool" {
-                Ty.Bool
-            } else if name == "str" {
-                Ty.Str
-            } else if name == "Json" {
-                Ty.Json
-            } else if name == "Duration" {
-                Ty.Duration
+            if let p = primitive_ty(name) {
+                p
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
@@ -798,6 +798,12 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
                 let t = g.info.consts.get(decl.name) ?? Ty.Bad
                 let value = match decl.value.kind {
                     Int(v) => int_literal(v)
+                    Float(text) => if is_f32(t) { "{text}f" } else { text }
+                    Rune(cp) => "UINT32_C({cp})"
+                    Unary(op, inner) => match inner.kind {
+                        Float(text) => if is_f32(t) { "-{text}f" } else { "-{text}" }
+                        _ => ""
+                    }
                     Duration(ms) => int_literal(ms)
                     Bool(b) => "{b}"
                     Str(segments) => {
@@ -1633,21 +1639,59 @@ fn (g: mut Gen) stmt(s: Stmt) {
     }
 }
 
+fn int_sfx(t: Ty) -> str {
+    return match t {
+        I8 => "_i8"
+        I16 => "_i16"
+        I32 => "_i32"
+        U8 => "_u8"
+        U16 => "_u16"
+        U32 => "_u32"
+        U64 => "_u64"
+        _ => ""
+    }
+}
+
+fn c_arith(op: str, ty: Ty, a: str, b: str, line: int) -> str {
+    let t = untrusted_inner(ty)
+    if is_f32(t) {
+        if op == "%" {
+            return "fmodf({a}, {b})"
+        }
+        return "((float)({a} {op} {b}))"
+    }
+    if is_f64(t) {
+        if op == "%" {
+            return "fmod({a}, {b})"
+        }
+        return "({a} {op} {b})"
+    }
+    let base = match op {
+        "+" => "lu_add"
+        "-" => "lu_sub"
+        "*" => "lu_mul"
+        "/" => "lu_div"
+        _ => "lu_rem"
+    }
+    return "{base}{int_sfx(t)}({a}, {b}, {line})"
+}
+
 fn combine(op: str, target_ty: Ty, current: str, v: str, line: int) -> str {
     if op == "=" {
         return v
     }
-    if op == "+=" && is_str(target_ty) {
+    let t = untrusted_inner(target_ty)
+    if op == "+=" && is_str(t) {
         return "lu_str_concat({current}, {v})"
     }
-    let name = match op {
-        "+=" => "lu_add"
-        "-=" => "lu_sub"
-        "*=" => "lu_mul"
-        "/=" => "lu_div"
-        _ => "lu_rem"
+    let bin = match op {
+        "+=" => "+"
+        "-=" => "-"
+        "*=" => "*"
+        "/=" => "/"
+        _ => "%"
     }
-    return "{name}({current}, {v}, {line})"
+    return c_arith(bin, t, current, v, line)
 }
 
 fn (g: mut Gen) assign(target: Expr, op: str, value: Expr) {
@@ -2228,7 +2272,25 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
     g.hold_qq = false
     match e.kind {
         Int(v) => {
-            return int_literal(v)
+            let t = untrusted_inner(g.info.ty(e))
+            if is_int(t) || is_duration(t) {
+                return int_literal(v)
+            }
+            return "(({c_type(t)}){int_literal(v)})"
+        }
+        Float(text) => {
+            let t = untrusted_inner(g.info.ty(e))
+            if is_f32(t) {
+                return "((float){text})"
+            }
+            return "((double){text})"
+        }
+        Rune(cp) => {
+            return "UINT32_C({cp})"
+        }
+        Cast(value, ty) => {
+            let target = untrusted_inner(g.info.ty(e))
+            return "(({c_type(target)})({g.expr(value)}))"
         }
         Duration(ms) => {
             return int_literal(ms)
@@ -2350,7 +2412,11 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         Unary(op, operand) => {
             if op == "-" {
-                return "lu_neg({g.expr(operand)}, {line})"
+                let t = untrusted_inner(g.info.ty(operand))
+                if is_float(t) {
+                    return "(-({g.expr(operand)}))"
+                }
+                return "lu_neg{int_sfx(t)}({g.expr(operand)}, {line})"
             }
             return "(!{g.expr(operand)})"
         }
@@ -2478,6 +2544,8 @@ fn (g: mut Gen) scope_expr(body: Block, line: int) -> str {
     let sc = g.fresh("t_scope")
     let saved = g.begin_flat()
     g.line("lu_scope {sc} = \{0\};")
+    if g.unwinds() {
+    }
     g.task_scopes.push(sc)
     // The locals of the body die after the tasks are done with them.
     g.scopes.push({})
@@ -2635,6 +2703,14 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
     if method == "clone" {
         return g.clone_c(recv_ty, r)
     }
+    if is_any_int(recv_ty) {
+        let sfx = if is_int(recv_ty) { "_i64" } else { int_sfx(recv_ty) }
+        return match method {
+            "wrapping_add" => "lu_wadd{sfx}({r}, {cs[1]})"
+            "wrapping_sub" => "lu_wsub{sfx}({r}, {cs[1]})"
+            _ => "lu_wmul{sfx}({r}, {cs[1]})"
+        }
+    }
     match recv_ty {
         Handle(kind, inner) => {
             return g.handle_method(recv_ty, kind, inner, method, cs, line)
@@ -2642,6 +2718,13 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
         List(item) => {
             if method == "filter" || method == "find" || method == "any" || method == "all" {
                 return g.list_loop(item, method, recv_ty, cs)
+            }
+            if method == "to_str" {
+                let tb = g.fresh("t_b")
+                let tr = g.fresh("t_r")
+                let ts = g.fresh("t_s")
+                let res_t = c_type(fallible(Ty.Str))
+                return "(\{ {c_type(recv_ty)} {tb} = {r}; {res_t} {tr} = \{0\}; if (lu_utf8_validate({tb}.ptr, {tb}.len)) \{ lu_str {ts} = lu_str_new({tb}.len); if ({tb}.len > 0) memcpy((uint8_t *){ts}.ptr, {tb}.ptr, (size_t){tb}.len); {tr}.ok = true; {tr}.value = {ts}; \} else \{ {tr}.ok = false; {tr}.err = (lu_error)\{LU_STR(\"invalid UTF-8\", 13)\}; \} {tr}; \})"
             }
             return match method {
                 "len" => "({r}).len"
@@ -2659,6 +2742,25 @@ fn (g: mut Gen) builtin_method_call(recv_ty: Ty, method: str, cs: []str, line: i
             if method == "parse_int" {
                 let t = g.fresh("t_parsed")
                 return "(\{ int64_t {t} = 0; bool {t}_ok = lu_str_parse_int({r}, &{t}); ({opt_int})\{{t}_ok, {t}\}; \})"
+            }
+            if method == "parse_float" {
+                let t = g.fresh("t_parsed")
+                let opt_f64 = c_type(Ty.Optional(Ty.F64))
+                return "(\{ double {t} = 0.0; bool {t}_ok = lu_str_parse_float({r}, &{t}); ({opt_f64})\{{t}_ok, {t}\}; \})"
+            }
+            if method == "bytes" {
+                let ts = g.fresh("t_s")
+                let to = g.fresh("t_out")
+                let ti = g.fresh("t_i")
+                let lt = c_type(Ty.List(Ty.U8))
+                return "(\{ lu_str {ts} = {r}; {lt} {to} = \{0\}; for (int64_t {ti} = 0; {ti} < {ts}.len; {ti}++) {lt}_push(&{to}, {ts}.ptr[{ti}]); {to}; \})"
+            }
+            if method == "runes" {
+                let ts = g.fresh("t_s")
+                let to = g.fresh("t_out")
+                let ti = g.fresh("t_i")
+                let lt = c_type(Ty.List(Ty.Rune))
+                return "(\{ lu_str {ts} = {r}; {lt} {to} = \{0\}; int64_t {ti} = 0; while ({ti} < {ts}.len) {lt}_push(&{to}, lu_utf8_next({ts}.ptr, {ts}.len, &{ti})); {to}; \})"
             }
             return match method {
                 "len" => "({r}).len"
@@ -3293,23 +3395,15 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
         }
         return "(\{ {c_type(opt_ty)} {t} = {lc}; {t}.some ? {present} : ({rc}); \})"
     }
-    let operand_ty = g.info.ty(left)
+    let operand_ty = untrusted_inner(g.info.ty(left))
     let seq = g.sequenced([left.clone(), right.clone()], [true, true])
     let a = seq.cs[0]
     let b = seq.cs[1]
     var body = ""
     if op == "+" && is_str(operand_ty) {
         body = "lu_str_concat({a}, {b})"
-    } else if op == "+" {
-        body = "lu_add({a}, {b}, {line})"
-    } else if op == "-" {
-        body = "lu_sub({a}, {b}, {line})"
-    } else if op == "*" {
-        body = "lu_mul({a}, {b}, {line})"
-    } else if op == "/" {
-        body = "lu_div({a}, {b}, {line})"
-    } else if op == "%" {
-        body = "lu_rem({a}, {b}, {line})"
+    } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+        body = c_arith(op, operand_ty, a, b, line)
     } else if op == "==" && is_str(operand_ty) {
         body = "lu_str_eq({a}, {b})"
     } else if op == "!=" && is_str(operand_ty) {
@@ -3324,8 +3418,20 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
 
 fn (g: Gen) as_str(e: Expr, c: str) -> str {
     let t = untrusted_inner(g.info.final_ty(e))
-    if is_int(t) {
-        return "lu_int_to_str({c})"
+    if is_signed_int(t) {
+        return "lu_int_to_str((int64_t)({c}))"
+    }
+    if is_unsigned_int(t) {
+        return "lu_uint_to_str((uint64_t)({c}))"
+    }
+    if is_f32(t) {
+        return "lu_f32_to_str({c})"
+    }
+    if is_f64(t) {
+        return "lu_f64_to_str({c})"
+    }
+    if is_rune(t) {
+        return "lu_rune_to_str({c})"
     }
     if is_bool(t) {
         return "lu_bool_to_str({c})"
@@ -3874,7 +3980,8 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
             for i in 0..arms.len() {
                 let cond = match arms[i].pattern.kind {
                     Wildcard => ""
-                    Int(v) => "{s} == {int_literal(v)}"
+                    Int(v) => "{s} == (({c_type(scrut_ty)}){int_literal(v)})"
+                    Rune(cp) => "{s} == UINT32_C({cp})"
                     Bool(b) => "{s} == {b}"
                     Str(text) => "lu_str_eq({s}, {str_literal(text)})"
                     Variant(name, has_bindings, bindings) => "{s}.tag == {tag(enum_name, name)}"
@@ -4047,6 +4154,7 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "close" => "lu_sock_close({cs[0]})"
         "shutdown" => "lu_sock_shutdown({cs[0]})"
         "timeout" => "lu_sock_timeout({cs[0]}, {cs[1]})"
+        "hung_up" => "lu_sock_hung_up({cs[0]})"
         "lower" => "lu_lower_ascii({cs[0]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"

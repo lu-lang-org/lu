@@ -276,6 +276,7 @@ struct Pattern {
 enum PatternKind {
     Wildcard
     Int(value: int)
+    Rune(value: int)
     Str(text: str)
     Bool(value: bool)
     /// `Name` (`has_bindings` false) or `Name(a, _, c)`.
@@ -296,6 +297,10 @@ enum SelectKind {
 
 enum ExprKind {
     Int(value: int)
+    Float(text: str)
+    Rune(value: int)
+    /// `expr as Type`
+    Cast(value: Expr, ty: TypeExpr)
     /// A duration literal (`30s`), in milliseconds.
     Duration(ms: int)
     Bool(value: bool)

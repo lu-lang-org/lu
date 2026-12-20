@@ -18,6 +18,12 @@
 enum RtTy {
     /// `int64_t`
     I64
+    /// `uint64_t`, passed as `i64`
+    U64
+    /// `float`
+    F32
+    /// `double`
+    F64
     /// `bool`, passed as `int64_t`
     Bool
     /// A pointer.
@@ -102,6 +108,10 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("index_panic", "lu_index_panic", RtTy.Void, [RtTy.I64, RtTy.I64, RtTy.I64], ends),
         rt_fn("print", "lu_print", RtTy.Void, [RtTy.Str], false),
         rt_fn("int_to_str", "lu_int_to_str", RtTy.Str, [RtTy.I64], false),
+        rt_fn("uint_to_str", "lu_uint_to_str", RtTy.Str, [RtTy.U64], false),
+        rt_fn("f32_to_str", "lu_f32_to_str", RtTy.Str, [RtTy.F32], false),
+        rt_fn("f64_to_str", "lu_f64_to_str", RtTy.Str, [RtTy.F64], false),
+        rt_fn("rune_to_str", "lu_rune_to_str", RtTy.Str, [RtTy.U64], false),
         rt_fn("duration_to_str", "lu_duration_to_str", RtTy.Str, [RtTy.I64], false),
         rt_fn("bool_to_str", "lu_bool_to_str", RtTy.Str, [RtTy.Bool], false),
         rt_fn("str_join", "lu_str_join", RtTy.Str, [RtTy.I64, RtTy.Ptr], false),
@@ -139,6 +149,10 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("map_remove", "lu_hl_map_remove", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
         rt_fn("str_find", "lu_str_find", RtTy.I64, [RtTy.Str, RtTy.Str], false),
         rt_fn("str_parse_int", "lu_str_parse_int", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("str_parse_float", "lu_str_parse_float", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("str_bytes", "lu_hl_str_bytes", RtTy.List, [RtTy.Str], false),
+        rt_fn("str_runes", "lu_hl_str_runes", RtTy.List, [RtTy.Str], false),
+        rt_fn("bytes_to_str", "lu_hl_bytes_to_str", RtTy.Bool, [RtTy.List, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("main_fail", "lu_hl_main_fail", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("fs_read_file", "lu_fs_read_file", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("fs_write_file", "lu_fs_write_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
@@ -150,6 +164,9 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("buf_str", "lu_hl_buf_str", RtTy.Str, [RtTy.Ptr], false),
         rt_fn("jenc_s", "lu_jenc_s", RtTy.Void, [RtTy.Ptr, RtTy.Str], false),
         rt_fn("jenc_i", "lu_jenc_i", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("jenc_u64", "lu_jenc_u64", RtTy.Void, [RtTy.Ptr, RtTy.U64], false),
+        rt_fn("jenc_f32", "lu_jenc_f32", RtTy.Void, [RtTy.Ptr, RtTy.F32], false),
+        rt_fn("jenc_f64", "lu_jenc_f64", RtTy.Void, [RtTy.Ptr, RtTy.F64], false),
         rt_fn("jenc_b", "lu_jenc_b", RtTy.Void, [RtTy.Ptr, RtTy.Bool], false),
         rt_fn("jp_new", "lu_hl_jp_new", RtTy.Void, [RtTy.Ptr, RtTy.Str], false),
         rt_fn("jp_skip", "lu_jp_skip", RtTy.Bool, [RtTy.Ptr], false),
@@ -161,6 +178,15 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("jp_null", "lu_jp_null", RtTy.Bool, [RtTy.Ptr], false),
         rt_fn("jdec_s", "lu_jdec_s", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("jdec_i", "lu_jdec_i", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_n1", "lu_jdec_n1", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_n2", "lu_jdec_n2", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_n4", "lu_jdec_n4", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_u1", "lu_jdec_u1", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_u2", "lu_jdec_u2", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_u4", "lu_jdec_u4", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_u8", "lu_jdec_u8", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_f4", "lu_jdec_f4", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("jdec_f8", "lu_jdec_f8", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("jdec_b", "lu_jdec_b", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("jdec_raw", "lu_jdec_raw", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("jp_error", "lu_hl_jp_error", RtTy.Str, [RtTy.Ptr], false),
@@ -231,6 +257,7 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
+        rt_fn("hung_up", "lu_sock_hung_up", RtTy.Bool, [RtTy.I64], false),
         rt_fn("lower_ascii", "lu_lower_ascii", RtTy.Str, [RtTy.Str], false),
         rt_fn("utf8_valid", "lu_hl_utf8_valid", RtTy.Bool, [RtTy.Str], false),
         rt_fn("percent_decode", "lu_percent_decode", RtTy.Str, [RtTy.Str], false),
@@ -260,6 +287,9 @@ fn rt_table(unwind: bool) -> []RtFn {
 fn rt_ir(t: RtTy) -> str {
     return match t {
         I64 => "i64"
+        U64 => "i64"
+        F32 => "float"
+        F64 => "double"
         Bool => "i64"
         Ptr => "ptr"
         Str => "ptr"
@@ -302,6 +332,18 @@ fn rt_wrapper(f: RtFn) -> str {
                 params.push("int64_t a{i}")
                 args.push("a{i}")
             }
+            U64 => {
+                params.push("int64_t a{i}")
+                args.push("(uint64_t)a{i}")
+            }
+            F32 => {
+                params.push("float a{i}")
+                args.push("a{i}")
+            }
+            F64 => {
+                params.push("double a{i}")
+                args.push("a{i}")
+            }
             Bool => {
                 params.push("int64_t a{i}")
                 args.push("a{i} != 0")
@@ -327,6 +369,18 @@ fn rt_wrapper(f: RtFn) -> str {
     match f.ret {
         I64 => {
             ret = "int64_t"
+            body = "return {call};"
+        }
+        U64 => {
+            ret = "int64_t"
+            body = "return (int64_t){call};"
+        }
+        F32 => {
+            ret = "float"
+            body = "return {call};"
+        }
+        F64 => {
+            ret = "double"
             body = "return {call};"
         }
         Bool => {
@@ -559,6 +613,34 @@ fn shim_helpers() -> []str {
     c.push("    if (kind) lu_hl_map_insert_k(map, key, val, 1, (int64_t)sizeof(lu_str), vsize);\n")
     c.push("    else lu_hl_map_insert_k(map, key, val, 0, (int64_t)sizeof(int64_t), vsize);\n")
     c.push("\}\n\n")
+    c.push("static lu_ll_list lu_hl_str_bytes(lu_str s) \{\n")
+    c.push("    lu_ll_list out = \{0, 0, 0\};\n")
+    c.push("    if (s.len > 0) \{\n")
+    c.push("        out.ptr = lu_alloc(s.len);\n")
+    c.push("        memcpy(out.ptr, s.ptr, (size_t)s.len);\n")
+    c.push("        out.len = s.len; out.cap = s.len;\n")
+    c.push("    \}\n")
+    c.push("    return out;\n")
+    c.push("\}\n")
+    c.push("static lu_ll_list lu_hl_str_runes(lu_str s) \{\n")
+    c.push("    lu_ll_list out = \{0, 0, 0\};\n")
+    c.push("    int64_t pos = 0;\n")
+    c.push("    while (pos < s.len) \{\n")
+    c.push("        uint32_t cp = lu_utf8_next(s.ptr, s.len, &pos);\n")
+    c.push("        lu_hl_list_push(&out, &cp, 4);\n")
+    c.push("    \}\n")
+    c.push("    return out;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_bytes_to_str(lu_ll_list b, lu_str *out, lu_error *err) \{\n")
+    c.push("    if (!lu_utf8_validate((const uint8_t *)b.ptr, b.len)) \{\n")
+    c.push("        *err = (lu_error)\{LU_STR(\"invalid UTF-8\", 13)\};\n")
+    c.push("        return false;\n")
+    c.push("    \}\n")
+    c.push("    lu_str s = lu_str_new(b.len);\n")
+    c.push("    if (b.len > 0) memcpy((uint8_t *)s.ptr, b.ptr, (size_t)b.len);\n")
+    c.push("    *out = s;\n")
+    c.push("    return true;\n")
+    c.push("\}\n")
     return c
 }
 

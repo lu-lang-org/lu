@@ -224,6 +224,22 @@ fn generate_js(program: Program, info: Info, map: SourceMap, r: Reach, entry: st
                         Int(v) => {
                             value = g.int_literal(v, c.value.span)
                         }
+                        Float(text) => {
+                            let ct = g.info.consts.get(c.name) ?? Ty.F64
+                            value = if is_f32(ct) { "Math.fround({text})" } else { text }
+                        }
+                        Rune(cp) => {
+                            value = "{cp}"
+                        }
+                        Unary(op, inner) => {
+                            match inner.kind {
+                                Float(text) => {
+                                    let ct = g.info.consts.get(c.name) ?? Ty.F64
+                                    value = if is_f32(ct) { "Math.fround(-{text})" } else { "-{text}" }
+                                }
+                                _ => {}
+                            }
+                        }
                         Duration(ms) => {
                             value = g.int_literal(ms, c.value.span)
                         }
@@ -515,18 +531,8 @@ fn (g: JsGen) resolve(t: TypeExpr) -> Ty {
             Ty.Handle(kind, g.resolve(args[0]))
         }
         Named(name) => {
-            if name == "Error" {
-                Ty.ErrorT
-            } else if name == "int" {
-                Ty.Int
-            } else if name == "bool" {
-                Ty.Bool
-            } else if name == "str" {
-                Ty.Str
-            } else if name == "Json" {
-                Ty.Json
-            } else if name == "Duration" {
-                Ty.Duration
+            if let p = primitive_ty(name) {
+                p
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
@@ -641,6 +647,16 @@ fn (g: mut JsGen) clone_of(t: Ty, js: str) -> str {
 fn (g: JsGen) zero(t: Ty) -> str {
     return match t {
         Int => "0"
+        I8 => "0"
+        I16 => "0"
+        I32 => "0"
+        U8 => "0"
+        U16 => "0"
+        U32 => "0"
+        U64 => "0"
+        F32 => "0"
+        F64 => "0"
+        Rune => "0"
         Duration => "0"
         Bool => "false"
         Str => "\"\""
@@ -897,16 +913,15 @@ fn (g: mut JsGen) assign(target: Expr, op: str, value: Expr) {
         }
         if op == "+=" && is_str(target_ty) {
             new = "({current} + {v})"
-        } else if op == "+=" {
-            new = "$add({current}, {v}, {site})"
-        } else if op == "-=" {
-            new = "$sub({current}, {v}, {site})"
-        } else if op == "*=" {
-            new = "$mul({current}, {v}, {site})"
-        } else if op == "/=" {
-            new = "$div({current}, {v}, {site})"
         } else {
-            new = "$rem({current}, {v}, {site})"
+            let bin = match op {
+                "+=" => "+"
+                "-=" => "-"
+                "*=" => "*"
+                "/=" => "/"
+                _ => "%"
+            }
+            new = js_arith(bin, target_ty, current, v, site)
         }
     }
     g.write_place(place, new)
@@ -1258,6 +1273,44 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
         Int(v) => {
             return g.int_literal(v, e.span)
         }
+        Float(text) => {
+            let t = untrusted_inner(g.info.ty(e))
+            if is_f32(t) {
+                return "Math.fround({text})"
+            }
+            return text
+        }
+        Rune(cp) => {
+            return "{cp}"
+        }
+        Cast(value, ty) => {
+            let v = g.expr(value)
+            let src = untrusted_inner(g.info.ty(value))
+            let dst = untrusted_inner(g.info.ty(e))
+            if is_bool(src) {
+                return "({v} ? 1 : 0)"
+            }
+            if is_f32(dst) {
+                return "Math.fround({v})"
+            }
+            if is_f64(dst) {
+                return "Number({v})"
+            }
+            if is_rune(dst) {
+                return "$wrap_bits({v}, 32, false)"
+            }
+            if is_any_int(dst) {
+                let bits = int_bits(dst)
+                if bits == 64 && is_signed_int(dst) && is_float(src) {
+                    return "Math.trunc({v})"
+                }
+                if bits == 64 && is_signed_int(dst) {
+                    return "$wrap_bits({v}, 64, true)"
+                }
+                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)})"
+            }
+            return v
+        }
         Duration(ms) => {
             return g.int_literal(ms, e.span)
         }
@@ -1389,7 +1442,18 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
         }
         Unary(op, operand) => {
             if op == "-" {
-                return "$neg({g.expr(operand)})"
+                let ot = untrusted_inner(g.info.ty(operand))
+                let v = g.expr(operand)
+                if is_f32(ot) {
+                    return "Math.fround(-({v}))"
+                }
+                if is_f64(ot) {
+                    return "(-({v}))"
+                }
+                if is_int(ot) || is_duration(ot) {
+                    return "$neg({v})"
+                }
+                return "$ineg({v}, {js_min(ot)}, {js_max(ot)}, {g.site(e.span.start)})"
             }
             return "(!{g.expr(operand)})"
         }
@@ -1574,8 +1638,17 @@ fn (g: mut JsGen) call(e: Expr, callee: str, args: []Arg, site: str) -> str {
 
 fn (g: JsGen) as_str(e: Expr, js: str) -> str {
     let t = untrusted_inner(g.info.final_ty(e))
-    if is_int(t) || is_bool(t) {
+    if is_any_int(t) || is_bool(t) {
         return "String({js})"
+    }
+    if is_f32(t) {
+        return "$f32str({js})"
+    }
+    if is_f64(t) {
+        return "$fstr({js})"
+    }
+    if is_rune(t) {
+        return "String.fromCodePoint({js})"
     }
     if is_duration(t) {
         return "$duration_str({js})"
@@ -1684,22 +1757,14 @@ fn (g: mut JsGen) binary(op: str, l: Expr, r: Expr, site: str) -> str {
         g.line("\}")
         return res
     }
-    let operand_ty = g.info.ty(l)
+    let operand_ty = untrusted_inner(g.info.ty(l))
     let v = g.operands([l.clone(), r.clone()])
     let a = v[0]
     let b = v[1]
     if op == "+" && is_str(operand_ty) {
         return "({a} + {b})"
-    } else if op == "+" {
-        return "$add({a}, {b}, {site})"
-    } else if op == "-" {
-        return "$sub({a}, {b}, {site})"
-    } else if op == "*" {
-        return "$mul({a}, {b}, {site})"
-    } else if op == "/" {
-        return "$div({a}, {b}, {site})"
-    } else if op == "%" {
-        return "$rem({a}, {b}, {site})"
+    } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
+        return js_arith(op, operand_ty, a, b, site)
     } else if op == "==" {
         return "({a} === {b})"
     } else if op == "!=" {
@@ -1968,6 +2033,15 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
     if method == "clone" {
         return g.clone_of(recv_ty, r)
     }
+    if is_any_int(recv_ty) {
+        let bits = int_bits(recv_ty)
+        let signed = if is_signed_int(recv_ty) { "true" } else { "false" }
+        return match method {
+            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed})"
+            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed})"
+            _ => "$wmul({r}, {v[1]}, {bits}, {signed})"
+        }
+    }
     match recv_ty {
         List(item) => {
             if method == "len" {
@@ -2008,6 +2082,9 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
             if method == "all" {
                 return g.yield_call("$lall({r}, {v[1]})")
             }
+            if method == "to_str" {
+                return "$bytes_to_str({r})"
+            }
         }
         Str => {
             if method == "len" {
@@ -2045,6 +2122,15 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
             }
             if method == "parse_int" {
                 return "$parse_int({r})"
+            }
+            if method == "parse_float" {
+                return "$parse_float({r})"
+            }
+            if method == "bytes" {
+                return "$str_bytes({r})"
+            }
+            if method == "runes" {
+                return "$str_runes({r})"
             }
         }
         Optional(inner) => {
@@ -2334,6 +2420,9 @@ fn (g: mut JsGen) match_chain(e: Expr, tmp: str) {
                     }
                     Int(v) => {
                         cond = "{s} === {v}"
+                    }
+                    Rune(cp) => {
+                        cond = "{s} === {cp}"
                     }
                     Bool(b) => {
                         cond = "{s} === {b}"
@@ -2694,8 +2783,14 @@ fn (g: mut JsGen) json_call(e: Expr, args: []Arg) -> str {
 }
 
 fn (g: mut JsGen) json_enc(t: Ty, v: str) -> str {
-    if is_int(t) || is_duration(t) {
+    if is_any_int(t) || is_duration(t) {
         return "String({v})"
+    }
+    if is_f32(t) {
+        return "$jenc_f({v}, true)"
+    }
+    if is_f64(t) {
+        return "$jenc_f({v}, false)"
     }
     if is_bool(t) {
         return "({v} ? \"true\" : \"false\")"
@@ -2715,6 +2810,15 @@ fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
     if is_int(t) || is_duration(t) {
         return "{p}.int()"
     }
+    if is_any_int(t) {
+        return "{p}.intRange({js_min(t)}, {js_max(t)})"
+    }
+    if is_f32(t) {
+        return "{p}.float(true)"
+    }
+    if is_f64(t) {
+        return "{p}.float(false)"
+    }
     if is_bool(t) {
         return "{p}.bool()"
     }
@@ -2731,12 +2835,68 @@ fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
 
 /// A decoder function for a type: `(p) => value`, undefined on failure.
 fn (g: mut JsGen) json_decoder(t: Ty) -> str {
-    if is_int(t) || is_duration(t) || is_bool(t) || is_str(t) || is_json(t) {
+    if is_numeric(t) || is_duration(t) || is_bool(t) || is_str(t) || is_json(t) {
         return "(p) => {g.json_dec(t, "p")}"
     }
     let key = type_key(t)
     g.json.set(key, t.clone())
     return "jd_{key}"
+}
+
+fn js_min(t: Ty) -> str {
+    return match t {
+        I8 => "-128"
+        I16 => "-32768"
+        I32 => "-2147483648"
+        U8 => "0"
+        U16 => "0"
+        U32 => "0"
+        U64 => "0"
+        _ => "-$MAX"
+    }
+}
+
+fn js_max(t: Ty) -> str {
+    return match t {
+        I8 => "127"
+        I16 => "32767"
+        I32 => "2147483647"
+        U8 => "255"
+        U16 => "65535"
+        U32 => "4294967295"
+        U64 => "$MAX"
+        _ => "$MAX"
+    }
+}
+
+fn js_arith(op: str, ty: Ty, a: str, b: str, site: str) -> str {
+    let t = untrusted_inner(ty)
+    if is_f32(t) {
+        return "Math.fround({a} {op} {b})"
+    }
+    if is_f64(t) {
+        return "({a} {op} {b})"
+    }
+    if is_int(t) || is_duration(t) {
+        let fn_name = match op {
+            "+" => "$add"
+            "-" => "$sub"
+            "*" => "$mul"
+            "/" => "$div"
+            _ => "$rem"
+        }
+        return "{fn_name}({a}, {b}, {site})"
+    }
+    if op == "%" {
+        return "$irem({a}, {b}, {site})"
+    }
+    let fn_name = match op {
+        "+" => "$iadd"
+        "-" => "$isub"
+        "*" => "$imul"
+        _ => "$idiv"
+    }
+    return "{fn_name}({a}, {b}, {js_min(t)}, {js_max(t)}, {site})"
 }
 
 // --------------------------------------------------------------- helpers

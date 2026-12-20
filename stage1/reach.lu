@@ -51,7 +51,7 @@ fn reach_fn_key(f: FnDecl) -> str {
 }
 
 fn is_std_module(name: str) -> bool {
-    return name == "fs" || name == "os" || name == "io" || name == "time" || name == "http" || name == "ai" || name == "mock" || name == "ui" || name == "durable" || name == "budget"
+    return name == "fs" || name == "os" || name == "io" || name == "time" || name == "http" || name == "ai" || name == "mock" || name == "ui" || name == "durable" || name == "budget" || name == "task"
 }
 
 /// The text before the first `__` of a name, and the rest.
@@ -377,6 +377,11 @@ fn (w: mut RefWalker) expr(e: Expr) {
     w.refs_of(e)
     match e.kind {
         Int(v) => {}
+        Float(t) => {}
+        Rune(cp) => {}
+        Cast(inner, ty) => {
+            w.expr(inner)
+        }
         Duration(ms) => {}
         Bool(b) => {}
         None => {}

@@ -165,6 +165,12 @@ fn print_tokens(result: LexResult) {
             Int => {
                 line += " " + magnitude(t.neg_value)
             }
+            Float => {
+                line += " " + t.text
+            }
+            Rune => {
+                line += " {t.neg_value}"
+            }
             Duration => {
                 line += " " + magnitude(t.neg_value) + "ms"
             }

@@ -117,6 +117,83 @@ function $neg(a) {
     return a === 0 ? 0 : -a;
 }
 
+function $ichk(r, min, max, site) {
+    if (r < min || r > max) $overflow(site);
+    return r === 0 ? 0 : r;
+}
+function $iadd(a, b, min, max, site) { return $ichk(a + b, min, max, site); }
+function $isub(a, b, min, max, site) { return $ichk(a - b, min, max, site); }
+function $imul(a, b, min, max, site) { return $ichk(a * b, min, max, site); }
+function $idiv(a, b, min, max, site) {
+    if (b === 0) $panic("division by zero", site);
+    return $ichk(Math.trunc(a / b), min, max, site);
+}
+function $irem(a, b, site) {
+    if (b === 0) $panic("division by zero", site);
+    const r = a % b;
+    return r === 0 ? 0 : r;
+}
+function $ineg(a, min, max, site) { return $ichk(-a, min, max, site); }
+
+function $wrap_bits(v, bits, signed) {
+    const bv = BigInt(Math.trunc(v));
+    const w = signed ? BigInt.asIntN(bits, bv) : BigInt.asUintN(bits, bv);
+    return Number(w);
+}
+function $wadd(a, b, bits, signed) {
+    const w = signed ? BigInt.asIntN(bits, BigInt(a) + BigInt(b)) : BigInt.asUintN(bits, BigInt(a) + BigInt(b));
+    return Number(w);
+}
+function $wsub(a, b, bits, signed) {
+    const w = signed ? BigInt.asIntN(bits, BigInt(a) - BigInt(b)) : BigInt.asUintN(bits, BigInt(a) - BigInt(b));
+    return Number(w);
+}
+function $wmul(a, b, bits, signed) {
+    const w = signed ? BigInt.asIntN(bits, BigInt(a) * BigInt(b)) : BigInt.asUintN(bits, BigInt(a) * BigInt(b));
+    return Number(w);
+}
+
+function $fstr(v) {
+    if (Number.isNaN(v)) return "NaN";
+    if (v === Infinity) return "Inf";
+    if (v === -Infinity) return "-Inf";
+    if (v === 0) return "0";
+    return String(Number(v.toPrecision(15)));
+}
+function $f32str(v) {
+    if (Number.isNaN(v)) return "NaN";
+    if (v === Infinity) return "Inf";
+    if (v === -Infinity) return "-Inf";
+    if (v === 0) return "0";
+    return String(Number(Math.fround(v).toPrecision(7)));
+}
+function $jenc_f(v, f32) {
+    if (!Number.isFinite(v)) return "null";
+    return f32 ? $f32str(v) : $fstr(v);
+}
+
+function $parse_float(s) {
+    if (s.length === 0 || s.length > 128 || /\s/.test(s[0]) || /\s/.test(s[s.length - 1])) return null;
+    const v = Number(s);
+    return Number.isFinite(v) ? v : null;
+}
+function $str_bytes(s) {
+    return Array.from($enc.encode(s));
+}
+function $str_runes(s) {
+    const out = [];
+    for (const ch of s) out.push(ch.codePointAt(0));
+    return out;
+}
+const $dec_fatal = new TextDecoder("utf-8", { fatal: true });
+function $bytes_to_str(arr) {
+    try {
+        return $ok($dec_fatal.decode(new Uint8Array(arr)));
+    } catch (_) {
+        return $fail($error("invalid UTF-8"));
+    }
+}
+
 // --------------------------------------------------------------------- strings
 // Offsets are UTF-8 bytes, as in native code. ASCII strings need no
 // conversion; for the others, the last string's bytes are kept.
@@ -1606,6 +1683,20 @@ class $JP {
         const v = Number((s[start] === 45 ? "-" : "") + digits);
         if (!Number.isSafeInteger(v)) return this.fail("integer too large") || undefined;
         return v === 0 ? 0 : v;
+    }
+    intRange(min, max) {
+        const v = this.int();
+        if (v === undefined) return undefined;
+        if (v < min || v > max) return this.fail("integer out of range") || undefined;
+        return v;
+    }
+    float(f32) {
+        this.ws();
+        const start = this.pos;
+        if (!this.number()) return undefined;
+        const text = $dec.decode(this.s.subarray(start, this.pos));
+        const v = Number(text);
+        return f32 ? Math.fround(v) : v;
     }
     bool() {
         if (this.word("true")) return true;

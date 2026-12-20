@@ -98,6 +98,8 @@ fn (g: mut LGen) block_ty(t: Ty) -> str {
             }
             if g.unwind {
                 fields.push("ptr")
+                fields.push("ptr")
+                fields.push("i8")
             }
         } else if kind == HandleKind.Mutex {
             fields = ["i64", "[96 x i8]", ll_mem(inner)]
@@ -332,7 +334,7 @@ fn (g: mut LGen) taskrun_helper(t: Ty) {
         if ll_scalar(inner) != "" {
             let sc = ll_scalar(inner)
             let r = g.val("call {sc} {target}(ptr {env})")
-            g.store(rp, ll_mem(inner), r)
+            g.store_v(rp, inner, r)
         } else {
             g.ins("call void {target}(ptr {rp}, ptr {env})")
         }
@@ -364,6 +366,9 @@ fn (g: mut LGen) scope_expr(e: Expr, body: Block) -> str {
     let sc = g.alloca("%lu_scope", 8)
     g.at = e.span.start
     g.ins("store %lu_scope zeroinitializer, ptr {sc}")
+    if g.unwind {
+        // The scope's token: the tasks spawned in it hang from it.
+    }
     g.task_scopes.push(sc)
     // The locals of the body die after the tasks are done with them.
     g.enter_scope()
@@ -749,7 +754,7 @@ fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret
         if has_value(inner) {
             let rp = g.blk_field(recv_ty, blk, 6)
             if ll_scalar(inner) != "" {
-                result = g.load(rp, ll_mem(inner))
+                result = g.load_v(rp, inner)
             } else {
                 result = g.new_slot(inner)
                 g.copy_agg(result, rp, inner)
@@ -772,7 +777,7 @@ fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret
             }
             var out = ""
             if ll_scalar(inner) != "" {
-                out = g.load(value, ll_mem(inner))
+                out = g.load_v(value, inner)
             } else {
                 out = g.new_slot(inner)
                 g.clone_into(out, value, inner)
@@ -823,7 +828,7 @@ fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret
     if kind == HandleKind.Shared {
         let value = g.blk_field(recv_ty, blk, 2)
         if ll_scalar(inner) != "" {
-            return g.load(value, ll_mem(inner))
+            return g.load_v(value, inner)
         }
         let out = g.new_slot(inner)
         g.clone_into(out, value, inner)
@@ -871,7 +876,7 @@ fn (g: mut LGen) handle_with(e: Expr, receiver: Expr, args: []Arg) -> str {
             g.call_rt("mutex_lock", "ptr {lock}, i64 {site}")
         }
     } else if ll_scalar(inner) != "" {
-        let loaded = g.load(value, ll_mem(inner))
+        let loaded = g.load_v(value, inner)
         arg = Op{ ty: ll_scalar(inner), v: loaded }
     }
     g.at = e.span.start

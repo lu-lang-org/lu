@@ -75,7 +75,7 @@ struct PureWalker {
 /// anything may run (a type parameter, an interface...).
 fn type_head(t: TypeExpr) -> str {
     return match t.kind {
-        Named(name) => if name == "int" || name == "bool" || name == "str" { "#builtin" } else { name }
+        Named(name) => if primitive_ty(name).is_some() { "#builtin" } else { name }
         App(name, args) => name
         List(inner) => "#builtin"
         Optional(inner) => "#builtin"
@@ -304,6 +304,11 @@ fn (w: mut PureWalker) closure(c: Closure) {
 fn (w: mut PureWalker) expr(e: Expr) {
     match e.kind {
         Int(v) => {}
+        Float(t) => {}
+        Rune(cp) => {}
+        Cast(inner, ty) => {
+            w.expr(inner)
+        }
         Duration(ms) => {}
         Bool(b) => {}
         None => {}

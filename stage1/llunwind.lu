@@ -246,7 +246,7 @@ fn (g: mut LGen) task_wait_unwinding(recv_ty: Ty, inner: Ty, joining: bool, hand
     g.drop_at(handle, recv_ty)
     var out = slot
     if !joining && has_value(inner) && ll_scalar(inner) != "" {
-        out = g.load(slot, ll_mem(inner))
+        out = g.load_v(slot, inner)
     }
     if !joining {
         g.pan_check()

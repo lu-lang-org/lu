@@ -26,6 +26,22 @@ fn (g: mut LGen) jenc_call(buf: str, vp: str, t: Ty) {
     if is_int(u) || is_duration(u) {
         let v = g.load(vp, "i64")
         g.call_rt("jenc_i", "ptr {buf}, i64 {v}")
+    } else if is_signed_int(u) {
+        let sc = ll_scalar(u)
+        let v = g.load_v(vp, u)
+        let wide = g.val("sext {sc} {v} to i64")
+        g.call_rt("jenc_i", "ptr {buf}, i64 {wide}")
+    } else if is_unsigned_int(u) {
+        let sc = ll_scalar(u)
+        let v = g.load_v(vp, u)
+        let wide = if sc == "i64" { v } else { g.val("zext {sc} {v} to i64") }
+        g.call_rt("jenc_u64", "ptr {buf}, i64 {wide}")
+    } else if is_f32(u) {
+        let v = g.load_v(vp, u)
+        g.call_rt("jenc_f32", "ptr {buf}, float {v}")
+    } else if is_f64(u) {
+        let v = g.load_v(vp, u)
+        g.call_rt("jenc_f64", "ptr {buf}, double {v}")
     } else if is_bool(u) {
         let v = g.load(vp, "i8")
         let wide = g.val("zext i1 {v} to i64")
@@ -46,6 +62,8 @@ fn (g: mut LGen) jdec_call(p: str, out: str, t: Ty) -> str {
     var name = ""
     if is_int(u) || is_duration(u) {
         name = "jdec_i"
+    } else if is_numeric(u) {
+        name = "jdec_{type_key(u)}"
     } else if is_bool(u) {
         name = "jdec_b"
     } else if is_str(u) {

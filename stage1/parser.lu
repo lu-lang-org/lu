@@ -215,6 +215,8 @@ fn (p: Parser) describe() -> str {
     return match p.peek() {
         Ident => "identifier `{p.tokens[p.pos].text}`"
         Int => "integer `{magnitude(p.tokens[p.pos].neg_value)}`"
+        Float => "float `{p.tokens[p.pos].text}`"
+        Rune => "rune"
         Duration => "duration `{magnitude(p.tokens[p.pos].neg_value)}ms`"
         Str => "string literal"
         Semi => "end of statement"
@@ -919,7 +921,7 @@ fn precedence(k: Kind) -> int {
 }
 
 fn (p: mut Parser) binary(min_prec: int) -> Expr! {
-    var left = p.unary()?
+    var left = p.cast()?
     for {
         let k = p.peek()
         let prec = precedence(k)
@@ -932,6 +934,16 @@ fn (p: mut Parser) binary(min_prec: int) -> Expr! {
         left = p.node(ExprKind.Binary(k.text(), left, right), span)
     }
     return left
+}
+
+fn (p: mut Parser) cast() -> Expr! {
+    var e = p.unary()?
+    for p.eat(Kind.As) {
+        let ty = p.type_expr()?
+        let span = join(e.span, ty.span)
+        e = p.node(ExprKind.Cast(e, ty), span)
+    }
+    return e
 }
 
 fn (p: mut Parser) unary() -> Expr! {
@@ -1021,6 +1033,16 @@ fn (p: mut Parser) primary() -> Expr! {
             return p.fail("integer literal is too large for `int`", span)
         }
         return p.node(ExprKind.Int(-neg), span)
+    }
+    if k == Kind.Float {
+        let text = p.tokens[p.pos].text
+        p.bump()
+        return p.node(ExprKind.Float(text), span)
+    }
+    if k == Kind.Rune {
+        let cp = p.tokens[p.pos].neg_value
+        p.bump()
+        return p.node(ExprKind.Rune(cp), span)
     }
     if k == Kind.Duration {
         let neg = p.tokens[p.pos].neg_value
@@ -1432,6 +1454,10 @@ fn (p: mut Parser) pattern() -> Pattern! {
             return p.fail("integer literal is too large for `int`", start)
         }
         kind = PatternKind.Int(-neg)
+    } else if k == Kind.Rune {
+        let cp = p.tokens[p.pos].neg_value
+        p.bump()
+        kind = PatternKind.Rune(cp)
     } else if k == Kind.Minus {
         p.bump()
         if !p.at(Kind.Int) {
@@ -1571,7 +1597,10 @@ fn looks_like_type(t: TypeExpr) -> bool {
 }
 
 fn is_type_name(name: str) -> bool {
-    if name == "int" || name == "bool" || name == "str" {
+    if name == "int" || name == "bool" || name == "str" || name == "uint" ||
+        name == "i8" || name == "i16" || name == "i32" || name == "i64" ||
+        name == "u8" || name == "u16" || name == "u32" || name == "u64" ||
+        name == "byte" || name == "f32" || name == "f64" || name == "rune" {
         return true
     }
     return name != "" && name.byte(0) >= 65 && name.byte(0) <= 90

@@ -531,6 +531,11 @@ fn (w: mut Walker) expr(e: Expr) {
     w.owns(w.info.ty(e), e.span)
     match e.kind {
         Int(v) => {}
+        Float(t) => {}
+        Rune(cp) => {}
+        Cast(inner, ty) => {
+            w.expr(inner)
+        }
         Duration(ms) => {}
         Bool(b) => {}
         None => {}

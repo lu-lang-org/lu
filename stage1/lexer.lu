@@ -151,6 +151,8 @@ fn (l: mut Lexer) run() -> ! {
             l.block_comment()?
         } else if c == QUOTE {
             l.string()?
+        } else if c == 39 {
+            l.rune_lit()?
         } else if is_digit(c) {
             l.number()?
         } else if c == 95 || is_alpha(c) {
@@ -246,6 +248,39 @@ fn (l: mut Lexer) number() -> ! {
     if digits == 0 {
         return l.fail("integer literal has no digits", start, l.pos)
     }
+    // Float literal: decimal digits followed by `.digit` and/or `e`/`E` exponent.
+    if radix == 10 && ((l.peek() == 46 && is_digit(l.peek_at(1))) || l.peek() == 101 || l.peek() == 69) {
+        if l.peek() == 46 {
+            l.pos += 1
+            for is_digit(l.peek()) || l.peek() == 95 {
+                l.pos += 1
+            }
+        }
+        if l.peek() == 101 || l.peek() == 69 {
+            l.pos += 1
+            if l.peek() == 43 || l.peek() == 45 {
+                l.pos += 1
+            }
+            var exp_digits = 0
+            for is_digit(l.peek()) || l.peek() == 95 {
+                if l.peek() != 95 {
+                    exp_digits += 1
+                }
+                l.pos += 1
+            }
+            if exp_digits == 0 {
+                return l.fail("float literal exponent has no digits", start, l.pos)
+            }
+        }
+        var clean = ""
+        for i in start..l.pos {
+            if l.src.byte(i) != 95 {
+                clean += l.src.slice(i, i + 1)
+            }
+        }
+        l.tokens.push(Token{ kind: Kind.Float, start: l.base + start, end: l.base + l.pos, text: clean })
+        return
+    }
     var unit = ""
     if radix == 10 {
         let unit_start = l.pos
@@ -306,10 +341,81 @@ fn escape_value(c: int) -> ?str {
         48 => chr(0)
         92 => "\\"
         34 => "\""
+        39 => "'"
         123 => "\{"
         125 => "\}"
         _ => none
     }
+}
+
+fn (l: mut Lexer) rune_lit() -> ! {
+    let start = l.pos
+    l.pos += 1 // opening single quote
+    if l.pos >= l.src.len() || l.peek() == NEWLINE {
+        return l.fail("unterminated rune literal", start, start + 1)
+    }
+    if l.peek() == 39 {
+        l.pos += 1
+        return l.fail("empty rune literal", start, l.pos)
+    }
+    var cp = 0
+    if l.peek() == BACKSLASH {
+        l.pos += 1
+        if l.pos >= l.src.len() {
+            return l.fail("unterminated rune literal", start, l.pos)
+        }
+        let esc = l.peek()
+        l.pos += 1
+        cp = match esc {
+            110 => 10
+            116 => 9
+            114 => 13
+            48 => 0
+            92 => 92
+            39 => 39
+            34 => 34
+            _ => {
+                return l.fail("unknown escape sequence `\\{chr(esc)}`", l.pos - 2, l.pos)
+            }
+        }
+    } else {
+        let lead = l.peek()
+        if lead < 128 {
+            cp = lead
+            l.pos += 1
+        } else if lead >= 192 && lead < 224 && l.pos + 1 < l.src.len() {
+            let b1 = l.src.byte(l.pos + 1)
+            if b1 < 128 || b1 >= 192 {
+                return l.fail("invalid UTF-8 in rune literal", start, l.pos + 1)
+            }
+            cp = (lead - 192) * 64 + (b1 - 128)
+            l.pos += 2
+        } else if lead >= 224 && lead < 240 && l.pos + 2 < l.src.len() {
+            let b1 = l.src.byte(l.pos + 1)
+            let b2 = l.src.byte(l.pos + 2)
+            if b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 {
+                return l.fail("invalid UTF-8 in rune literal", start, l.pos + 1)
+            }
+            cp = (lead - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+            l.pos += 3
+        } else if lead >= 240 && lead < 248 && l.pos + 3 < l.src.len() {
+            let b1 = l.src.byte(l.pos + 1)
+            let b2 = l.src.byte(l.pos + 2)
+            let b3 = l.src.byte(l.pos + 3)
+            if b1 < 128 || b1 >= 192 || b2 < 128 || b2 >= 192 || b3 < 128 || b3 >= 192 {
+                return l.fail("invalid UTF-8 in rune literal", start, l.pos + 1)
+            }
+            cp = (lead - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+            l.pos += 4
+        } else {
+            return l.fail("invalid UTF-8 in rune literal", start, l.pos + 1)
+        }
+    }
+    if l.pos >= l.src.len() || l.peek() != 39 {
+        return l.fail("unterminated rune literal", start, l.pos)
+    }
+    l.pos += 1 // closing single quote
+    l.tokens.push(Token{ kind: Kind.Rune, start: l.base + start, end: l.base + l.pos, neg_value: cp })
 }
 
 fn (l: mut Lexer) string() -> ! {

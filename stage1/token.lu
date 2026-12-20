@@ -4,6 +4,8 @@
 enum Kind {
     Ident
     Int
+    Float
+    Rune
     /// A number with a unit (`30s`): `neg_value` is its milliseconds.
     Duration
     Str
@@ -44,6 +46,7 @@ enum Kind {
     Test
     Try
     Catch
+    As
 
     // Punctuation
     LParen
@@ -161,6 +164,7 @@ fn keyword(word: str) -> ?Kind {
         "test" => Kind.Test
         "try" => Kind.Try
         "catch" => Kind.Catch
+        "as" => Kind.As
         _ => none
     }
 }
@@ -170,6 +174,8 @@ fn (k: Kind) ends_statement() -> bool {
     return match k {
         Ident => true
         Int => true
+        Float => true
+        Rune => true
         Duration => true
         Str => true
         True => true
@@ -215,6 +221,8 @@ fn (k: Kind) name() -> str {
     return match k {
         Ident => "Ident"
         Int => "Int"
+        Float => "Float"
+        Rune => "Rune"
         Duration => "Duration"
         Str => "Str"
         Fn => "Fn"
@@ -252,6 +260,7 @@ fn (k: Kind) name() -> str {
         Test => "Test"
         Try => "Try"
         Catch => "Catch"
+        As => "As"
         LParen => "LParen"
         RParen => "RParen"
         LBrace => "LBrace"
@@ -331,6 +340,7 @@ fn (k: Kind) text() -> str {
         Test => "test"
         Try => "try"
         Catch => "catch"
+        As => "as"
         LParen => "("
         RParen => ")"
         LBrace => "\{"

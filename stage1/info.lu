@@ -410,6 +410,16 @@ fn (i: Info) is_plain(name: str) -> bool {
 fn (i: Info) is_copy(t: Ty) -> bool {
     return match t {
         Int => true
+        I8 => true
+        I16 => true
+        I32 => true
+        U8 => true
+        U16 => true
+        U32 => true
+        U64 => true
+        F32 => true
+        F64 => true
+        Rune => true
         Duration => true
         Bool => true
         Str => true
@@ -499,6 +509,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }
+        "sys.hung_up" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Bool }
         "sys.lower" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Str }
         "sys.script" => FnSig{ params: [], ret: Ty.Str }
         "sys.utf8_valid" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Bool }
@@ -549,6 +560,14 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
     if name == "clone" && has_value(recv) && !is_bad(recv) && !is_handle(recv, HandleKind.Task) {
         return read_method([], recv.clone())
     }
+    if is_any_int(recv) {
+        return match name {
+            "wrapping_add" => read_method([param("other", recv.clone())], recv.clone())
+            "wrapping_sub" => read_method([param("other", recv.clone())], recv.clone())
+            "wrapping_mul" => read_method([param("other", recv.clone())], recv.clone())
+            _ => none
+        }
+    }
     match recv {
         List(item) => {
             return match name {
@@ -568,6 +587,11 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
                 "find" => read_method([param("f", pred(item))], Ty.Optional(item.clone()))
                 "any" => read_method([param("f", pred(item))], Ty.Bool)
                 "all" => read_method([param("f", pred(item))], Ty.Bool)
+                "to_str" => if is_u8(item) {
+                    read_method([], fallible(Ty.Str))
+                } else {
+                    none
+                }
                 _ => none
             }
         }
@@ -585,6 +609,9 @@ fn builtin_method(recv: Ty, name: str) -> ?MethodSig {
                 "trim" => read_method([], Ty.Str)
                 "repeat" => read_method([param("count", Ty.Int)], Ty.Str)
                 "parse_int" => read_method([], Ty.Optional(Ty.Int))
+                "parse_float" => read_method([], Ty.Optional(Ty.F64))
+                "bytes" => read_method([], Ty.List(Ty.U8))
+                "runes" => read_method([], Ty.List(Ty.Rune))
                 _ => none
             }
         }

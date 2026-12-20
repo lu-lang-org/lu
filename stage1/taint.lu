@@ -963,6 +963,11 @@ fn (w: mut TaintWalker) closure(c: Closure) {
 fn (w: mut TaintWalker) expr(e: Expr) {
     match e.kind {
         Int(v) => {}
+        Float(t) => {}
+        Rune(cp) => {}
+        Cast(inner, ty) => {
+            w.expr(inner)
+        }
         Duration(ms) => {}
         Bool(b) => {}
         None => {}

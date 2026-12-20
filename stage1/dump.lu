@@ -320,6 +320,18 @@ fn (d: mut Dump) expr(e: Expr) {
         Int(value) => {
             d.line("int {value} {span}")
         }
+        Float(text) => {
+            d.line("float {text} {span}")
+        }
+        Rune(cp) => {
+            d.line("rune {cp} {span}")
+        }
+        Cast(value, ty) => {
+            d.open("cast {span}")
+            d.expr(value)
+            d.ty(ty)
+            d.close()
+        }
         Duration(ms) => {
             d.line("duration {ms}ms {span}")
         }
@@ -563,6 +575,9 @@ fn (d: mut Dump) pattern(p: Pattern) {
         }
         Int(value) => {
             d.line("pattern int {value} {span}")
+        }
+        Rune(cp) => {
+            d.line("pattern rune {cp} {span}")
         }
         Str(text) => {
             d.line("pattern str {quoted(text)} {span}")

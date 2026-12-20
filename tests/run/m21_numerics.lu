@@ -1,0 +1,95 @@
+// M21: Numeric types (i8..i64, u8/byte..u64/uint, f32, f64), rune, casts, wrapping ops, bytes/runes, JSON.
+
+const PI: f64 = 3.14159
+const HALF: f32 = 0.5
+const NEG_F: f64 = -2.5
+const MAX_B: byte = 255
+const LAMBDA: rune = 'λ'
+
+struct Sensor {
+    id: u8
+    temp: f64
+    gain: f32
+    offset: i16
+}
+
+fn classify_byte(b: byte) -> str {
+    return match b {
+        0 => "zero"
+        255 => "max"
+        _ => "mid"
+    }
+}
+
+fn classify_rune(r: rune) -> str {
+    return match r {
+        'a' => "a"
+        'λ' => "lambda"
+        _ => "other"
+    }
+}
+
+fn main() -> ! {
+    // Sized integers & aliases
+    var a: i8 = -10
+    a += 15
+    var b: u8 = 200
+    b += 55
+    let c: byte = b
+    let d: i16 = -1000
+    let e: i32 = 100000
+    let f: i64 = 1000000
+    let g: u16 = 60000
+    let h: u32 = 3000000
+    let u: uint = 42
+    print("{a} {c} {d} {e} {f} {g} {h} {u}")
+
+    // Wrapping arithmetic
+    let w1: u8 = MAX_B.wrapping_add(1)
+    let w2: u8 = (0 as u8).wrapping_sub(1)
+    let w3: i8 = (127 as i8).wrapping_add(1)
+    print("{w1} {w2} {w3}")
+
+    // Floats (f64 & f32)
+    var x: f64 = 1.5
+    x += 2.25
+    let y: f32 = HALF * 3.0
+    let z: f64 = -x + 10.0
+    print("{x} {y} {z} {PI} {NEG_F}")
+    print(x > 3.0 && y == 1.5)
+
+    // Casts (`as`)
+    let ci: int = 3.9 as int
+    let cf: f64 = ci as f64 + 0.5
+    let cb: byte = 65 as byte
+    let cr: rune = cb as rune
+    let cbool: u8 = true as u8
+    print("{ci} {cf} {cb} {cr} {cbool}")
+
+    // Runes & match
+    print("{LAMBDA} {classify_byte(0)} {classify_byte(255)} {classify_byte(42)}")
+    print("{classify_rune('a')} {classify_rune('λ')} {classify_rune('z')}")
+
+    // str.bytes(), str.runes(), str.parse_float(), []byte.to_str()
+    let s = "Aλ"
+    let bs = s.bytes()
+    let rs = s.runes()
+    print("{bs.len()} {bs[0]} {rs.len()} {rs[0]} {rs[1]}")
+    let back = bs.to_str()?
+    print(back)
+    let bad_bytes: []byte = [255, 254]
+    let bad_res = bad_bytes.to_str() or "bad-utf8"
+    print(bad_res)
+
+    let pf1 = "3.25".parse_float() ?? 0.0
+    let pf2 = "nope".parse_float() ?? -1.0
+    print("{pf1} {pf2}")
+
+    // JSON round-trip with sized ints & floats
+    let sen = Sensor{ id: 7, temp: 22.5, gain: 1.25, offset: -12 }
+    let j = to_json(sen)
+    print(j)
+    let dec = from_json[Sensor](j)?
+    print("{dec.id} {dec.temp} {dec.gain} {dec.offset}")
+    print(json_schema[Sensor]().text())
+}

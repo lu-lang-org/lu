@@ -77,7 +77,7 @@ fn (g: mut LGen) stmt(s: Stmt) {
                 var slot = v
                 if ll_scalar(t) != "" {
                     slot = g.alloca_ty(t)
-                    g.store(slot, ll_mem(t), v)
+                    g.store_v(slot, t, v)
                 }
                 // The temporaries die before the variable starts to live.
                 g.end_temps()
@@ -187,18 +187,18 @@ fn (g: mut LGen) assign(target: Expr, op: str, value: Expr) {
         let v = g.ev(value)
         let p = g.addr(target)
         g.at = target.span.start
-        let current = g.load(p, mem)
-        let result = g.arith(op.slice(0, 1), current, v, value.span.start)
+        let current = g.load_v(p, t)
+        let result = g.arith(op.slice(0, 1), t, current, v, value.span.start)
         g.at = target.span.start
-        g.store(p, mem, result)
+        g.store_v(p, t, result)
     } else {
         // The target is read before the right side runs.
         let p = g.addr(target)
-        let current = g.load(p, mem)
+        let current = g.load_v(p, t)
         let v = g.ev(value)
-        let result = g.arith(op.slice(0, 1), current, v, value.span.start)
+        let result = g.arith(op.slice(0, 1), t, current, v, value.span.start)
         g.at = target.span.start
-        g.store(p, mem, result)
+        g.store_v(p, t, result)
     }
 }
 
@@ -485,6 +485,9 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
 fn expr_kind(e: Expr) -> str {
     match e.kind {
         Int(v) => { return "integer" }
+        Float(t) => { return "float" }
+        Rune(cp) => { return "rune" }
+        Cast(v, ty) => { return "`as`" }
         Duration(ms) => { return "duration" }
         Bool(b) => { return "boolean" }
         Str(segments) => { return "string" }
@@ -760,7 +763,28 @@ fn (g: mut LGen) const_addr(name: str) -> str {
                 return g.lit(text)
             }
             Int(v) => {
-                return g.spill("{v}", Ty.Int)
+                let ct = g.info.consts.get(name) ?? Ty.Int
+                return g.spill("{v}", ct)
+            }
+            Float(text) => {
+                let ct = g.info.consts.get(name) ?? Ty.F64
+                let dv = ll_float_lit(text)
+                let v = if is_f32(ct) { g.val("fptrunc double {dv} to float") } else { dv }
+                return g.spill(v, ct)
+            }
+            Rune(cp) => {
+                return g.spill("{cp}", Ty.Rune)
+            }
+            Unary(op, inner) => {
+                match inner.kind {
+                    Float(text) => {
+                        let ct = g.info.consts.get(name) ?? Ty.F64
+                        let dv = "-{ll_float_lit(text)}"
+                        let v = if is_f32(ct) { g.val("fptrunc double {dv} to float") } else { dv }
+                        return g.spill(v, ct)
+                    }
+                    _ => {}
+                }
             }
             Duration(ms) => {
                 return g.spill("{ms}", Ty.Duration)
@@ -781,6 +805,22 @@ fn (g: mut LGen) raw(e: Expr) -> str {
     match e.kind {
         Int(v) => {
             return "{v}"
+        }
+        Float(text) => {
+            let t = untrusted_inner(g.ety(e))
+            let dv = ll_float_lit(text)
+            if is_f32(t) {
+                return g.val("fptrunc double {dv} to float")
+            }
+            return dv
+        }
+        Rune(cp) => {
+            return "{cp}"
+        }
+        Cast(value, ty) => {
+            let v = g.ev(value)
+            g.at = e.span.start
+            return g.ll_cast(v, untrusted_inner(g.ety(value)), untrusted_inner(g.ety(e)))
         }
         Duration(ms) => {
             return "{ms}"
@@ -847,7 +887,11 @@ fn (g: mut LGen) raw(e: Expr) -> str {
             let v = g.ev(operand)
             g.at = e.span.start
             if op == "-" {
-                return g.checked("ssub", "0", v, site_of(position(g.lt, e.span.start)))
+                let ot = untrusted_inner(g.ety(operand))
+                if is_float(ot) {
+                    return g.val("fneg {ll_scalar(ot)} {v}")
+                }
+                return g.checked(ot, "ssub", "0", v, site_of(position(g.lt, e.span.start)))
             }
             return g.val("xor i1 {v}, true")
         }
@@ -1107,17 +1151,30 @@ fn (g: mut LGen) binary(e: Expr, op: str, left: Expr, right: Expr) -> str {
     let b = g.ev(right)
     g.at = e.span.start
     if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
-        return g.arith(op, a, b, e.span.start)
+        return g.arith(op, operand_ty, a, b, e.span.start)
     }
+    let sc = ll_scalar(operand_ty)
+    if is_float(operand_ty) {
+        let fpred = match op {
+            "==" => "oeq"
+            "!=" => "une"
+            "<" => "olt"
+            "<=" => "ole"
+            ">" => "ogt"
+            _ => "oge"
+        }
+        return g.val("fcmp {fpred} {sc} {a}, {b}")
+    }
+    let unsig = is_unsigned_int(operand_ty) || is_rune(operand_ty)
     let pred = match op {
         "==" => "eq"
         "!=" => "ne"
-        "<" => "slt"
-        "<=" => "sle"
-        ">" => "sgt"
-        _ => "sge"
+        "<" => if unsig { "ult" } else { "slt" }
+        "<=" => if unsig { "ule" } else { "sle" }
+        ">" => if unsig { "ugt" } else { "sgt" }
+        _ => if unsig { "uge" } else { "sge" }
     }
-    return g.val("icmp {pred} {ll_scalar(operand_ty)} {a}, {b}")
+    return g.val("icmp {pred} {sc} {a}, {b}")
 }
 
 /// `a && b` and `a || b`: the right side only runs when it decides.
@@ -1142,42 +1199,125 @@ fn (g: mut LGen) short_circuit(e: Expr, op: str, left: Expr, right: Expr) -> str
     return g.val("phi i1 [ {decided}, %{from_left} ], [ {b}, %{from_right} ]")
 }
 
-/// `+ - * / %` with the checks of the runtime (`lu_add`...): overflow, and
-/// division by zero. `offset` is where a panic is reported.
-fn (g: mut LGen) arith(op: str, a: str, b: str, offset: int) -> str {
-    let site = site_of(position(g.lt, offset))
-    g.at = offset
-    if op == "+" {
-        return g.checked("sadd", a, b, site)
+fn ll_float_lit(text: str) -> str {
+    if text.contains(".") {
+        return text
     }
-    if op == "-" {
-        return g.checked("ssub", a, b, site)
+    var idx = -1
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 101 || c == 69 {
+            idx = i
+            break
+        }
     }
-    if op == "*" {
-        return g.checked("smul", a, b, site)
+    if idx >= 0 {
+        return "{text.slice(0, idx)}.0{text.slice(idx, text.len())}"
     }
-    let zero = g.val("icmp eq i64 {b}, 0")
-    g.guard(zero, "division by zero", site)
-    if op == "/" {
-        let min = g.val("icmp eq i64 {a}, -9223372036854775808")
-        let minus = g.val("icmp eq i64 {b}, -1")
-        let both = g.val("and i1 {min}, {minus}")
-        g.guard(both, "integer overflow", site)
-        return g.val("sdiv i64 {a}, {b}")
-    }
-    // `x % -1` is 0 (and `MIN % -1` has no result in hardware).
-    let minus = g.val("icmp eq i64 {b}, -1")
-    let safe = g.val("select i1 {minus}, i64 1, i64 {b}")
-    let rem = g.val("srem i64 {a}, {safe}")
-    return g.val("select i1 {minus}, i64 0, i64 {rem}")
+    return "{text}.0"
 }
 
-/// An operation with an overflow intrinsic (`sadd`, `ssub`, `smul`): its
+fn (g: mut LGen) ll_cast(v: str, src: Ty, dst: Ty) -> str {
+    let sc = ll_scalar(src)
+    let dc = ll_scalar(dst)
+    if sc == dc && is_float(src) == is_float(dst) {
+        return v
+    }
+    if is_bool(src) {
+        return g.val("zext i1 {v} to {dc}")
+    }
+    if is_float(src) && is_float(dst) {
+        if is_f32(src) {
+            return g.val("fpext float {v} to double")
+        }
+        return g.val("fptrunc double {v} to float")
+    }
+    if is_float(src) {
+        let inst = if is_signed_int(dst) { "fptosi" } else { "fptoui" }
+        return g.val("{inst} {sc} {v} to {dc}")
+    }
+    if is_float(dst) {
+        let inst = if is_signed_int(src) { "sitofp" } else { "uitofp" }
+        return g.val("{inst} {sc} {v} to {dc}")
+    }
+    let sb = if is_rune(src) { 32 } else { int_bits(src) }
+    let db = if is_rune(dst) { 32 } else { int_bits(dst) }
+    if db < sb {
+        return g.val("trunc {sc} {v} to {dc}")
+    }
+    if db > sb {
+        let inst = if is_signed_int(src) { "sext" } else { "zext" }
+        return g.val("{inst} {sc} {v} to {dc}")
+    }
+    return v
+}
+
+fn int_min_str(t: Ty) -> str {
+    return match t {
+        I8 => "-128"
+        I16 => "-32768"
+        I32 => "-2147483648"
+        _ => "-9223372036854775808"
+    }
+}
+
+/// `+ - * / %` with the checks of the runtime (`lu_add`...): overflow, and
+/// division by zero. `offset` is where a panic is reported.
+fn (g: mut LGen) arith(op: str, ty: Ty, a: str, b: str, offset: int) -> str {
+    let u = untrusted_inner(ty)
+    let sc = ll_scalar(u)
+    g.at = offset
+    if is_float(u) {
+        let finst = match op {
+            "+" => "fadd"
+            "-" => "fsub"
+            "*" => "fmul"
+            "/" => "fdiv"
+            _ => "frem"
+        }
+        return g.val("{finst} {sc} {a}, {b}")
+    }
+    let site = site_of(position(g.lt, offset))
+    let unsig = is_unsigned_int(u)
+    if op == "+" {
+        return g.checked(u, if unsig { "uadd" } else { "sadd" }, a, b, site)
+    }
+    if op == "-" {
+        return g.checked(u, if unsig { "usub" } else { "ssub" }, a, b, site)
+    }
+    if op == "*" {
+        return g.checked(u, if unsig { "umul" } else { "smul" }, a, b, site)
+    }
+    let zero = g.val("icmp eq {sc} {b}, 0")
+    g.guard(zero, "division by zero", site)
+    if unsig {
+        if op == "/" {
+            return g.val("udiv {sc} {a}, {b}")
+        }
+        return g.val("urem {sc} {a}, {b}")
+    }
+    if op == "/" {
+        let min = g.val("icmp eq {sc} {a}, {int_min_str(u)}")
+        let minus = g.val("icmp eq {sc} {b}, -1")
+        let both = g.val("and i1 {min}, {minus}")
+        g.guard(both, "integer overflow", site)
+        return g.val("sdiv {sc} {a}, {b}")
+    }
+    // `x % -1` is 0 (and `MIN % -1` has no result in hardware).
+    let minus = g.val("icmp eq {sc} {b}, -1")
+    let safe = g.val("select i1 {minus}, {sc} 1, {sc} {b}")
+    let rem = g.val("srem {sc} {a}, {safe}")
+    return g.val("select i1 {minus}, {sc} 0, {sc} {rem}")
+}
+
+/// An operation with an overflow intrinsic (`sadd`, `ssub`, `smul`, `uadd`, `usub`, `umul`): its
 /// result, after a check that panics when it overflowed.
-fn (g: mut LGen) checked(name: str, a: str, b: str, site: int) -> str {
-    let r = g.val("call {OVF} @llvm.{name}.with.overflow.i64(i64 {a}, i64 {b})")
-    let v = g.val("extractvalue {OVF} {r}, 0")
-    let o = g.val("extractvalue {OVF} {r}, 1")
+fn (g: mut LGen) checked(ty: Ty, name: str, a: str, b: str, site: int) -> str {
+    let sc = ll_scalar(ty)
+    let ovf = "\{ {sc}, i1 \}"
+    let r = g.val("call {ovf} @llvm.{name}.with.overflow.{sc}({sc} {a}, {sc} {b})")
+    let v = g.val("extractvalue {ovf} {r}, 0")
+    let o = g.val("extractvalue {ovf} {r}, 1")
     g.guard(o, "integer overflow", site)
     return v
 }
@@ -1460,6 +1600,15 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
     g.at = e.span.start
     let all = ops_text(ops)
     let recv = ops[0].v
+    if is_any_int(recv_ty) {
+        let sc = ll_scalar(recv_ty)
+        let inst = match method {
+            "wrapping_add" => "add"
+            "wrapping_sub" => "sub"
+            _ => "mul"
+        }
+        return g.val("{inst} {sc} {recv}, {ops[1].v}")
+    }
     match recv_ty {
         Str => {
             if method == "len" {
@@ -1518,6 +1667,26 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
                 g.store(flag, "i8", some)
                 return out
             }
+            if method == "parse_float" {
+                let out = g.new_slot(sig.ret)
+                g.clear(out, sig.ret)
+                let vp = g.gep_at(sig.ret, out, 1)
+                let ok = g.call_rt_val("str_parse_float", "i64", "{all}, ptr {vp}")
+                let some = g.val("icmp ne i64 {ok}, 0")
+                let flag = g.gep_at(sig.ret, out, 0)
+                g.store(flag, "i8", some)
+                return out
+            }
+            if method == "bytes" {
+                let out = g.new_slot(sig.ret)
+                g.call_rt("str_bytes", "ptr {out}, {all}")
+                return out
+            }
+            if method == "runes" {
+                let out = g.new_slot(sig.ret)
+                g.call_rt("str_runes", "ptr {out}, {all}")
+                return out
+            }
             if method == "repeat" {
                 let out = g.new_slot(Ty.Str)
                 g.call_rt("str_repeat", "ptr {out}, {all}, i64 {site}")
@@ -1562,6 +1731,17 @@ fn (g: mut LGen) builtin_method(e: Expr, recv_ty: Ty, receiver: Expr, method: st
             if method == "join" {
                 let out = g.new_slot(Ty.Str)
                 g.call_rt("str_list_join", "ptr {out}, {all}")
+                return out
+            }
+            if method == "to_str" {
+                let out = g.new_slot(sig.ret)
+                g.clear(out, sig.ret)
+                let vp = g.gep_at(sig.ret, out, 1)
+                let ep = g.gep_at(sig.ret, out, 2)
+                let ok = g.call_rt_val("bytes_to_str", "i64", "{all}, ptr {vp}, ptr {ep}")
+                let ok_b = g.val("icmp ne i64 {ok}, 0")
+                let flag = g.gep_at(sig.ret, out, 0)
+                g.store(flag, "i8", ok_b)
                 return out
             }
             if method == "pop" {

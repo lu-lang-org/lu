@@ -172,6 +172,7 @@ fn (c: Checker) may_mutate(e: Expr, path: []str) -> bool {
             any
         }
         Unary(op, operand) => c.may_mutate(operand, path)
+        Cast(inner, ty) => c.may_mutate(inner, path)
         Field(base, name, name_span) => c.may_mutate(base, path)
         Propagate(inner) => c.may_mutate(inner, path)
         Index(base, index) => c.may_mutate(base, path) || c.may_mutate(index, path)
@@ -234,6 +235,7 @@ fn reads_overlap(e: Expr, path: []str) -> bool {
     return match e.kind {
         Field(base, name, name_span) => reads_overlap(base, path)
         Unary(op, operand) => reads_overlap(operand, path)
+        Cast(inner, ty) => reads_overlap(inner, path)
         Index(base, index) => reads_overlap(base, path) || reads_overlap(index, path)
         Binary(op, left, right) => reads_overlap(left, path) || reads_overlap(right, path)
         List(items) => {
@@ -375,6 +377,7 @@ fn mentions(e: Expr, name: str) -> bool {
             any
         }
         Unary(op, operand) => mentions(operand, name)
+        Cast(inner, ty) => mentions(inner, name)
         Field(base, n, name_span) => mentions(base, name)
         Index(base, index) => mentions(base, name) || mentions(index, name)
         Binary(op, left, right) => mentions(left, name) || mentions(right, name)
@@ -626,6 +629,7 @@ fn expr_breaks(e: Expr) -> bool {
             any
         }
         Unary(op, operand) => expr_breaks(operand)
+        Cast(inner, ty) => expr_breaks(inner)
         Field(base, name, name_span) => expr_breaks(base)
         Index(base, index) => expr_breaks(base) || expr_breaks(index)
         Binary(op, left, right) => expr_breaks(left) || expr_breaks(right)

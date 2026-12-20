@@ -63,6 +63,15 @@ fn with_description(schema: str, doc: str) -> str {
 fn json_schema(info: Info, t: Ty, visiting: mut []str) -> str {
     return match t {
         Int => "\{\"type\":\"integer\"\}"
+        I8 => "\{\"type\":\"integer\"\}"
+        I16 => "\{\"type\":\"integer\"\}"
+        I32 => "\{\"type\":\"integer\"\}"
+        U8 => "\{\"type\":\"integer\"\}"
+        U16 => "\{\"type\":\"integer\"\}"
+        U32 => "\{\"type\":\"integer\"\}"
+        U64 => "\{\"type\":\"integer\"\}"
+        F32 => "\{\"type\":\"number\"\}"
+        F64 => "\{\"type\":\"number\"\}"
         Duration => "\{\"type\":\"integer\"\}"
         Bool => "\{\"type\":\"boolean\"\}"
         Str => "\{\"type\":\"string\"\}"
@@ -168,6 +177,15 @@ fn collect_json_types(info: Info, t: Ty, out: mut map[str]Ty) {
 fn is_json_builtin(t: Ty) -> bool {
     return match t {
         Int => true
+        I8 => true
+        I16 => true
+        I32 => true
+        U8 => true
+        U16 => true
+        U32 => true
+        U64 => true
+        F32 => true
+        F64 => true
         Duration => true
         Bool => true
         Str => true

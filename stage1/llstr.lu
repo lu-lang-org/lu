@@ -231,15 +231,29 @@ fn (g: mut LGen) scalar_to_str(e: Expr, t: Ty, out: str) -> bool {
     }
     let v = g.ev(e)
     g.at = e.span.start
-    if is_bool(t) {
+    let u = untrusted_inner(t)
+    if is_bool(u) {
         let wide = g.val("zext i1 {v} to i64")
         g.call_rt("bool_to_str", "ptr {out}, i64 {wide}")
         return false
     }
-    if is_duration(t) {
+    if is_duration(u) {
         g.call_rt("duration_to_str", "ptr {out}, i64 {v}")
+    } else if is_f32(u) {
+        g.call_rt("f32_to_str", "ptr {out}, float {v}")
+    } else if is_f64(u) {
+        g.call_rt("f64_to_str", "ptr {out}, double {v}")
+    } else if is_rune(u) {
+        let wide = g.val("zext i32 {v} to i64")
+        g.call_rt("rune_to_str", "ptr {out}, i64 {wide}")
+    } else if is_unsigned_int(u) {
+        let sc = ll_scalar(u)
+        let wide = if sc == "i64" { v } else { g.val("zext {sc} {v} to i64") }
+        g.call_rt("uint_to_str", "ptr {out}, i64 {wide}")
     } else {
-        g.call_rt("int_to_str", "ptr {out}, i64 {v}")
+        let sc = ll_scalar(u)
+        let wide = if sc == "i64" { v } else { g.val("sext {sc} {v} to i64") }
+        g.call_rt("int_to_str", "ptr {out}, i64 {wide}")
     }
     return true
 }

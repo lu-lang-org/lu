@@ -296,7 +296,10 @@ fn (g: mut LGen) match_into(e: Expr, slot: str, t: Ty) {
                 match arm.pattern.kind {
                     Wildcard => {}
                     Int(v) => {
-                        cond = g.val("icmp eq i64 {sv}, {v}")
+                        cond = g.val("icmp eq {ll_scalar(st)} {sv}, {v}")
+                    }
+                    Rune(cp) => {
+                        cond = g.val("icmp eq i32 {sv}, {cp}")
                     }
                     Bool(b) => {
                         cond = g.val("icmp eq i1 {sv}, {b}")

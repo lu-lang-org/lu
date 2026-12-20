@@ -626,6 +626,16 @@ fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
     }
     return match t {
         Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        I8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        I16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        I32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        U8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        U16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        U32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        U64 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        Rune => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        F32 => bound == "Eq" || bound == "Ordered"
+        F64 => bound == "Eq" || bound == "Ordered"
         Duration => bound == "Eq" || bound == "Ordered"
         Bool => bound == "Eq"
         Str => bound == "Eq" || bound == "Hash"
@@ -1217,8 +1227,38 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if name == "Error" {
                 return Ty.ErrorT
             }
-            if name == "int" {
+            if name == "int" || name == "i64" {
                 return Ty.Int
+            }
+            if name == "i8" {
+                return Ty.I8
+            }
+            if name == "i16" {
+                return Ty.I16
+            }
+            if name == "i32" {
+                return Ty.I32
+            }
+            if name == "u8" || name == "byte" {
+                return Ty.U8
+            }
+            if name == "u16" {
+                return Ty.U16
+            }
+            if name == "u32" {
+                return Ty.U32
+            }
+            if name == "u64" || name == "uint" {
+                return Ty.U64
+            }
+            if name == "f32" {
+                return Ty.F32
+            }
+            if name == "f64" {
+                return Ty.F64
+            }
+            if name == "rune" {
+                return Ty.Rune
             }
             if name == "bool" {
                 return Ty.Bool
@@ -1244,10 +1284,6 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 c.error("`{name}` needs a type argument: `{name}[T]`", t.span)
                 return Ty.Bad
             }
-            if is_unsupported_number(name) {
-                c.error_help("type `{name}` is not supported in Lu0 yet", t.span, "Lu0 supports `int`, `bool`, `str`, lists, optionals, maps, structs and enums")
-                return Ty.Bad
-            }
             if c.is_type_param(name) {
                 return Ty.Param(name)
             }
@@ -1268,13 +1304,26 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
     }
 }
 
-fn is_unsupported_number(name: str) -> bool {
-    for n in ["uint", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "byte", "f32", "f64", "rune"] {
-        if n == name {
-            return true
-        }
+fn int_fits(value: int, t: Ty) -> bool {
+    return match t {
+        I8 => value >= -128 && value <= 127
+        I16 => value >= -32768 && value <= 32767
+        I32 => value >= -2147483648 && value <= 2147483647
+        Int => true
+        U8 => value >= 0 && value <= 255
+        U16 => value >= 0 && value <= 65535
+        U32 => value >= 0 && value <= 4294967295
+        U64 => value >= 0
+        _ => false
     }
-    return false
+}
+
+fn is_num_lit(e: Expr) -> bool {
+    return match e.kind {
+        Int(v) => true
+        Float(t) => true
+        _ => false
+    }
 }
 
 /// Resolves a type that was already validated during collection.
@@ -1335,8 +1384,38 @@ fn (c: Checker) named(name: str) -> Ty {
     if name == "Error" {
         return Ty.ErrorT
     }
-    if name == "int" {
+    if name == "int" || name == "i64" {
         return Ty.Int
+    }
+    if name == "i8" {
+        return Ty.I8
+    }
+    if name == "i16" {
+        return Ty.I16
+    }
+    if name == "i32" {
+        return Ty.I32
+    }
+    if name == "u8" || name == "byte" {
+        return Ty.U8
+    }
+    if name == "u16" {
+        return Ty.U16
+    }
+    if name == "u32" {
+        return Ty.U32
+    }
+    if name == "u64" || name == "uint" {
+        return Ty.U64
+    }
+    if name == "f32" {
+        return Ty.F32
+    }
+    if name == "f64" {
+        return Ty.F64
+    }
+    if name == "rune" {
+        return Ty.Rune
     }
     if name == "bool" {
         return Ty.Bool
@@ -1365,6 +1444,16 @@ fn (c: Checker) named(name: str) -> Ty {
 fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
     return match t {
         Int => true
+        I8 => true
+        I16 => true
+        I32 => true
+        U8 => true
+        U16 => true
+        U32 => true
+        U64 => true
+        F32 => true
+        F64 => true
+        Rune => true
         Duration => true
         Bool => true
         Str => true
@@ -1396,6 +1485,8 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
 fn (c: mut Checker) check_const(decl: ConstDecl) {
     let is_literal = match decl.value.kind {
         Int(value) => true
+        Float(text) => true
+        Rune(cp) => true
         Duration(ms) => true
         Bool(value) => true
         Str(segments) => {
@@ -1410,24 +1501,29 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
             }
             plain
         }
+        Unary(op, inner) => op == "-" && match inner.kind {
+            Float(text) => true
+            _ => false
+        }
         _ => false
     }
     if !is_literal {
         c.check_value(decl.value, none)
-        c.error_help("a constant must be a literal in Lu0", decl.value.span, "use an integer, `true`/`false`, or a string without interpolation")
+        c.error_help("a constant must be a literal in Lu0", decl.value.span, "use a number, rune, `true`/`false`, or a string without interpolation")
         c.info.consts.set(decl.name, Ty.Bad)
         return
     }
-    let ty = c.check_value(decl.value, none)
     if let declared_expr = decl.ty {
         let declared = c.resolve_type(declared_expr)
-        if !is_int(declared) && !is_duration(declared) && !is_bool(declared) && !is_str(declared) && !is_bad(declared) {
-            c.error("a constant must be an `int`, `Duration`, `bool` or `str`", declared_expr.span)
+        if !is_numeric(declared) && !is_rune(declared) && !is_duration(declared) && !is_bool(declared) && !is_str(declared) && !is_bad(declared) {
+            c.error("a constant must be a number, `rune`, `Duration`, `bool` or `str`", declared_expr.span)
         }
+        let ty = c.check_value(decl.value, declared.clone())
         c.expect_type(ty, declared, decl.value.span)
         c.info.consts.set(decl.name, declared)
         return
     }
+    let ty = c.check_value(decl.value, none)
     c.info.consts.set(decl.name, ty)
 }
 
@@ -1810,11 +1906,20 @@ fn (c: mut Checker) check_assign(target: Expr, op: str, value: Expr) {
             c.check_against(value, Ty.Str)
         }
     } else {
-        c.expect_type(untrusted_inner(target_ty), Ty.Int, target.span)
-        if is_untrusted(target_ty) {
-            c.check_lifted(value, Ty.Int)
+        let num_ty = untrusted_inner(target_ty)
+        if is_numeric(num_ty) {
+            if is_untrusted(target_ty) {
+                c.check_lifted(value, num_ty.clone())
+            } else {
+                c.check_against(value, num_ty.clone())
+            }
         } else {
-            c.check_against(value, Ty.Int)
+            c.expect_type(num_ty, Ty.Int, target.span)
+            if is_untrusted(target_ty) {
+                c.check_lifted(value, Ty.Int)
+            } else {
+                c.check_against(value, Ty.Int)
+            }
         }
     }
 }
@@ -2723,6 +2828,41 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
     match e.kind {
         Int(value) => {
             ty = Ty.Int
+            if let exp = lit_expected {
+                let target = untrusted_inner(exp)
+                if is_any_int(target) {
+                    if !int_fits(value, target) {
+                        c.error("integer literal `{value}` does not fit in `{show(target)}`", e.span)
+                    }
+                    ty = target.clone()
+                }
+            }
+        }
+        Float(text) => {
+            ty = Ty.F64
+            if let exp = lit_expected {
+                let target = untrusted_inner(exp)
+                if is_float(target) {
+                    ty = target.clone()
+                }
+            }
+        }
+        Rune(cp) => {
+            ty = Ty.Rune
+        }
+        Cast(value, target_expr) => {
+            let src_full = c.check_value(value, none)
+            let target = c.resolve_type(target_expr)
+            let src = untrusted_inner(src_full)
+            let ok = is_bad(src) || is_bad(target) ||
+                (is_numeric(src) && is_numeric(target)) ||
+                (is_rune(src) && is_any_int(target)) ||
+                (is_any_int(src) && is_rune(target)) ||
+                (is_bool(src) && is_any_int(target))
+            if !ok {
+                c.error("cannot cast `{show(src)}` to `{show(target)}`", e.span)
+            }
+            ty = if is_untrusted(src_full) && !is_bad(target) { lift(target) } else { target }
         }
         Duration(ms) => {
             ty = Ty.Duration
@@ -2739,7 +2879,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                         // Interpolating untrusted data gives untrusted text.
                         let held = untrusted_inner(t)
                         tainted = tainted || is_untrusted(t)
-                        if !is_int(held) && !is_duration(held) && !is_bool(held) && !is_str(held) && !is_bad(held) {
+                        if !is_numeric(held) && !is_rune(held) && !is_duration(held) && !is_bool(held) && !is_str(held) && !is_bad(held) {
                             c.error("cannot interpolate a value of type `{show(t)}`", x.span)
                         }
                     }
@@ -2770,9 +2910,19 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             ty = c.check_ident(e, name)
         }
         Unary(op, operand) => {
-            let wanted = if op == "-" { Ty.Int } else { Ty.Bool }
-            let tainted = c.check_lifted(operand, wanted.clone())
-            ty = if tainted { make_untrusted(wanted) } else { wanted }
+            if op == "-" {
+                let op_ty = c.check_value(operand, lit_expected.clone())
+                let inner = untrusted_inner(op_ty)
+                if !is_signed_int(inner) && !is_float(inner) && !is_bad(inner) {
+                    c.error("cannot negate a value of type `{show(op_ty)}`", e.span)
+                    ty = Ty.Bad
+                } else {
+                    ty = op_ty
+                }
+            } else {
+                let tainted = c.check_lifted(operand, Ty.Bool)
+                ty = if tainted { make_untrusted(Ty.Bool) } else { Ty.Bool }
+            }
         }
         Binary(op, left, right) => {
             ty = c.check_binary(op, left, right)
@@ -3752,6 +3902,15 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
     return match t {
         // A type parameter is checked in each expansion.
         Int => none
+        I8 => none
+        I16 => none
+        I32 => none
+        U8 => none
+        U16 => none
+        U32 => none
+        U64 => none
+        F32 => none
+        F64 => none
         Duration => none
         Bool => none
         Str => none
@@ -4056,6 +4215,10 @@ fn (c: mut Checker) check_variant_with(e: Expr, enum_name: str, info: EnumInfo, 
 
 /// A type that types the other side of `==`: an optional, or a generic enum.
 fn typed_by(t: Ty) -> ?Ty {
+    let inner = untrusted_inner(t)
+    if is_numeric(inner) {
+        return inner.clone()
+    }
     let typing = match t {
         Optional(inner) => true
         Enum(name, args) => args.len() > 0
@@ -4068,10 +4231,10 @@ fn (c: mut Checker) check_binary(op: str, left: Expr, right: Expr) -> Ty {
     if op == "??" {
         return c.check_coalesce(left, right)
     }
-    // One side can type the other: `o == none`, `f == Flag.A`, `Flag.A == f`.
+    // One side can type the other: `o == none`, `f == Flag.A`, `1 + x_u8`.
     var l = Ty.Bad
     var r = Ty.Bad
-    if c.needs_context(left) && !c.needs_context(right) {
+    if (c.needs_context(left) || is_num_lit(left)) && !c.needs_context(right) && !is_num_lit(right) {
         r = c.check_value(right, none)
         l = c.check_value(left, typed_by(r))
     } else {
@@ -4099,8 +4262,8 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
     }
     let mismatch = "cannot apply `{op}` to `{show(l)}` and `{show(r)}`"
     if op == "+" {
-        if is_int(l) && is_int(r) {
-            return Ty.Int
+        if is_numeric(l) && same(l, r) {
+            return l.clone()
         }
         if is_duration(l) && is_duration(r) {
             return Ty.Duration
@@ -4121,10 +4284,11 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
             c.error(mismatch, span)
             return Ty.Duration
         }
-        if !is_int(l) || !is_int(r) {
-            c.error(mismatch, span)
+        if is_numeric(l) && same(l, r) {
+            return l.clone()
         }
-        return Ty.Int
+        c.error(mismatch, span)
+        return Ty.Bad
     }
     if op == "==" || op == "!=" {
         if !same(l, r) {
@@ -4133,6 +4297,16 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
         }
         match l {
             Int => {}
+            I8 => {}
+            I16 => {}
+            I32 => {}
+            U8 => {}
+            U16 => {}
+            U32 => {}
+            U64 => {}
+            F32 => {}
+            F64 => {}
+            Rune => {}
             Duration => {}
             Bool => {}
             Str => {}
@@ -4169,7 +4343,7 @@ fn (c: mut Checker) binary_type(op: str, l: Ty, r: Ty, span: Span) -> Ty {
             if !c.satisfies(l, "Ordered") {
                 c.error_help("values of type `{param}` cannot be ordered with `{op}`", span, "add a bound to the type parameter: `{param}: Ordered`")
             }
-        } else if !(is_int(l) && is_int(r)) && !(is_duration(l) && is_duration(r)) {
+        } else if !((is_numeric(l) || is_rune(l)) && same(l, r)) && !(is_duration(l) && is_duration(r)) {
             c.error(mismatch, span)
         }
         return Ty.Bool
@@ -5245,7 +5419,7 @@ fn (c: mut Checker) check_builtin(callee: str, span: Span, args: []Arg) -> Ty {
     if callee == "print" {
         let t = c.check_value(args[0].e, none)
         let printable = if is_untrusted(t) { untrusted_inner(t) } else { t.clone() }
-        if !is_int(printable) && !is_duration(printable) && !is_bool(printable) && !is_str(printable) && !is_bad(printable) {
+        if !is_numeric(printable) && !is_rune(printable) && !is_duration(printable) && !is_bool(printable) && !is_str(printable) && !is_bad(printable) {
             c.error_help("cannot print a value of type `{show(t)}`", args[0].e.span, "print its parts, e.g. `print(\"\{p.x\}\")`")
         }
     } else if callee == "panic" || callee == "error" {
@@ -5547,7 +5721,7 @@ fn (c: mut Checker) check_match(e: Expr, want_value: bool, expected: ?Ty) -> Ty 
                 }
                 _ => {}
             }
-            let matchable = is_int(scrut_ty) || is_bool(scrut_ty) || is_str(scrut_ty) || is_enum || is_bad(scrut_ty)
+            let matchable = is_any_int(scrut_ty) || is_rune(scrut_ty) || is_bool(scrut_ty) || is_str(scrut_ty) || is_enum || is_bad(scrut_ty)
             if !matchable {
                 if is_optional(scrut_ty) {
                     c.error_help("cannot match on a value of type `{show(scrut_ty)}`", scrutinee.span, "use `if let value = optional \{ ... \} else \{ ... \}`")
@@ -5670,7 +5844,17 @@ fn (c: mut Checker) check_pattern(pattern: Pattern, scrut_ty: Ty, enum_name: str
             cover.wildcard = true
         }
         Int(value) => {
-            c.literal_pattern(pattern, scrut_ty, "{value}", Ty.Int, matchable, mut cover)
+            if is_any_int(scrut_ty) {
+                if !int_fits(value, scrut_ty) {
+                    c.error("integer literal `{value}` does not fit in `{show(scrut_ty)}`", pattern.span)
+                }
+                c.literal_pattern(pattern, scrut_ty, "{value}", scrut_ty.clone(), matchable, mut cover)
+            } else {
+                c.literal_pattern(pattern, scrut_ty, "{value}", Ty.Int, matchable, mut cover)
+            }
+        }
+        Rune(cp) => {
+            c.literal_pattern(pattern, scrut_ty, "r{cp}", Ty.Rune, matchable, mut cover)
         }
         Bool(value) => {
             c.literal_pattern(pattern, scrut_ty, "{value}", Ty.Bool, matchable, mut cover)

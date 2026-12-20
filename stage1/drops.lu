@@ -1392,8 +1392,20 @@ fn (g: Gen) arg_held(e: Expr) -> bool {
 /// The text of an integer or boolean in a string: the integer's text is new.
 fn (g: mut Gen) as_str_held(e: Expr, c: str) -> str {
     let t = untrusted_inner(g.info.final_ty(e))
-    if is_int(t) {
-        return g.hold("lu_int_to_str({c})", Ty.Str)
+    if is_signed_int(t) {
+        return g.hold("lu_int_to_str((int64_t)({c}))", Ty.Str)
+    }
+    if is_unsigned_int(t) {
+        return g.hold("lu_uint_to_str((uint64_t)({c}))", Ty.Str)
+    }
+    if is_f32(t) {
+        return g.hold("lu_f32_to_str({c})", Ty.Str)
+    }
+    if is_f64(t) {
+        return g.hold("lu_f64_to_str({c})", Ty.Str)
+    }
+    if is_rune(t) {
+        return g.hold("lu_rune_to_str({c})", Ty.Str)
     }
     if is_duration(t) {
         return g.hold("lu_duration_to_str({c})", Ty.Str)

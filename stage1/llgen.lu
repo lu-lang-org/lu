@@ -246,7 +246,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     // A `select` case (`lu_case`), a `scope` (`lu_scope`) and an atomic (`lu_atomic`).
     ir.push("%lu_case = type \{ i8, ptr, ptr, ptr \}\n")
     // A scope of a program that unwinds has one more word: how to take the panic of a task.
-    ir.push("%lu_scope = type [{if g.unwind { 6 } else { 5 }} x i64]\n")
+    ir.push("%lu_scope = type [{if g.unwind { 8 } else { 5 }} x i64]\n")
     if g.unwind {
         ir.push("@lu_ll_pan_any_p = external constant ptr\n")
     }
@@ -263,8 +263,10 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push("\n")
     ir.push(g.globals.join(""))
     ir.push("\n")
-    for name in ["sadd", "ssub", "smul"] {
-        ir.push("declare {OVF} @llvm.{name}.with.overflow.i64(i64, i64)\n")
+    for name in ["sadd", "ssub", "smul", "uadd", "usub", "umul"] {
+        for bits in ["i8", "i16", "i32", "i64"] {
+            ir.push("declare \{ {bits}, i1 \} @llvm.{name}.with.overflow.{bits}({bits}, {bits})\n")
+        }
     }
     // The call form of the debug intrinsic: clang 21 and LLVM 19 and later all read it.
     ir.push("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n")
@@ -473,14 +475,22 @@ fn (g: mut LGen) lit(text: str) -> str {
 
 /// The IR type of a value the backend holds in a register, or "" for the rest.
 fn ll_scalar(t: Ty) -> str {
-    let u = untrusted_inner(t)
-    if is_int(u) || is_duration(u) {
-        return "i64"
+    return match untrusted_inner(t) {
+        Int => "i64"
+        I8 => "i8"
+        I16 => "i16"
+        I32 => "i32"
+        U8 => "i8"
+        U16 => "i16"
+        U32 => "i32"
+        U64 => "i64"
+        F32 => "float"
+        F64 => "double"
+        Rune => "i32"
+        Duration => "i64"
+        Bool => "i1"
+        _ => ""
     }
-    if is_bool(u) {
-        return "i1"
-    }
-    return ""
 }
 
 /// The IR type of a value in memory: a `bool` takes a byte there, as in C.
@@ -488,6 +498,16 @@ fn ll_scalar(t: Ty) -> str {
 fn ll_mem(t: Ty) -> str {
     return match untrusted_inner(t) {
         Int => "i64"
+        I8 => "i8"
+        I16 => "i16"
+        I32 => "i32"
+        U8 => "i8"
+        U16 => "i16"
+        U32 => "i32"
+        U64 => "i64"
+        F32 => "float"
+        F64 => "double"
+        Rune => "i32"
         Duration => "i64"
         Bool => "i8"
         Str => "%lu_str"
@@ -530,6 +550,16 @@ fn round_up(n: int, align: int) -> int {
 fn (g: LGen) lay(t: Ty) -> Layout {
     return match untrusted_inner(t) {
         Int => Layout{ size: 8, align: 8 }
+        I8 => Layout{ size: 1, align: 1 }
+        I16 => Layout{ size: 2, align: 2 }
+        I32 => Layout{ size: 4, align: 4 }
+        U8 => Layout{ size: 1, align: 1 }
+        U16 => Layout{ size: 2, align: 2 }
+        U32 => Layout{ size: 4, align: 4 }
+        U64 => Layout{ size: 8, align: 8 }
+        F32 => Layout{ size: 4, align: 4 }
+        F64 => Layout{ size: 8, align: 8 }
+        Rune => Layout{ size: 4, align: 4 }
         Duration => Layout{ size: 8, align: 8 }
         Bool => Layout{ size: 1, align: 1 }
         Str => Layout{ size: 24, align: 8 }
@@ -638,6 +668,16 @@ fn (g: LGen) struct_layout(name: str) -> Layout {
 fn (g: mut LGen) supported(t: Ty) -> bool {
     return match t {
         Int => true
+        I8 => true
+        I16 => true
+        I32 => true
+        U8 => true
+        U16 => true
+        U32 => true
+        U64 => true
+        F32 => true
+        F64 => true
+        Rune => true
         Duration => true
         Bool => true
         Str => true
@@ -846,8 +886,13 @@ fn (g: mut LGen) store(addr: str, mem: str, v: str) {
 
 /// The value at `addr`: a number is loaded, anything else is the pointer.
 fn (g: mut LGen) load_v(addr: str, t: Ty) -> str {
-    if ll_scalar(t) != "" {
-        return g.load(addr, ll_mem(t))
+    let u = untrusted_inner(t)
+    if is_bool(u) {
+        return g.load(addr, "i8")
+    }
+    let sc = ll_scalar(u)
+    if sc != "" {
+        return g.val("load {sc}, ptr {addr}")
     }
     return addr
 }
@@ -855,8 +900,11 @@ fn (g: mut LGen) load_v(addr: str, t: Ty) -> str {
 /// Puts the value `v` of type `t` at `addr`: a number is stored, anything else
 /// is a pointer to the value, whose bytes are copied.
 fn (g: mut LGen) store_v(addr: str, t: Ty, v: str) {
-    if ll_scalar(t) != "" {
-        g.store(addr, ll_mem(t), v)
+    let u = untrusted_inner(t)
+    if is_bool(u) {
+        g.store(addr, "i8", v)
+    } else if ll_scalar(u) != "" {
+        g.ins("store {ll_scalar(u)} {v}, ptr {addr}")
     } else {
         g.copy_agg(addr, v, t)
     }
@@ -888,7 +936,7 @@ fn (g: mut LGen) spill(v: str, t: Ty) -> str {
         return v
     }
     let slot = g.alloca_ty(t)
-    g.store(slot, ll_mem(t), v)
+    g.store_v(slot, t, v)
     return slot
 }
 
@@ -1040,7 +1088,7 @@ fn (g: mut LGen) declare_params(params: []ParamSig, ir_params: mut []str) {
         } else if ll_scalar(p.ty) != "" {
             ir_params.push("{ll_scalar(p.ty)} %p{i}")
             let slot = g.alloca_ty(p.ty)
-            g.store(slot, ll_mem(p.ty), "%p{i}")
+            g.store_v(slot, p.ty, "%p{i}")
             g.declare(p.name, LLocal{ addr: slot, ty: p.ty.clone() })
         } else {
             // The caller's value: borrowed, or given to this function if it is `own`.

@@ -297,6 +297,16 @@ fn max_int(a: int, b: int) -> int {
 fn type_code(t: Ty) -> str {
     return match t {
         Int => "i"
+        I8 => "n1"
+        I16 => "n2"
+        I32 => "n4"
+        U8 => "u1"
+        U16 => "u2"
+        U32 => "u4"
+        U64 => "u8"
+        F32 => "f4"
+        F64 => "f8"
+        Rune => "c"
         Bool => "b"
         Str => "s"
         Unit => "v"
@@ -497,18 +507,8 @@ fn (m: mut Mono) request_method_of(given: Ty, method: str) {
 fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
     return match t.kind {
         Named(name) => {
-            if name == "int" {
-                Ty.Int
-            } else if name == "bool" {
-                Ty.Bool
-            } else if name == "str" {
-                Ty.Str
-            } else if name == "Error" {
-                Ty.ErrorT
-            } else if name == "Json" {
-                Ty.Json
-            } else if name == "Duration" {
-                Ty.Duration
+            if let p = primitive_ty(name) {
+                p
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if let bound = env.get(name) {
@@ -575,6 +575,16 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
 fn (m: mut Mono) type_expr_of(t: Ty, span: Span) -> TypeExpr {
     let kind = match t {
         Int => TypeKind.Named("int")
+        I8 => TypeKind.Named("i8")
+        I16 => TypeKind.Named("i16")
+        I32 => TypeKind.Named("i32")
+        U8 => TypeKind.Named("u8")
+        U16 => TypeKind.Named("u16")
+        U32 => TypeKind.Named("u32")
+        U64 => TypeKind.Named("u64")
+        F32 => TypeKind.Named("f32")
+        F64 => TypeKind.Named("f64")
+        Rune => TypeKind.Named("rune")
         Bool => TypeKind.Named("bool")
         Str => TypeKind.Named("str")
         ErrorT => TypeKind.Named("Error")
@@ -903,6 +913,9 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
     }
     let kind = match e.kind {
         Int(v) => ExprKind.Int(v)
+        Float(t) => ExprKind.Float(t)
+        Rune(cp) => ExprKind.Rune(cp)
+        Cast(inner, ty) => ExprKind.Cast(m.expr(inner, env), m.type_expr(ty, env))
         Duration(ms) => ExprKind.Duration(ms)
         Bool(b) => ExprKind.Bool(b)
         None => ExprKind.None

@@ -195,6 +195,16 @@ fn (g: mut LGen) di_type(t0: Ty) -> int {
     }
     return match t {
         Int => g.di_basic(key, "int", 64, "DW_ATE_signed")
+        I8 => g.di_basic(key, "i8", 8, "DW_ATE_signed")
+        I16 => g.di_basic(key, "i16", 16, "DW_ATE_signed")
+        I32 => g.di_basic(key, "i32", 32, "DW_ATE_signed")
+        U8 => g.di_basic(key, "u8", 8, "DW_ATE_unsigned")
+        U16 => g.di_basic(key, "u16", 16, "DW_ATE_unsigned")
+        U32 => g.di_basic(key, "u32", 32, "DW_ATE_unsigned")
+        U64 => g.di_basic(key, "u64", 64, "DW_ATE_unsigned")
+        F32 => g.di_basic(key, "f32", 32, "DW_ATE_float")
+        F64 => g.di_basic(key, "f64", 64, "DW_ATE_float")
+        Rune => g.di_basic(key, "rune", 32, "DW_ATE_UTF")
         Duration => g.di_basic(key, "Duration", 64, "DW_ATE_signed")
         Bool => g.di_basic(key, "bool", 8, "DW_ATE_boolean")
         Str => g.di_text(key, "str")

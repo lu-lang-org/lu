@@ -36,6 +36,7 @@
 #include <signal.h>
 #endif
 #include <limits.h>
+#include <math.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -525,6 +526,38 @@ static inline int64_t lu_neg(int64_t a, int64_t line) {
     return -a;
 }
 
+#define LU_DEF_SINT_OPS(sfx, T, UT, MIN_V) \
+static inline T lu_add_##sfx(T a, T b, int64_t line) { T r; if (__builtin_add_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; } return r; } \
+static inline T lu_sub_##sfx(T a, T b, int64_t line) { T r; if (__builtin_sub_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; } return r; } \
+static inline T lu_mul_##sfx(T a, T b, int64_t line) { T r; if (__builtin_mul_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; } return r; } \
+static inline T lu_div_##sfx(T a, T b, int64_t line) { if (b == 0) { lu_panic("division by zero", line); return 0; } if (a == (MIN_V) && b == -1) { lu_panic("integer overflow", line); return 0; } return (T)(a / b); } \
+static inline T lu_rem_##sfx(T a, T b, int64_t line) { if (b == 0) { lu_panic("division by zero", line); return 0; } if (b == -1) return 0; return (T)(a % b); } \
+static inline T lu_neg_##sfx(T a, int64_t line) { if (a == (MIN_V)) { lu_panic("integer overflow", line); return 0; } return (T)(-a); } \
+static inline T lu_wadd_##sfx(T a, T b) { return (T)((UT)a + (UT)b); } \
+static inline T lu_wsub_##sfx(T a, T b) { return (T)((UT)a - (UT)b); } \
+static inline T lu_wmul_##sfx(T a, T b) { return (T)((UT)a * (UT)b); }
+
+#define LU_DEF_UINT_OPS(sfx, T) \
+static inline T lu_add_##sfx(T a, T b, int64_t line) { T r; if (__builtin_add_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; } return r; } \
+static inline T lu_sub_##sfx(T a, T b, int64_t line) { T r; if (__builtin_sub_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; } return r; } \
+static inline T lu_mul_##sfx(T a, T b, int64_t line) { T r; if (__builtin_mul_overflow(a, b, &r)) { lu_panic("integer overflow", line); return 0; } return r; } \
+static inline T lu_div_##sfx(T a, T b, int64_t line) { if (b == 0) { lu_panic("division by zero", line); return 0; } return (T)(a / b); } \
+static inline T lu_rem_##sfx(T a, T b, int64_t line) { if (b == 0) { lu_panic("division by zero", line); return 0; } return (T)(a % b); } \
+static inline T lu_wadd_##sfx(T a, T b) { return (T)(a + b); } \
+static inline T lu_wsub_##sfx(T a, T b) { return (T)(a - b); } \
+static inline T lu_wmul_##sfx(T a, T b) { return (T)(a * b); }
+
+LU_DEF_SINT_OPS(i8, int8_t, uint8_t, INT8_MIN)
+LU_DEF_SINT_OPS(i16, int16_t, uint16_t, INT16_MIN)
+LU_DEF_SINT_OPS(i32, int32_t, uint32_t, INT32_MIN)
+static inline int64_t lu_wadd_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
+static inline int64_t lu_wsub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
+static inline int64_t lu_wmul_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
+LU_DEF_UINT_OPS(u8, uint8_t)
+LU_DEF_UINT_OPS(u16, uint16_t)
+LU_DEF_UINT_OPS(u32, uint32_t)
+LU_DEF_UINT_OPS(u64, uint64_t)
+
 /* ------------------------------------------------------------- strings */
 /*
  * The counted buffer, see the ownership rules at the top. A "data" pointer is
@@ -797,6 +830,60 @@ static lu_str lu_int_to_str(int64_t v) {
     return r;
 }
 
+static lu_str lu_uint_to_str(uint64_t v) {
+    char tmp[24];
+    int n = snprintf(tmp, sizeof tmp, "%llu", (unsigned long long)v);
+    lu_str r = lu_str_new(n);
+    memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
+    return r;
+}
+
+static lu_str lu_f64_to_str(double v) {
+    if (__builtin_isnan(v)) return LU_STR("NaN", 3);
+    if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
+    if (v == 0.0) v = 0.0;
+    char tmp[64];
+    int n = snprintf(tmp, sizeof tmp, "%.15g", v);
+    lu_str r = lu_str_new(n);
+    memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
+    return r;
+}
+
+static lu_str lu_f32_to_str(float v) {
+    if (__builtin_isnan(v)) return LU_STR("NaN", 3);
+    if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
+    if (v == 0.0f) v = 0.0f;
+    char tmp[64];
+    int n = snprintf(tmp, sizeof tmp, "%.7g", (double)v);
+    lu_str r = lu_str_new(n);
+    memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
+    return r;
+}
+
+static lu_str lu_rune_to_str(uint32_t code) {
+    if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) code = 0xFFFD;
+    lu_str r = lu_str_new(4);
+    uint8_t *buf = (uint8_t *)r.ptr;
+    int64_t n;
+    if (code < 0x80) {
+        buf[0] = (uint8_t)code; n = 1;
+    } else if (code < 0x800) {
+        buf[0] = (uint8_t)(0xC0 | (code >> 6));
+        buf[1] = (uint8_t)(0x80 | (code & 0x3F)); n = 2;
+    } else if (code < 0x10000) {
+        buf[0] = (uint8_t)(0xE0 | (code >> 12));
+        buf[1] = (uint8_t)(0x80 | ((code >> 6) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | (code & 0x3F)); n = 3;
+    } else {
+        buf[0] = (uint8_t)(0xF0 | (code >> 18));
+        buf[1] = (uint8_t)(0x80 | ((code >> 12) & 0x3F));
+        buf[2] = (uint8_t)(0x80 | ((code >> 6) & 0x3F));
+        buf[3] = (uint8_t)(0x80 | (code & 0x3F)); n = 4;
+    }
+    r.len = n;
+    return r;
+}
+
 /* A `Duration` (milliseconds) in the largest exact units: `1m30s`, `250ms`, `0s`. */
 static lu_str lu_duration_to_str(int64_t ms) {
     char tmp[96];
@@ -922,6 +1009,68 @@ static bool lu_str_parse_int(lu_str s, int64_t *out) {
     }
     *out = value;
     return true;
+}
+
+static bool lu_str_parse_float(lu_str s, double *out) {
+    if (s.len == 0 || s.len > 128) return false;
+    if (s.ptr[0] == ' ' || s.ptr[0] == '\t' || s.ptr[0] == '\n' || s.ptr[0] == '\r') return false;
+    char tmp[130];
+    memcpy(tmp, s.ptr, (size_t)s.len);
+    tmp[s.len] = '\0';
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(tmp, &end);
+    if (end != tmp + s.len || errno == ERANGE || __builtin_isnan(v) || __builtin_isinf(v)) return false;
+    *out = v;
+    return true;
+}
+
+static bool lu_utf8_validate(const uint8_t *p, int64_t len) {
+    int64_t i = 0;
+    while (i < len) {
+        uint8_t b0 = p[i];
+        if (b0 < 0x80) { i += 1; continue; }
+        if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < len) {
+            if ((p[i+1] & 0xC0) != 0x80) return false;
+            i += 2; continue;
+        }
+        if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < len) {
+            uint8_t b1 = p[i+1], b2 = p[i+2];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80) return false;
+            uint32_t cp = ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(b1 & 0x3F) << 6) | (uint32_t)(b2 & 0x3F);
+            if (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+            i += 3; continue;
+        }
+        if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < len) {
+            uint8_t b1 = p[i+1], b2 = p[i+2], b3 = p[i+3];
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80) return false;
+            uint32_t cp = ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(b1 & 0x3F) << 12) | ((uint32_t)(b2 & 0x3F) << 6) | (uint32_t)(b3 & 0x3F);
+            if (cp < 0x10000 || cp > 0x10FFFF) return false;
+            i += 4; continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+static uint32_t lu_utf8_next(const uint8_t *p, int64_t len, int64_t *pos) {
+    int64_t i = *pos;
+    uint8_t b0 = p[i];
+    if (b0 < 0x80) { *pos = i + 1; return b0; }
+    if (b0 >= 0xC0 && b0 < 0xE0 && i + 1 < len) {
+        *pos = i + 2;
+        return ((uint32_t)(b0 & 0x1F) << 6) | (uint32_t)(p[i+1] & 0x3F);
+    }
+    if (b0 >= 0xE0 && b0 < 0xF0 && i + 2 < len) {
+        *pos = i + 3;
+        return ((uint32_t)(b0 & 0x0F) << 12) | ((uint32_t)(p[i+1] & 0x3F) << 6) | (uint32_t)(p[i+2] & 0x3F);
+    }
+    if (b0 >= 0xF0 && i + 3 < len) {
+        *pos = i + 4;
+        return ((uint32_t)(b0 & 0x07) << 18) | ((uint32_t)(p[i+1] & 0x3F) << 12) | ((uint32_t)(p[i+2] & 0x3F) << 6) | (uint32_t)(p[i+3] & 0x3F);
+    }
+    *pos = i + 1;
+    return 0xFFFD;
 }
 
 /* UTF-8 encoding of one Unicode code point. */
@@ -3534,6 +3683,38 @@ static void lu_jenc_i(lu_buf *b, int64_t v) {
     lu_buf_cstr(b, num);
 }
 
+static void lu_jenc_u64(lu_buf *b, uint64_t v) {
+    char num[24];
+    snprintf(num, sizeof num, "%llu", (unsigned long long)v);
+    lu_buf_cstr(b, num);
+}
+
+static void lu_jenc_f64(lu_buf *b, double v) {
+    if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
+    if (v == 0.0) v = 0.0;
+    char num[64];
+    snprintf(num, sizeof num, "%.15g", v);
+    lu_buf_cstr(b, num);
+}
+
+static void lu_jenc_f32(lu_buf *b, float v) {
+    if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
+    if (v == 0.0f) v = 0.0f;
+    char num[64];
+    snprintf(num, sizeof num, "%.7g", (double)v);
+    lu_buf_cstr(b, num);
+}
+
+#define lu_jenc_n1 lu_jenc_i
+#define lu_jenc_n2 lu_jenc_i
+#define lu_jenc_n4 lu_jenc_i
+#define lu_jenc_u1 lu_jenc_u64
+#define lu_jenc_u2 lu_jenc_u64
+#define lu_jenc_u4 lu_jenc_u64
+#define lu_jenc_u8 lu_jenc_u64
+#define lu_jenc_f4 lu_jenc_f32
+#define lu_jenc_f8 lu_jenc_f64
+
 static void lu_jenc_b(lu_buf *b, bool v) { lu_buf_cstr(b, v ? "true" : "false"); }
 
 typedef struct {
@@ -3725,6 +3906,81 @@ static bool lu_jdec_i(lu_jp *p, int64_t *out) {
 /* A `Duration` is its milliseconds, as an integer. */
 #define lu_jenc_d lu_jenc_i
 #define lu_jdec_d lu_jdec_i
+
+static bool lu_jdec_n1(lu_jp *p, int8_t *out) {
+    int64_t v = 0; if (!lu_jdec_i(p, &v)) return false;
+    if (v < INT8_MIN || v > INT8_MAX) return lu_jp_fail(p, "integer out of range for i8");
+    *out = (int8_t)v; return true;
+}
+static bool lu_jdec_n2(lu_jp *p, int16_t *out) {
+    int64_t v = 0; if (!lu_jdec_i(p, &v)) return false;
+    if (v < INT16_MIN || v > INT16_MAX) return lu_jp_fail(p, "integer out of range for i16");
+    *out = (int16_t)v; return true;
+}
+static bool lu_jdec_n4(lu_jp *p, int32_t *out) {
+    int64_t v = 0; if (!lu_jdec_i(p, &v)) return false;
+    if (v < INT32_MIN || v > INT32_MAX) return lu_jp_fail(p, "integer out of range for i32");
+    *out = (int32_t)v; return true;
+}
+static bool lu_jdec_u8(lu_jp *p, uint64_t *out) {
+    lu_jp_ws(p);
+    int64_t start = p->pos;
+    if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') {
+        return lu_jp_fail(p, "expected an unsigned integer");
+    }
+    unsigned __int128 v = 0;
+    while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') {
+        v = v * 10 + (unsigned)(p->s[p->pos++] - '0');
+        if (v > UINT64_MAX) { p->pos = start; return lu_jp_fail(p, "integer too large"); }
+    }
+    *out = (uint64_t)v; return true;
+}
+static bool lu_jdec_u1(lu_jp *p, uint8_t *out) {
+    uint64_t v = 0; if (!lu_jdec_u8(p, &v)) return false;
+    if (v > UINT8_MAX) return lu_jp_fail(p, "integer out of range for u8");
+    *out = (uint8_t)v; return true;
+}
+static bool lu_jdec_u2(lu_jp *p, uint16_t *out) {
+    uint64_t v = 0; if (!lu_jdec_u8(p, &v)) return false;
+    if (v > UINT16_MAX) return lu_jp_fail(p, "integer out of range for u16");
+    *out = (uint16_t)v; return true;
+}
+static bool lu_jdec_u4(lu_jp *p, uint32_t *out) {
+    uint64_t v = 0; if (!lu_jdec_u8(p, &v)) return false;
+    if (v > UINT32_MAX) return lu_jp_fail(p, "integer out of range for u32");
+    *out = (uint32_t)v; return true;
+}
+static bool lu_jdec_f8(lu_jp *p, double *out) {
+    lu_jp_ws(p);
+    int64_t start = p->pos;
+    if (p->pos < p->len && p->s[p->pos] == '-') p->pos++;
+    if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') {
+        p->pos = start; return lu_jp_fail(p, "expected a number");
+    }
+    while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    if (p->pos < p->len && p->s[p->pos] == '.') {
+        p->pos++;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    int64_t n = p->pos - start;
+    if (n <= 0 || n > 128) { p->pos = start; return lu_jp_fail(p, "number too long"); }
+    char tmp[130];
+    memcpy(tmp, p->s + start, (size_t)n);
+    tmp[n] = '\0';
+    char *end = NULL;
+    double v = strtod(tmp, &end);
+    if (end != tmp + n) { p->pos = start; return lu_jp_fail(p, "invalid number"); }
+    *out = v; return true;
+}
+static bool lu_jdec_f4(lu_jp *p, float *out) {
+    double v = 0.0; if (!lu_jdec_f8(p, &v)) return false;
+    *out = (float)v; return true;
+}
 
 static bool lu_jdec_b(lu_jp *p, bool *out) {
     if (lu_jp_word(p, "true")) { *out = true; return true; }

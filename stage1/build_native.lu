@@ -314,7 +314,7 @@ fn build_llvm(l: LlOut, work: str, out: str, dsym: bool) -> bool! {
         io.eprint("internal error: the generated LLVM IR did not compile (this is a lu bug)")
         return false
     }
-    var link_flags: []str = ["-pthread"]
+    var link_flags: []str = ["-pthread", "-lm"]
     for flag in extra {
         link_flags.push(flag)
     }
@@ -381,7 +381,7 @@ fn build_binary(c: str, work: str, out: str) -> bool! {
         return error("cannot write C file: {err.message()}")
     }
     let cc = os.env("CC") ?? "cc"
-    var flags: []str = ["-std=gnu11", "-O2", "-w", "-pthread"]
+    var flags: []str = ["-std=gnu11", "-O2", "-w", "-pthread", "-lm"]
     // Deeply nested Lu expressions become deeply nested C; clang stops at 256 levels by default.
     if is_clang(cc) {
         flags.push("-fbracket-depth=4096")

@@ -383,6 +383,9 @@ fn (g: mut ToolGen) arm_body(body: ArmBody) -> ArmBody {
 fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
     let kind = match e.kind {
         Int(v) => ExprKind.Int(v)
+        Float(t) => ExprKind.Float(t)
+        Rune(cp) => ExprKind.Rune(cp)
+        Cast(inner, ty) => ExprKind.Cast(g.expr_of(inner), ty.clone())
         Duration(ms) => ExprKind.Duration(ms)
         Bool(b) => ExprKind.Bool(b)
         None => ExprKind.None

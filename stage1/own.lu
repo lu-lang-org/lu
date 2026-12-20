@@ -669,6 +669,9 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         Unary(op, operand) => {
             o.expr(operand, false)
         }
+        Cast(inner, ty) => {
+            o.expr(inner, false)
+        }
         Binary(op, left, right) => {
             if op == "??" {
                 o.expr(left, true)

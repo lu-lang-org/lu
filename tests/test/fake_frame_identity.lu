@@ -1,0 +1,23 @@
+// exit: 1
+// js: no, the fakes of effects are native only
+// wasm: no, `http` is not available in WebAssembly
+// What lets a test reach the real network is the `uses` clause of the test itself, which the
+// runtime knows by the mark its frame carries. A function that the test calls and that has
+// a clause of its own does not let it through, whatever it is called, and a call that the
+// clause of the test names stays a real one.
+import "std/fake"
+import "std/http"
+
+fn fetch(url: str) -> str uses net("api.test") {
+    return http.get(url, []) or err { "error: {err.message()}" }
+}
+
+test fn a_function_with_a_clause_does_not_speak_for_the_test() {
+    let _ = fetch("https://api.test/x")
+}
+
+test fn the_test_with_the_clause_may() uses net("api.test") {
+    fake.http("GET", "https://api.test/faked", 200, "faked")
+    assert_eq(fetch("https://api.test/faked"), "faked")
+    assert(fetch("https://api.test/real").starts_with("error:"))
+}

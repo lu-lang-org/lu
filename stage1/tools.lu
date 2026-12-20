@@ -235,6 +235,11 @@ fn (g: mut ToolGen) push_caps(f: FnDecl, span: Span) -> Stmt {
     let name = g.string(f.name, span)
     var caps: []Expr = []
     if let cs = f.caps {
+        if f.is_test {
+            // The frame of a `test fn` says so (no capability is spelled like this), which is how
+            // the fakes tell the clause of the test from the clause of a function it calls.
+            caps.push(g.string("@test", span))
+        }
         for c in cs {
             caps.push(g.string(encode_cap(c), span))
         }

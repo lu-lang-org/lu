@@ -1,0 +1,13 @@
+// error: `fake.of[Two]` makes a method `count_b` for `b`, and `Two` has one with that name
+// mode: test
+import "std/fake"
+
+interface Two {
+    fn b(x: int) -> int
+    fn count_b() -> int
+}
+
+test fn clashes_with_a_helper() {
+    let two = fake.of[Two]()
+    assert_eq(two.count_b(), 0)
+}

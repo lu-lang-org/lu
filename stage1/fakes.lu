@@ -34,7 +34,9 @@ fn fake_sites(sources: SourceMap) -> []FakeSite {
         }
         let t = lexed.tokens
         for i in 0..t.len() {
-            if i + 4 < t.len() && t[i].kind == Kind.Ident && t[i].text == "fake" && t[i + 1].kind == Kind.Dot && t[i + 2].kind == Kind.Ident && t[i + 2].text == "of" && t[i + 3].kind == Kind.LBracket && t[i + 4].kind == Kind.Ident {
+            // `fake.of[Name](`: the shape the parser takes for the fake of an interface (an index
+            // that is not called, `fake.of[i]`, is the user's own).
+            if i + 6 < t.len() && t[i].kind == Kind.Ident && t[i].text == "fake" && t[i + 1].kind == Kind.Dot && t[i + 2].kind == Kind.Ident && t[i + 2].text == "of" && t[i + 3].kind == Kind.LBracket && t[i + 4].kind == Kind.Ident && t[i + 5].kind == Kind.RBracket && t[i + 6].kind == Kind.LParen {
                 sites.push(FakeSite{ name: t[i + 4].text, start: f.base + t[i].start, end: f.base + t[i + 4].end })
             }
         }
@@ -154,6 +156,101 @@ fn fake_general_error(ret: ?TypeExpr) -> bool {
     return false
 }
 
+/// The error type of a method that fails with a typed error (`-> int!MyErr`).
+fn fake_typed_error(ret: ?TypeExpr) -> ?TypeExpr {
+    if let r = ret {
+        match r.kind {
+            Result(value, err) => {
+                return err.clone()
+            }
+            _ => {}
+        }
+    }
+    return none
+}
+
+/// The type in `t` that has no `clone` (a `Task`), as it is written, or "": the record of the calls
+/// copies what it is given.
+fn fake_unclonable(t: TypeExpr) -> str {
+    match t.kind {
+        Named(name) => {
+            if name == "Task" {
+                return fake_type(t)
+            }
+        }
+        App(name, args) => {
+            if name == "Task" {
+                return fake_type(t)
+            }
+            for a in args {
+                let found = fake_unclonable(a.clone())
+                if found != "" {
+                    return found
+                }
+            }
+        }
+        List(inner) => {
+            return fake_unclonable(inner.clone())
+        }
+        Optional(inner) => {
+            return fake_unclonable(inner.clone())
+        }
+        Map(key, value) => {
+            let found = fake_unclonable(key.clone())
+            if found != "" {
+                return found
+            }
+            return fake_unclonable(value.clone())
+        }
+        Result(value, err) => {
+            if let v = value {
+                let found = fake_unclonable(v.clone())
+                if found != "" {
+                    return found
+                }
+            }
+            if let e = err {
+                return fake_unclonable(e.clone())
+            }
+        }
+        _ => {}
+    }
+    return ""
+}
+
+/// What stops a fake of `i` from being made, or "": a method that the helpers of another
+/// method (`on_get`, `fail_get`, `calls_get`, `count_get`) would be called like, or a
+/// parameter that cannot be copied into the record of the calls.
+fn fake_problem(i: InterfaceDecl) -> str {
+    var methods: map[str]bool = {}
+    for m in i.methods {
+        methods.set(m.name, true)
+    }
+    for m in i.methods {
+        var helpers = ["calls_{m.name}", "count_{m.name}"]
+        if fake_value(m.ret).is_some() {
+            helpers.push("on_{m.name}")
+        }
+        if fake_general_error(m.ret) || fake_typed_error(m.ret).is_some() {
+            helpers.push("fail_{m.name}")
+        }
+        for h in helpers {
+            if methods.has(h) {
+                return "`fake.of[{i.name}]` makes a method `{h}` for `{m.name}`, and `{i.name}` has one with that name: rename one of the two"
+            }
+        }
+        for p in m.params {
+            if fake_recorded(p) {
+                let bad = fake_unclonable(p.ty.clone())
+                if bad != "" {
+                    return "`fake.of[{i.name}]` records the arguments of `{m.name}`, and the parameter `{p.name}` is a `{bad}`, which cannot be copied: pass what it stands for, or write the fake by hand"
+                }
+            }
+        }
+    }
+    return ""
+}
+
 /// Whether a parameter is kept in the record of the calls: a function cannot be copied.
 fn fake_recorded(p: Param) -> bool {
     match p.ty.kind {
@@ -175,7 +272,8 @@ fn fake_interface(i: InterfaceDecl) -> str {
         let name = m.name
         let value = fake_value(m.ret)
         let general = fake_general_error(m.ret)
-        let scripted = value.is_some() || general
+        let typed = fake_typed_error(m.ret)
+        let scripted = value.is_some() || general || typed.is_some()
         // What a call records.
         var record = ""
         var fields = "struct {x}__{name}__Call \{\n"
@@ -195,6 +293,9 @@ fn fake_interface(i: InterfaceDecl) -> str {
             var step = "struct {x}__{name}__Step \{\n    fail: bool\n    message: str\n    missing: bool\n    call: int\n"
             if let v = value {
                 step += "    values: []{fake_type(v)}\n"
+            }
+            if let e = typed {
+                step += "    errors: []{fake_type(e)}\n"
             }
             out += step + "\}\n\n"
             state += "    {name}__script: []{x}__{name}__Step\n    {name}__next: int\n"
@@ -230,6 +331,9 @@ fn fake_interface(i: InterfaceDecl) -> str {
             if general {
                 methods += "    if fake__step.fail \{\n        return error(fake__step.message)\n    \}\n"
             }
+            if typed.is_some() {
+                methods += "    if fake__step.fail \{\n        return fake__step.errors[0].clone()\n    \}\n"
+            }
             if value.is_some() {
                 methods += "    return fake__step.values[0].clone()\n"
             }
@@ -241,6 +345,9 @@ fn fake_interface(i: InterfaceDecl) -> str {
         }
         if general {
             methods += "fn (fake__f: {x}__Fake) fail_{name}(message: str) \{\n    fake__f.state.with(fn(fake__s: mut {x}__FakeState) \{\n        fake__s.{name}__script.push({x}__{name}__Step\{ fail: true, message: message \})\n    \})\n\}\n\n"
+        }
+        if let e = typed {
+            methods += "fn (fake__f: {x}__Fake) fail_{name}(err: {fake_type(e)}) \{\n    fake__f.state.with(fn(fake__s: mut {x}__FakeState) \{\n        fake__s.{name}__script.push({x}__{name}__Step\{ fail: true, errors: [err.clone()] \})\n    \})\n\}\n\n"
         }
         methods += "fn (fake__f: {x}__Fake) calls_{name}() -> []{x}__{name}__Call \{\n    return fake__f.state.with(fn(fake__s: mut {x}__FakeState) -> []{x}__{name}__Call \{\n        return fake__s.{name}__calls.clone()\n    \})\n\}\n\n"
         methods += "fn (fake__f: {x}__Fake) count_{name}() -> int \{\n    return fake__f.state.with(fn(fake__s: mut {x}__FakeState) -> int \{\n        return fake__s.{name}__calls.len()\n    \})\n\}\n\n"
@@ -284,8 +391,11 @@ fn fakes_source(program: Program, sites: []FakeSite) -> FakeOut {
             }
         }
         if let i = found {
+            let problem = fake_problem(i)
             if i.type_params.len() > 0 {
                 out.diags.push(Diagnostic{ message: "`fake.of` needs an interface without type parameters, and `{site.name}` has some", help: "fake a concrete interface, or write the fake by hand", start: site.start, end: site.end })
+            } else if problem != "" {
+                out.diags.push(Diagnostic{ message: problem, start: site.start, end: site.end })
             } else {
                 out.src += fake_interface(i)
             }

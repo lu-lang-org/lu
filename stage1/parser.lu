@@ -1056,13 +1056,36 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
     return e
 }
 
-/// Whether `e` is the name `fake`, the module `std/fake`.
+/// Whether `e` is the name `fake` and what follows is `fake.of[...](`, a call that is
+/// not Lu otherwise (an index cannot be called), so a struct, a variable or a field that
+/// is called `fake` or `of` and is indexed (`fake.of[1]`) is not touched. Whether `fake` is
+/// the module `std/fake` is checked after the parse, by the imports.
 fn (p: Parser) is_fake_module(e: Expr) -> bool {
     match e.kind {
         Ident(name) => {
-            return name == "fake"
+            if name != "fake" {
+                return false
+            }
         }
-        _ => {}
+        _ => {
+            return false
+        }
+    }
+    var depth = 0
+    var i = p.pos
+    for i < p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k == Kind.LBracket {
+            depth += 1
+        } else if k == Kind.RBracket {
+            depth -= 1
+            if depth == 0 {
+                return i + 1 < p.tokens.len() && p.tokens[i + 1].kind == Kind.LParen
+            }
+        } else if k == Kind.Eof {
+            return false
+        }
+        i += 1
     }
     return false
 }

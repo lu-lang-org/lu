@@ -76,6 +76,47 @@ test fn a_mut_method_is_scripted_too() {
     assert_eq(store.count_next_id(), 2)
 }
 
+enum Denied {
+    Locked(who: str)
+    Closed
+}
+
+interface Gate {
+    fn open(who: str) -> int!Denied
+    fn shut() -> !Denied
+}
+
+fn enter(g: Gate, who: str) -> str {
+    let n = g.open(who) or err {
+        return match err {
+            Locked(name) => "locked {name}"
+            Closed => "closed"
+        }
+    }
+    return "in {n}"
+}
+
+test fn a_method_with_a_typed_error_fails_with_that_error() {
+    let gate = fake.of[Gate]()
+    gate.on_open(3)
+    gate.fail_open(Denied.Locked("ana"))
+    gate.fail_open(Denied.Closed)
+    assert_eq(enter(gate.clone(), "x"), "in 3")
+    assert_eq(enter(gate.clone(), "ana"), "locked ana")
+    assert_eq(enter(gate.clone(), "bo"), "closed")
+    assert_eq(gate.count_open(), 3)
+    var closed = false
+    gate.shut() or err {
+        closed = true
+    }
+    assert(!closed)
+    gate.fail_shut(Denied.Closed)
+    gate.shut() or err {
+        closed = true
+    }
+    assert(closed)
+}
+
 test fn copies_of_a_fake_share_what_it_recorded() {
     let store = fake.of[Store]()
     let other = store.clone()

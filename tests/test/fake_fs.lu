@@ -47,9 +47,46 @@ test fn a_directory_lists_what_is_inside_it_sorted() -> ! {
 }
 
 test fn the_real_file_system_is_untouched_until_a_test_fakes_it() -> ! {
-    assert(fs.exists("/"))
+    assert(fs.exists("fake_fs.lu"))
     fake.file("only.txt", "x")
-    assert(!fs.exists("/"))
+    assert(!fs.exists("fake_fs.lu"))
+    assert(fs.exists("/"))
+    assert(fs.exists("."))
+}
+
+test fn a_path_is_read_as_it_is_written_not_as_text() -> ! {
+    fake.file("a/b.txt", "text")
+    assert_eq(fs.read_file("a//b.txt")?, "text")
+    assert_eq(fs.read_file("a/./b.txt")?, "text")
+    assert_eq(fs.read_file("a/c/../b.txt")?, "text")
+    assert_eq(fs.read_file("./a/b.txt/")?, "text")
+    assert(fs.exists("a/../a"))
+    assert(!fs.exists("b.txt"))
+    fs.write_file("a//d.txt", "d")?
+    assert_eq(fake.written("a/d.txt") ?? "none", "d")
+    assert_eq(fs.list_dir("a/.")?.join(","), "b.txt,d.txt")
+    fake.file("/abs/x.txt", "abs")
+    assert_eq(fs.read_file("/abs//x.txt")?, "abs")
+    assert_eq(fs.read_file("/abs/../abs/x.txt")?, "abs")
+    assert_eq(fs.read_file("/../abs/x.txt")?, "abs")
+    assert(fs.exists("/abs"))
+    assert(!fs.exists("abs"))
+}
+
+test fn a_file_is_not_a_directory_and_a_directory_is_not_a_file() -> ! {
+    fake.file("f.txt", "x")
+    fake.dir("d")
+    let on_file = fs.list_dir("f.txt") or err { ["error: {err.message()}"] }
+    assert(on_file[0].starts_with("error: cannot list `f.txt`"))
+    let on_dir = fs.read_file("d") or err { "error: {err.message()}" }
+    assert(on_dir.starts_with("error: cannot read `d`"))
+    fs.write_file("f.txt/x", "y") or err {}
+    assert(fs.exists("f.txt"))
+    assert(!fs.exists("f.txt/x"))
+    fs.write_file("nowhere/x.txt", "y") or err {}
+    assert(!fs.exists("nowhere"))
+    fs.write_file("d", "y") or err {}
+    assert_eq(fs.list_dir("d")?.len(), 0)
 }
 
 test fn the_environment_is_the_fakes_once_a_variable_is_set() {

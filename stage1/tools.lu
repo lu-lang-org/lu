@@ -112,7 +112,7 @@ fn expand_tools(program: Program, generated: int) -> Expansion {
                 }
                 gen.scopes = [names]
                 let body = gen.block(f.body)
-                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
+                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, is_test: f.is_test, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
             }
             _ => {
                 items.push(item.clone())

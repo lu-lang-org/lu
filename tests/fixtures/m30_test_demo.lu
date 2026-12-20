@@ -1,0 +1,16 @@
+fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+test fn addition_works() {
+    if add(2, 3) != 5 {
+        panic("expected 5")
+    }
+}
+
+test fn fallible_ok() -> ! {
+    let x = add(10, 20)
+    if x != 30 {
+        return error("wrong sum")
+    }
+}

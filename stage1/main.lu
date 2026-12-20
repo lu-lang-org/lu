@@ -32,6 +32,12 @@ fn main() -> ! {
             let name = if args.len() >= 2 { args[1] } else { "app" }
             init_lu_mod(name)?
         }
+        "fmt" => {
+            fmt_command(args)?
+        }
+        "test" => {
+            test_command(args)?
+        }
         "lex" => {
             let path = one_path(args)
             let src = fs.read_file(path)?

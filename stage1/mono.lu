@@ -683,7 +683,7 @@ fn (m: mut Mono) fn_decl(f: FnDecl, env: map[str]Ty, name: str, recv_ty: ?TypeEx
         ret = m.type_expr(t, env)
     }
     let body = m.block(f.body, env)
-    return FnDecl{ name: name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, caps: f.caps.clone(), receiver: receiver, params: params, ret: ret, body: body }
+    return FnDecl{ name: name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, is_test: f.is_test, caps: f.caps.clone(), receiver: receiver, params: params, ret: ret, body: body }
 }
 
 fn (m: mut Mono) fields(fields: []FieldDecl, env: map[str]Ty) -> []FieldDecl {

@@ -1,0 +1,167 @@
+// Canonical formatter for Lu source files (`lu fmt`).
+// Preserves all comments, doc comments, and string literals while enforcing
+// 4-space indentation, single blank lines, trimmed trailing whitespace, and a
+// final trailing newline.
+
+fn format_lu(src: str) -> str {
+    let raw_lines = src.split("\n")
+    var out: []str = []
+    var depth = 0
+    var blank_run = 0
+    for i in 0..raw_lines.len() {
+        let raw = raw_lines[i]
+        let stripped = raw.trim()
+        if stripped == "" {
+            if out.len() > 0 && blank_run == 0 {
+                out.push("")
+                blank_run = 1
+            }
+            continue
+        }
+        blank_run = 0
+        let leading_close = count_leading_closes(stripped)
+        var line_depth = depth - leading_close
+        if line_depth < 0 {
+            line_depth = 0
+        }
+        out.push("{indent_str(line_depth)}{stripped}")
+        depth += brace_delta(stripped)
+        if depth < 0 {
+            depth = 0
+        }
+    }
+    for out.len() > 0 && out[out.len() - 1] == "" {
+        out.pop()
+    }
+    if out.len() == 0 {
+        return ""
+    }
+    return out.join("\n") + "\n"
+}
+
+fn indent_str(depth: int) -> str {
+    var s = ""
+    for i in 0..depth {
+        s += "    "
+    }
+    return s
+}
+
+fn count_leading_closes(line: str) -> int {
+    var n = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 125 || b == 93 || b == 41 {
+            n += 1
+        } else {
+            break
+        }
+    }
+    return n
+}
+
+/// Net change in `{`/`}`/`[`/`]`/`(`/`)` depth on a single line, ignoring
+/// comments and string/rune literals.
+fn brace_delta(line: str) -> int {
+    var delta = 0
+    var in_str = false
+    var in_rune = false
+    var escaped = false
+    var i = 0
+    for i < line.len() {
+        let b = line.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 34 {
+                in_str = false
+            }
+            i += 1
+            continue
+        }
+        if in_rune {
+            if escaped {
+                escaped = false
+            } else if b == 92 {
+                escaped = true
+            } else if b == 39 {
+                in_rune = false
+            }
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < line.len() && line.byte(i + 1) == 47 {
+            break
+        }
+        if b == 34 {
+            in_str = true
+        } else if b == 39 {
+            in_rune = true
+        } else if b == 123 || b == 91 || b == 40 {
+            delta += 1
+        } else if b == 125 || b == 93 || b == 41 {
+            delta -= 1
+        }
+        i += 1
+    }
+    return delta
+}
+
+fn fmt_command(args: []str) -> ! {
+    var check_only = false
+    var to_stdout = false
+    var paths: []str = []
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--check" {
+            check_only = true
+        } else if a == "--stdout" {
+            to_stdout = true
+        } else {
+            paths.push(a)
+        }
+    }
+    if paths.len() == 0 {
+        usage()
+    }
+    var files: []str = []
+    for p in paths {
+        collect_lu_files(p, mut files)?
+    }
+    var unformatted = 0
+    for file in files {
+        let src = fs.read_file(file)?
+        let formatted = format_lu(src)
+        if to_stdout {
+            io.write(formatted)
+        } else if check_only {
+            if formatted != src {
+                io.eprint("needs formatting: {file}")
+                unformatted += 1
+            }
+        } else if formatted != src {
+            fs.write_file(file, formatted)?
+        }
+    }
+    if check_only && unformatted > 0 {
+        os.exit(1)
+    }
+}
+
+fn collect_lu_files(path: str, out: mut []str) -> ! {
+    if path.ends_with(".lu") {
+        out.push(path)
+        return
+    }
+    let entries = fs.list_dir(path) or err {
+        out.push(path)
+        return
+    }
+    for name in entries {
+        if name.ends_with(".lu") {
+            out.push("{path}/{name}")
+        }
+    }
+}

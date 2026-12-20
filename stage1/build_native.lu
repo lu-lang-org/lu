@@ -632,3 +632,107 @@ fn js_name(name: str) -> str {
 fn wasm_name(name: str) -> str {
     return "{stem(name)}.wasm"
 }
+
+/// `lu test <path>`: compiles and runs all `test fn` functions in `<path>`.
+fn test_command(args: []str) -> ! {
+    if args.len() != 2 {
+        usage()
+    }
+    let path = args[1]
+    var f = front(path, false)?
+    var test_names: []str = []
+    var test_fallible: []bool = []
+    var kept: []Item = []
+    for item in f.program.items {
+        match item {
+            Fn(fn_decl) => {
+                if fn_decl.is_test {
+                    test_names.push(fn_decl.name)
+                    var fallible = false
+                    if let r = fn_decl.ret {
+                        match r.kind {
+                            Result(v, e) => {
+                                fallible = true
+                            }
+                            _ => {}
+                        }
+                    }
+                    test_fallible.push(fallible)
+                    kept.push(Item.Fn(fn_decl.clone()))
+                } else if fn_decl.name != "main" || fn_decl.receiver.is_some() {
+                    kept.push(Item.Fn(fn_decl.clone()))
+                }
+            }
+            _ => {
+                kept.push(item.clone())
+            }
+        }
+    }
+    if test_names.len() == 0 {
+        print("0 tests found")
+        return
+    }
+    var lines: []str = []
+    lines.push("fn main() \{")
+    lines.push("    var passed = 0")
+    lines.push("    var failed = 0")
+    lines.push("    print(\"running {test_names.len()} tests\")")
+    for i in 0..test_names.len() {
+        let name = test_names[i]
+        if test_fallible[i] {
+            lines.push("    var _ok_{i} = true")
+            lines.push("    {name}() or err \{")
+            lines.push("        print(\"test {name} ... FAILED: \" + err.message())")
+            lines.push("        failed += 1")
+            lines.push("        _ok_{i} = false")
+            lines.push("    \}")
+            lines.push("    if _ok_{i} \{")
+            lines.push("        print(\"test {name} ... ok\")")
+            lines.push("        passed += 1")
+            lines.push("    \}")
+        } else {
+            lines.push("    {name}()")
+            lines.push("    print(\"test {name} ... ok\")")
+            lines.push("    passed += 1")
+        }
+    }
+    lines.push("    print(\"test result: \" + \"\{passed\} passed, \{failed\} failed\")")
+    lines.push("    if failed > 0 \{")
+    lines.push("        panic(\"tests failed\")")
+    lines.push("    \}")
+    lines.push("\}")
+    let runner_src = lines.join("\n") + "\n"
+    var base = 0
+    if f.map.files.len() > 0 {
+        let last = f.map.files[f.map.files.len() - 1].clone()
+        base = last.base + last.src.len() + 1
+    }
+    f.map.files.push(SourceFile{ path: "<test-runner>", src: runner_src, base: base })
+    let parsed_runner = parse_at(runner_src, base, 9000000)
+    if let d = parsed_runner.result.error {
+        report(f.map, [d.clone()], false)
+        os.exit(1)
+    }
+    for item in (parsed_runner.result.program ?? Program{}).items {
+        kept.push(item.clone())
+    }
+    f.program.items = kept
+    let checked = compile(f)
+    let c = native_c(checked, RUNTIME_C, RUNTIME_JS)
+    let work = make_work_dir()?
+    let exe = "{work}/lu_test"
+    let built = build_binary(c, work, exe) or err {
+        remove_dir(work)
+        return error(err.message())
+    }
+    if !built {
+        remove_dir(work)
+        os.exit(1)
+    }
+    let code = os.run(exe, []) or err {
+        remove_dir(work)
+        return error("cannot run tests: {err.message()}")
+    }
+    remove_dir(work)
+    os.exit(code)
+}

@@ -393,7 +393,11 @@ fn (p: mut Parser) item() -> Item! {
         return Item.TypeAlias(TypeAliasDecl{ name: name.name, name_span: name.span, ty: ty, span: join(start, end_span) })
     }
     if k == Kind.Test {
-        return p.unsupported("`test fn`", p.span())
+        p.bump()
+        var f = p.fn_decl()?
+        f.doc = doc
+        f.is_test = true
+        return Item.Fn(f)
     }
     return p.expected("`fn`, `struct`, `enum`, `interface` or `const`")
 }

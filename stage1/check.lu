@@ -76,6 +76,12 @@ struct Checker {
     owner: str
     /// What is not pure in the program (see `pure.lu`).
     purity: Purity
+    /// Declared type aliases awaiting resolution.
+    alias_exprs: map[str]TypeExpr
+    /// Aliases currently being resolved (cycle detection).
+    resolving_aliases: []str
+    /// Nesting depth inside `defer` blocks.
+    in_defer: int
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -293,6 +299,18 @@ fn (c: mut Checker) collect(program: Program) {
                 c.declare(mut names, i.name, i.name_span)
                 c.info.interfaces.set(i.name, InterfaceInfo{ params: type_param_names(i.type_params) })
             }
+            TypeAlias(a) => {
+                c.declare(mut names, a.name, a.name_span)
+                c.alias_exprs.set(a.name, a.ty.clone())
+            }
+            _ => {}
+        }
+    }
+    for item in program.items {
+        match item {
+            TypeAlias(a) => {
+                c.resolve_alias(a.name, a.span)
+            }
             _ => {}
         }
     }
@@ -331,6 +349,7 @@ fn (c: mut Checker) collect(program: Program) {
             Interface(i) => {
                 c.collect_interface(i)
             }
+            TypeAlias(a) => {}
         }
     }
     c.check_copy_structs(program)
@@ -1287,6 +1306,12 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if c.is_type_param(name) {
                 return Ty.Param(name)
             }
+            if let aliased = c.info.aliases.get(name) {
+                return aliased
+            }
+            if c.alias_exprs.has(name) {
+                return c.resolve_alias(name, t.span)
+            }
             if let params = c.decl_params(name) {
                 if params.len() > 0 {
                     var blanks: []str = []
@@ -1324,6 +1349,31 @@ fn is_num_lit(e: Expr) -> bool {
         Float(t) => true
         _ => false
     }
+}
+
+fn (c: mut Checker) resolve_alias(name: str, span: Span) -> Ty {
+    if let resolved = c.info.aliases.get(name) {
+        return resolved
+    }
+    var cycle = false
+    for cur in c.resolving_aliases {
+        if cur == name {
+            cycle = true
+        }
+    }
+    if cycle {
+        c.error("type alias `{name}` refers to itself", span)
+        c.info.aliases.set(name, Ty.Bad)
+        return Ty.Bad
+    }
+    if let te = c.alias_exprs.get(name) {
+        c.resolving_aliases.push(name)
+        let ty = c.resolve_type(te)
+        c.resolving_aliases.pop()
+        c.info.aliases.set(name, ty.clone())
+        return ty
+    }
+    return Ty.Bad
 }
 
 /// Resolves a type that was already validated during collection.
@@ -1431,6 +1481,9 @@ fn (c: Checker) named(name: str) -> Ty {
     }
     if c.is_type_param(name) {
         return Ty.Param(name)
+    }
+    if let aliased = c.info.aliases.get(name) {
+        return aliased
     }
     if let params = c.decl_params(name) {
         if params.len() == 0 {
@@ -1685,6 +1738,9 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.check_stmt_expr(e, true)
         }
         Return(value, span) => {
+            if c.in_defer > 0 {
+                c.error("cannot `return` from inside `defer`", span)
+            }
             if c.own_scope() >= 0 {
                 c.error_help("cannot `return` from inside a `scope`", span, "the scope waits for its tasks: set a variable, and return after the scope")
             }
@@ -1731,6 +1787,14 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
         }
         For(kind, body) => {
             c.check_for(kind, body)
+        }
+        Defer(body, span) => {
+            let saved_loop = c.loop_depth
+            c.loop_depth = 0
+            c.in_defer += 1
+            c.check_block(body)
+            c.in_defer -= 1
+            c.loop_depth = saved_loop
         }
     }
 }
@@ -1826,7 +1890,7 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                 c.declare_local(name, name_span, Local{ ty: Ty.Int, kind: LocalKind.LoopVar, mode: Mode.Read })
             }
         }
-        Each(name, name_span, owned, iter) => {
+        Each(name, name_span, owned, mutable, iter) => {
             var iter_ty = c.check_value(iter, none)
             // The length of an untrusted list says how often the body runs.
             if is_untrusted(iter_ty) && is_list(untrusted_inner(iter_ty)) {
@@ -1834,29 +1898,42 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                 iter_ty = untrusted_inner(iter_ty)
             }
             var item_ty = Ty.Bad
-            match iter_ty {
-                List(item) => {
-                    item_ty = item.clone()
-                }
-                // Receives until the channel is closed.
-                Handle(kind, item) => {
-                    if kind == HandleKind.Chan && !owned {
+            if mutable {
+                c.check_place(iter)
+                match iter_ty {
+                    List(item) => {
                         item_ty = item.clone()
-                    } else if kind == HandleKind.Chan {
-                        c.error("received values are already owned: write `for x in channel`", iter.span)
-                    } else {
-                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+                    }
+                    Bad => {}
+                    _ => {
+                        c.error_help("cannot iterate mutably over a value of type `{show(iter_ty)}`", iter.span, "`for mut x in ...` works on mutable lists")
                     }
                 }
-                Bad => {}
-                Str => {
-                    c.error_help("cannot iterate over a `str`", iter.span, "iterate over its bytes with `for i in 0..s.len() \{ s.byte(i) \}`")
-                }
-                Map(key, value) => {
-                    c.error_help("cannot iterate over a map directly", iter.span, "iterate over `m.keys()` or `m.values()`")
-                }
-                _ => {
-                    c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+            } else {
+                match iter_ty {
+                    List(item) => {
+                        item_ty = item.clone()
+                    }
+                    // Receives until the channel is closed.
+                    Handle(kind, item) => {
+                        if kind == HandleKind.Chan && !owned {
+                            item_ty = item.clone()
+                        } else if kind == HandleKind.Chan {
+                            c.error("received values are already owned: write `for x in channel`", iter.span)
+                        } else {
+                            c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+                        }
+                    }
+                    Bad => {}
+                    Str => {
+                        c.error_help("cannot iterate over a `str`", iter.span, "iterate over its bytes with `for i in 0..s.len() \{ s.byte(i) \}`")
+                    }
+                    Map(key, value) => {
+                        c.error_help("cannot iterate over a map directly", iter.span, "iterate over `m.keys()` or `m.values()`")
+                    }
+                    _ => {
+                        c.error_help("cannot iterate over a value of type `{show(iter_ty)}`", iter.span, "`for x in ...` works on lists; use `for i in a..b` for numbers")
+                    }
                 }
             }
             if !owned && !is_any_handle(iter_ty) {
@@ -1867,7 +1944,9 @@ fn (c: mut Checker) check_for(kind: ForKind, body: Block) {
                 }
             }
             if name != "_" {
-                c.declare_local(name, name_span, Local{ ty: item_ty, kind: LocalKind.LoopVar, mode: Mode.Read })
+                let lkind = if mutable { LocalKind.Var } else { LocalKind.LoopVar }
+                let lmode = if mutable { Mode.Mut } else { Mode.Read }
+                c.declare_local(name, name_span, Local{ ty: item_ty, kind: lkind, mode: lmode })
             }
         }
     }
@@ -2909,6 +2988,21 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Ident(name) => {
             ty = c.check_ident(e, name)
         }
+        Slice(base, start, end) => {
+            let base_full = c.check_value(base, none)
+            let st_tainted = c.check_lifted(start, Ty.Int)
+            let en_tainted = c.check_lifted(end, Ty.Int)
+            let base_ty = untrusted_inner(base_full)
+            let tainted = is_untrusted(base_full) || st_tainted || en_tainted
+            if is_str(base_ty) {
+                ty = if tainted { lift(Ty.Str) } else { Ty.Str }
+            } else if is_list(base_ty) {
+                ty = if tainted { lift(base_ty.clone()) } else { base_ty.clone() }
+            } else if !is_bad(base_ty) {
+                c.error("cannot slice a value of type `{show(base_full)}`", e.span)
+                ty = Ty.Bad
+            }
+        }
         Unary(op, operand) => {
             if op == "-" {
                 let op_ty = c.check_value(operand, lit_expected.clone())
@@ -3135,6 +3229,9 @@ fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
     let ty = c.check_value(inner, none)
     match ty {
         Result(value, err) => {
+            if c.in_defer > 0 && c.try_errors.len() == 0 {
+                c.error("cannot use `?` inside `defer`", span)
+            }
             let frame = c.own_scope()
             if frame >= 0 && c.task_scopes[frame].try_count == c.try_errors.len() {
                 c.error_help("`?` cannot leave a `scope`", span, "handle the error with `or`, or with a `try` inside the scope")

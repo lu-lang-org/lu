@@ -135,6 +135,11 @@ fn (d: mut Dump) item(item: Item) {
         Import(path, span) => {
             d.line("import {quoted(path)} {at(span)}")
         }
+        TypeAlias(a) => {
+            d.open("type {a.name} {at(a.name_span)}")
+            d.ty(a.ty)
+            d.close()
+        }
     }
 }
 
@@ -278,13 +283,18 @@ fn (d: mut Dump) stmt(s: Stmt) {
                     d.expr(end)
                     d.close()
                 }
-                Each(name, name_span, owned, iter) => {
-                    let own_mark = if owned { " own" } else { "" }
-                    d.open("each {name}{own_mark} {at(name_span)}")
+                Each(name, name_span, owned, mutable, iter) => {
+                    let mark = if owned { " own" } else if mutable { " mut" } else { "" }
+                    d.open("each {name}{mark} {at(name_span)}")
                     d.expr(iter)
                     d.close()
                 }
             }
+            d.block(body)
+            d.close()
+        }
+        Defer(body, span) => {
+            d.open("defer {at(span)}")
             d.block(body)
             d.close()
         }
@@ -319,6 +329,13 @@ fn (d: mut Dump) expr(e: Expr) {
     match e.kind {
         Int(value) => {
             d.line("int {value} {span}")
+        }
+        Slice(base, start, end) => {
+            d.open("slice {span}")
+            d.expr(base)
+            d.expr(start)
+            d.expr(end)
+            d.close()
         }
         Float(text) => {
             d.line("float {text} {span}")

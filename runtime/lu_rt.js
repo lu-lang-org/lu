@@ -193,6 +193,11 @@ function $bytes_to_str(arr) {
         return $fail($error("invalid UTF-8"));
     }
 }
+function $lslice(arr, start, end, dup, site) {
+    if (start < 0 || end < start || end > arr.length) $panic("slice out of bounds", site);
+    const out = arr.slice(start, end);
+    return dup ? out.map(dup) : out;
+}
 
 // --------------------------------------------------------------------- strings
 // Offsets are UTF-8 bytes, as in native code. ASCII strings need no

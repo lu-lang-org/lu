@@ -245,7 +245,9 @@ fn (g: mut LGen) drop_lines(mark: int) {
                 continue
             }
         }
-        if c.rest != "" {
+        if let db = c.defer_body {
+            g.block(db)
+        } else if c.rest != "" {
             g.drop_rest(c)
         } else {
             g.drop_at(c.addr, c.ty)

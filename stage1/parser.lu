@@ -372,7 +372,13 @@ fn (p: mut Parser) item() -> Item! {
         return p.expected("a module path such as `\"std/fs\"`")
     }
     if k == Kind.Type {
-        return p.unsupported("`type` aliases", p.span())
+        let start = p.bump()
+        let name = p.ident("type alias name")?
+        p.expect(Kind.Assign, "after type alias name")?
+        let ty = p.type_expr()?
+        let end_span = ty.span
+        p.end_of_statement()?
+        return Item.TypeAlias(TypeAliasDecl{ name: name.name, name_span: name.span, ty: ty, span: join(start, end_span) })
     }
     if k == Kind.Test {
         return p.unsupported("`test fn`", p.span())
@@ -764,7 +770,14 @@ fn (p: mut Parser) stmt() -> Stmt! {
     } else if k == Kind.Try {
         return Stmt.Expr(p.try_catch()?)
     } else if k == Kind.Defer {
-        return p.unsupported("`defer`", p.span())
+        let start = p.bump()
+        if p.at(Kind.LBrace) {
+            let body = p.block()?
+            let end_span = body.span
+            return Stmt.Defer(body, join(start, end_span))
+        }
+        let inner = p.stmt()?
+        return Stmt.Defer(Block{ stmts: [inner], span: start }, start)
     } else if k == Kind.Scope {
         // Like `if`, these statements end at their closing brace.
         return Stmt.Expr(p.scope_expr()?)
@@ -861,11 +874,18 @@ fn (p: mut Parser) for_stmt() -> Stmt! {
             let end = p.expr()?
             kind = ForKind.Range(name.name, name.span, first, end)
         } else {
-            kind = ForKind.Each(name.name, name.span, owned, first)
+            kind = ForKind.Each(name.name, name.span, owned, false, first)
         }
         p.no_struct_lit = saved
     } else if p.at(Kind.Mut) {
-        return p.unsupported("`for mut` loops", p.span())
+        p.bump()
+        let name = p.ident("loop variable")?
+        p.expect(Kind.In, "after `for mut` variable")?
+        let saved = p.no_struct_lit
+        p.no_struct_lit = true
+        let iter = p.expr()?
+        p.no_struct_lit = saved
+        kind = ForKind.Each(name.name, name.span, false, true, iter)
     } else {
         let saved = p.no_struct_lit
         p.no_struct_lit = true
@@ -1006,8 +1026,15 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
             p.no_struct_lit = false
             let index = p.expr()?
             p.no_struct_lit = saved
-            if p.at(Kind.DotDot) {
-                return p.unsupported_help("slicing with `[a..b]`", p.span(), "for strings, use `s.slice(a, b)`")
+            if p.eat(Kind.DotDot) {
+                let saved2 = p.no_struct_lit
+                p.no_struct_lit = false
+                let hi = p.expr()?
+                p.no_struct_lit = saved2
+                let end = p.expect(Kind.RBracket, "to close the slice")?
+                let span = join(e.span, end)
+                e = p.node(ExprKind.Slice(e, index, hi), span)
+                continue
             }
             let end = p.expect(Kind.RBracket, "to close the index")?
             let span = join(e.span, end)

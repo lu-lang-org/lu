@@ -346,10 +346,13 @@ fn (w: mut RefWalker) block(b: Block) {
                         w.expr(start)
                         w.expr(end)
                     }
-                    Each(name, name_span, owned, iter) => {
+                    Each(name, name_span, owned, mutable, iter) => {
                         w.expr(iter)
                     }
                 }
+                w.block(body)
+            }
+            Defer(body, span) => {
                 w.block(body)
             }
         }
@@ -377,6 +380,11 @@ fn (w: mut RefWalker) expr(e: Expr) {
     w.refs_of(e)
     match e.kind {
         Int(v) => {}
+        Slice(base, start, end) => {
+            w.expr(base)
+            w.expr(start)
+            w.expr(end)
+        }
         Float(t) => {}
         Rune(cp) => {}
         Cast(inner, ty) => {

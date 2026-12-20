@@ -352,14 +352,15 @@ fn (g: mut ToolGen) stmt(s: Stmt) -> Stmt {
                     declared.push(name)
                     ForKind.Range(name, name_span, a, b)
                 }
-                Each(name, name_span, owned, iter) => {
+                Each(name, name_span, owned, mutable, iter) => {
                     let i = g.expr_of(iter)
                     declared.push(name)
-                    ForKind.Each(name, name_span, owned, i)
+                    ForKind.Each(name, name_span, owned, mutable, i)
                 }
             }
             Stmt.For(k, g.scoped(declared, body))
         }
+        Defer(body, span) => Stmt.Defer(g.scoped([], body), span)
     }
 }
 
@@ -383,6 +384,11 @@ fn (g: mut ToolGen) arm_body(body: ArmBody) -> ArmBody {
 fn (g: mut ToolGen) expr_of(e: Expr) -> Expr {
     let kind = match e.kind {
         Int(v) => ExprKind.Int(v)
+        Slice(base, start, end) => {
+            let b = g.expr_of(base)
+            let s = g.expr_of(start)
+            ExprKind.Slice(b, s, g.expr_of(end))
+        }
         Float(t) => ExprKind.Float(t)
         Rune(cp) => ExprKind.Rune(cp)
         Cast(inner, ty) => ExprKind.Cast(g.expr_of(inner), ty.clone())
@@ -645,12 +651,13 @@ fn id_stmt(s: Stmt, m: int) -> int {
                 Range(name, name_span, start, end) => {
                     out = id_expr(end, id_expr(start, out))
                 }
-                Each(name, name_span, owned, iter) => {
+                Each(name, name_span, owned, mutable, iter) => {
                     out = id_expr(iter, out)
                 }
             }
             id_block(body, out)
         }
+        Defer(body, span) => id_block(body, m)
     }
 }
 

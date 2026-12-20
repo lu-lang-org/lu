@@ -617,6 +617,8 @@ fn (g: Gen) resolve(t: TypeExpr) -> Ty {
         Named(name) => {
             if let p = primitive_ty(name) {
                 p
+            } else if let aliased = g.info.aliases.get(name) {
+                aliased
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
@@ -1633,6 +1635,13 @@ fn (g: mut Gen) stmt(s: Stmt) {
         For(kind, body) => {
             g.for_stmt(kind, body)
         }
+        Defer(body, span) => {
+            g.end_temps(true)
+            let saved = g.begin_flat()
+            g.block(body)
+            let captured = g.end_flat(saved)
+            g.cleanups.push(Cleanup{ key: -1, c_name: "", ty: Ty.Unit, after: "{captured};" })
+        }
     }
     if g.temp_frames.len() == depth {
         g.end_temps(!flows)
@@ -1977,7 +1986,7 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
             g.indent -= 1
             g.line("\}")
         }
-        Each(name, name_span, owned, iter) => {
+        Each(name, name_span, owned, mutable, iter) => {
             if is_any_handle(g.info.ty(iter)) {
                 // Receives until the channel is closed.
                 var received = Ty.Bad
@@ -2040,8 +2049,12 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 g.line("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) \{")
             }
             g.scopes.push({})
-            let x = g.declare(name, false)
-            g.line("    {c_type(item)} {x} = {t_list}.ptr[{t_i}];")
+            let x = g.declare(name, mutable)
+            if mutable {
+                g.line("    {c_type(item)} *{x} = &{t_list}.ptr[{t_i}];")
+            } else {
+                g.line("    {c_type(item)} {x} = {t_list}.ptr[{t_i}];")
+            }
             let mark = g.cleanups.len()
             g.loops.push(mark)
             if owned {
@@ -2362,6 +2375,31 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
                 return local.c_name
             }
             return "lu_c_{name}"
+        }
+        Slice(base, start, end) => {
+            let base_ty = untrusted_inner(g.info.ty(base))
+            let seq = g.sequenced([base.clone(), start.clone(), end.clone()], [true, true, true])
+            let b = seq.cs[0]
+            let s = seq.cs[1]
+            let en = seq.cs[2]
+            if is_str(base_ty) {
+                return wrap(seq.prelude, "lu_str_slice({b}, {s}, {en}, {line})")
+            }
+            var item = Ty.Bad
+            match base_ty {
+                List(it) => {
+                    item = it.clone()
+                }
+                _ => {}
+            }
+            let lt = c_type(base_ty)
+            let tb = g.fresh("t_b")
+            let ts = g.fresh("t_s")
+            let te = g.fresh("t_e")
+            let to = g.fresh("t_out")
+            let ti = g.fresh("t_i")
+            let elem = g.clone_c(item, "{tb}.ptr[{ti}]")
+            return wrap(seq.prelude, "(\{ {lt} {tb} = {b}; int64_t {ts} = {s}; int64_t {te} = {en}; if ({ts} < 0 || {te} < {ts} || {te} > {tb}.len) lu_panic(\"slice out of bounds\", {line}); {lt} {to} = \{0\}; for (int64_t {ti} = {ts}; {ti} < {te}; {ti}++) {lt}_push(&{to}, {elem}); {to}; \})")
         }
         Closure(closure) => {
             return g.closure(e, closure, g.info.ty(e))

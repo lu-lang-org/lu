@@ -338,6 +338,7 @@ fn (g: Gen) can_panic(e: Expr) -> bool {
         Call(callee, callee_span, type_args, args) => g.call_can_panic(e, callee)
         MethodCall(receiver, method, method_span, args) => g.method_can_panic(e, receiver, method)
         Index(base, index) => true
+        Slice(base, start, end) => true
         Unary(op, operand) => op == "-" && !is_float(untrusted_inner(g.info.ty(operand)))
         Binary(op, left, right) => {
             let lt = untrusted_inner(g.info.ty(left))

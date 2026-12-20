@@ -198,6 +198,9 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
             Import(path, span) => {
                 m.items.push(Item.Import(path, span))
             }
+            TypeAlias(a) => {
+                m.items.push(Item.TypeAlias(a.clone()))
+            }
             Interface(i) => {
                 if i.type_params.len() == 0 {
                     let kept = m.interface_decl(i, env, i.name)
@@ -513,6 +516,8 @@ fn (m: Mono) ty_of(t: TypeExpr, env: map[str]Ty) -> Ty {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if let bound = env.get(name) {
                 bound
+            } else if let aliased = m.info.aliases.get(name) {
+                aliased
             } else if m.info.enums.has(name) {
                 Ty.Enum(name, [])
             } else if m.info.interfaces.has(name) {
@@ -734,10 +739,11 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
                     let a = m.expr(start, env)
                     ForKind.Range(name, name_span, a, m.expr(end, env))
                 }
-                Each(name, name_span, owned, iter) => ForKind.Each(name, name_span, owned, m.expr(iter, env))
+                Each(name, name_span, owned, mutable, iter) => ForKind.Each(name, name_span, owned, mutable, m.expr(iter, env))
             }
             Stmt.For(k, m.block(body, env))
         }
+        Defer(body, span) => Stmt.Defer(m.block(body, env), span)
     }
 }
 
@@ -798,7 +804,7 @@ fn (m: mut Mono) one_of_fn(t: Ty, span: Span) -> str {
     let check = m.make(ExprKind.If(none, same_item, hit, none), span)
     let options = m.ident("options", span)
     let option_span = m.fresh_span()
-    let each = Stmt.For(ForKind.Each("option", option_span, false, options), Block{ stmts: [Stmt.Expr(check)], span: span })
+    let each = Stmt.For(ForKind.Each("option", option_span, false, false, options), Block{ stmts: [Stmt.Expr(check)], span: span })
     let none_value = m.make(ExprKind.None, span)
     let nothing = Stmt.Return(none_value, span)
     let item = m.type_expr_of(t, span)
@@ -913,6 +919,11 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
     }
     let kind = match e.kind {
         Int(v) => ExprKind.Int(v)
+        Slice(base, start, end) => {
+            let b = m.expr(base, env)
+            let s = m.expr(start, env)
+            ExprKind.Slice(b, s, m.expr(end, env))
+        }
         Float(t) => ExprKind.Float(t)
         Rune(cp) => ExprKind.Rune(cp)
         Cast(inner, ty) => ExprKind.Cast(m.expr(inner, env), m.type_expr(ty, env))

@@ -251,8 +251,11 @@ fn (w: mut PureWalker) stmt(s: Stmt) {
                     w.expr(end)
                     w.declare(name)
                 }
-                Each(name, name_span, owned, iter) => {
+                Each(name, name_span, owned, mutable, iter) => {
                     w.expr(iter)
+                    if mutable {
+                        w.touches(iter)
+                    }
                     w.declare(name)
                 }
             }
@@ -260,6 +263,9 @@ fn (w: mut PureWalker) stmt(s: Stmt) {
             w.block(body)
             w.loops -= 1
             w.leave()
+        }
+        Defer(body, span) => {
+            w.block(body)
         }
     }
 }
@@ -304,6 +310,11 @@ fn (w: mut PureWalker) closure(c: Closure) {
 fn (w: mut PureWalker) expr(e: Expr) {
     match e.kind {
         Int(v) => {}
+        Slice(base, start, end) => {
+            w.expr(base)
+            w.expr(start)
+            w.expr(end)
+        }
         Float(t) => {}
         Rune(cp) => {}
         Cast(inner, ty) => {

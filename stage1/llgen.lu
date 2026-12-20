@@ -57,6 +57,8 @@ struct LCleanup {
     /// The value is in a box (a recursive field of an enum), which is freed
     /// after the value is dropped.
     boxed: bool
+    /// A `defer` block to execute at cleanup time.
+    defer_body: ?Block
     /// For the marker of an open `scope` in a program that unwinds: the memory of
     /// its `lu_scope`, and whether it opened a budget. Leaving through it waits
     /// for the tasks (and ends the budget) before the locals above it die.

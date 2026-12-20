@@ -547,6 +547,9 @@ fn (o: mut Owner) stmt(s: Stmt) {
         For(kind, body) => {
             o.for_loop(kind, body)
         }
+        Defer(body, span) => {
+            o.block(body)
+        }
     }
 }
 
@@ -570,7 +573,7 @@ fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
                 o.declare(name, name_span.start, Ty.Int, Access.Owned)
             }
         }
-        Each(name, name_span, owned, iter) => {
+        Each(name, name_span, owned, mutable, iter) => {
             o.expr(iter, owned)
             // Values received from a channel belong to the loop.
             let received = is_handle(o.info.ty(iter), HandleKind.Chan)
@@ -583,7 +586,7 @@ fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
                 }
             }
             if name != "_" {
-                let access = if owned || received { Access.Owned } else { Access.LoopVar }
+                let access = if owned || received { Access.Owned } else if mutable { Access.MutParam } else { Access.LoopVar }
                 o.declare(name, name_span.start, o.local_ty(name_span), access)
             }
         }
@@ -620,7 +623,7 @@ fn (o: mut Owner) loop_pass(kind: ForKind, body: Block) -> Pass {
         Range(name, name_span, first, last) => {
             o.reinit(name_span.start, [])
         }
-        Each(name, name_span, owned, iter) => {
+        Each(name, name_span, owned, mutable, iter) => {
             o.reinit(name_span.start, [])
         }
         Infinite => {}
@@ -671,6 +674,11 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         }
         Cast(inner, ty) => {
             o.expr(inner, false)
+        }
+        Slice(base, start, end) => {
+            o.expr(base, false)
+            o.expr(start, false)
+            o.expr(end, false)
         }
         Binary(op, left, right) => {
             if op == "??" {

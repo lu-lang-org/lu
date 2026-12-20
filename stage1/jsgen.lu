@@ -533,6 +533,8 @@ fn (g: JsGen) resolve(t: TypeExpr) -> Ty {
         Named(name) => {
             if let p = primitive_ty(name) {
                 p
+            } else if let aliased = g.info.aliases.get(name) {
+                aliased
             } else if name == "Task" {
                 Ty.Handle(HandleKind.Task, Ty.Unit)
             } else if g.info.is_enum(name) {
@@ -803,8 +805,26 @@ fn (g: mut JsGen) block(b: Block) {
 }
 
 fn (g: mut JsGen) stmts(stmts: []Stmt) {
+    var defers: []Block = []
     for s in stmts {
-        g.stmt(s)
+        match s {
+            Defer(body, span) => {
+                g.line("try \{")
+                g.indent += 1
+                defers.push(body.clone())
+            }
+            _ => {
+                g.stmt(s)
+            }
+        }
+    }
+    var i = defers.len() - 1
+    for i >= 0 {
+        g.indent -= 1
+        g.line("\} finally \{")
+        g.block(defers[i])
+        g.line("\}")
+        i -= 1
     }
 }
 
@@ -866,6 +886,7 @@ fn (g: mut JsGen) stmt(s: Stmt) {
         For(kind, body) => {
             g.for_stmt(kind, body)
         }
+        Defer(body, span) => {}
     }
 }
 
@@ -1079,7 +1100,7 @@ fn (g: mut JsGen) for_stmt(kind: ForKind, body: Block) {
             g.line("\}")
             g.scopes.pop()
         }
-        Each(name, name_span, owned, iter) => {
+        Each(name, name_span, owned, mutable, iter) => {
             if is_any_handle(g.info.ty(iter)) {
                 let c0 = g.expr(iter)
                 let c = g.temp(c0)
@@ -1102,8 +1123,17 @@ fn (g: mut JsGen) for_stmt(kind: ForKind, body: Block) {
             g.line("for (let {i} = 0; {i} < {list}.length; {i}++) \{")
             g.scopes.push({})
             let x = g.declare(name, false)
-            g.line("    const {x} = {list}[{i}];")
-            g.block(body)
+            if mutable {
+                g.line("    let {x} = {list}[{i}];")
+                g.line("    try \{")
+                g.indent += 1
+                g.block(body)
+                g.indent -= 1
+                g.line("    \} finally \{ {list}[{i}] = {x}; \}")
+            } else {
+                g.line("    const {x} = {list}[{i}];")
+                g.block(body)
+            }
             g.scopes.pop()
             g.line("\}")
         }
@@ -1363,6 +1393,23 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
             }
             g.consts.set(name, true)
             return "k_{name}"
+        }
+        Slice(base, start, end) => {
+            let bt = untrusted_inner(g.info.ty(base))
+            let v = g.operands([base.clone(), start.clone(), end.clone()])
+            let site = g.site(e.span.start)
+            if is_str(bt) {
+                return "$slice({v[0]}, {v[1]}, {v[2]}, {site})"
+            }
+            var item = Ty.Bad
+            match bt {
+                List(it) => {
+                    item = it.clone()
+                }
+                _ => {}
+            }
+            let dup = if g.mutable(item) { "(x) => {g.clone_of(item, "x")}" } else { "null" }
+            return "$lslice({v[0]}, {v[1]}, {v[2]}, {dup}, {site})"
         }
         Closure(c) => {
             return g.closure(e, c)
@@ -2364,10 +2411,20 @@ fn (g: mut JsGen) if_chain(e: Expr, tmp: str) {
 fn (g: mut JsGen) value_block(b: Block, tmp: str) {
     g.scopes.push({})
     g.indent += 1
+    var defers: []Block = []
     if b.stmts.len() > 0 {
         let last = b.stmts.len() - 1
         for i in 0..last {
-            g.stmt(b.stmts[i])
+            match b.stmts[i] {
+                Defer(body, span) => {
+                    g.line("try \{")
+                    g.indent += 1
+                    defers.push(body.clone())
+                }
+                _ => {
+                    g.stmt(b.stmts[i])
+                }
+            }
         }
         var done = false
         if tmp != "" {
@@ -2380,8 +2437,25 @@ fn (g: mut JsGen) value_block(b: Block, tmp: str) {
             }
         }
         if !done {
-            g.stmt(b.stmts[last])
+            match b.stmts[last] {
+                Defer(body, span) => {
+                    g.line("try \{")
+                    g.indent += 1
+                    defers.push(body.clone())
+                }
+                _ => {
+                    g.stmt(b.stmts[last])
+                }
+            }
         }
+    }
+    var di = defers.len() - 1
+    for di >= 0 {
+        g.indent -= 1
+        g.line("\} finally \{")
+        g.block(defers[di])
+        g.line("\}")
+        di -= 1
     }
     g.indent -= 1
     g.scopes.pop()

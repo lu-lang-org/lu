@@ -173,6 +173,7 @@ fn (c: Checker) may_mutate(e: Expr, path: []str) -> bool {
         }
         Unary(op, operand) => c.may_mutate(operand, path)
         Cast(inner, ty) => c.may_mutate(inner, path)
+        Slice(base, start, end) => c.may_mutate(base, path) || c.may_mutate(start, path) || c.may_mutate(end, path)
         Field(base, name, name_span) => c.may_mutate(base, path)
         Propagate(inner) => c.may_mutate(inner, path)
         Index(base, index) => c.may_mutate(base, path) || c.may_mutate(index, path)
@@ -236,6 +237,7 @@ fn reads_overlap(e: Expr, path: []str) -> bool {
         Field(base, name, name_span) => reads_overlap(base, path)
         Unary(op, operand) => reads_overlap(operand, path)
         Cast(inner, ty) => reads_overlap(inner, path)
+        Slice(base, start, end) => reads_overlap(base, path) || reads_overlap(start, path) || reads_overlap(end, path)
         Index(base, index) => reads_overlap(base, path) || reads_overlap(index, path)
         Binary(op, left, right) => reads_overlap(left, path) || reads_overlap(right, path)
         List(items) => {
@@ -378,6 +380,7 @@ fn mentions(e: Expr, name: str) -> bool {
         }
         Unary(op, operand) => mentions(operand, name)
         Cast(inner, ty) => mentions(inner, name)
+        Slice(base, start, end) => mentions(base, name) || mentions(start, name) || mentions(end, name)
         Field(base, n, name_span) => mentions(base, name)
         Index(base, index) => mentions(base, name) || mentions(index, name)
         Binary(op, left, right) => mentions(left, name) || mentions(right, name)
@@ -488,13 +491,14 @@ fn stmt_mentions(s: Stmt, name: str) -> bool {
                     in_header = mentions(start, name) || mentions(end, name)
                     var_name = n
                 }
-                Each(n, name_span, owned, iter) => {
+                Each(n, name_span, owned, mutable, iter) => {
                     in_header = mentions(iter, name)
                     var_name = n
                 }
             }
             in_header || (var_name != name && block_mentions(body, name))
         }
+        Defer(body, span) => block_mentions(body, name)
     }
 }
 
@@ -578,6 +582,7 @@ fn block_breaks(block: Block) -> bool {
                 any
             }
             Continue(span) => false
+            Defer(body, span) => false
         }
         if breaks {
             return true
@@ -630,6 +635,7 @@ fn expr_breaks(e: Expr) -> bool {
         }
         Unary(op, operand) => expr_breaks(operand)
         Cast(inner, ty) => expr_breaks(inner)
+        Slice(base, start, end) => expr_breaks(base) || expr_breaks(start) || expr_breaks(end)
         Field(base, name, name_span) => expr_breaks(base)
         Index(base, index) => expr_breaks(base) || expr_breaks(index)
         Binary(op, left, right) => expr_breaks(left) || expr_breaks(right)

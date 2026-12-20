@@ -920,11 +920,14 @@ fn (w: mut TaintWalker) block(b: Block) {
                         w.expr(end)
                         w.declare(name)
                     }
-                    Each(name, name_span, owned, iter) => {
+                    Each(name, name_span, owned, mutable, iter) => {
                         w.expr(iter)
                         w.declare(name)
                     }
                 }
+                w.block(body)
+            }
+            Defer(body, span) => {
                 w.block(body)
             }
         }
@@ -963,6 +966,11 @@ fn (w: mut TaintWalker) closure(c: Closure) {
 fn (w: mut TaintWalker) expr(e: Expr) {
     match e.kind {
         Int(v) => {}
+        Slice(base, start, end) => {
+            w.expr(base)
+            w.expr(start)
+            w.expr(end)
+        }
         Float(t) => {}
         Rune(cp) => {}
         Cast(inner, ty) => {

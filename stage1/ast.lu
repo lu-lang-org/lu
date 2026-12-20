@@ -68,7 +68,15 @@ enum Item {
     Enum(e: EnumDecl)
     Interface(i: InterfaceDecl)
     Const(c: ConstDecl)
+    TypeAlias(a: TypeAliasDecl)
     Import(path: str, span: Span)
+}
+
+struct TypeAliasDecl {
+    name: str
+    name_span: Span
+    ty: TypeExpr
+    span: Span
 }
 
 /// One capability of a `uses` clause: `net("*.example.org")`, `exit`...
@@ -195,13 +203,14 @@ enum Stmt {
     Break(span: Span)
     Continue(span: Span)
     For(kind: ForKind, body: Block)
+    Defer(body: Block, span: Span)
 }
 
 enum ForKind {
     Infinite
     Cond(cond: Expr)
     Range(name: str, name_span: Span, start: Expr, end: Expr)
-    Each(name: str, name_span: Span, owned: bool, iter: Expr)
+    Each(name: str, name_span: Span, owned: bool, mutable: bool, iter: Expr)
 }
 
 struct Expr {
@@ -315,6 +324,7 @@ enum ExprKind {
     TryCatch(body: Block, binding: Binding, handler: Block)
     Ident(name: str)
     Index(base: Expr, index: Expr)
+    Slice(base: Expr, start: Expr, end: Expr)
     /// `op` is `-` or `!`.
     Unary(op: str, operand: Expr)
     Binary(op: str, left: Expr, right: Expr)

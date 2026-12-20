@@ -919,6 +919,8 @@ fn (g: Gen) drop_lines(mark: int) -> []str {
             d = "for (int64_t t_j = {c.rest}; t_j < {c.c_name}.len; t_j++) \{ {each} \} lu_free({c.c_name}.ptr);"
         } else if d != "" {
             d = d + c.after
+        } else if c.after != "" {
+            d = c.after
         }
         if d != "" {
             if c.flag != "" {

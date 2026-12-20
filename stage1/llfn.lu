@@ -136,6 +136,10 @@ fn (g: mut LGen) stmt(s: Stmt) {
         For(kind, body) => {
             g.for_stmt(kind, body)
         }
+        Defer(body, span) => {
+            g.end_temps()
+            g.cleanups.push(LCleanup{ addr: "", ty: Ty.Unit, defer_body: body.clone() })
+        }
     }
     if g.temp_frames.len() == depth {
         g.end_temps()
@@ -397,7 +401,7 @@ fn (g: mut LGen) for_stmt(kind: ForKind, body: Block) {
             g.term("br label %{head}")
             g.open(done)
         }
-        Each(name, name_span, owned, iter) => {
+        Each(name, name_span, owned, mutable, iter) => {
             g.each_stmt(name, name_span, owned, iter, body)
         }
     }
@@ -499,6 +503,7 @@ fn expr_kind(e: Expr) -> str {
         TryCatch(body, binding, handler) => { return "`try`/`catch`" }
         Ident(name) => { return "name" }
         Index(base, index) => { return "indexing" }
+        Slice(base, start, end) => { return "slice" }
         Unary(op, operand) => { return "unary" }
         Binary(op, left, right) => { return "binary" }
         Call(callee, callee_span, type_args, args) => { return "call" }
@@ -882,6 +887,62 @@ fn (g: mut LGen) raw(e: Expr) -> str {
             let p = g.addr(e)
             g.at = e.span.start
             return g.load_v(p, t)
+        }
+        Slice(base, start, end) => {
+            let bt = untrusted_inner(g.ety(base))
+            let site = site_of(position(g.lt, e.span.start))
+            let b = g.borrow(base)
+            let s = g.ev(start)
+            let en = g.ev(end)
+            g.at = e.span.start
+            if is_str(bt) {
+                let out = g.new_slot(Ty.Str)
+                g.call_rt("str_slice", "ptr {out}, ptr {b}, i64 {s}, i64 {en}, i64 {site}")
+                g.pan_check()
+                return out
+            }
+            var item = Ty.Bad
+            match bt {
+                List(it) => {
+                    item = it.clone()
+                }
+                _ => {}
+            }
+            let len_p = g.gep_list(b, 1)
+            let len = g.load(len_p, "i64")
+            let neg = g.val("icmp slt i64 {s}, 0")
+            let ord = g.val("icmp slt i64 {en}, {s}")
+            let big = g.val("icmp sgt i64 {en}, {len}")
+            let bad1 = g.val("or i1 {neg}, {ord}")
+            let bad = g.val("or i1 {bad1}, {big}")
+            g.guard(bad, "slice out of bounds", site)
+            let out = g.new_slot(bt)
+            let idx = g.alloca("i64", 8)
+            g.store(idx, "i64", s)
+            let head = g.label("slh")
+            let body_l = g.label("slb")
+            let done_l = g.label("sld")
+            g.enter(head)
+            let cur = g.load(idx, "i64")
+            let more = g.val("icmp slt i64 {cur}, {en}")
+            g.term("br i1 {more}, label %{body_l}, label %{done_l}")
+            g.open(body_l)
+            let data_p = g.gep_list(b, 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let src = g.gep_item(item, data, cur)
+            let tmp = g.alloca_ty(item)
+            if ll_scalar(item) != "" {
+                let sv = g.load_v(src, item)
+                g.store_v(tmp, item, sv)
+            } else {
+                g.clone_into(tmp, src, item)
+            }
+            g.call_rt("list_push", "ptr {out}, ptr {tmp}, i64 {g.lay(item).size}")
+            let nxt = g.val("add nsw i64 {cur}, 1")
+            g.store(idx, "i64", nxt)
+            g.term("br label %{head}")
+            g.open(done_l)
+            return out
         }
         Unary(op, operand) => {
             let v = g.ev(operand)

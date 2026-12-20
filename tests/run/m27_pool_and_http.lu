@@ -1,0 +1,40 @@
+// js: no, native socket HTTP server/client
+// wasm: no, WASI has no sockets
+
+import "std/http"
+import "std/time"
+
+fn main() -> ! {
+    // 1. Elastic worker pool burst: 200 tasks in waves
+    var total = 0
+    for wave in 0..4 {
+        let ch = chan[int](50)
+        scope {
+            for i in 0..50 {
+                spawn {
+                    ch <- (wave * 50 + i)
+                }
+            }
+        }
+        for i in 0..50 {
+            total += (<-ch) ?? 0
+        }
+    }
+    print(total)
+
+    // 2. Native socket http.fetch against local http.serve_n (zero curl)
+    let port = 18927
+    let server = spawn {
+        http.serve_n("127.0.0.1:{port}", 1, fn(req: Request) -> Response {
+            let hdr = req.headers.get("x-lu") ?? ""
+            return http.text(200, "{req.method}:{req.path}:{hdr}:{req.body}")
+        }) or err {
+            panic(err.message())
+        }
+    }
+    time.sleep(50)
+    let resp = http.fetch("POST", "http://127.0.0.1:{port}/ping", "native-body", {"x-lu": "ok"})?
+    server.wait()
+    print(resp.status)
+    print(resp.body)
+}

@@ -3096,6 +3096,78 @@ static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
 static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
 #endif
 
+#if !defined(LU_WASM) && !defined(LU_WASM_TASKS)
+/* Elastic worker thread pool with compact task stacks (default 2 MiB instead of 64 MiB). */
+#define LU_POOL_CAP 1024
+#define LU_POOL_MAX_IDLE 64
+
+static pthread_mutex_t lu_pool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t lu_pool_cv = PTHREAD_COND_INITIALIZER;
+static lu_task_boot *lu_pool_q[LU_POOL_CAP];
+static int lu_pool_head = 0;
+static int lu_pool_tail = 0;
+static int lu_pool_count = 0;
+static int lu_pool_idle = 0;
+
+static size_t lu_task_stack_size(void) {
+    const char *env = getenv("LU_TASK_STACK_KB");
+    if (env && env[0] != '\0') {
+        long kb = atol(env);
+        if (kb >= 256 && kb <= 65536) return (size_t)kb << 10;
+    }
+    return (size_t)8 << 20; /* 8 MiB default (8x smaller than 64 MiB; configurable via LU_TASK_STACK_KB) */
+}
+
+static void *lu_pool_worker(void *first_arg) {
+    lu_task_boot *boot = first_arg;
+    for (;;) {
+        if (boot) {
+#ifdef LU_UNWIND
+            lu_pan_cur = NULL;
+            lu_pan_hold = NULL;
+            lu_catchable = false;
+#endif
+            lu_task_boot_run(boot);
+            boot = NULL;
+        }
+        pthread_mutex_lock(&lu_pool_mu);
+        if (lu_pool_count > 0) {
+            boot = lu_pool_q[lu_pool_head];
+            lu_pool_head = (lu_pool_head + 1) % LU_POOL_CAP;
+            lu_pool_count--;
+            pthread_mutex_unlock(&lu_pool_mu);
+            continue;
+        }
+        if (lu_pool_idle >= LU_POOL_MAX_IDLE) {
+            pthread_mutex_unlock(&lu_pool_mu);
+            return NULL;
+        }
+        lu_pool_idle++;
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 200000000L; /* 200ms idle timeout */
+        if (ts.tv_nsec >= 1000000000L) {
+            ts.tv_sec += 1;
+            ts.tv_nsec -= 1000000000L;
+        }
+        while (lu_pool_count == 0) {
+            int rc = pthread_cond_timedwait(&lu_pool_cv, &lu_pool_mu, &ts);
+            if (rc == ETIMEDOUT) break;
+        }
+        lu_pool_idle--;
+        if (lu_pool_count > 0) {
+            boot = lu_pool_q[lu_pool_head];
+            lu_pool_head = (lu_pool_head + 1) % LU_POOL_CAP;
+            lu_pool_count--;
+            pthread_mutex_unlock(&lu_pool_mu);
+            continue;
+        }
+        pthread_mutex_unlock(&lu_pool_mu);
+        return NULL;
+    }
+}
+#endif
+
 static void lu_task_start(void *(*run)(void *), void *arg) {
 #ifdef LU_WASM_TASKS
     lu_task_boot *boot = lu_alloc(sizeof *boot);
@@ -3122,12 +3194,22 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     lu_lock();
     lu_awake++;
     lu_unlock();
+    pthread_mutex_lock(&lu_pool_mu);
+    if (lu_pool_idle > 0 && lu_pool_count < LU_POOL_CAP) {
+        lu_pool_q[lu_pool_tail] = boot;
+        lu_pool_tail = (lu_pool_tail + 1) % LU_POOL_CAP;
+        lu_pool_count++;
+        pthread_cond_signal(&lu_pool_cv);
+        pthread_mutex_unlock(&lu_pool_mu);
+        return;
+    }
+    pthread_mutex_unlock(&lu_pool_mu);
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_attr_setstacksize(&attr, (size_t)64 << 20); /* like the main thread's, for deep recursion */
+    pthread_attr_setstacksize(&attr, lu_task_stack_size());
     pthread_t thread;
-    if (pthread_create(&thread, &attr, lu_task_boot_run, boot) != 0) {
+    if (pthread_create(&thread, &attr, lu_pool_worker, boot) != 0) {
         lu_abnormal_exit = 1;
         fputs("fatal: cannot start a task\n", stderr);
         exit(LU_PANIC_EXIT);

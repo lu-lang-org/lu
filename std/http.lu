@@ -554,3 +554,79 @@ fn http__connect_ws(url: str) -> WebSocket! {
     }
     return WebSocket{ socket: socket, client: true, open: Mutex(true) }
 }
+
+/// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports
+/// `http://host[:port]/path`, custom headers, Content-Length and chunked bodies.
+fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Response! {
+    if !url.starts_with("http://") {
+        return error("http.fetch supports http:// URLs: `{url}`")
+    }
+    let spent = sys.budget_check()
+    if !spent.is_empty() {
+        return error(spent)
+    }
+    let left = sys.budget_left(2)
+    let rest = url.slice(7, url.len())
+    let slash = rest.find("/") ?? rest.len()
+    let host = rest.slice(0, slash)
+    let addr = if host.contains(":") { host } else { "{host}:80" }
+    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
+    let socket = sys.connect(addr)?
+    defer sys.close(socket)
+    if left >= 0 {
+        sys.timeout(socket, if left < 1 { 1 } else { left })
+    }
+    var req = "{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n"
+    if body.len() > 0 {
+        req += "content-length: {body.len()}\r\n"
+    }
+    for k in headers.keys() {
+        if let v = headers.get(k) {
+            req += "{Http__one_line(k)}: {Http__one_line(v)}\r\n"
+        }
+    }
+    req += "\r\n" + body
+    sys.write(socket, req)?
+    let head = sys.read_until(socket, "\r\n\r\n", 65536)?
+    let lines = head.split("\r\n")
+    let status_parts = lines[0].split(" ")
+    let status = if status_parts.len() > 1 { status_parts[1].parse_int() ?? 0 } else { 0 }
+    var resp_headers: map[str]str = {}
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if let colon = line.find(":") {
+            let hk = sys.lower(line.slice(0, colon).trim())
+            let hv = line.slice(colon + 1, line.len()).trim()
+            if hk != "" {
+                resp_headers.set(hk, hv)
+            }
+        }
+    }
+    var resp_body = ""
+    let te = sys.lower(resp_headers.get("transfer-encoding") ?? "")
+    if te.contains("chunked") {
+        for {
+            let size_line = sys.read_until(socket, "\r\n", 4096)?
+            let size = Http__hex(size_line.split(";")[0].trim()) ?? 0
+            if size == 0 {
+                break
+            }
+            resp_body += sys.read_n(socket, size)?
+            sys.read_n(socket, 2)?
+        }
+    } else if let cl_str = resp_headers.get("content-length") {
+        let cl = cl_str.parse_int() ?? 0
+        if cl > 0 {
+            resp_body = sys.read_n(socket, cl)?
+        }
+    } else {
+        for {
+            let chunk = sys.read_n(socket, 4096) or err { break }
+            if chunk.len() == 0 {
+                break
+            }
+            resp_body += chunk
+        }
+    }
+    return Response{ status: status, headers: resp_headers, body: resp_body, events: none, websocket: none }
+}

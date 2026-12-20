@@ -2472,22 +2472,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return "(({c_type(g.info.ty(e))})\{0\})"
         }
         Map(entries) => {
-            let m = c_type(g.info.ty(e))
-            var operands: []Expr = []
-            for entry in entries {
-                operands.push(entry.key.clone())
-                operands.push(entry.value.clone())
-            }
-            let seq = g.sequenced_owned(operands, [])
-            let t = g.fresh("t_map")
-            var body = ["(\{ {seq.prelude}{m} {t} = \{0\}; "]
-            var i = 0
-            for i < seq.cs.len() {
-                body.push("{m}_set(&{t}, {seq.cs[i]}, {seq.cs[i + 1]}); ")
-                i += 2
-            }
-            body.push("{t}; \})")
-            return body.join("")
+            return g.map_lit_expr(e, entries)
         }
         Propagate(inner) => {
             return g.propagate(inner)
@@ -2502,37 +2487,10 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return g.try_expr(e)
         }
         List(items) => {
-            let list_ty = g.info.ty(e)
-            match untrusted_inner(list_ty) {
-                Array(n, item) => {
-                    let seq = g.sequenced_owned(items, [])
-                    let c = c_type(list_ty)
-                    if items.len() == 0 {
-                        return "(({c})\{0\})"
-                    }
-                    return wrap(seq.prelude, "(({c})\{\{{seq.cs.join(", ")}\}\})")
-                }
-                _ => {}
-            }
-            if items.len() == 0 {
-                return "(({c_type(list_ty)})\{0\})"
-            }
-            var item = Ty.Bad
-            match list_ty {
-                List(i) => {
-                    item = i.clone()
-                }
-                _ => {}
-            }
-            let seq = g.sequenced_owned(items, [])
-            let t = g.fresh("t_items")
-            let l = c_type(list_ty)
-            return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
+            return g.list_lit_expr(e, items)
         }
         Tuple(items) => {
-            let tup_ty = g.info.ty(e)
-            let seq = g.sequenced_owned(items, [])
-            return wrap(seq.prelude, "(({c_type(tup_ty)})\{{seq.cs.join(", ")}\})")
+            return g.tuple_lit_expr(e, items)
         }
         Ident(name) => {
             if g.info.fn_refs.has(e.id) {
@@ -2547,29 +2505,7 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return "lu_c_{name}"
         }
         Slice(base, start, end) => {
-            let base_ty = untrusted_inner(g.info.ty(base))
-            let seq = g.sequenced([base.clone(), start.clone(), end.clone()], [true, true, true])
-            let b = seq.cs[0]
-            let s = seq.cs[1]
-            let en = seq.cs[2]
-            if is_str(base_ty) {
-                return wrap(seq.prelude, "lu_str_slice({b}, {s}, {en}, {line})")
-            }
-            var item = Ty.Bad
-            match base_ty {
-                List(it) => {
-                    item = it.clone()
-                }
-                _ => {}
-            }
-            let lt = c_type(base_ty)
-            let tb = g.fresh("t_b")
-            let ts = g.fresh("t_s")
-            let te = g.fresh("t_e")
-            let to = g.fresh("t_out")
-            let ti = g.fresh("t_i")
-            let elem = g.clone_c(item, "{tb}.ptr[{ti}]")
-            return wrap(seq.prelude, "(\{ {lt} {tb} = {b}; int64_t {ts} = {s}; int64_t {te} = {en}; if ({ts} < 0 || {te} < {ts} || {te} > {tb}.len) lu_panic(\"slice out of bounds\", {line}); {lt} {to} = \{0\}; for (int64_t {ti} = {ts}; {ti} < {te}; {ti}++) {lt}_push(&{to}, {elem}); {to}; \})")
+            return g.slice_expr(base, start, end, line)
         }
         Closure(closure) => {
             return g.closure(e, closure, g.info.ty(e))
@@ -3796,6 +3732,86 @@ fn (g: mut Gen) unsafe_expr(e: Expr, body: Block) -> str {
         g.block(body)
     }
     return g.end_flat(saved)
+}
+
+fn (g: mut Gen) map_lit_expr(e: Expr, entries: []MapEntry) -> str {
+    let m = c_type(g.info.ty(e))
+    var operands: []Expr = []
+    for entry in entries {
+        operands.push(entry.key.clone())
+        operands.push(entry.value.clone())
+    }
+    let seq = g.sequenced_owned(operands, [])
+    let t = g.fresh("t_map")
+    var body = ["(\{ {seq.prelude}{m} {t} = \{0\}; "]
+    var i = 0
+    for i < seq.cs.len() {
+        body.push("{m}_set(&{t}, {seq.cs[i]}, {seq.cs[i + 1]}); ")
+        i += 2
+    }
+    body.push("{t}; \})")
+    return body.join("")
+}
+
+fn (g: mut Gen) list_lit_expr(e: Expr, items: []Expr) -> str {
+    let list_ty = g.info.ty(e)
+    match untrusted_inner(list_ty) {
+        Array(n, item) => {
+            let seq = g.sequenced_owned(items, [])
+            let c = c_type(list_ty)
+            if items.len() == 0 {
+                return "(({c})\{0\})"
+            }
+            return wrap(seq.prelude, "(({c})\{\{{seq.cs.join(", ")}\}\})")
+        }
+        _ => {}
+    }
+    if items.len() == 0 {
+        return "(({c_type(list_ty)})\{0\})"
+    }
+    var item = Ty.Bad
+    match list_ty {
+        List(i) => {
+            item = i.clone()
+        }
+        _ => {}
+    }
+    let seq = g.sequenced_owned(items, [])
+    let t = g.fresh("t_items")
+    let l = c_type(list_ty)
+    return "(\{ {seq.prelude}{c_type(item)} {t}[] = \{{seq.cs.join(", ")}\}; {l}_from({items.len()}, {t}); \})"
+}
+
+fn (g: mut Gen) tuple_lit_expr(e: Expr, items: []Expr) -> str {
+    let tup_ty = g.info.ty(e)
+    let seq = g.sequenced_owned(items, [])
+    return wrap(seq.prelude, "(({c_type(tup_ty)})\{{seq.cs.join(", ")}\})")
+}
+
+fn (g: mut Gen) slice_expr(base: Expr, start: Expr, end: Expr, line: int) -> str {
+    let base_ty = untrusted_inner(g.info.ty(base))
+    let seq = g.sequenced([base.clone(), start.clone(), end.clone()], [true, true, true])
+    let b = seq.cs[0]
+    let s = seq.cs[1]
+    let en = seq.cs[2]
+    if is_str(base_ty) {
+        return wrap(seq.prelude, "lu_str_slice({b}, {s}, {en}, {line})")
+    }
+    var item = Ty.Bad
+    match base_ty {
+        List(it) => {
+            item = it.clone()
+        }
+        _ => {}
+    }
+    let lt = c_type(base_ty)
+    let tb = g.fresh("t_b")
+    let ts = g.fresh("t_s")
+    let te = g.fresh("t_e")
+    let to = g.fresh("t_out")
+    let ti = g.fresh("t_i")
+    let elem = g.clone_c(item, "{tb}.ptr[{ti}]")
+    return wrap(seq.prelude, "(\{ {lt} {tb} = {b}; int64_t {ts} = {s}; int64_t {te} = {en}; if ({ts} < 0 || {te} < {ts} || {te} > {tb}.len) lu_panic(\"slice out of bounds\", {line}); {lt} {to} = \{0\}; for (int64_t {ti} = {ts}; {ti} < {te}; {ti}++) {lt}_push(&{to}, {elem}); {to}; \})")
 }
 
 /// `if` as a value: `({ T t; if (c) { ...; t = v; } else { ... } t; })`.

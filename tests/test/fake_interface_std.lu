@@ -1,0 +1,34 @@
+// A fake of an interface of the standard library: `Model` of `std/ai`. The agent
+// runs against the fake, so what the model says is the test's.
+import "std/ai"
+import "std/ai/mock"
+import "std/fake"
+
+/// Looks a word up.
+fn define(
+    /// The word.
+    word: str,
+) -> str {
+    return "{word} is a word"
+}
+
+test fn the_model_is_scripted_and_its_requests_are_recorded() -> ! {
+    let model = fake.of[Model]()
+    model.on_complete(mock.tool_call("define", "\{\"word\": \"lu\"\}"))
+    model.on_complete(mock.text("lu is a word"))
+    let agent: Agent[str] = Agent{ model: model.clone(), instructions: "Define words.", tools: [ai.tool(define)] }
+    let answer = agent.ask("What is lu?")?
+    assert_eq(answer, "lu is a word")
+    assert_eq(model.count_complete(), 2)
+    let second = model.calls_complete()[1].request
+    assert_eq(second.messages.len(), 3)
+    assert(second.messages[2].content.contains("lu is a word"))
+}
+
+test fn a_model_that_fails() -> ! {
+    let model = fake.of[Model]()
+    model.fail_complete("the model is down")
+    let agent: Agent[str] = Agent{ model: model.clone(), instructions: "x" }
+    let answer = agent.ask("hi") or err { "failed: {err.message()}" }
+    assert_eq(answer, "failed: the model is down")
+}

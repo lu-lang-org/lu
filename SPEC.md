@@ -2637,6 +2637,21 @@ test fn reads_the_fixture() -> ! uses fs.read("./data/in.txt") {
 - **Backends.** `--js`, `--wasm` and `--llvm` run the same tests. `os.exit` in a test aborts the whole run with exit code 101 and a message (C, LLVM and WebAssembly; not JavaScript). In JavaScript tasks do not unwind, so a test that panics in a `drop` is not isolated, and there are no drops to say when a task's handle is gone: a task a test spawned with a handle and did not wait for counts as unobserved once it has ended.
 - **Limits.** The place of a panic is `file:line` (no column). `dir/...` runs each module as its own program, with a summary each. `test fn` of an imported module is not run (only `std/` can be imported).
 
+#### Fakes
+
+`std/fake` (`import "std/fake"`, used as `fake.*`) holds the test doubles. It is only available under `lu test`: any other command refuses the import (and `fake.of`) with "`std/fake` is only available under `lu test`", so a file that fakes things is a `*_test.lu` file, or a program of its own. It is not `std/ai/mock`, which stays as it is and is used outside tests too; the two work together (`fake.model`, below).
+
+**Interfaces.** `fake.of[Store]()` makes a fake of the interface `Store`, one for each interface the program names. There is no reflection: the compiler writes the fake in Lu (the file `<fakes>`), so it runs on every backend. The fake is a value of `Store__Fake`, which has the methods of the interface (so it satisfies `Store`) and these:
+
+| Method | What it does |
+|---|---|
+| `on_m(value)` | Scripts what `m` returns, for a method that returns a value (`T`, `?T`, `T!`). Answers are used in order, and the last one stays for the calls after it. |
+| `fail_m(message)` | Scripts an error, for a method that returns `!` or `T!` (with the general error). For `-> !` it fails the next call and the calls after it succeed; for `T!` it is one more step of the script of answers. |
+| `calls_m()` | A list with one record for each call, in order, with a field for each parameter by its name (`store.calls_get()[0].key`). A parameter that is a function is not recorded. |
+| `count_m()` | How many calls `m` has had. |
+
+A method that returns a value and has nothing scripted panics where it is called, with `fake Store.get called with nothing scripted (call 2)`; a method that returns nothing, or `!`, needs no script. The fake is a handle: `store.clone()` is the same fake, so the test keeps one and gives another to the code under test, and both see the calls and the script (calls from several tasks are safe). The interface must be declared in the program or in a standard module it imports (`fake.of[Model]()` with `import "std/ai"`) and have no type parameters, and its methods' errors must be the general `Error` for `fail_m` to exist. Not covered: matchers (filter `calls_m()` instead), fakes of structs or functions (pass a closure).
+
 #### Formatting
 
 `lu fmt [--check | --stdout] [path ...]` rewrites `.lu` files in the one layout there is: it has no options for style. A path is a file, a directory (its `.lu` files), or `dir/...` (every directory below it); with none it formats the current directory. It works on tokens, not on the syntax tree, so it only changes whitespace:

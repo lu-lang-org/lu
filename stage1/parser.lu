@@ -1019,6 +1019,10 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
         if k == Kind.Dot {
             p.bump()
             let field = p.ident("field or method name after `.`")?
+            if field.name == "of" && p.at(Kind.LBracket) && p.is_fake_module(e) {
+                e = p.fake_of(e.span, field.span)?
+                continue
+            }
             if p.at(Kind.LParen) {
                 let a = p.args()?
                 let span = join(e.span, a.end)
@@ -1050,6 +1054,40 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
         }
     }
     return e
+}
+
+/// Whether `e` is the name `fake`, the module `std/fake`.
+fn (p: Parser) is_fake_module(e: Expr) -> bool {
+    match e.kind {
+        Ident(name) => {
+            return name == "fake"
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// `fake.of[Store]()` (`std/fake`, SPEC §13, "Fakes") is a call of
+/// `Store__Fake__new`, the function that makes the fake of the interface `Store`,
+/// which `lu test` generates. A module call has no type arguments, so this one
+/// is read here.
+fn (p: mut Parser) fake_of(start: Span, name_span: Span) -> Expr! {
+    let ta = p.type_args()?
+    var name = ""
+    if ta.args.len() == 1 {
+        match ta.args[0].kind {
+            Named(n) => {
+                name = n
+            }
+            _ => {}
+        }
+    }
+    if name == "" {
+        return p.fail_help("`fake.of` takes the name of an interface", join(start, ta.end), "write `fake.of[Store]()`")
+    }
+    p.expect(Kind.LParen, "after the interface: `fake.of[Store]()`")?
+    let end = p.expect(Kind.RParen, "`fake.of` takes no arguments")?
+    return p.node(ExprKind.Call("{name}__Fake__new", name_span, [], []), join(start, end))
 }
 
 fn (p: mut Parser) primary() -> Expr! {

@@ -1,0 +1,299 @@
+// `fake.of[Store]()` (SPEC §13, "Fakes"): the test double of an interface. Under
+// `lu test` the compiler finds each interface the program makes a fake of and
+// writes the fake in Lu, as the file `<fakes>`: a struct `Store__Fake` (a handle:
+// copies of it share what it recorded and what it was told to answer) with the
+// methods of the interface, and the methods that script and inspect it
+// (`on_get`, `fail_put`, `calls_get`, `count_get`). It is ordinary Lu, so it runs on
+// every backend.
+
+/// A `fake.of[X]()` in the source: the name and where it is.
+struct FakeSite {
+    name: str
+    start: int
+    end: int
+}
+
+/// What the fakes need to be added to the program.
+struct FakeOut {
+    src: str
+    diags: []Diagnostic
+}
+
+/// The calls `fake.of[Name]()` in the files of the program (not of the standard
+/// library), found in the tokens, so that a comment or a string that says it does
+/// not count.
+fn fake_sites(sources: SourceMap) -> []FakeSite {
+    var sites: []FakeSite = []
+    for f in sources.files {
+        if f.path.starts_with("<std>") || !f.src.contains("fake") {
+            continue
+        }
+        let lexed = lex(f.src)
+        if lexed.error.is_some() {
+            continue
+        }
+        let t = lexed.tokens
+        for i in 0..t.len() {
+            if i + 4 < t.len() && t[i].kind == Kind.Ident && t[i].text == "fake" && t[i + 1].kind == Kind.Dot && t[i + 2].kind == Kind.Ident && t[i + 2].text == "of" && t[i + 3].kind == Kind.LBracket && t[i + 4].kind == Kind.Ident {
+                sites.push(FakeSite{ name: t[i + 4].text, start: f.base + t[i].start, end: f.base + t[i + 4].end })
+            }
+        }
+    }
+    return sites
+}
+
+/// Where the program imports `std/fake`.
+fn fake_import(program: Program) -> ?Span {
+    for item in program.items {
+        match item {
+            Import(path, span) => {
+                if path == "std/fake" {
+                    return span
+                }
+            }
+            _ => {}
+        }
+    }
+    return none
+}
+
+fn fake_mode(m: Mode) -> str {
+    return match m {
+        Read => ""
+        Mut => "mut "
+        Own => "own "
+    }
+}
+
+/// A type as it is written in the source.
+fn fake_type(t: TypeExpr) -> str {
+    return match t.kind {
+        Named(name) => name
+        App(name, args) => {
+            var parts: []str = []
+            for a in args {
+                parts.push(fake_type(a))
+            }
+            "{name}[{parts.join(", ")}]"
+        }
+        List(inner) => "[]" + fake_type(inner)
+        Optional(inner) => "?" + fake_type(inner)
+        Map(key, value) => "map[{fake_type(key)}]{fake_type(value)}"
+        Result(value, err) => {
+            var out = ""
+            if let v = value {
+                out = fake_type(v)
+            }
+            out += "!"
+            if let e = err {
+                out += fake_type(e)
+            }
+            out
+        }
+        Fn(params, ret) => {
+            var parts: []str = []
+            for p in params {
+                parts.push(fake_mode(p.mode) + fake_type(p.ty))
+            }
+            var out = "fn({parts.join(", ")})"
+            if let r = ret {
+                out += " -> " + fake_type(r)
+            }
+            out
+        }
+    }
+}
+
+/// The parameters of a method, as they are written.
+fn fake_params(params: []Param) -> str {
+    var parts: []str = []
+    for p in params {
+        parts.push("{p.name}: {fake_mode(p.mode)}{fake_type(p.ty)}")
+    }
+    return parts.join(", ")
+}
+
+/// Whether a type is fallible: `T!`, `!` or `T!E`.
+fn fake_fallible(ret: ?TypeExpr) -> bool {
+    if let r = ret {
+        match r.kind {
+            Result(value, err) => {
+                return true
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// The type of the value a method returns when it succeeds, if it has one.
+fn fake_value(ret: ?TypeExpr) -> ?TypeExpr {
+    if let r = ret {
+        match r.kind {
+            Result(value, err) => {
+                return value.clone()
+            }
+            _ => {
+                return r.clone()
+            }
+        }
+    }
+    return none
+}
+
+/// Whether a method fails with the general error, which a fake can make from a message.
+fn fake_general_error(ret: ?TypeExpr) -> bool {
+    if let r = ret {
+        match r.kind {
+            Result(value, err) => {
+                return err.is_none()
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Whether a parameter is kept in the record of the calls: a function cannot be copied.
+fn fake_recorded(p: Param) -> bool {
+    match p.ty.kind {
+        Fn(params, ret) => {
+            return false
+        }
+        _ => {}
+    }
+    return true
+}
+
+/// The Lu source of the fake of an interface.
+fn fake_interface(i: InterfaceDecl) -> str {
+    let x = i.name
+    var out = "// The fake of the interface `{x}`, generated for `fake.of[{x}]()`.\n\n"
+    var state = "struct {x}__FakeState \{\n"
+    var methods = ""
+    for m in i.methods {
+        let name = m.name
+        let value = fake_value(m.ret)
+        let general = fake_general_error(m.ret)
+        let scripted = value.is_some() || general
+        // What a call records.
+        var record = ""
+        var fields = "struct {x}__{name}__Call \{\n"
+        for p in m.params {
+            if fake_recorded(p) {
+                fields += "    {p.name}: {fake_type(p.ty)}\n"
+                if record != "" {
+                    record += ", "
+                }
+                record += "{p.name}: {p.name}.clone()"
+            }
+        }
+        out += fields + "\}\n\n"
+        state += "    {name}__calls: []{x}__{name}__Call\n"
+        if scripted {
+            // One step of the script of the method: a value, or a failure.
+            var step = "struct {x}__{name}__Step \{\n    fail: bool\n    message: str\n    missing: bool\n    call: int\n"
+            if let v = value {
+                step += "    values: []{fake_type(v)}\n"
+            }
+            out += step + "\}\n\n"
+            state += "    {name}__script: []{x}__{name}__Step\n    {name}__next: int\n"
+        }
+        // The method itself.
+        let receiver = if m.mode == Mode.Mut { "mut " } else { "" }
+        var ret = ""
+        if let r = m.ret {
+            ret = " -> " + fake_type(r)
+        }
+        methods += "fn (fake__f: {receiver}{x}__Fake) {name}({fake_params(m.params)}){ret} \{\n"
+        if !scripted {
+            methods += "    fake__f.state.with(fn(fake__s: mut {x}__FakeState) \{\n        fake__s.{name}__calls.push({x}__{name}__Call\{ {record} \})\n    \})\n\}\n\n"
+        } else {
+            methods += "    let fake__step = fake__f.state.with(fn(fake__s: mut {x}__FakeState) -> {x}__{name}__Step \{\n"
+            methods += "        fake__s.{name}__calls.push({x}__{name}__Call\{ {record} \})\n"
+            methods += "        var fake__out = {x}__{name}__Step\{ missing: true, call: fake__s.{name}__calls.len() \}\n"
+            methods += "        let fake__n = fake__s.{name}__script.len()\n"
+            if value.is_some() {
+                // The last answer stays for the calls that come after it.
+                methods += "        if fake__n > 0 \{\n            var fake__i = fake__s.{name}__next\n            if fake__i >= fake__n \{\n                fake__i = fake__n - 1\n            \}\n"
+            } else {
+                // A failure is for one call; after it the calls succeed.
+                methods += "        if fake__s.{name}__next < fake__n \{\n            let fake__i = fake__s.{name}__next\n"
+            }
+            methods += "            fake__s.{name}__next += 1\n"
+            methods += "            fake__out = fake__s.{name}__script[fake__i].clone()\n"
+            methods += "            fake__out.call = fake__s.{name}__calls.len()\n        \}\n"
+            methods += "        return fake__out\n    \})\n"
+            if value.is_some() {
+                methods += "    if fake__step.missing \{\n        panic(\"fake {x}.{name} called with nothing scripted (call \{fake__step.call\})\")\n    \}\n"
+            }
+            if general {
+                methods += "    if fake__step.fail \{\n        return error(fake__step.message)\n    \}\n"
+            }
+            if value.is_some() {
+                methods += "    return fake__step.values[0].clone()\n"
+            }
+            methods += "\}\n\n"
+        }
+        // What the test says and asks.
+        if let v = value {
+            methods += "fn (fake__f: {x}__Fake) on_{name}(value: {fake_type(v)}) \{\n    fake__f.state.with(fn(fake__s: mut {x}__FakeState) \{\n        fake__s.{name}__script.push({x}__{name}__Step\{ values: [value.clone()] \})\n    \})\n\}\n\n"
+        }
+        if general {
+            methods += "fn (fake__f: {x}__Fake) fail_{name}(message: str) \{\n    fake__f.state.with(fn(fake__s: mut {x}__FakeState) \{\n        fake__s.{name}__script.push({x}__{name}__Step\{ fail: true, message: message \})\n    \})\n\}\n\n"
+        }
+        methods += "fn (fake__f: {x}__Fake) calls_{name}() -> []{x}__{name}__Call \{\n    return fake__f.state.with(fn(fake__s: mut {x}__FakeState) -> []{x}__{name}__Call \{\n        return fake__s.{name}__calls.clone()\n    \})\n\}\n\n"
+        methods += "fn (fake__f: {x}__Fake) count_{name}() -> int \{\n    return fake__f.state.with(fn(fake__s: mut {x}__FakeState) -> int \{\n        return fake__s.{name}__calls.len()\n    \})\n\}\n\n"
+    }
+    out += state + "\}\n\n"
+    out += "/// A handle: copies of it share the calls it recorded and what it was told to answer.\nstruct {x}__Fake \{\n    state: Mutex[{x}__FakeState]\n\}\n\n"
+    out += "fn {x}__Fake__new() -> {x}__Fake \{\n    return {x}__Fake\{ state: Mutex({x}__FakeState\{\}) \}\n\}\n\n"
+    return out + methods
+}
+
+/// The fakes of the interfaces the program makes with `fake.of`, or the errors:
+/// a name that is not an interface, or an interface with type parameters.
+fn fakes_source(program: Program, sites: []FakeSite) -> FakeOut {
+    var out = FakeOut{}
+    var done: map[str]bool = {}
+    for site in sites {
+        if done.has(site.name) {
+            continue
+        }
+        done.set(site.name, true)
+        var found: ?InterfaceDecl = none
+        var other = ""
+        for item in program.items {
+            match item {
+                Interface(i) => {
+                    if i.name == site.name {
+                        found = i.clone()
+                    }
+                }
+                Struct(s) => {
+                    if s.name == site.name {
+                        other = "a struct"
+                    }
+                }
+                Enum(e) => {
+                    if e.name == site.name {
+                        other = "an enum"
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let i = found {
+            if i.type_params.len() > 0 {
+                out.diags.push(Diagnostic{ message: "`fake.of` needs an interface without type parameters, and `{site.name}` has some", help: "fake a concrete interface, or write the fake by hand", start: site.start, end: site.end })
+            } else {
+                out.src += fake_interface(i)
+            }
+        } else if other != "" {
+            out.diags.push(Diagnostic{ message: "`fake.of` needs an interface, but `{site.name}` is {other}", help: "a fake stands in for an interface: pass a closure or a value of the type itself", start: site.start, end: site.end })
+        } else {
+            out.diags.push(Diagnostic{ message: "`fake.of` needs an interface, but `{site.name}` is not declared", start: site.start, end: site.end })
+        }
+    }
+    return out
+}

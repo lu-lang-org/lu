@@ -1,0 +1,12 @@
+// error: `fake.of` needs an interface, but `Cache` is a struct
+// mode: test
+import "std/fake"
+
+struct Cache {
+    size: int
+}
+
+test fn fakes_a_struct() {
+    let cache = fake.of[Cache]()
+    assert_eq(cache.count_get(), 0)
+}

@@ -1,0 +1,19 @@
+// exit: 1
+// A method that returns a value and has nothing scripted panics at the call in the
+// code under test, naming the interface, the method and which call it was.
+import "std/fake"
+
+interface Clock {
+    fn now() -> int
+}
+
+fn stamp(c: Clock) -> int {
+    return c.now()
+}
+
+test fn a_call_with_nothing_scripted_panics() {
+    let clock = fake.of[Clock]()
+    assert_eq(clock.count_now(), 0)
+    let at = stamp(clock.clone())
+    print(at)
+}

@@ -235,6 +235,18 @@ fn front(path: str, wasm: bool) -> Front! {
         report(map, [d.clone()], false)
         os.exit(1)
     }
+    // `std/fake` and `fake.of` are for tests: every other command refuses them.
+    let fake_sites_found = fake_sites(map)
+    if !testing {
+        if let at = fake_import(parsed.program.clone() ?? Program{}) {
+            report(map, [Diagnostic{ message: "`std/fake` is only available under `lu test`", help: "fakes are for tests: put the test in a `*_test.lu` file, which only `lu test` builds", start: at.start, end: at.end }], true)
+            os.exit(1)
+        }
+        if fake_sites_found.len() > 0 {
+            report(map, [Diagnostic{ message: "`fake` is only available under `lu test`", start: fake_sites_found[0].start, end: fake_sites_found[0].end }], true)
+            os.exit(1)
+        }
+    }
     // The standard modules written in Lu that the program imports (and that
     // those import) are added to it.
     for true {
@@ -248,7 +260,7 @@ fn front(path: str, wasm: bool) -> Front! {
             }
         }
         var added = false
-        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing", "std/log", "std/filepath", "std/fs"] {
+        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing", "std/log", "std/filepath", "std/fs", "std/fake"] {
             var needed = false
             for i in imports {
                 if i == module || i.starts_with("{module}/") {
@@ -292,6 +304,19 @@ fn front(path: str, wasm: bool) -> Front! {
                 report(map, [Diagnostic{ message: "a test cannot be named `main`", start: t.span.start, end: t.span.end }], true)
                 os.exit(1)
             }
+        }
+        // The fakes of the interfaces that `fake.of` names (SPEC §13, "Fakes").
+        if fake_sites_found.len() > 0 {
+            if fake_import(parsed.program.clone() ?? Program{}).is_none() {
+                report(map, [Diagnostic{ message: "`fake` is a module of the standard library: add `import \"std/fake\"`", start: fake_sites_found[0].start, end: fake_sites_found[0].end }], true)
+                os.exit(1)
+            }
+            let fakes = fakes_source(parsed.program.clone() ?? Program{}, fake_sites_found)
+            if fakes.diags.len() > 0 {
+                report(map, fakes.diags, true)
+                os.exit(1)
+            }
+            map.add("<fakes>", fakes.src)
         }
         runner_from = map.next_base()
         map.add("<tests>", runner_source(module_name(path), tests))

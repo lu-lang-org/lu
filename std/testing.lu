@@ -1,0 +1,387 @@
+// std/testing: the runner of `lu test` (SPEC §13, "Testing"), written in Lu.
+//
+// The compiler adds this file to programs under `lu test`, which also generates a `main` that
+// builds a `Testing__Runner` from the tests of the module and hands it one task
+// for each test the filter selects: a panic ends that task only (SPEC §8,
+// "Panics"), and `join` gives it back as an error. Its names contain `__`: a
+// function `testing__new` is not something user code can call by a name of its own.
+//
+// The runner reads its options from the arguments of the program: `--json`
+// (one JSON object per line), `-j N` (how many tests run at once, 1 by default)
+// and `--filter text` (the tests whose name contains the text).
+
+import "std/os"
+import "std/sys"
+import "std/time"
+
+/// How long (in ms) the runner waits, when a test is over, for the tasks it
+/// spawned and left running: a panic in one of them is the test's. A task that
+/// is still running after that (a server, a loop) is not waited for, and a panic
+/// that comes later fails the run, naming the test (`late`).
+const TESTING__GRACE_MS = 100
+
+/// What a test that returned says: `failed` when it returned an error, with
+/// its message in `failure`, and how long it took.
+struct Testing__Result {
+    failed: bool
+    failure: str
+    ms: int
+}
+
+/// A test that was started, in the order it must be reported.
+struct Testing__Slot {
+    index: int
+    started: int
+    task: Task[Testing__Result]
+}
+
+struct Testing__Runner {
+    module: str
+    json: bool
+    jobs: int
+    names: []str
+    files: []str
+    lines: []int
+    /// Whether the filter selects each test.
+    chosen: []bool
+    started: int
+    passed: int
+    failed: int
+    filtered: int
+    /// How many panics of tasks of a test came after the test was reported.
+    late: int
+    /// How many tests are started and not reported yet.
+    waiting: int
+    /// The started tests, as a queue made of two lists: new ones go on `back`,
+    /// and the oldest is the last of `front` (which is `back` turned around).
+    back: []Testing__Slot
+    front: []Testing__Slot
+    /// What to say at the end about each test that failed (text output).
+    failures: []str
+}
+
+/// The real time: a test that fakes the clock (`fake.clock`) does not change how long it took.
+fn testing__clock() -> int {
+    return sys.real_ms()
+}
+
+/// The first thing a test does in its task: it is test `i`, called `name`, for the tasks it
+/// spawns (the runtime numbers tests from 1, so that 0 is no test), and it gets the frame of
+/// fakes it will set up.
+fn testing__enter(i: int, name: str) {
+    sys.test_enter(i + 1, name)
+}
+
+fn testing__pass(start: int) -> Testing__Result {
+    return Testing__Result{ failed: false, failure: "", ms: sys.real_ms() - start }
+}
+
+fn testing__fail(message: str, start: int) -> Testing__Result {
+    return Testing__Result{ failed: true, failure: message, ms: sys.real_ms() - start }
+}
+
+/// The runner for the tests `names` (declared in `files` at `lines`), with the
+/// options of the arguments.
+fn testing__new(module: str, names: []str, files: []str, lines: []int) -> Testing__Runner {
+    var json = false
+    var jobs = 1
+    var filter = ""
+    let args = os.args()
+    var i = 0
+    for i < args.len() {
+        if args[i] == "--json" {
+            json = true
+        } else if args[i] == "-j" && i + 1 < args.len() {
+            jobs = args[i + 1].parse_int() ?? 1
+            i += 1
+        } else if args[i] == "--filter" && i + 1 < args.len() {
+            filter = args[i + 1]
+            i += 1
+        }
+        i += 1
+    }
+    if jobs < 1 {
+        jobs = 1
+    }
+    var chosen: []bool = []
+    var count = 0
+    for name in names {
+        let pick = filter.is_empty() || name.contains(filter)
+        chosen.push(pick)
+        if pick {
+            count += 1
+        }
+    }
+    let r = Testing__Runner{ module: module, json: json, jobs: jobs, names: names.clone(), files: files.clone(), lines: lines.clone(), chosen: chosen, started: time.now_ms(), filtered: names.len() - count }
+    if json {
+        print("\{\"event\":\"start\",\"module\":{testing__json(module)},\"tests\":{names.len()},\"filtered\":{names.len() - count}\}")
+    }
+    return r
+}
+
+/// Whether the filter selects test `i`.
+fn (r: Testing__Runner) wanted(i: int) -> bool {
+    return r.chosen[i]
+}
+
+/// Takes the task of test `i`. When as many tests as `-j` allows are running,
+/// it waits for the oldest and reports it, so the reports come in order.
+fn (r: mut Testing__Runner) submit(i: int, task: own Task[Testing__Result]) {
+    r.back.push(Testing__Slot{ index: i, started: time.now_ms(), task: task })
+    r.waiting += 1
+    for r.waiting >= r.jobs {
+        r.next()
+    }
+}
+
+/// Waits for the oldest test that was started and reports it.
+fn (r: mut Testing__Runner) next() {
+    if r.front.len() == 0 {
+        for true {
+            if let s = r.back.pop() {
+                r.front.push(s)
+            } else {
+                break
+            }
+        }
+    }
+    if let s = r.front.pop() {
+        r.waiting -= 1
+        r.report(s)
+    } else {
+        r.waiting = 0
+    }
+}
+
+/// Waits for a test and says how it went. A test that panicked has no result: its
+/// task ended, and `join` gives the panic as an error.
+fn (r: mut Testing__Runner) report(s: own Testing__Slot) {
+    let i = s.index
+    var failed = false
+    var kind = ""
+    var message = ""
+    var ms = time.now_ms() - s.started
+    let result = s.task.join() or err {
+        failed = true
+        kind = "panic"
+        message = err.message()
+        Testing__Result{ failed: false, failure: "", ms: 0 }
+    }
+    if !failed && result.failed {
+        failed = true
+        kind = "error"
+        message = result.failure
+    }
+    // The tasks the test spawned and did not wait for: a panic in one of them
+    // fails the test (SPEC §13). Those that are still running get a moment.
+    var waited = 0
+    for sys.test_live(i + 1) > 0 && waited < TESTING__GRACE_MS {
+        time.sleep(2ms)
+        waited += 2
+    }
+    let lost = sys.test_panic(i + 1)
+    if !failed && lost != "" {
+        failed = true
+        kind = "panic"
+        message = lost
+    }
+    if !failed {
+        ms = result.ms
+    }
+    r.record(i, failed, kind, message, ms)
+}
+
+/// Counts a test and prints its line (or JSON object).
+fn (r: mut Testing__Runner) record(i: int, failed: bool, kind: str, message: str, ms: int) {
+    let name = r.names[i]
+    let file = r.files[i]
+    let line = r.lines[i]
+    var text = message
+    var site: []str = []
+    if kind == "panic" {
+        text = testing__panic_text(message)
+        site = testing__panic_site(message)
+    }
+    if failed {
+        r.failed += 1
+    } else {
+        r.passed += 1
+    }
+    if r.json {
+        let status = if failed { "failed" } else { "ok" }
+        var out = "\{\"event\":\"test\",\"name\":{testing__json(name)},\"file\":{testing__json(file)},\"line\":{line},\"status\":\"{status}\",\"ms\":{ms}"
+        if failed {
+            out += ",\"kind\":\"{kind}\",\"message\":{testing__json(text)}"
+            if site.len() == 2 {
+                out += ",\"at\":\{\"file\":{testing__json(site[0])},\"line\":{site[1]}\}"
+            }
+        }
+        print(out + "\}")
+        return
+    }
+    let verdict = if failed { "FAILED" } else { "ok" }
+    print("test {file}:{line} {name} ... {verdict} ({ms} ms)")
+    if failed {
+        var block = "{name}:"
+        var shown = text
+        if kind == "error" {
+            shown = "error: " + text
+        }
+        for part in shown.split("\n") {
+            block += "\n  " + part
+        }
+        if site.len() == 2 {
+            block += "\n  at {site[0]}:{site[1]}"
+        }
+        r.failures.push(block)
+    }
+}
+
+/// Waits for the tests that are still running, prints the summary and ends the
+/// program: exit code 1 when a test failed, else 0.
+fn (r: mut Testing__Runner) done() {
+    for r.waiting > 0 {
+        r.next()
+    }
+    // A task a test spawned panicked after the test was reported: the run fails.
+    for true {
+        let tag = sys.test_late_tag()
+        if tag == 0 {
+            break
+        }
+        r.record_late(tag - 1, sys.test_panic(tag))
+    }
+    let ms = time.now_ms() - r.started
+    let bad = r.failed > 0 || r.late > 0
+    if r.json {
+        var late = ""
+        if r.late > 0 {
+            late = ",\"late\":{r.late}"
+        }
+        print("\{\"event\":\"summary\",\"passed\":{r.passed},\"failed\":{r.failed},\"filtered\":{r.filtered}{late},\"ms\":{ms}\}")
+    } else {
+        if r.failures.len() > 0 {
+            print("")
+            print("failures:")
+            for f in r.failures {
+                print("")
+                print(f)
+            }
+        }
+        print("")
+        let verdict = if bad { "FAILED" } else { "ok" }
+        var late = ""
+        if r.late > 0 {
+            late = ", {r.late} panicked after their test was reported"
+        }
+        print("result: {verdict}. {r.passed} passed, {r.failed} failed, {r.filtered} filtered out{late} ({ms} ms)")
+    }
+    os.exit(if bad { 1 } else { 0 })
+}
+
+/// A task of test `i` panicked after the test was reported: the run fails, and
+/// the panic is said under the name of the test.
+fn (r: mut Testing__Runner) record_late(i: int, message: str) {
+    let name = r.names[i]
+    let text = testing__panic_text(message)
+    let site = testing__panic_site(message)
+    r.late += 1
+    if r.json {
+        var out = "\{\"event\":\"late_panic\",\"name\":{testing__json(name)},\"file\":{testing__json(r.files[i])},\"line\":{r.lines[i]},\"message\":{testing__json(text)}"
+        if site.len() == 2 {
+            out += ",\"at\":\{\"file\":{testing__json(site[0])},\"line\":{site[1]}\}"
+        }
+        print(out + "\}")
+        return
+    }
+    var block = "{name}:\n  a task of the test panicked after the test was reported:"
+    for part in text.split("\n") {
+        block += "\n    " + part
+    }
+    if site.len() == 2 {
+        block += "\n    at {site[0]}:{site[1]}"
+    }
+    r.failures.push(block)
+}
+
+/// Where the ` (at <file>:<line>)` that ends the message of a panic starts, or -1.
+fn testing__site_start(text: str) -> int {
+    if !text.ends_with(")") {
+        return -1
+    }
+    var i = text.len() - 5
+    for i >= 0 {
+        if text.slice(i, i + 5) == " (at " {
+            return i
+        }
+        i -= 1
+    }
+    return -1
+}
+
+/// What a task that panicked said, without `task panicked: ` and the place.
+fn testing__panic_text(message: str) -> str {
+    var text = message
+    if text.starts_with("task panicked: ") {
+        text = text.slice(15, text.len())
+    }
+    let at = testing__site_start(text)
+    if at >= 0 {
+        text = text.slice(0, at)
+    }
+    return text
+}
+
+/// The file (its name, not its directory) and the line of a panic, or nothing.
+fn testing__panic_site(message: str) -> []str {
+    var text = message
+    if text.starts_with("task panicked: ") {
+        text = text.slice(15, text.len())
+    }
+    let at = testing__site_start(text)
+    if at < 0 {
+        return []
+    }
+    let place = text.slice(at + 5, text.len() - 1)
+    var colon = place.len() - 1
+    for colon >= 0 && place.byte(colon) != 58 {
+        colon -= 1
+    }
+    if colon < 0 {
+        return []
+    }
+    let line = place.slice(colon + 1, place.len())
+    if line.parse_int().is_none() {
+        return []
+    }
+    let parts = place.slice(0, colon).split("/")
+    return [parts[parts.len() - 1], line]
+}
+
+/// `text` as a JSON string, quotes included.
+fn testing__json(text: str) -> str {
+    var out = "\""
+    var run = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 34 || b == 92 || b < 32 {
+            out += text.slice(run, i)
+            run = i + 1
+            if b == 34 {
+                out += "\\\""
+            } else if b == 92 {
+                out += "\\\\"
+            } else if b == 10 {
+                out += "\\n"
+            } else if b == 13 {
+                out += "\\r"
+            } else if b == 9 {
+                out += "\\t"
+            } else {
+                out += "\\u00" + "0123456789abcdef".slice(b / 16, b / 16 + 1) + "0123456789abcdef".slice(b % 16, b % 16 + 1)
+            }
+        }
+    }
+    out += text.slice(run, text.len())
+    return out + "\""
+}

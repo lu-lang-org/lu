@@ -1,0 +1,16 @@
+// error: its `next` is not an iterator step
+// `next` must be `fn mut next() -> ?T`: a read receiver is not an iterator.
+struct Countdown {
+    n: int
+}
+
+fn (c: Countdown) next() -> ?int {
+    return none
+}
+
+fn main() {
+    var it = Countdown{ n: 3 }
+    for x in it {
+        print("{x}")
+    }
+}

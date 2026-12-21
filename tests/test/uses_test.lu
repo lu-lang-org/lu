@@ -1,0 +1,20 @@
+// exit: 1
+// js: no, JavaScript in the browser has no files
+// `uses` on a test says what the code it runs may touch, and the runtime holds
+// it to that: the test that reads outside it fails.
+import "std/fs"
+
+test fn reads_what_it_may() -> ! uses fs.read("./uses_data") {
+    let text = fs.read_file("./uses_data/allowed.txt")?
+    assert_eq(text.trim(), "inside")
+}
+
+test fn cannot_read_anything_else() -> ! uses fs.read("./uses_data") {
+    let text = fs.read_file("./uses_test.lu")?
+    print(text)
+}
+
+test fn without_uses_it_may_read() -> ! {
+    let text = fs.read_file("./uses_test.lu")?
+    assert(text.len() > 0)
+}

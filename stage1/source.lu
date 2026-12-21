@@ -14,20 +14,25 @@ struct SourceMap {
 
 /// Whether a file of a directory is part of the program for a target: a file
 /// named `*_wasm.lu` only when compiling to WebAssembly, and one named
-/// `*_native.lu` in every other build. The others are always part of it.
-fn for_target(name: str, wasm: bool) -> bool {
+/// `*_native.lu` in every other build, and one named `*_test.lu` only under
+/// `lu test` (`testing`). The others are always part of it.
+fn for_target(name: str, wasm: bool, testing: bool) -> bool {
     if name.ends_with("_wasm.lu") {
         return wasm
     }
     if name.ends_with("_native.lu") {
         return !wasm
     }
+    if name.ends_with("_test.lu") {
+        return testing
+    }
     return true
 }
 
 /// Loads a `.lu` file, or every `.lu` file in a directory (sorted by name)
-/// that belongs to the target (`wasm`: WebAssembly).
-fn load_module(path: str, wasm: bool) -> SourceMap! {
+/// that belongs to the target (`wasm`: WebAssembly) and the command (`testing`:
+/// `lu test`).
+fn load_module(path: str, wasm: bool, testing: bool) -> SourceMap! {
     var paths: []str = []
     // Lu0 cannot ask whether a path is a directory: listing it tells.
     let names = fs.list_dir(path) or err {
@@ -39,7 +44,7 @@ fn load_module(path: str, wasm: bool) -> SourceMap! {
     var left_out = 0
     for name in names {
         if name.ends_with(".lu") {
-            if for_target(name, wasm) {
+            if for_target(name, wasm, testing) {
                 let sep = if path.ends_with("/") { "" } else { "/" }
                 paths.push("{path}{sep}{name}")
             } else {

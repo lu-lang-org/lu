@@ -1,0 +1,29 @@
+// The drops of a task that is being cancelled are not cancelled themselves: a `drop`
+// that sends on a channel (which could wait) runs to its end.
+import "std/time"
+
+struct Notifier {
+    out: chan[str]
+}
+
+fn (n: mut Notifier) drop() {
+    n.out <- "dropped while cancelled"
+    time.sleep(10ms)
+    n.out <- "drop finished"
+}
+
+fn main() {
+    let ch = chan[int]()
+    let out = chan[str](4)
+    let t = spawn {
+        let n = Notifier{ out: out }
+        let v = <-ch
+    }
+    time.sleep(30ms)
+    t.cancel()
+    t.join() or err {
+        print("task: {err.message()}")
+    }
+    print(<-out ?? "")
+    print(<-out ?? "")
+}

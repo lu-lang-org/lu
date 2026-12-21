@@ -1,0 +1,83 @@
+// js: no, uses files and tasks
+// wasm: no, one thread
+// A `File` and its clone are used by two tasks, and one of them closes the file while the other
+// reads it. The file has a lock of its own for the whole of an operation, so the reader either
+// finishes its read before the close or finds the file closed: it never reads freed memory or
+// closes a descriptor twice. Run 200 times; `tests/memory.rs` runs it under the sanitizers too.
+import "std/fs"
+
+fn reader(f: own File) -> int {
+    var twin = f
+    var total = 0
+    for true {
+        let chunk = twin.read_bytes(4096) or err { return total }
+        if chunk.len() == 0 {
+            return total
+        }
+        total += chunk.len()
+    }
+    return total
+}
+
+fn line_reader(f: own File) -> int {
+    var twin = f
+    var lines = 0
+    for true {
+        let line = twin.read_line() or err { return lines }
+        if line.is_none() {
+            return lines
+        }
+        lines += 1
+    }
+    return lines
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-tasks-")?
+    let path = "{dir}/data"
+    var text = "0123456789abcdef\n"
+    for i in 0..14 {
+        text = text + text
+    }
+    fs.write_file(path, text)?
+    let size = text.len()
+    var bad = 0
+    for round in 0..200 {
+        var f = fs.open(path)?
+        let for_a = f.clone()
+        let for_b = f.clone()
+        let a = spawn {
+            return reader(for_a)
+        }
+        let b = spawn {
+            return line_reader(for_b)
+        }
+        if round % 2 == 0 {
+            f.close()?
+        }
+        let n = a.join() or err { -1 }
+        let m = b.join() or err { -1 }
+        if n < 0 || n > size || m < 0 || m * 17 > size {
+            bad += 1
+        }
+        f.close()?
+    }
+    print("bad: {bad}")
+    // A write racing a close ends the same way: whole writes before it, errors after.
+    var w = fs.create("{dir}/out")?
+    var twin = w.clone()
+    let writer = spawn {
+        var ok = 0
+        for i in 0..2000 {
+            twin.write("line {i}\n") or err { return ok }
+            ok += 1
+        }
+        return ok
+    }
+    w.close()?
+    let written = writer.join() or err { -1 }
+    print(written >= 0 && written <= 2000)
+    let on_disk = fs.read_file("{dir}/out")?
+    print(on_disk.split("\n").len() - 1 == written)
+    fs.remove_all(dir)?
+}

@@ -1,0 +1,48 @@
+// exit: 1
+// js: no, the drops that run while a test unwinds do not run in JavaScript
+// A panic ends the test that made it and no other: the drops of that test run,
+// and the tests after it still run. A panic in a task a test spawns is an error
+// for whoever joins it.
+struct Noisy {
+    name: str
+}
+
+fn (n: mut Noisy) drop() {
+    print("drop {n.name}")
+}
+
+test fn first_passes() {
+    assert(true)
+}
+
+test fn index_panics() {
+    let n = Noisy{ name: "in index_panics" }
+    let xs: []int = []
+    print(xs[1])
+}
+
+test fn spawned_task_panics() {
+    let t = spawn {
+        let n = Noisy{ name: "in the task" }
+        let xs: []int = []
+        return xs[0]
+    }
+    let r = t.join() or err {
+        -1
+    }
+    assert_eq(r, -1)
+}
+
+test fn explicit_panic() {
+    let n = Noisy{ name: "in explicit_panic" }
+    panic("boom")
+}
+
+test fn division_panics() {
+    let zero = 0
+    print(10 / zero)
+}
+
+test fn last_passes() {
+    assert_eq(1 + 1, 2)
+}

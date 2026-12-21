@@ -90,7 +90,7 @@ fn format_diags_json(map: SourceMap, diags: []Diagnostic) -> str {
 }
 
 fn check_json_command(path: str, wasm: bool) -> ! {
-    var map = load_module(path, wasm)?
+    var map = load_module(path, wasm, false)?
     var parsed = parse_module(map)
     if let d = parsed.error {
         print(format_diags_json(map, [d.clone()]))
@@ -102,7 +102,7 @@ fn check_json_command(path: str, wasm: bool) -> ! {
         os.exit(1)
     }
     let generated = map.next_base()
-    let tools = expand_tools(program, generated)
+    let tools = expand_tools(program, generated, [], 9223372036854775807, map.files)
     if tools.diags.len() > 0 {
         print(format_diags_json(map, tools.diags))
         os.exit(1)
@@ -246,7 +246,7 @@ fn lsp_publish_diags(uri: str, path: str, src: str) {
         diags.push(d)
     } else if let prog = parsed.program {
         let generated = map.next_base()
-        let tools = expand_tools(prog, generated)
+        let tools = expand_tools(prog, generated, [], 9223372036854775807, map.files)
         if tools.diags.len() > 0 {
             diags = tools.diags
         } else {

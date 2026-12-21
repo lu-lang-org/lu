@@ -1,0 +1,11 @@
+import "std/log"
+
+// The default logger writes logfmt to stderr, from INFO, and stdout stays clean.
+fn main() {
+    log.trace("hidden", [])
+    log.debug("hidden", [])
+    log.info("started", [log.int("port", 8080), log.str("password", "hunter2")])
+    log.warn("careful", [])
+    log.error("failed", [log.err(error("boom"))])
+    print("done")
+}

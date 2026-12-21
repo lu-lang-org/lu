@@ -1,0 +1,1513 @@
+// std/log: structured logging (SPEC §11, "Logging"), written in Lu over `std/io`
+// and `std/time`, so it works the same in every backend.
+//
+// The compiler adds this file to programs that import `std/log`. A function
+// `log__info` is `log.info`; `Log__` names are internal. Types and constants
+// have no prefix: they are global names (`Logger`, `LogAttr`, `LOG_INFO`).
+//
+// Nothing here has a `drop`, buffers, or flushes: a record is built and
+// formatted by the task that logs it and handed to the sink as one string.
+
+import "std/io"
+import "std/time"
+
+/// A level is an `int`. These are the named ones; any other `int` is a level of
+/// its own, printed relative to the nearest one below (`INFO+2`).
+const LOG_TRACE = -8
+const LOG_DEBUG = -4
+const LOG_INFO = 0
+const LOG_WARN = 4
+const LOG_ERROR = 8
+
+/// The value of an attribute.
+enum LogValue {
+    Str(s: str)
+    Int(n: int)
+    Uint(n: uint)
+    Float(f: f64)
+    Bool(b: bool)
+    Dur(d: Duration)
+    /// Milliseconds since 1970, printed as RFC 3339 in UTC.
+    Time(ms: int)
+    Json(j: Json)
+    Group(attrs: []LogAttr)
+    /// Worked out by the logger, only when the record is enabled.
+    Lazy(f: fn() -> LogValue)
+    /// Escaped and marked by every formatter.
+    Untrusted(s: Untrusted[str])
+    /// Always printed as `[REDACTED]`; the value is never stored.
+    Secret
+}
+
+/// A key and its value.
+struct LogAttr {
+    key: str
+    value: LogValue
+}
+
+/// A type that decides how it is logged (`log.of`).
+interface LogValuer {
+    fn log_value() -> LogValue
+}
+
+/// What a `Logger` gives its handler for each enabled record.
+struct LogRecord {
+    /// Milliseconds since 1970.
+    time_ms: int
+    level: int
+    msg: str
+    /// The name given with `named`, or "".
+    logger: str
+    /// The attributes bound to the logger, then the ones of the call, with
+    /// groups applied. They are the values as they were logged: `Lazy` values are
+    /// not worked out (the built-in handlers do it, after redaction; a custom
+    /// handler calls `log.resolve(r.attrs)`), and nothing is redacted.
+    attrs: []LogAttr
+}
+
+/// Where a `Logger` sends its records.
+interface LogHandler {
+    fn handle(r: LogRecord)
+}
+
+/// Turns a record into one line of text, with no line break.
+interface LogFormatter {
+    fn format(r: LogRecord) -> str
+}
+
+/// Writes one line. It gets one call per record and never fails outward.
+interface LogSink {
+    fn write(line: str)
+}
+
+/// How the built-in formatters print.
+struct LogOptions {
+    /// Leaves the time out (for tests that compare output).
+    omit_time: bool
+    /// `pretty` only: ANSI colors. Nothing detects a terminal.
+    color: bool
+    /// Names for levels, instead of `INFO+2`.
+    level_names: map[int]str
+    /// Keys whose value is not printed. A key is split into words (`apiKey`,
+    /// `X-Api-Key` and `api_key` are `api key`), and a name matches when its words
+    /// are in a row among them. The same goes for the keys of objects inside
+    /// `Json` values. `none`: the default list. `[]`: none.
+    redact: ?[]str
+    /// Called on each attribute that is not a group, with the keys of the
+    /// groups around it, after redaction. `none` drops the attribute.
+    replace: ?fn([]str, LogAttr) -> ?LogAttr
+}
+
+/// One rule of a filter: loggers named `prefix` or `prefix.something`.
+struct LogRule {
+    prefix: str
+    level: int
+}
+
+/// The minimum level of each named logger (`log.filter`).
+struct LogFilter {
+    default: int
+    rules: []LogRule
+}
+
+/// The state a `Logger` shares between its copies.
+struct Log__Core {
+    handler: Shared[LogHandler]
+    name: str
+    filter: ?LogFilter
+    bound: []LogAttr
+    groups: []str
+}
+
+/// A logger. Copies are the same logger (it is a handle), and can go into tasks.
+/// `with`, `group`, `named`, `level` and `filter` give new loggers.
+copy struct Logger {
+    log__min: int
+    log__core: Shared[Log__Core]
+}
+
+/// A span: a name and attributes, and when it started.
+struct LogSpan {
+    log__logger: Logger
+    log__name: str
+    log__attrs: []LogAttr
+    log__start: int
+}
+
+/// The handler `log.memory()` makes: it keeps the records, for tests.
+copy struct LogMemory {
+    log__recs: Mutex[[]LogRecord]
+}
+
+// ------------------------------------------------------------- attributes
+
+/// `str` attribute.
+fn log__str(k: str, v: str) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Str(v) }
+}
+
+/// `int` attribute.
+fn log__int(k: str, n: int) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Int(n) }
+}
+
+/// `uint` attribute: the full range, with no sign. Other sized integers go through `as int`.
+fn log__uint(k: str, n: uint) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Uint(n) }
+}
+
+/// `f64` attribute. Written with 15 significant digits and no trailing zeros (`0.1`, `2.5e+20`),
+/// the same in every backend. `NaN`, `Inf` and `-Inf` are bare words in text and strings in JSON.
+/// Another float type goes through `as f64`.
+fn log__float(k: str, f: f64) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Float(f) }
+}
+
+/// `bool` attribute.
+fn log__bool(k: str, b: bool) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Bool(b) }
+}
+
+/// `Duration` attribute: `1.5s` in text, integer milliseconds under `k_ms` in JSON.
+fn log__dur(k: str, d: Duration) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Dur(d) }
+}
+
+/// A moment, in milliseconds since 1970 (`time.now_ms()`), printed as RFC 3339 in UTC.
+fn log__time(k: str, ms: int) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Time(ms) }
+}
+
+/// A JSON value, put in JSON output as it is.
+fn log__json(k: str, j: Json) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Json(j) }
+}
+
+/// Any value of a JSON type, as its JSON.
+fn log__any[T](k: str, v: T) -> LogAttr {
+    let text = to_json(v)
+    let j = json(text) or err {
+        return LogAttr{ key: k, value: LogValue.Str(err.message()) }
+    }
+    return LogAttr{ key: k, value: LogValue.Json(j) }
+}
+
+/// An error: the key is `error`.
+fn log__err(e: Error) -> LogAttr {
+    return LogAttr{ key: "error", value: LogValue.Str(e.message()) }
+}
+
+/// Attributes under a key: `req.id` in text, `{"req":{"id":1}}` in JSON.
+fn log__group(k: str, attrs: own []LogAttr) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Group(attrs) }
+}
+
+/// A value that decides how it is logged (`fn log_value() -> LogValue`).
+fn log__of[T: LogValuer](k: str, v: T) -> LogAttr {
+    return LogAttr{ key: k, value: v.log_value() }
+}
+
+/// A value worked out only when the record is written.
+fn log__lazy(k: str, f: own fn() -> LogValue) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Lazy(f) }
+}
+
+/// The only way to log untrusted text (a log call is not pure, so untrusted
+/// values cannot go through the other constructors). Formatters quote and escape
+/// it, and list its key under `untrusted`.
+fn log__untrusted(k: str, v: Untrusted[str]) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Untrusted(v) }
+}
+
+/// A value that is never printed: `[REDACTED]`. `v` is not kept.
+fn log__secret(k: str, v: str) -> LogAttr {
+    return LogAttr{ key: k, value: LogValue.Secret }
+}
+
+// ---------------------------------------------------------------- loggers
+
+/// A logger that gives each record from `LOG_INFO` up to `h`.
+fn log__new(h: own LogHandler) -> Logger {
+    let core = Log__Core{ handler: Shared(h), name: "", filter: none, bound: [], groups: [] }
+    return Logger{ log__min: LOG_INFO, log__core: Shared(core) }
+}
+
+/// Logfmt on stderr.
+fn log__text_logger(o: own LogOptions) -> Logger {
+    return log__new(log__handler(log__text(o), log__stderr()))
+}
+
+/// JSON, one object per line, on stderr.
+fn log__json_logger(o: own LogOptions) -> Logger {
+    return log__new(log__handler(log__json_format(o), log__stderr()))
+}
+
+/// The short colored format for development, on stderr.
+fn log__pretty_logger(o: own LogOptions) -> Logger {
+    return log__new(log__handler(log__pretty(o), log__stderr()))
+}
+
+/// The same logger with another minimum level (and no filter).
+fn (l: Logger) level(min: int) -> Logger {
+    var c = l.log__core.get()
+    c.filter = none
+    return Logger{ log__min: min, log__core: Shared(c) }
+}
+
+/// The same logger with a filter: the minimum of this logger and of the ones
+/// made from it with `named` come from its rules.
+fn (l: Logger) filter(f: LogFilter) -> Logger {
+    var c = l.log__core.get()
+    c.filter = f.clone()
+    return Logger{ log__min: Log__min_for(f, c.name), log__core: Shared(c) }
+}
+
+/// A logger with a name: `db`, then `pool`, is `db.pool`. The filter is used here.
+/// An empty name changes nothing.
+fn (l: Logger) named(name: str) -> Logger {
+    if name == "" {
+        return l
+    }
+    var c = l.log__core.get()
+    c.name = if c.name == "" { name } else { "{c.name}.{name}" }
+    var min = l.log__min
+    if let f = c.filter {
+        min = Log__min_for(f, c.name)
+    }
+    return Logger{ log__min: min, log__core: Shared(c) }
+}
+
+/// A logger with attributes on every record, inside the groups opened so far.
+fn (l: Logger) with(attrs: own []LogAttr) -> Logger {
+    var c = l.log__core.get()
+    let groups = c.groups.clone()
+    for a in own attrs {
+        Log__place(mut c.bound, groups, 0, a)
+    }
+    return Logger{ log__min: l.log__min, log__core: Shared(c) }
+}
+
+/// A logger whose later attributes (and the ones of each call) are in a group.
+/// An empty name changes nothing.
+fn (l: Logger) group(name: str) -> Logger {
+    if name == "" {
+        return l
+    }
+    var c = l.log__core.get()
+    c.groups.push(name)
+    return Logger{ log__min: l.log__min, log__core: Shared(c) }
+}
+
+/// Whether a record of this level would be written. Arguments of a disabled
+/// `info`, `debug`... are still worked out by the caller: guard expensive ones
+/// with this, or use `emit_with`.
+fn (l: Logger) enabled(level: int) -> bool {
+    return level >= l.log__min
+}
+
+fn (l: Logger) trace(msg: str, attrs: own []LogAttr) {
+    l.emit(LOG_TRACE, msg, attrs)
+}
+
+fn (l: Logger) debug(msg: str, attrs: own []LogAttr) {
+    l.emit(LOG_DEBUG, msg, attrs)
+}
+
+fn (l: Logger) info(msg: str, attrs: own []LogAttr) {
+    l.emit(LOG_INFO, msg, attrs)
+}
+
+fn (l: Logger) warn(msg: str, attrs: own []LogAttr) {
+    l.emit(LOG_WARN, msg, attrs)
+}
+
+fn (l: Logger) error(msg: str, attrs: own []LogAttr) {
+    l.emit(LOG_ERROR, msg, attrs)
+}
+
+/// Writes a record, if `level` is enabled.
+fn (l: Logger) emit(level: int, msg: str, attrs: own []LogAttr) {
+    if level < l.log__min {
+        return
+    }
+    l.log__core.with(fn(c: Log__Core) {
+        var tree = c.bound.clone()
+        for a in attrs {
+            Log__place(mut tree, c.groups, 0, a.clone())
+        }
+        let rec = LogRecord{ time_ms: time.now_ms(), level: level, msg: msg, logger: c.name, attrs: tree.clone() }
+        c.handler.with(fn(h: LogHandler) {
+            h.handle(rec)
+        })
+    })
+}
+
+/// Like `emit`, but the attributes come from a function that is not called
+/// when `level` is disabled.
+fn (l: Logger) emit_with(level: int, msg: str, attrs: fn() -> []LogAttr) {
+    if level < l.log__min {
+        return
+    }
+    l.emit(level, msg, attrs())
+}
+
+/// Starts a span: `end()` logs it at `LOG_INFO` with how long it took (`elapsed`).
+fn (l: Logger) span(name: str, attrs: own []LogAttr) -> LogSpan {
+    return LogSpan{ log__logger: l, log__name: name, log__attrs: attrs, log__start: time.now_ms() }
+}
+
+/// Logs the span at `LOG_INFO`, with its attributes and `elapsed`.
+fn (s: LogSpan) end() {
+    if !s.log__logger.enabled(LOG_INFO) {
+        return
+    }
+    var attrs = s.log__attrs.clone()
+    attrs.push(log__dur("elapsed", (time.now_ms() - s.log__start) * 1ms))
+    s.log__logger.emit(LOG_INFO, s.log__name, attrs)
+}
+
+/// Logs the span at `LOG_ERROR`, with its attributes, `elapsed` and `error`.
+fn (s: LogSpan) fail(e: Error) {
+    if !s.log__logger.enabled(LOG_ERROR) {
+        return
+    }
+    var attrs = s.log__attrs.clone()
+    attrs.push(log__dur("elapsed", (time.now_ms() - s.log__start) * 1ms))
+    attrs.push(log__err(e))
+    s.log__logger.emit(LOG_ERROR, s.log__name, attrs)
+}
+
+// ------------------------------------------------------ the default logger
+
+/// Logs with the default logger: logfmt on stderr, from `LOG_INFO`, with the time.
+fn log__trace(msg: str, attrs: own []LogAttr) {
+    Log__default(LOG_TRACE, msg, attrs)
+}
+
+fn log__debug(msg: str, attrs: own []LogAttr) {
+    Log__default(LOG_DEBUG, msg, attrs)
+}
+
+fn log__info(msg: str, attrs: own []LogAttr) {
+    Log__default(LOG_INFO, msg, attrs)
+}
+
+fn log__warn(msg: str, attrs: own []LogAttr) {
+    Log__default(LOG_WARN, msg, attrs)
+}
+
+fn log__error(msg: str, attrs: own []LogAttr) {
+    Log__default(LOG_ERROR, msg, attrs)
+}
+
+fn Log__default(level: int, msg: str, attrs: []LogAttr) {
+    if level < LOG_INFO {
+        return
+    }
+    let rec = LogRecord{ time_ms: time.now_ms(), level: level, msg: msg, logger: "", attrs: attrs.clone() }
+    let f = Log__Text{ o: LogOptions{} }
+    io.eprint(f.format(rec))
+}
+
+// ----------------------------------------------------------------- pipeline
+
+/// Logfmt: `time=... level=INFO msg="..." key=value`.
+fn log__text(o: own LogOptions) -> LogFormatter {
+    return Log__Text{ o: o }
+}
+
+/// One JSON object per line.
+fn log__json_format(o: own LogOptions) -> LogFormatter {
+    return Log__Json{ o: o }
+}
+
+/// `10:00:00.123 INF db message  key=value`.
+fn log__pretty(o: own LogOptions) -> LogFormatter {
+    return Log__Pretty{ o: o }
+}
+
+fn log__stderr() -> LogSink {
+    return Log__Stderr{}
+}
+
+fn log__stdout() -> LogSink {
+    return Log__Stdout{}
+}
+
+/// Sends each line on `c` (it waits if the channel is full).
+fn log__to_chan(c: chan[str]) -> LogSink {
+    return Log__ChanSink{ c: c }
+}
+
+/// Calls `f` with each line, from the task that logs: it must be safe to call
+/// from several tasks.
+fn log__to_fn(f: own fn(str)) -> LogSink {
+    return Log__FnSink{ f: f }
+}
+
+/// A handler that formats each record and writes the line.
+fn log__handler(f: own LogFormatter, s: own LogSink) -> LogHandler {
+    return Log__Pipe{ f: f, s: s }
+}
+
+/// A handler that gives each record to every handler in `hs`, in order.
+fn log__fanout(hs: own []LogHandler) -> LogHandler {
+    return Log__Fanout{ hs: hs }
+}
+
+/// A handler that keeps the records (`records()`).
+fn log__memory() -> LogMemory {
+    let recs: []LogRecord = []
+    return LogMemory{ log__recs: Mutex(recs) }
+}
+
+/// Keeps the record with its attributes worked out and redacted by the default
+/// key list (like the built-in formatters do), so a test can print them safely.
+fn (m: LogMemory) handle(r: LogRecord) {
+    let p = Log__prepare(r, LogOptions{})
+    let kept = LogRecord{ time_ms: r.time_ms, level: r.level, msg: r.msg, logger: r.logger, attrs: p.attrs }
+    m.log__recs.with(fn(list: mut []LogRecord) {
+        list.push(kept.clone())
+    })
+}
+
+/// The attributes with every `Lazy` value worked out, for a handler of your own
+/// (`LogRecord.attrs` has them as logged).
+fn log__resolve(attrs: []LogAttr) -> []LogAttr {
+    return Log__resolve_list(attrs)
+}
+
+/// The records so far.
+fn (m: LogMemory) records() -> []LogRecord {
+    return m.log__recs.get()
+}
+
+struct Log__Text {
+    o: LogOptions
+}
+
+struct Log__Json {
+    o: LogOptions
+}
+
+struct Log__Pretty {
+    o: LogOptions
+}
+
+struct Log__Stderr {}
+
+struct Log__Stdout {}
+
+struct Log__ChanSink {
+    c: chan[str]
+}
+
+struct Log__FnSink {
+    f: fn(str)
+}
+
+struct Log__Pipe {
+    f: LogFormatter
+    s: LogSink
+}
+
+struct Log__Fanout {
+    hs: []LogHandler
+}
+
+fn (s: Log__Stderr) write(line: str) {
+    io.eprint(line)
+}
+
+fn (s: Log__Stdout) write(line: str) {
+    print(line)
+}
+
+fn (s: Log__ChanSink) write(line: str) {
+    s.c <- line
+}
+
+fn (s: Log__FnSink) write(line: str) {
+    s.f(line)
+}
+
+fn (p: Log__Pipe) handle(r: LogRecord) {
+    p.s.write(p.f.format(r))
+}
+
+fn (f: Log__Fanout) handle(r: LogRecord) {
+    for h in f.hs {
+        h.handle(r)
+    }
+}
+
+// ---------------------------------------------------------------- filtering
+
+/// A filter from `"info,db=debug,http.client=off"`: a bare level is the default
+/// (`info` without one), and `name=level` is for the loggers named `name` and
+/// `name.something`; the longest name wins. A level is `trace`, `debug`, `info`,
+/// `warn`, `error`, `off`, or an `int`.
+fn log__filter(spec: str) -> LogFilter! {
+    var f = LogFilter{ default: LOG_INFO, rules: [] }
+    for part in spec.split(",") {
+        let p = part.trim()
+        if p == "" {
+            continue
+        }
+        if let eq = p.find("=") {
+            let name = p.slice(0, eq).trim()
+            let text = p.slice(eq + 1, p.len()).trim()
+            if name == "" {
+                return error("log: bad filter rule `{p}`: no logger name before `=`")
+            }
+            if let n = Log__parse_level(text) {
+                f.rules.push(LogRule{ prefix: name, level: n })
+            } else {
+                return error("log: bad filter rule `{p}`: unknown level `{text}`")
+            }
+        } else {
+            if let n = Log__parse_level(p) {
+                f.default = n
+            } else {
+                return error("log: bad filter rule `{p}`: unknown level `{p}`")
+            }
+        }
+    }
+    return f
+}
+
+fn Log__parse_level(s: str) -> ?int {
+    let t = Log__lower(s.trim())
+    if t == "trace" {
+        return LOG_TRACE
+    }
+    if t == "debug" {
+        return LOG_DEBUG
+    }
+    if t == "info" {
+        return LOG_INFO
+    }
+    if t == "warn" || t == "warning" {
+        return LOG_WARN
+    }
+    if t == "error" {
+        return LOG_ERROR
+    }
+    if t == "off" {
+        return 1_000_000
+    }
+    return t.parse_int()
+}
+
+/// The minimum level of a logger called `name`.
+fn Log__min_for(f: LogFilter, name: str) -> int {
+    var best = -1
+    var level = f.default
+    for r in f.rules {
+        if name == r.prefix || name.starts_with("{r.prefix}.") {
+            if r.prefix.len() >= best {
+                best = r.prefix.len()
+                level = r.level
+            }
+        }
+    }
+    return level
+}
+
+/// The name of a level: `INFO`, or `INFO+2` for the one two above `INFO`.
+fn log__level_name(level: int) -> str {
+    return Log__level_text(level, false)
+}
+
+fn Log__level_text(level: int, short: bool) -> str {
+    var base = LOG_TRACE
+    var name = if short { "TRC" } else { "TRACE" }
+    if level >= LOG_DEBUG {
+        base = LOG_DEBUG
+        name = if short { "DBG" } else { "DEBUG" }
+    }
+    if level >= LOG_INFO {
+        base = LOG_INFO
+        name = if short { "INF" } else { "INFO" }
+    }
+    if level >= LOG_WARN {
+        base = LOG_WARN
+        name = if short { "WRN" } else { "WARN" }
+    }
+    if level >= LOG_ERROR {
+        base = LOG_ERROR
+        name = if short { "ERR" } else { "ERROR" }
+    }
+    let d = level - base
+    if d == 0 {
+        return name
+    }
+    if d > 0 {
+        return "{name}+{d}"
+    }
+    return "{name}{d}"
+}
+
+fn Log__level_label(level: int, o: LogOptions, short: bool) -> str {
+    if let n = o.level_names.get(level) {
+        return n
+    }
+    return Log__level_text(level, short)
+}
+
+// ----------------------------------------------------------- attribute trees
+
+/// Puts `attr` in `tree`, inside the groups of `path` from `depth`, joining a
+/// group that is already there.
+fn Log__place(tree: mut []LogAttr, path: []str, depth: int, attr: own LogAttr) {
+    if depth >= path.len() {
+        tree.push(attr)
+        return
+    }
+    let name = path[depth]
+    var found = -1
+    for i in 0..tree.len() {
+        if tree[i].key == name && Log__is_group(tree[i].value) {
+            found = i
+        }
+    }
+    var inner: []LogAttr = []
+    if found >= 0 {
+        inner = Log__group_attrs(tree[found].value)
+    }
+    Log__place(mut inner, path, depth + 1, attr)
+    let g = LogAttr{ key: name, value: LogValue.Group(inner) }
+    if found >= 0 {
+        tree[found] = g
+    } else {
+        tree.push(g)
+    }
+}
+
+fn Log__is_group(v: LogValue) -> bool {
+    return match v {
+        Group(_) => true
+        _ => false
+    }
+}
+
+fn Log__is_untrusted(v: LogValue) -> bool {
+    return match v {
+        Untrusted(_) => true
+        _ => false
+    }
+}
+
+fn Log__is_secret(v: LogValue) -> bool {
+    return match v {
+        Secret => true
+        _ => false
+    }
+}
+
+/// A copy of the attributes of a group, or an empty list.
+fn Log__group_attrs(v: LogValue) -> []LogAttr {
+    return match v {
+        Group(attrs) => attrs.clone()
+        _ => []
+    }
+}
+
+/// `Lazy` values worked out, all the way down.
+fn Log__resolve(v: LogValue) -> LogValue {
+    return match v {
+        Lazy(f) => Log__resolve(f())
+        Group(attrs) => LogValue.Group(Log__resolve_list(attrs))
+        _ => v.clone()
+    }
+}
+
+fn Log__resolve_list(attrs: []LogAttr) -> []LogAttr {
+    var out: []LogAttr = []
+    for a in attrs {
+        out.push(LogAttr{ key: a.key, value: Log__resolve(a.value) })
+    }
+    return out
+}
+
+/// What a formatter prints: the attributes after redaction and `replace`, and
+/// the keys of the untrusted ones.
+struct Log__Prepared {
+    attrs: []LogAttr
+    untrusted: []str
+}
+
+fn Log__prepare(r: LogRecord, o: LogOptions) -> Log__Prepared {
+    var redact = Log__default_redact()
+    if let list = o.redact {
+        redact = list.clone()
+    }
+    var untrusted: []str = []
+    let attrs = Log__prepare_list(r.attrs, [], o, redact, mut untrusted)
+    return Log__Prepared{ attrs: attrs, untrusted: untrusted }
+}
+
+fn Log__default_redact() -> []str {
+    return ["password", "passwd", "secret", "token", "api_key", "apikey", "authorization", "cookie", "private_key", "secret_key", "access_key", "client_secret", "session"]
+}
+
+/// A lazy value worked out, but not the attributes inside a group.
+fn Log__resolve_top(v: LogValue) -> LogValue {
+    return match v {
+        Lazy(f) => Log__resolve_top(f())
+        _ => v.clone()
+    }
+}
+
+/// A `Json` value without its white space, with the values under redacted keys replaced.
+fn Log__scrub_value(v: LogValue, redact: []str) -> LogValue {
+    return match v {
+        Json(j) => {
+            let text = Log__scrub_json(j.text(), redact)
+            let again = json(text) or err {
+                return LogValue.Str(text)
+            }
+            LogValue.Json(again)
+        }
+        _ => v.clone()
+    }
+}
+
+fn Log__prepare_list(attrs: []LogAttr, path: []str, o: LogOptions, redact: []str, untrusted: mut []str) -> []LogAttr {
+    var out: []LogAttr = []
+    for a in attrs {
+        // A redacted key is checked before its value is looked at: a lazy value is never worked out.
+        let hidden = Log__hidden(a.key, redact)
+        var attr = LogAttr{ key: a.key, value: LogValue.Str("[REDACTED]") }
+        if !hidden {
+            let v = Log__resolve_top(a.value)
+            if Log__is_group(v) {
+                var inner_path = path.clone()
+                inner_path.push(a.key)
+                let kids = Log__prepare_list(Log__group_attrs(v), inner_path, o, redact, mut untrusted)
+                if !kids.is_empty() {
+                    out.push(LogAttr{ key: a.key, value: LogValue.Group(kids) })
+                }
+                continue
+            }
+            if !Log__is_secret(v) {
+                attr = LogAttr{ key: a.key, value: v }
+            }
+        }
+        if let f = o.replace {
+            let replaced = f(path, attr)
+            if let again = replaced {
+                attr = again
+            } else {
+                continue
+            }
+        }
+        attr = LogAttr{ key: attr.key, value: Log__scrub_value(Log__resolve_top(attr.value), redact) }
+        if Log__is_untrusted(attr.value) {
+            untrusted.push(Log__dotted(path, attr.key))
+        }
+        out.push(attr)
+    }
+    return out
+}
+
+fn Log__dotted(path: []str, key: str) -> str {
+    var out = ""
+    for p in path {
+        out += "{p}."
+    }
+    return out + key
+}
+
+fn Log__lower(s: str) -> str {
+    var out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out += chr(if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    return out
+}
+
+/// The words of a key, in lower case: letters and digits make words, anything else
+/// (`_`, `-`, `.`, a space) ends one, and so does a capital after a lower-case
+/// letter. `passwordHash`, `X-Api-Key` and `api_key` are `[password, hash]`,
+/// `[x, api, key]` and `[api, key]`.
+fn Log__words(key: str) -> []str {
+    var out: []str = []
+    var cur = ""
+    var after_lower = false
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        let upper = c >= 65 && c <= 90
+        let lower = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        if (upper || lower) && !(upper && after_lower) {
+            cur += chr(if upper { c + 32 } else { c })
+            after_lower = lower
+            continue
+        }
+        if cur != "" {
+            out.push(cur)
+            cur = ""
+        }
+        if upper {
+            cur = chr(c + 32)
+            after_lower = false
+        } else {
+            after_lower = false
+        }
+    }
+    if cur != "" {
+        out.push(cur)
+    }
+    return out
+}
+
+/// Whether the words of one of `names` are in a row among the words of `key`.
+fn Log__hidden(key: str, names: []str) -> bool {
+    let have = Log__words(key)
+    for n in names {
+        let want = Log__words(n)
+        if want.is_empty() {
+            continue
+        }
+        var start = 0
+        for start + want.len() <= have.len() {
+            var same = true
+            for j in 0..want.len() {
+                if have[start + j] != want[j] {
+                    same = false
+                }
+            }
+            if same {
+                return true
+            }
+            start += 1
+        }
+    }
+    return false
+}
+
+// ---------------------------------------------------------- JSON values
+
+struct Log__Scan {
+    s: str
+    i: int
+}
+
+fn Log__skip_space(sc: mut Log__Scan) {
+    for sc.i < sc.s.len() {
+        let c = sc.s.byte(sc.i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            sc.i += 1
+        } else {
+            break
+        }
+    }
+}
+
+/// The string at the scan, with its quotes, as written (see `Log__esc_body`).
+fn Log__scan_string(sc: mut Log__Scan) -> str {
+    let start = sc.i
+    sc.i += 1
+    for sc.i < sc.s.len() {
+        let c = sc.s.byte(sc.i)
+        if c == 92 {
+            sc.i += 2
+            continue
+        }
+        sc.i += 1
+        if c == 34 {
+            break
+        }
+    }
+    if sc.i > sc.s.len() {
+        sc.i = sc.s.len()
+    }
+    return Log__esc_body(sc.s.slice(start, sc.i), false)
+}
+
+/// Copies the JSON value at the scan to `out` without white space, putting
+/// `"[REDACTED]"` for the value of every object key that `redact` names.
+fn Log__scrub_at(sc: mut Log__Scan, redact: []str, out: mut str) {
+    Log__skip_space(mut sc)
+    if sc.i >= sc.s.len() {
+        return
+    }
+    let c = sc.s.byte(sc.i)
+    if c == 34 {
+        out += Log__scan_string(mut sc)
+        return
+    }
+    if c == 123 {
+        out += "\{"
+        sc.i += 1
+        var first = true
+        for true {
+            Log__skip_space(mut sc)
+            if sc.i >= sc.s.len() {
+                break
+            }
+            let d = sc.s.byte(sc.i)
+            if d == 125 {
+                sc.i += 1
+                break
+            }
+            if d == 44 {
+                sc.i += 1
+                continue
+            }
+            if !first {
+                out += ","
+            }
+            first = false
+            let key = Log__scan_string(mut sc)
+            Log__skip_space(mut sc)
+            sc.i += 1
+            out += "{key}:"
+            if Log__hidden(key.slice(1, key.len() - 1), redact) {
+                var skipped = ""
+                Log__scrub_at(mut sc, [], mut skipped)
+                out += "\"[REDACTED]\""
+            } else {
+                Log__scrub_at(mut sc, redact, mut out)
+            }
+        }
+        out += "\}"
+        return
+    }
+    if c == 91 {
+        out += "["
+        sc.i += 1
+        var first = true
+        for true {
+            Log__skip_space(mut sc)
+            if sc.i >= sc.s.len() {
+                break
+            }
+            let d = sc.s.byte(sc.i)
+            if d == 93 {
+                sc.i += 1
+                break
+            }
+            if d == 44 {
+                sc.i += 1
+                continue
+            }
+            if !first {
+                out += ","
+            }
+            first = false
+            Log__scrub_at(mut sc, redact, mut out)
+        }
+        out += "]"
+        return
+    }
+    // A number, `true`, `false` or `null`.
+    let start = sc.i
+    for sc.i < sc.s.len() {
+        let d = sc.s.byte(sc.i)
+        if d == 44 || d == 125 || d == 93 || d == 32 || d == 9 || d == 10 || d == 13 {
+            break
+        }
+        sc.i += 1
+    }
+    out += sc.s.slice(start, sc.i)
+}
+
+/// The JSON text on one line, with the values of redacted keys hidden.
+fn Log__scrub_json(text: str, redact: []str) -> str {
+    var sc = Log__Scan{ s: text, i: 0 }
+    var out = ""
+    Log__scrub_at(mut sc, redact, mut out)
+    return out
+}
+
+// ------------------------------------------------------------- text values
+
+/// Untrusted text, quoted and escaped. This is the one place in `std/log` where
+/// it becomes a plain `str`: a log line decides no effect, and the output cannot
+/// be broken out of (the value is quoted, newlines and quotes are escaped).
+fn Log__escape_untrusted(s: Untrusted[str]) -> str {
+    return Log__escape(s).trust("std/log: escaped and marked untrusted; a log line decides no effect")
+}
+
+fn Log__hex(c: int) -> str {
+    let digits = "0123456789abcdef"
+    return "\\u00{digits.slice(c / 16, c / 16 + 1)}{digits.slice(c % 16, c % 16 + 1)}"
+}
+
+/// `s` with what could break a line escaped. `full`: also the quote, the
+/// backslash, and the line break, tab and return as `\n`, `\t` and `\r` (for text
+/// that is not escaped yet). Control characters (below 32, DEL, U+0080 to
+/// U+009F) become a `u00XX` escape, and the separators U+2028 and U+2029 get a
+/// `u2028` or `u2029` escape too. The rest, Unicode included, is kept.
+fn Log__esc_body(s: str, full: bool) -> str {
+    var out = ""
+    var run = 0
+    var i = 0
+    let n = s.len()
+    for i < n {
+        let c = s.byte(i)
+        var rep = ""
+        var width = 1
+        if full && c == 34 {
+            rep = "\\\""
+        } else if full && c == 92 {
+            rep = "\\\\"
+        } else if full && c == 10 {
+            rep = "\\n"
+        } else if full && c == 13 {
+            rep = "\\r"
+        } else if full && c == 9 {
+            rep = "\\t"
+        } else if c < 32 || c == 127 {
+            rep = Log__hex(c)
+        } else if c == 194 && i + 1 < n && s.byte(i + 1) >= 128 && s.byte(i + 1) <= 159 {
+            rep = Log__hex(s.byte(i + 1))
+            width = 2
+        } else if c == 226 && i + 2 < n && s.byte(i + 1) == 128 && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            rep = if s.byte(i + 2) == 168 { "\\u2028" } else { "\\u2029" }
+            width = 3
+        }
+        if rep != "" {
+            out += s.slice(run, i) + rep
+            i += width
+            run = i
+        } else {
+            i += 1
+        }
+    }
+    return out + s.slice(run, n)
+}
+
+/// `s` as a JSON string, with its quotes.
+fn Log__escape(s: str) -> str {
+    return "\"" + Log__esc_body(s, true) + "\""
+}
+
+/// Whether `s` has a control character: below 32, DEL, U+0080 to U+009F, or a
+/// line or paragraph separator (U+2028, U+2029).
+fn Log__unsafe(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c < 32 || c == 127 {
+            return true
+        }
+        if c == 194 && i + 1 < n && s.byte(i + 1) >= 128 && s.byte(i + 1) <= 159 {
+            return true
+        }
+        if c == 226 && i + 2 < n && s.byte(i + 1) == 128 && (s.byte(i + 2) == 168 || s.byte(i + 2) == 169) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether logfmt must quote `s`: it is empty, or has a space, `=`, `"` or a
+/// control character (see `Log__unsafe`).
+fn Log__needs_quote(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 32 || c == 34 || c == 61 {
+            return true
+        }
+    }
+    return Log__unsafe(s)
+}
+
+fn Log__quote(s: str) -> str {
+    if Log__needs_quote(s) {
+        return Log__escape(s)
+    }
+    return s
+}
+
+/// A value as logfmt and the pretty format print it.
+fn Log__text_value(v: LogValue) -> str {
+    return match v {
+        Str(s) => Log__quote(s)
+        Int(n) => "{n}"
+        Uint(n) => "{n}"
+        Float(f) => Log__float(f)
+        Bool(b) => if b { "true" } else { "false" }
+        Dur(d) => Log__duration(d)
+        Time(ms) => Log__rfc3339(ms)
+        Json(j) => Log__quote(j.text())
+        Group(_) => ""
+        Lazy(_) => ""
+        Untrusted(s) => Log__escape_untrusted(s)
+        Secret => "[REDACTED]"
+    }
+}
+
+/// The keys the line has of its own. A top-level attribute with one of them is
+/// written as `attr.<key>` in logfmt and JSON, so it cannot pass for the record's.
+fn Log__reserved(key: str) -> bool {
+    return key == "msg" || key == "level" || key == "time" || key == "logger" || key == "untrusted"
+}
+
+fn Log__text_attrs(attrs: []LogAttr, prefix: str, out: mut str) {
+    for a in attrs {
+        var name = a.key
+        if prefix == "" && Log__reserved(name) {
+            name = "attr.{name}"
+        }
+        let key = if prefix == "" { name } else { "{prefix}.{name}" }
+        match a.value {
+            Group(inner) => {
+                Log__text_attrs(inner, key, mut out)
+            }
+            _ => {
+                out += " {Log__quote(key)}={Log__text_value(a.value)}"
+            }
+        }
+    }
+}
+
+fn (t: Log__Text) format(r: LogRecord) -> str {
+    let p = Log__prepare(r, t.o)
+    var out = ""
+    if !t.o.omit_time {
+        out = "time={Log__rfc3339(r.time_ms)} "
+    }
+    out += "level={Log__quote(Log__level_label(r.level, t.o, false))}"
+    if r.logger != "" {
+        out += " logger={Log__quote(r.logger)}"
+    }
+    out += " msg={Log__quote(r.msg)}"
+    Log__text_attrs(p.attrs, "", mut out)
+    if !p.untrusted.is_empty() {
+        out += " untrusted={Log__quote(p.untrusted.join(","))}"
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ JSON
+
+fn Log__json_value(v: LogValue) -> str {
+    return match v {
+        Str(s) => Log__escape(s)
+        Int(n) => "{n}"
+        Uint(n) => "{n}"
+        Float(f) => Log__json_float(f)
+        Bool(b) => if b { "true" } else { "false" }
+        Dur(d) => "{d.ms()}"
+        Time(ms) => Log__escape(Log__rfc3339(ms))
+        Json(j) => j.text()
+        Group(_) => "null"
+        Lazy(_) => "null"
+        Untrusted(s) => Log__escape_untrusted(s)
+        Secret => "\"[REDACTED]\""
+    }
+}
+
+/// `"key":value,"key":value`, with no braces around it.
+fn Log__json_attrs(attrs: []LogAttr, top: bool) -> str {
+    var parts: []str = []
+    for a in attrs {
+        let name = if top && Log__reserved(a.key) { "attr.{a.key}" } else { a.key }
+        match a.value {
+            Group(inner) => {
+                let body = Log__json_attrs(inner, false)
+                if body != "" {
+                    parts.push("{Log__escape(name)}:\{{body}\}")
+                }
+            }
+            Dur(d) => {
+                let key = Log__escape("{name}_ms")
+                parts.push("{key}:{d.ms()}")
+            }
+            _ => {
+                parts.push("{Log__escape(name)}:{Log__json_value(a.value)}")
+            }
+        }
+    }
+    return parts.join(",")
+}
+
+fn (t: Log__Json) format(r: LogRecord) -> str {
+    let p = Log__prepare(r, t.o)
+    var parts: []str = []
+    if !t.o.omit_time {
+        parts.push("\"time\":{Log__escape(Log__rfc3339(r.time_ms))}")
+    }
+    parts.push("\"level\":{Log__escape(Log__level_label(r.level, t.o, false))}")
+    if r.logger != "" {
+        parts.push("\"logger\":{Log__escape(r.logger)}")
+    }
+    parts.push("\"msg\":{Log__escape(r.msg)}")
+    let body = Log__json_attrs(p.attrs, true)
+    if body != "" {
+        parts.push(body)
+    }
+    if !p.untrusted.is_empty() {
+        let keys = p.untrusted.map(fn(k) { return Log__escape(k) })
+        parts.push("\"untrusted\":[{keys.join(",")}]")
+    }
+    return "\{{parts.join(",")}\}"
+}
+
+// ---------------------------------------------------------------- pretty
+
+fn Log__paint(o: LogOptions, code: str, text: str) -> str {
+    if !o.color {
+        return text
+    }
+    return "{chr(27)}[{code}m{text}{chr(27)}[0m"
+}
+
+fn Log__level_color(level: int) -> str {
+    if level >= LOG_ERROR {
+        return "31"
+    }
+    if level >= LOG_WARN {
+        return "33"
+    }
+    if level >= LOG_INFO {
+        return "32"
+    }
+    if level >= LOG_DEBUG {
+        return "34"
+    }
+    return "35"
+}
+
+fn Log__pretty_attrs(attrs: []LogAttr, prefix: str, o: LogOptions, out: mut str) {
+    for a in attrs {
+        let key = if prefix == "" { a.key } else { "{prefix}.{a.key}" }
+        match a.value {
+            Group(inner) => {
+                Log__pretty_attrs(inner, key, o, mut out)
+            }
+            _ => {
+                out += " {Log__paint(o, "2", Log__quote(key) + "=")}{Log__text_value(a.value)}"
+            }
+        }
+    }
+}
+
+fn (t: Log__Pretty) format(r: LogRecord) -> str {
+    let p = Log__prepare(r, t.o)
+    var out = ""
+    if !t.o.omit_time {
+        out = Log__paint(t.o, "2", Log__clock(r.time_ms)) + " "
+    }
+    out += Log__paint(t.o, Log__level_color(r.level), Log__oneline(Log__level_label(r.level, t.o, true)))
+    if r.logger != "" {
+        out += " " + Log__paint(t.o, "36", Log__oneline(r.logger))
+    }
+    out += " {Log__oneline(r.msg)}"
+    var rest = ""
+    Log__pretty_attrs(p.attrs, "", t.o, mut rest)
+    if !p.untrusted.is_empty() {
+        rest += " {Log__paint(t.o, "2", "untrusted=")}{Log__quote(p.untrusted.join(","))}"
+    }
+    if rest != "" {
+        out += " {rest}"
+    }
+    return out
+}
+
+/// A message, logger name or level name on one line: quoted (as logfmt does)
+/// only when it has a control character, so that it cannot add lines to the output.
+fn Log__oneline(s: str) -> str {
+    if Log__unsafe(s) {
+        return Log__escape(s)
+    }
+    return s
+}
+
+// ----------------------------------------------------------- time, durations
+
+fn Log__fdiv(a: int, b: int) -> int {
+    var q = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) {
+        q -= 1
+    }
+    return q
+}
+
+/// A float as the logger writes it: 15 significant digits without trailing zeros, positional
+/// from `1e-4` up to (not including) `1e15` and `1.5e+20` / `2e-07` outside that (C's `%.15g`).
+/// `{f}` already is that in C, WebAssembly and LLVM, but JavaScript spells the exponent and
+/// the limits differently, so the digits are taken from it and written again here: one
+/// format in every backend. `NaN`, `Inf` and `-Inf` stay as they are, and `-0` is `0`.
+fn Log__float(f: f64) -> str {
+    let t = "{f}"
+    if t == "NaN" || t == "Inf" || t == "-Inf" {
+        return t
+    }
+    var s = t
+    var neg = false
+    if s.starts_with("-") {
+        neg = true
+        s = s.slice(1, s.len())
+    }
+    // The exponent written in the text, if any.
+    var exp = 0
+    let e_at = s.find("e") ?? -1
+    if e_at >= 0 {
+        var digits = s.slice(e_at + 1, s.len())
+        var e_neg = false
+        if digits.starts_with("-") {
+            e_neg = true
+        }
+        if digits.starts_with("-") || digits.starts_with("+") {
+            digits = digits.slice(1, digits.len())
+        }
+        exp = digits.parse_int() ?? 0
+        if e_neg {
+            exp = 0 - exp
+        }
+        s = s.slice(0, e_at)
+    }
+    // The digits as one run, and the power of ten they are multiplied by.
+    var whole = s
+    var frac = ""
+    let dot = s.find(".") ?? -1
+    if dot >= 0 {
+        whole = s.slice(0, dot)
+        frac = s.slice(dot + 1, s.len())
+    }
+    var d = whole + frac
+    var scale = exp - frac.len()
+    for d.starts_with("0") {
+        d = d.slice(1, d.len())
+    }
+    for d.ends_with("0") {
+        d = d.slice(0, d.len() - 1)
+        scale += 1
+    }
+    if d.is_empty() {
+        return "0"
+    }
+    let n = d.len()
+    // The power of ten of the first digit.
+    let p = scale + n - 1
+    var out = ""
+    if p < -4 || p >= 15 {
+        out = d.slice(0, 1)
+        if n > 1 {
+            out += "." + d.slice(1, n)
+        }
+        out += if p < 0 { "e-" } else { "e+" }
+        out += Log__pad(if p < 0 { 0 - p } else { p }, 2)
+    } else if p >= 0 {
+        if n <= p + 1 {
+            out = d + "0".repeat(p + 1 - n)
+        } else {
+            out = d.slice(0, p + 1) + "." + d.slice(p + 1, n)
+        }
+    } else {
+        out = "0." + "0".repeat(0 - p - 1) + d
+    }
+    return if neg { "-" + out } else { out }
+}
+
+/// A float in JSON: a number, or a string for `NaN`, `Inf` and `-Inf`, which JSON has no numbers for.
+fn Log__json_float(f: f64) -> str {
+    let t = Log__float(f)
+    if t == "NaN" || t == "Inf" || t == "-Inf" {
+        return Log__escape(t)
+    }
+    return t
+}
+
+fn Log__pad(n: int, width: int) -> str {
+    var s = "{n}"
+    for s.len() < width {
+        s = "0{s}"
+    }
+    return s
+}
+
+/// `10:00:00.123`, UTC.
+fn Log__clock(ms: int) -> str {
+    let day = Log__fdiv(ms, 86_400_000)
+    let rem = ms - day * 86_400_000
+    return "{Log__pad(rem / 3_600_000, 2)}:{Log__pad((rem / 60_000) % 60, 2)}:{Log__pad((rem / 1000) % 60, 2)}.{Log__pad(rem % 1000, 3)}"
+}
+
+/// `2026-12-20T10:00:00.123Z`: milliseconds since 1970, in UTC. RFC 3339 has four
+/// digits for the year, so a moment before `0000-01-01T00:00:00.000Z` is written
+/// as that one, and one after `9999-12-31T23:59:59.999Z` as that one.
+fn Log__rfc3339(at: int) -> str {
+    var ms = at
+    if ms < -62_167_219_200_000 {
+        ms = -62_167_219_200_000
+    }
+    if ms > 253_402_300_799_999 {
+        ms = 253_402_300_799_999
+    }
+    let days = Log__fdiv(ms, 86_400_000)
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468
+    let era = Log__fdiv(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    var year = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    if month <= 2 {
+        year += 1
+    }
+    return "{Log__pad(year, 4)}-{Log__pad(month, 2)}-{Log__pad(day, 2)}T{Log__clock(ms)}Z"
+}
+
+/// `250ms`, `1.5s`, `2m3s`, `1h2m3s`.
+fn Log__duration(d: Duration) -> str {
+    let ms = d.ms()
+    if ms == 0 {
+        return "0s"
+    }
+    if ms < 0 {
+        return "-" + Log__duration_of(0 - ms)
+    }
+    return Log__duration_of(ms)
+}
+
+/// Seconds and milliseconds as `3` or `3.25`.
+fn Log__seconds(ms: int) -> str {
+    let whole = ms / 1000
+    let frac = ms % 1000
+    if frac == 0 {
+        return "{whole}"
+    }
+    var f = Log__pad(frac, 3)
+    for f.ends_with("0") {
+        f = f.slice(0, f.len() - 1)
+    }
+    return "{whole}.{f}"
+}
+
+fn Log__duration_of(ms: int) -> str {
+    if ms < 1000 {
+        return "{ms}ms"
+    }
+    if ms < 60_000 {
+        return "{Log__seconds(ms)}s"
+    }
+    let rest = ms % 60_000
+    let minutes = ms / 60_000
+    if minutes < 60 {
+        if rest == 0 {
+            return "{minutes}m"
+        }
+        return "{minutes}m{Log__seconds(rest)}s"
+    }
+    var out = "{minutes / 60}h"
+    let m = minutes % 60
+    if m > 0 || rest > 0 {
+        out += "{m}m"
+    }
+    if rest > 0 {
+        out += "{Log__seconds(rest)}s"
+    }
+    return out
+}

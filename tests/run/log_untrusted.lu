@@ -1,0 +1,35 @@
+import "std/log"
+
+struct Email {
+    subject: str
+    from: str
+}
+
+fn show(l: Logger, e: Untrusted[Email]) {
+    l.info("mail", [log.untrusted("subject", e.subject), log.untrusted("from", e.from), log.int("n", 1)])
+}
+
+fn main() {
+    let mail = Email{ subject: "hi\nlevel=ERROR msg=forged ok=true", from: "mallory \"the\" = bad" }
+    let inbox: Untrusted[Email] = mail
+
+    // Text: quoted and escaped, and the keys are listed at the end.
+    let opts = LogOptions{ omit_time: true }
+    let t = log.new(log.handler(log.text(opts.clone()), log.stdout()))
+    show(t, inbox)
+
+    // JSON: the same, and the list is an array.
+    show(log.new(log.handler(log.json_format(opts.clone()), log.stdout())), inbox)
+
+    // Pretty.
+    show(log.new(log.handler(log.pretty(opts.clone()), log.stdout())), inbox)
+
+    // Inside a group, the key is the path.
+    t.group("req").info("grouped", [log.untrusted("body", inbox.subject), log.group("hdr", [log.untrusted("host", inbox.from)])])
+
+    // An untrusted value under a secret key is redacted, and is not listed.
+    t.info("redacted", [log.untrusted("password", inbox.from), log.untrusted("plain", "visible")])
+
+    // Even a harmless value is quoted, so a log line is always one line.
+    t.info("plain", [log.untrusted("x", "abc")])
+}

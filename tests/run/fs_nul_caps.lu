@@ -1,0 +1,109 @@
+// js: no, uses files
+// A NUL byte in a path must not get a path past a capability. The check resolves `..` over the
+// whole string and the system stops at the NUL, so `out/pwned\0/../../ws/x` looks like `ws/x`
+// (allowed) and used to open `out/pwned`. Every native that takes a path refuses it, with the
+// same words, before it looks at the capabilities. `/tmp/lu-fs-nul` is shared by the backends:
+// nothing here may ever create a file in `out`.
+import "std/fs"
+import "std/os"
+
+fn clean(message: str) -> str {
+    return message.split("/tmp/lu-fs-nul").join("<dir>")
+}
+
+fn writes() -> str {
+    let bad = "/tmp/lu-fs-nul/out/pwned\0/../../ws/x"
+    var lines: []str = []
+    fs.write_file(bad, "pwned") or err { lines.push(clean(err.message())) }
+    fs.append_file(bad, "pwned") or err { lines.push(clean(err.message())) }
+    fs.write_bytes(bad, [1]) or err { lines.push(clean(err.message())) }
+    fs.create_dir("/tmp/lu-fs-nul/out/pwned_dir\0/../../ws/d") or err { lines.push(clean(err.message())) }
+    fs.create_dir_all("/tmp/lu-fs-nul/out/pwned_dir\0/../../ws/d") or err { lines.push(clean(err.message())) }
+    fs.remove("/tmp/lu-fs-nul/out/secret\0/../../ws/x") or err { lines.push(clean(err.message())) }
+    fs.remove_all("/tmp/lu-fs-nul/out/secret\0/../../ws/x") or err { lines.push(clean(err.message())) }
+    fs.rename("/tmp/lu-fs-nul/out/secret\0/../../ws/x", "/tmp/lu-fs-nul/ws/y") or err { lines.push(clean(err.message())) }
+    fs.rename("/tmp/lu-fs-nul/ws/y", "/tmp/lu-fs-nul/out/pwned\0/../../ws/z") or err { lines.push(clean(err.message())) }
+    fs.copy_file("/tmp/lu-fs-nul/ws/y", "/tmp/lu-fs-nul/out/pwned\0/../../ws/z") or err { lines.push(clean(err.message())) }
+    let f = fs.create(bad) or err {
+        lines.push(clean(err.message()))
+        return lines.join("\n")
+    }
+    lines.push("opened {f.path().len()}")
+    return lines.join("\n")
+}
+
+fn reads() -> str {
+    let bad = "/tmp/lu-fs-nul/out/secret\0/../../ws/x"
+    var lines: []str = []
+    lines.push(fs.read_file(bad) or err { clean(err.message()) })
+    let bytes = fs.read_bytes(bad) or err {
+        lines.push(clean(err.message()))
+        []
+    }
+    lines.push("{bytes.len()}")
+    let names = fs.list_dir("/tmp/lu-fs-nul/out\0/../ws") or err {
+        lines.push(clean(err.message()))
+        []
+    }
+    lines.push("{names.len()}")
+    lines.push("{fs.exists(bad)}")
+    fs.copy_file(bad, "/tmp/lu-fs-nul/ws/copy") or err { lines.push(clean(err.message())) }
+    let m = fs.metadata(bad) or err {
+        lines.push(clean(err.message()))
+        fs.metadata("/tmp/lu-fs-nul/ws") or err { return lines.join("\n") }
+    }
+    lines.push("{m.size}")
+    let k = fs.link_metadata(bad) or err {
+        lines.push(clean(err.message()))
+        fs.metadata("/tmp/lu-fs-nul/ws") or err { return lines.join("\n") }
+    }
+    lines.push("{k.size}")
+    let g = fs.open(bad) or err {
+        lines.push(clean(err.message()))
+        return lines.join("\n")
+    }
+    lines.push("opened {g.path().len()}")
+    return lines.join("\n")
+}
+
+/// A name that stops at a NUL byte must not read the variable before it either.
+fn env() -> str {
+    return "{os.env("HOME\0X") ?? "none"}"
+}
+
+fn limited_write(task: fn() -> str) -> str uses fs.write("/tmp/lu-fs-nul/ws") {
+    return task()
+}
+
+fn limited_read(task: fn() -> str) -> str uses fs.read("/tmp/lu-fs-nul/ws") {
+    return task()
+}
+
+fn limited_env(task: fn() -> str) -> str uses env("HOME*") {
+    return task()
+}
+
+fn main() -> ! {
+    fs.create_dir_all("/tmp/lu-fs-nul/ws")?
+    fs.create_dir_all("/tmp/lu-fs-nul/out")?
+    if fs.exists("/tmp/lu-fs-nul/out/pwned") {
+        fs.remove("/tmp/lu-fs-nul/out/pwned")?
+    }
+    // Written here, with no limits, and only ever read by the limited functions below.
+    fs.write_file("/tmp/lu-fs-nul/out/secret", "secret")?
+    print("-- writes")
+    print(limited_write(writes))
+    print("-- reads")
+    print(limited_read(reads))
+    print("-- env")
+    print(limited_env(env))
+    print("-- after")
+    print(fs.exists("/tmp/lu-fs-nul/out/pwned"))
+    print(fs.exists("/tmp/lu-fs-nul/out/pwned_dir"))
+    print(fs.read_file("/tmp/lu-fs-nul/out/secret")?)
+    print(fs.list_dir("/tmp/lu-fs-nul/ws")?.len())
+    // With no limits the path is refused too, and `exists` says no.
+    fs.write_file("/tmp/lu-fs-nul/out/pwned\0x", "pwned") or err { print(clean(err.message())) }
+    print(fs.exists("/tmp/lu-fs-nul/out/pwned\0x"))
+    print(fs.exists("/tmp/lu-fs-nul/out/pwned"))
+}

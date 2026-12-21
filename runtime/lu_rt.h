@@ -47,6 +47,7 @@
 #include <string.h>
 #ifndef LU_WASM
 #include <spawn.h>
+#include <poll.h>
 #endif
 #include <sys/stat.h>
 #ifndef LU_WASM
@@ -101,6 +102,10 @@ typedef struct {
     lu_str msg;
     int64_t site;
     lu_str note;
+    /* 0: a panic. 1: the task was cancelled (see "cancellation" below): it
+     * unwinds the same way, but `join` words it differently and nobody reports it. */
+    int64_t kind;
+    int64_t test; /* the test whose task panicked (`lu test`), or 0 */
 } lu_panic_rec;
 /* Set while this task unwinds: the generated code checks it. */
 static __thread lu_panic_rec *lu_pan_cur = NULL;
@@ -616,6 +621,124 @@ static void lu_str_release(lu_str s) {
     lu_free(s.buf);
 }
 
+/* ------------------------------------------------- tasks of a test */
+/*
+ * Under `lu test` (SPEC §13) each test runs in a task that calls `lu_test_enter`
+ * with a number (its index plus one). Every task it spawns, transitively,
+ * starts with the same number (like the capability frames), so that a panic
+ * nobody observes (a task with no handle left, or one nobody waited for) is not
+ * lost: it is kept under the number of its test, and the runner asks for it
+ * (`lu_test_panic`) when the test is over. A panic that comes later is left
+ * in the list, and the runner finds it at the end (`lu_test_late_tag`).
+ * 0 is no test: such a panic goes to stderr and fails the process as always.
+ */
+static __thread int64_t lu_test_cur = 0;
+
+typedef struct lu_test_note {
+    int64_t tag;
+    lu_str msg;
+    struct lu_test_note *next;
+} lu_test_note;
+
+static lu_test_note *lu_test_notes = NULL;
+/* How many tasks started under each test number have not ended: a list of counters. */
+typedef struct lu_test_count {
+    int64_t tag, live;
+    struct lu_test_count *next;
+} lu_test_count;
+static lu_test_count *lu_test_counts = NULL;
+static int lu_test_flag = 0;
+
+static void lu_test_lock(void) {
+    while (__atomic_exchange_n(&lu_test_flag, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void lu_test_unlock(void) { __atomic_store_n(&lu_test_flag, 0, __ATOMIC_RELEASE); }
+
+static void lu_fake_enter(lu_str name);
+
+/* The first thing a test does in its task: it is test `tag`, called `name`, and under
+ * `lu test` it gets a frame of fakes of its own. */
+static void lu_test_enter(int64_t tag, lu_str name) {
+    lu_test_cur = tag;
+#ifdef LU_TESTING
+    lu_fake_enter(name);
+#else
+    (void)name;
+#endif
+}
+/* A task of test `tag` started (+1) or ended (-1). */
+static void lu_test_live_add(int64_t tag, int64_t d) {
+    if (tag == 0) return;
+    lu_test_lock();
+    lu_test_count *c = lu_test_counts;
+    while (c && c->tag != tag) c = c->next;
+    if (!c) {
+        c = lu_alloc(sizeof *c);
+        c->tag = tag;
+        c->live = 0;
+        c->next = lu_test_counts;
+        lu_test_counts = c;
+    }
+    c->live += d;
+    lu_test_unlock();
+}
+
+static int64_t lu_test_live(int64_t tag) {
+    lu_test_lock();
+    lu_test_count *c = lu_test_counts;
+    while (c && c->tag != tag) c = c->next;
+    int64_t n = c ? c->live : 0;
+    lu_test_unlock();
+    return n;
+}
+
+/* Keeps the panic (owned message) of a task of test `tag`. */
+static void lu_test_note_add(int64_t tag, lu_str msg) {
+    lu_test_note *n = lu_alloc(sizeof *n);
+    n->tag = tag;
+    n->msg = msg;
+    n->next = NULL;
+    lu_test_lock();
+    lu_test_note **at = &lu_test_notes;
+    while (*at) at = &(*at)->next;
+    *at = n;
+    lu_test_unlock();
+}
+
+/* The first panic kept for test `tag` (its other panics are dropped); "" if none. */
+static lu_str lu_test_panic(int64_t tag) {
+    lu_str first = (lu_str){0};
+    bool have = false;
+    lu_test_lock();
+    lu_test_note **at = &lu_test_notes;
+    while (*at) {
+        lu_test_note *n = *at;
+        if (n->tag != tag) {
+            at = &n->next;
+            continue;
+        }
+        *at = n->next;
+        if (!have) {
+            first = n->msg;
+            have = true;
+        } else {
+            lu_str_release(n->msg);
+        }
+        lu_free(n);
+    }
+    lu_test_unlock();
+    return first;
+}
+
+/* The test of the first panic still kept, or 0. */
+static int64_t lu_test_late_tag(void) {
+    lu_test_lock();
+    int64_t tag = lu_test_notes ? lu_test_notes->tag : 0;
+    lu_test_unlock();
+    return tag;
+}
+
 #ifdef LU_UNWIND
 /* ------------------------------------------------- panics that unwind */
 /*
@@ -684,6 +807,8 @@ static void lu_pan_record(const uint8_t *msg, int64_t len, int64_t line) {
     p->msg = lu_pan_copy(msg, len);
     p->site = line;
     p->note = (lu_str){0};
+    p->kind = 0;
+    p->test = lu_test_cur;
     lu_pan_cur = p;
     __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
 }
@@ -696,10 +821,23 @@ static lu_panic_rec *lu_pan_take(void) {
     return p;
 }
 
+static lu_str lu_pan_message(lu_panic_rec *p);
+
 /* A panic nobody can observe any more: said on stderr, and the process will
  * end with 101. Takes the record. */
 static void lu_pan_report(lu_panic_rec *p) {
     if (!p) return;
+    /* A cancelled task is not a failure nobody saw: it is silent. */
+    if (p->kind == 1) {
+        lu_pan_free(p);
+        return;
+    }
+    if (p->test) {
+        /* A task of a test: the panic fails that test (see "tasks of a test"). */
+        int64_t tag = p->test;
+        lu_test_note_add(tag, lu_pan_message(p));
+        return;
+    }
     fflush(stdout);
     lu_pan_print("panic in task", p);
     fflush(stderr);
@@ -709,6 +847,7 @@ static void lu_pan_report(lu_panic_rec *p) {
 
 /* `wait()` on a task that panicked: the waiter panics with the same message
  * and site, and a note of where it waited. Takes the record. */
+static bool lu_task_cancelled(void);
 static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
     static const char *files[] = LU_FILES;
     /* A `wait` (or a scope) inside a `drop` that runs while the task unwinds: the same as any panic there. */
@@ -727,6 +866,10 @@ static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
     memcpy(w, at, (size_t)n);
     lu_str_release(p->note);
     p->note = note;
+    /* The waiter panics, even when the task it waited for was cancelled; unless the waiter is
+     * cancelled too (its child stopped because of it): then it is cancelled, as it would be
+     * had the child still been running. */
+    if (!(p->kind == 1 && lu_task_cancelled())) p->kind = 0;
     if (!lu_catchable) {
         lu_abnormal_exit = 1;
         fflush(stdout);
@@ -741,6 +884,12 @@ static void lu_pan_rethrow(lu_panic_rec *p, int64_t line, bool in_scope) {
  * (at <file>:<line>)". Takes the record. */
 static lu_str lu_pan_message(lu_panic_rec *p) {
     static const char *files[] = LU_FILES;
+    if (p->kind == 1) { /* "task cancelled[: why]" is the whole message */
+        lu_str m = p->msg;
+        p->msg = (lu_str){0};
+        lu_pan_free(p);
+        return m;
+    }
     char at[512];
     int n = 0;
     if (lu_pan_sited(p->site)) n = snprintf(at, sizeof at, " (at %s:%lld)", files[p->site >> 32], (long long)(p->site & 0xffffffff));
@@ -1217,10 +1366,61 @@ static void lu_buf_free(lu_buf *b) {
  * "fs.write:./out", "env:API_*", "process:cc", "exit".
  */
 
+/*
+ * The fakes of `lu test` (SPEC §13, "Fakes") are plain data on a frame of the
+ * capability chain: `lu_test_enter` puts one such frame under each test, the
+ * tasks the test spawns inherit it like any other frame, and `std/fake` adds
+ * items to it. An item is a rule (an answer for a request, a file, a program...)
+ * or an entry of a log (the requests made); the effects ask the innermost fake
+ * frame before they touch the real world. A fake frame restricts nothing.
+ * Nothing in here calls back into Lu, so C, LLVM and WebAssembly share it.
+ */
+enum { LU_FK_TEST, LU_FK_HTTP, LU_FK_FILE, LU_FK_DIR, LU_FK_RUN, LU_FK_ENV, LU_FK_MODEL, LU_FK_REQ, LU_FK_RAN };
+
+typedef struct lu_fake_item {
+    int64_t kind;
+    lu_str a, b, c; /* owned copies */
+    int64_t n;
+    int64_t m; /* for a file or a directory: when it last changed, on the clock of the test */
+    struct lu_fake_item *next;
+} lu_fake_item;
+
+/* A file of the fake file system that is open (`fs.open`, `create`, `open_append`): its id is
+ * `LU_FAKE_H` plus its index plus one, which no id of a real file can be. */
+typedef struct lu_fake_h {
+    lu_str key;
+    bool writing, open;
+    int64_t pos; /* where the next read starts */
+} lu_fake_h;
+#define LU_FAKE_H ((int64_t)1 << 62)
+
+/* A task asleep on the fake clock: it is over when the clock gets to `deadline`, and it looks at
+ * itself again at `limit` (earlier when a scope of the task has a deadline before that). */
+typedef struct lu_fake_sleeper {
+    int64_t deadline, limit;
+    bool woken;
+    struct lu_fake_sleeper *next;
+} lu_fake_sleeper;
+
+typedef struct lu_fake {
+    int spin;
+    lu_str test; /* the name of the test, which names its own `uses` frame */
+    int64_t tag; /* its number for the runtime (`lu_test_cur`) */
+    lu_fake_item *head, *tail;
+    bool fs_on, env_on, clock_on; /* the file system, the environment and the clock are the fake's */
+    bool ended;                   /* the task of the test has returned: tasks it left running still count */
+    int64_t clock_ms;
+    int64_t idle, idle_epoch;     /* the tasks of the test blocked on a wait, as of this epoch (with the clock faked) */
+    lu_fake_sleeper *sleepers;
+    lu_fake_h *handles;
+    int64_t nhandles, caphandles, temp_seq;
+} lu_fake;
+
 typedef struct lu_caps {
     lu_str fn;
     const lu_str *items;
     int64_t n;
+    lu_fake *fake; /* a frame of fakes: it owns this (and restricts nothing) */
     /* A closure's frame: the frames where the closure was created, which
      * still apply when it is called elsewhere (`items` is unused). */
     struct lu_caps *link;
@@ -1234,11 +1434,43 @@ typedef struct lu_caps {
 
 static __thread lu_caps *lu_caps_top = NULL;
 
+static void lu_fake_free(lu_fake *f) {
+    for (lu_fake_item *it = f->head; it;) {
+        lu_fake_item *next = it->next;
+        lu_str_release(it->a);
+        lu_str_release(it->b);
+        lu_str_release(it->c);
+        lu_free(it);
+        it = next;
+    }
+    for (int64_t i = 0; i < f->nhandles; i++) lu_str_release(f->handles[i].key);
+    lu_free(f->handles);
+    lu_str_release(f->test);
+    lu_free(f);
+}
+
+/* The fake of the frames `top`, or NULL: the innermost fake frame of the chain, and of the
+ * frames a closure was made under. */
+static lu_fake *lu_fake_in(lu_caps *top) {
+    for (lu_caps *c = top; c; c = c->parent) {
+        if (c->fake) return c->fake;
+        if (c->link) {
+            lu_fake *f = lu_fake_in(c->link);
+            if (f) return f;
+        }
+    }
+    return NULL;
+}
+
+/* The fake of this task (its test's), or NULL: always NULL outside `lu test`. */
+static lu_fake *lu_fake_cur(void) { return lu_fake_in(lu_caps_top); }
+
 static void lu_caps_push(lu_str fn, const lu_str *items, int64_t n) {
     lu_caps *c = lu_alloc(sizeof *c);
     c->fn = fn;
     c->items = items;
     c->n = n;
+    c->fake = NULL;
     c->link = NULL;
     c->parent = lu_caps_top; /* the count the top had moves to the new frame */
     c->rc = 1;
@@ -1274,6 +1506,7 @@ static void lu_caps_release(lu_caps *c) {
         if (__atomic_sub_fetch(&c->rc, 1, __ATOMIC_ACQ_REL) != 0) return;
         lu_caps *parent = c->parent;
         lu_caps_release(c->link);
+        if (c->fake) lu_fake_free(c->fake);
         if (c->own_items) {
             for (int64_t i = 0; i < c->n; i++) lu_str_release(c->items[i]);
             lu_free((void *)c->items);
@@ -1289,9 +1522,12 @@ static void lu_caps_pop(void) {
 
 /* The end of a frame when the program destroys its values: the top moves to
  * the parent, and the frame dies unless a closure or a task still holds it. */
+static void lu_fake_owner_left(lu_fake *f);
+
 static void lu_caps_pop_free(void) {
     lu_caps *c = lu_caps_top;
     if (!c) return;
+    if (c->fake) lu_fake_owner_left(c->fake); /* the task of the test is done: only the tasks it spawned are left */
     lu_caps_top = lu_caps_retain(c->parent);
     lu_caps_release(c);
 }
@@ -1303,6 +1539,21 @@ static void lu_caps_leave(lu_caps *saved) {
 
 /* The frames a task's thread started with, which it owns until it is done. */
 static __thread lu_caps *lu_caps_base = NULL;
+
+/* A test begins (in its own task, before anything else): a frame of fakes goes on the frames
+ * of the task, so what the task spawns inherits it. The task body is a closure, and the
+ * frame goes when the closure returns, like those of its other callees. */
+static void lu_fake_enter(lu_str name) {
+    lu_caps *c = lu_alloc(sizeof *c);
+    memset(c, 0, sizeof *c);
+    c->parent = lu_caps_top; /* the count the top had moves to the new frame */
+    c->rc = 1;
+    c->fake = lu_alloc(sizeof *c->fake);
+    memset(c->fake, 0, sizeof *c->fake);
+    c->fake->test = lu_str_retain(name);
+    c->fake->tag = lu_test_cur;
+    lu_caps_top = c;
+}
 
 /* The key of the tool call a task runs (`durable.key()`, SPEC §10, "Durable runs"):
  * the agent loop of a run sets it in the task of each call. Like the capability
@@ -1382,6 +1633,22 @@ static __thread lu_bframe *lu_budget_base = NULL;
 static int lu_budget_spin = 0;
 static int64_t lu_now_ms(void);
 
+/* The time Lu code sees: the real one, or the fake clock of the test (`fake.clock`) that the
+ * task belongs to, which only `time.sleep` and `fake.advance` move. Budgets count time
+ * with it, so a test can run a minute of budget in no time at all. The scheduler's
+ * deadlines (`select`'s `after`, waits) stay on the real clock. */
+static int64_t lu_clock_ms(void) {
+    lu_fake *f = lu_fake_cur();
+    if (f && f->clock_on) return __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+    return lu_now_ms();
+}
+
+/* In the budgets, "now" is the clock of the test. */
+#define lu_now_ms() lu_clock_ms()
+#ifdef LU_UNWIND
+static void lu_cancel_scope_deadline(int64_t at_ms);
+#endif
+
 static void lu_budget_lock(void) {
     while (__atomic_exchange_n(&lu_budget_spin, 1, __ATOMIC_ACQUIRE)) {}
 }
@@ -1456,6 +1723,23 @@ static void lu_budget_push(lu_atomic *h) {
     if (b->active++ == 0) b->since = now;
     lu_budget_unlock();
     lu_budget_top = f;
+}
+
+/* `scope(Limits{ time: d })` only (`budget__enter`, after the push): the tasks of the
+ * scope that is opening are cancelled when the time of its budget is up. Other pushes
+ * (an agent's `limits`) do not touch the token of the scope they run in. */
+static void lu_budget_scope_deadline(void) {
+#ifdef LU_UNWIND
+    lu_bframe *f = lu_budget_top;
+    if (!f) return;
+    lu_budget *b = f->b;
+    int64_t now = lu_now_ms();
+    lu_budget_lock();
+    int64_t left = b->lim_ms > 0 ? b->lim_ms - lu_budget_elapsed(b, now) : -1;
+    if (b->lim_ms > 0 && left < 0) left = 0;
+    lu_budget_unlock();
+    if (left >= 0) lu_cancel_scope_deadline(now + left);
+#endif
 }
 
 /* The end of a scope. The frame dies unless a task still holds it. */
@@ -1677,6 +1961,8 @@ static int64_t lu_budget_exceeded(lu_atomic *h) {
     return code;
 }
 
+#undef lu_now_ms
+
 static void lu_caps_thread_end(void) {
     lu_caps_release(lu_caps_base);
     lu_caps_base = NULL;
@@ -1819,6 +2105,40 @@ static char *lu_path_abs(lu_str path) {
     return out;
 }
 
+/* The absolute path of a directory entry: the directory of `path` is resolved
+ * like `lu_path_abs` does, and the last name is appended as it is, without
+ * following it when it is a symbolic link (SPEC §10: removing `ws/link` removes
+ * the link, a change in `ws`, wherever it points). `.`, `..` and an empty path
+ * name no entry of their own and resolve like any path. */
+static char *lu_path_abs_entry(lu_str path) {
+    int64_t end = path.len;
+    while (end > 1 && path.ptr[end - 1] == '/') end--;
+    int64_t slash = end;
+    while (slash > 0 && path.ptr[slash - 1] != '/') slash--;
+    lu_str base = {path.ptr + slash, end - slash};
+    bool plain = base.len == 0 || (base.len == 1 && base.ptr[0] == '.') || (base.len == 2 && base.ptr[0] == '.' && base.ptr[1] == '.');
+    if (plain) return lu_path_abs(path);
+    lu_str dir = slash == 0 ? LU_STR(".", 1) : (lu_str){path.ptr, slash};
+    char *d = lu_path_abs(dir);
+    size_t dn = strlen(d);
+    char *out = lu_alloc((int64_t)dn + base.len + 2);
+    memcpy(out, d, dn);
+    if (dn > 1) out[dn++] = '/';
+    memcpy(out + dn, base.ptr, (size_t)base.len);
+    out[dn + (size_t)base.len] = '\0';
+    lu_free(d);
+    return out;
+}
+
+/* `target` is absolute and resolved already (a name from `lu_path_abs` or `lu_path_abs_entry`). */
+static bool lu_path_within_abs(lu_str root, const char *t) {
+    char *r = lu_path_abs(root);
+    size_t n = strlen(r);
+    bool within = n == 1 /* "/" */ || (strncmp(r, t, n) == 0 && (t[n] == 0 || t[n] == '/'));
+    lu_free(r);
+    return within;
+}
+
 static bool lu_path_within(lu_str root, lu_str target) {
     char *r = lu_path_abs(root);
     char *t = lu_path_abs(target);
@@ -1829,11 +2149,14 @@ static bool lu_path_within(lu_str root, lu_str target) {
     return within;
 }
 
-/* The innermost frame that does not allow `kind` on `value`; NULL if all do. */
-static lu_caps *lu_caps_deny_in(lu_caps *top, const char *kind, lu_str value) {
+/* The innermost frame that does not allow `kind` on `value`; NULL if all do.
+ * `abs`, when it is not NULL, is `value` already resolved to an absolute path
+ * (a file that is open, a directory entry): a path check then does not walk it again. */
+static lu_caps *lu_caps_deny_res(lu_caps *top, const char *kind, lu_str value, const char *abs) {
     for (lu_caps *c = top; c; c = c->parent) {
+        if (c->fake) continue; /* a frame of fakes allows everything */
         if (c->link) {
-            lu_caps *denied = lu_caps_deny_in(c->link, kind, value);
+            lu_caps *denied = lu_caps_deny_res(c->link, kind, value, abs);
             if (denied) return denied;
             continue;
         }
@@ -1851,15 +2174,15 @@ static lu_caps *lu_caps_deny_in(lu_caps *top, const char *kind, lu_str value) {
                 allowed = is && ((arg.len == 1 && arg.ptr[0] == '*') || (arg.len == value.len && memcmp(arg.ptr, value.ptr, (size_t)arg.len) == 0));
             else if (strcmp(kind, "fs.read") == 0) {
                 bool fs = is || (klen == 8 && memcmp(item.ptr, "fs.write", 8) == 0);
-                allowed = fs && lu_path_within(arg, value);
-            } else allowed = is && lu_path_within(arg, value);
+                allowed = fs && (abs ? lu_path_within_abs(arg, abs) : lu_path_within(arg, value));
+            } else allowed = is && (abs ? lu_path_within_abs(arg, abs) : lu_path_within(arg, value));
         }
         if (!allowed) return c;
     }
     return NULL;
 }
 
-static lu_caps *lu_caps_deny(const char *kind, lu_str value) { return lu_caps_deny_in(lu_caps_top, kind, value); }
+static lu_caps *lu_caps_deny(const char *kind, lu_str value) { return lu_caps_deny_res(lu_caps_top, kind, value, NULL); }
 
 /* "`f` is not allowed to read `x`: add `uses fs.read(...)`". */
 static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const char *cap) {
@@ -1870,7 +2193,23 @@ static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const 
     return (lu_error){m};
 }
 
+/* A path with a NUL byte is refused before anything else looks at it: the checks resolve `..`
+ * over the whole string, but the system stops at the NUL, so `a\0/../../b` would be judged as
+ * `b` and open `a`. Every native that takes a path goes through `lu_fs_denied` or
+ * `lu_fs_denied_entry`, so none can skip this. */
+static bool lu_fs_path_nul(const char *kind, lu_str path, lu_error *err) {
+    if (!memchr(path.ptr, 0, (size_t)path.len)) return false;
+    const char *verb = strcmp(kind, "fs.write") == 0 ? "cannot write to " : "cannot read ";
+    const char *why = ": the path contains a NUL byte";
+    int64_t n = (int64_t)strlen(verb) + path.len + (int64_t)strlen(why) + 8;
+    lu_str m = lu_str_new(n);
+    m.len = snprintf((char *)m.ptr, (size_t)n, "%s`%.*s`%s", verb, (int)path.len, (const char *)path.ptr, why);
+    *err = (lu_error){m};
+    return true;
+}
+
 static bool lu_fs_denied(const char *kind, lu_str path, lu_error *err) {
+    if (lu_fs_path_nul(kind, path, err)) return true;
     lu_caps *c = lu_caps_deny(kind, path);
     if (!c) return false;
     bool write = strcmp(kind, "fs.write") == 0;
@@ -1878,8 +2217,416 @@ static bool lu_fs_denied(const char *kind, lu_str path, lu_error *err) {
     return true;
 }
 
+/* Like `lu_fs_denied`, for what an operation does to the directory entry itself (SPEC §10):
+ * the last name of `path` is not followed. */
+static bool lu_fs_denied_entry(const char *kind, lu_str path, lu_error *err) {
+    if (lu_fs_path_nul(kind, path, err)) return true;
+    if (!lu_caps_top) return false;
+    char *abs = lu_path_abs_entry(path);
+    lu_caps *c = lu_caps_deny_res(lu_caps_top, kind, path, abs);
+    lu_free(abs);
+    if (!c) return false;
+    bool write = strcmp(kind, "fs.write") == 0;
+    *err = lu_caps_error(c, write ? "write" : "read", path, write ? "`fs.write(\"...\")`" : "`fs.read(\"...\")`");
+    return true;
+}
+
+/* ---------------------------------------------------------------- fakes */
+/*
+ * What the effects ask the fakes of a test (`lu_fake`, above). Each effect checks
+ * its capabilities first, so a fake never lets through what `uses` forbids, and then
+ * asks the fake of its task: it answers, or says nothing is faked and the real thing
+ * runs, or (for the network and for processes) panics, because a test is hermetic:
+ * it may touch the real ones only if its own `uses` clause names them. The files, the
+ * environment and the clock are the real ones until the test fakes one of them, and
+ * from then on only the fake's.
+ */
+static bool lu_cancel_io(void);
+
+static void lu_fake_lock(lu_fake *f) {
+    while (__atomic_exchange_n(&f->spin, 1, __ATOMIC_ACQUIRE)) {}
+}
+
+static void lu_fake_unlock(lu_fake *f) { __atomic_store_n(&f->spin, 0, __ATOMIC_RELEASE); }
+
+static lu_str lu_fake_dup(lu_str s) {
+    lu_str d = lu_str_new(s.len);
+    if (s.len > 0) memcpy((uint8_t *)d.ptr, s.ptr, (size_t)s.len);
+    return d;
+}
+
+/* A panic of the test that is using the fakes, with no source site (the runtime is where it
+ * happens). The caller returns a harmless value right after, as after any panic. */
+LU_NORETURN static void lu_fake_panic(lu_str msg) {
+#ifdef LU_UNWIND
+    if (lu_catchable) {
+        lu_pan_record(msg.ptr, msg.len, 0);
+        return;
+    }
+#endif
+    lu_abnormal_exit = 1;
+    fflush(stdout);
+    fprintf(stderr, "panic: %.*s\n", (int)msg.len, (const char *)msg.ptr);
+    exit(LU_PANIC_EXIT);
+}
+
+static void lu_fake_say(const char *text) { lu_fake_panic((lu_str){(const uint8_t *)text, (int64_t)strlen(text), NULL}); }
+
+/* A test touched the real network or a real process without saying so. */
+static void lu_fake_unfaked(lu_fake *f, const char *what, lu_str detail, const char *fix) {
+    lu_buf b = {0};
+    lu_buf_cstr(&b, "unfaked ");
+    lu_buf_cstr(&b, what);
+    lu_buf_cstr(&b, " in test `");
+    lu_buf_raw(&b, f->test);
+    lu_buf_cstr(&b, "`: ");
+    lu_buf_raw(&b, detail);
+    lu_buf_cstr(&b, ": add ");
+    lu_buf_cstr(&b, fix);
+    lu_buf_cstr(&b, " to the test");
+    lu_str m = lu_buf_str(&b);
+    lu_fake_panic(m);
+    lu_str_release(m);
+}
+
+/* Whether the `uses` clause of the test itself has a `kind`: then it may touch the real thing.
+ * The clause of the test is the frame its guard pushes right above the frame of fakes, which the
+ * runner makes first of all, and which carries the mark `@test` (the guard of a `test fn` puts it
+ * there); what the code under test says in its own clauses, whatever it is called, does not count. */
+static bool lu_fake_real_ok(lu_fake *f, const char *kind) {
+    size_t kl = strlen(kind);
+    for (lu_caps *c = lu_caps_top; c; c = c->parent) {
+        if (c->fake) break;
+        if (!c->parent || c->parent->fake != f) continue;
+        if (c->link || !c->items || c->n == 0 || c->items[0].len != 5 || memcmp(c->items[0].ptr, "@test", 5) != 0) continue;
+        for (int64_t i = 0; i < c->n; i++) {
+            lu_str it = c->items[i];
+            if ((size_t)it.len >= kl && memcmp(it.ptr, kind, kl) == 0 && ((size_t)it.len == kl || it.ptr[kl] == ':')) return true;
+        }
+    }
+    return false;
+}
+
+/* `*` in `pat` stands for any text. */
+static bool lu_fake_glob(lu_str pat, lu_str s) {
+    int64_t p = 0, i = 0, star = -1, mark = 0;
+    while (i < s.len) {
+        if (p < pat.len && pat.ptr[p] == '*') {
+            star = p++;
+            mark = i;
+        } else if (p < pat.len && pat.ptr[p] == s.ptr[i]) {
+            p++;
+            i++;
+        } else if (star >= 0) {
+            p = star + 1;
+            i = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pat.len && pat.ptr[p] == '*') p++;
+    return p == pat.len;
+}
+
+static bool lu_fake_same(lu_str a, lu_str b) { return a.len == b.len && (a.len == 0 || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0); }
+
+/* A path as the fake file system keys it, worked out on the text alone like `filepath.clean`:
+ * `//` and `.` go, and `a/..` cancels. An absolute path starts with `/` (the root is "/"), and
+ * the current directory is "". A relative path that climbs out of it keeps its `..`. The key is
+ * an owned string. */
+static lu_str lu_fake_key(lu_str p) {
+    bool abs = p.len > 0 && p.ptr[0] == '/';
+    int64_t *from = lu_alloc((p.len / 2 + 2) * (int64_t)sizeof(int64_t));
+    int64_t *size = lu_alloc((p.len / 2 + 2) * (int64_t)sizeof(int64_t));
+    int64_t count = 0, i = 0;
+    while (i < p.len) {
+        while (i < p.len && p.ptr[i] == '/') i++;
+        int64_t start = i;
+        while (i < p.len && p.ptr[i] != '/') i++;
+        int64_t n = i - start;
+        if (n == 0 || (n == 1 && p.ptr[start] == '.')) continue;
+        if (n == 2 && p.ptr[start] == '.' && p.ptr[start + 1] == '.') {
+            bool climbs = count > 0 && !(size[count - 1] == 2 && p.ptr[from[count - 1]] == '.' && p.ptr[from[count - 1] + 1] == '.');
+            if (climbs) {
+                count--;
+                continue;
+            }
+            if (abs) continue; /* above the root is the root */
+        }
+        from[count] = start;
+        size[count++] = n;
+    }
+    lu_buf out = {0};
+    if (abs) lu_buf_put(&out, "/", 1);
+    for (int64_t k = 0; k < count; k++) {
+        if (k > 0) lu_buf_put(&out, "/", 1);
+        lu_buf_put(&out, p.ptr + from[k], size[k]);
+    }
+    lu_free(from);
+    lu_free(size);
+    return lu_buf_str(&out);
+}
+
+/* Whether `path` is inside the directory `dir` (both keys). */
+static bool lu_fake_inside(lu_str dir, lu_str path) {
+    if (dir.len == 0) return path.len > 0 && path.ptr[0] != '/';
+    if (dir.len == 1 && dir.ptr[0] == '/') return path.len > 1 && path.ptr[0] == '/';
+    return path.len > dir.len && memcmp(path.ptr, dir.ptr, (size_t)dir.len) == 0 && path.ptr[dir.len] == '/';
+}
+
+static void lu_fake_push_locked(lu_fake *f, int64_t kind, lu_str a, lu_str b, lu_str c, int64_t n) {
+    lu_fake_item *it = lu_alloc(sizeof *it);
+    it->kind = kind;
+    it->a = lu_fake_dup(a);
+    it->b = lu_fake_dup(b);
+    it->c = lu_fake_dup(c);
+    it->n = n;
+    it->m = lu_clock_ms();
+    it->next = NULL;
+    if (f->tail) f->tail->next = it;
+    else f->head = it;
+    f->tail = it;
+}
+
+/* The network: 0 nothing is faked (the real request runs), 1 answered (`out`), 2 failed (`err`, or a panic
+ * that is recorded and `err` empty). The newest rule that matches wins. */
+static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_body, lu_str *out, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return 0;
+    if (lu_cancel_io()) {
+        *err = (lu_error){0};
+        return 2;
+    }
+    lu_str spent = lu_budget_check();
+    if (spent.len > 0) {
+        *err = (lu_error){spent};
+        return 2;
+    }
+    lu_str m = {(const uint8_t *)method, (int64_t)strlen(method), NULL};
+    bool found = false;
+    int64_t status = 0;
+    lu_str reply = {0};
+    lu_fake_lock(f);
+    lu_fake_push_locked(f, LU_FK_REQ, m, url, has_body ? body : (lu_str){0}, 0);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_HTTP && lu_fake_glob(it->a, m) && lu_fake_glob(it->b, url)) {
+            found = true;
+            status = it->n;
+            reply = it->c;
+        }
+    }
+    if (found) reply = lu_fake_dup(reply);
+    lu_fake_unlock(f);
+    if (!found) {
+        if (lu_fake_real_ok(f, "net")) return 0;
+        lu_buf d = {0};
+        lu_buf_cstr(&d, method);
+        lu_buf_cstr(&d, " ");
+        lu_buf_raw(&d, url);
+        lu_str detail = lu_buf_str(&d);
+        lu_fake_unfaked(f, "network access", detail, "`fake.http(...)` or `uses net(\"...\")`");
+        lu_str_release(detail);
+        *err = (lu_error){0};
+        return 2;
+    }
+    lu_buf e = {0};
+    if (status < 0) {
+        lu_buf_cstr(&e, "request failed: ");
+        lu_buf_raw(&e, reply);
+    } else if (status >= 200 && status < 300) {
+        *out = reply;
+        return 1;
+    } else {
+        char code[24];
+        snprintf(code, sizeof code, "%lld", (long long)status);
+        lu_buf_cstr(&e, "HTTP ");
+        lu_buf_cstr(&e, code);
+        lu_buf_cstr(&e, " from ");
+        lu_buf_raw(&e, url);
+        lu_buf_cstr(&e, ": ");
+        lu_buf_raw(&e, reply);
+    }
+    lu_str_release(reply);
+    *err = (lu_error){lu_buf_str(&e)};
+    return 2;
+}
+
+/* The files of a test that has fake ones are in memory, and only theirs: the operations are
+ * after the file natives of `std/fs` (`lu_fake_fs_*`), which they need the error notes of. */
+static bool lu_fake_fs_read(lu_fake *f, lu_str path, lu_str *out, lu_error *err);
+static bool lu_fake_fs_read_bytes(lu_fake *f, lu_str path, uint8_t **items, int64_t *count, lu_error *err);
+static bool lu_fake_fs_write(lu_fake *f, lu_str path, lu_str content, bool append, lu_error *err);
+static bool lu_fake_fs_exists(lu_fake *f, lu_str path);
+static bool lu_fake_fs_list(lu_fake *f, lu_str path, lu_str **names, int64_t *count, lu_error *err);
+static bool lu_fake_fs_create_dir(lu_fake *f, lu_str path, bool all, lu_error *err);
+static bool lu_fake_fs_remove(lu_fake *f, lu_str path, int mode, lu_error *err);
+static bool lu_fake_fs_rename(lu_fake *f, lu_str from, lu_str to, lu_error *err);
+static bool lu_fake_fs_copy(lu_fake *f, lu_str from, lu_str to, lu_error *err);
+static bool lu_fake_fs_temp(lu_fake *f, lu_str dir, lu_str prefix, bool is_dir, lu_str *out, lu_error *err);
+static bool lu_fake_fs_stat(lu_fake *f, lu_str path, int64_t **items, int64_t *count, lu_error *err);
+static bool lu_fake_file_open(lu_fake *f, lu_str path, bool writing, bool append, int64_t *out, lu_error *err);
+static bool lu_fake_file_write(int64_t h, lu_str path, const uint8_t *p, int64_t n, lu_error *err);
+static bool lu_fake_file_flush(int64_t h, lu_str path, lu_error *err);
+static bool lu_fake_file_close(int64_t h);
+static bool lu_fake_file_read(int mode, int64_t h, lu_str path, int64_t max, bool *some, lu_str *out, uint8_t **items, int64_t *count, lu_error *err);
+/* Whether this task has a fake file system, and so what the file natives do is the fake's. */
+static bool lu_fake_fs_on(lu_fake **f) {
+    *f = lu_fake_cur();
+    return *f && (*f)->fs_on;
+}
+
+/* The environment of a test that has fake variables: only those. */
+static bool lu_fake_env(lu_fake *f, lu_str name, lu_str *out) {
+    bool found = false;
+    lu_str value = {0};
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_ENV && lu_fake_same(it->a, name)) {
+            found = true;
+            value = it->c;
+        }
+    }
+    if (found) value = lu_fake_dup(value);
+    lu_fake_unlock(f);
+    if (found) *out = value;
+    return found;
+}
+
+/* Processes: 0 nothing is faked (the real one runs), 1 answered (`code`), 2 panicked or cancelled. A fake program
+ * writes its output to ours, as the real one would. */
+static int lu_fake_run(lu_str program, const lu_str *args, int64_t nargs, int64_t *code, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return 0;
+    if (lu_cancel_io()) {
+        *err = (lu_error){0};
+        return 2;
+    }
+    lu_buf joined = {0};
+    for (int64_t i = 0; i < nargs; i++) {
+        if (i > 0) lu_buf_put(&joined, "", 1);
+        lu_buf_raw(&joined, args[i]);
+    }
+    bool found = false;
+    int64_t status = 0;
+    lu_str text = {0};
+    lu_fake_lock(f);
+    lu_fake_push_locked(f, LU_FK_RAN, program, (lu_str){0}, lu_buf_view(&joined), nargs);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_RUN && lu_fake_glob(it->a, program)) {
+            found = true;
+            status = it->n;
+            text = it->c;
+        }
+    }
+    if (found) text = lu_fake_dup(text);
+    lu_fake_unlock(f);
+    lu_buf_free(&joined);
+    if (!found) {
+        if (lu_fake_real_ok(f, "process")) return 0;
+        lu_fake_unfaked(f, "process", program, "`fake.run(...)` or `uses process(\"...\")`");
+        *err = (lu_error){0};
+        return 2;
+    }
+    if (text.len > 0) {
+        fwrite(text.ptr, 1, (size_t)text.len, stdout);
+        fflush(stdout);
+    }
+    lu_str_release(text);
+    *code = status;
+    return 1;
+}
+
+/* The replies a test gave the model `spec` (`fake.model`), as the JSON `std/ai` reads; "" if none. */
+static lu_str lu_fake_model(lu_str spec) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return (lu_str){0};
+    bool found = false;
+    lu_str replies = {0};
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_MODEL && lu_fake_glob(it->a, spec)) {
+            found = true;
+            replies = it->c;
+        }
+    }
+    if (found) replies = lu_fake_dup(replies);
+    lu_fake_unlock(f);
+    return replies;
+}
+
+/* `std/fake` adds an item to the fake of this test. */
+static void lu_fake_add(int64_t kind, lu_str a, lu_str b, lu_str c, int64_t n) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        lu_fake_say("a fake can only be set up inside a test");
+        return;
+    }
+    lu_str key = {0};
+    if (kind == LU_FK_FILE || kind == LU_FK_DIR) {
+        key = lu_fake_key(a);
+        a = key;
+        f->fs_on = true;
+    } else if (kind == LU_FK_ENV) {
+        f->env_on = true;
+    }
+    lu_fake_lock(f);
+    lu_fake_push_locked(f, kind, a, b, c, n);
+    lu_fake_unlock(f);
+    lu_str_release(key);
+}
+
+/* How many items of a kind there are. */
+static int64_t lu_fake_len(int64_t kind) {
+    lu_fake *f = lu_fake_cur();
+    int64_t count = 0;
+    if (!f) return 0;
+    lu_fake_lock(f);
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == kind) count++;
+    }
+    lu_fake_unlock(f);
+    return count;
+}
+
+/* A field (0 a, 1 b, 2 c, 3 n as text) of the `index`-th item of a kind, in the order they came; with index -1,
+ * of the newest item of the kind whose `a` is `key` (a path). "" if there is none. */
+static lu_str lu_fake_get(int64_t kind, int64_t index, int64_t field, lu_str key) {
+    lu_fake *f = lu_fake_cur();
+    lu_str out = {0};
+    if (!f) return out;
+    lu_fake_lock(f);
+    lu_fake_item *hit = NULL;
+    int64_t at = 0;
+    lu_str want = index < 0 ? lu_fake_key(key) : (lu_str){0};
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind != kind) continue;
+        if (index < 0) {
+            if (lu_fake_same(it->a, want)) hit = it;
+        } else if (at++ == index) {
+            hit = it;
+            break;
+        }
+    }
+    if (hit) {
+        if (field == 3) {
+            char digits[24];
+            int len = snprintf(digits, sizeof digits, "%lld", (long long)hit->n);
+            out = lu_fake_dup((lu_str){(const uint8_t *)digits, len, NULL});
+        } else {
+            out = lu_fake_dup(field == 0 ? hit->a : field == 1 ? hit->b : hit->c);
+        }
+    }
+    lu_fake_unlock(f);
+    lu_str_release(want);
+    return out;
+}
+
 static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_read(fk, path, out, err);
+    }
     char *cpath = lu_cstr(path);
     FILE *f = fopen(cpath, "rb");
     int saved = errno;
@@ -1923,6 +2670,10 @@ static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
 
 static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
     if (lu_fs_denied("fs.write", path, err)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_write(fk, path, content, false, err);
+    }
     char *cpath = lu_cstr(path);
     FILE *f = fopen(cpath, "wb");
     int saved = errno;
@@ -1939,7 +2690,12 @@ static bool lu_fs_write_file(lu_str path, lu_str content, lu_error *err) {
 }
 
 static bool lu_fs_exists(lu_str path) {
+    if (memchr(path.ptr, 0, (size_t)path.len)) return false;
     if (lu_caps_deny("fs.read", path)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_exists(fk, path);
+    }
     struct stat st;
     char *cpath = lu_cstr(path);
     bool exists = stat(cpath, &st) == 0;
@@ -2352,6 +3108,10 @@ static int lu_compare_str(const void *a, const void *b) {
 /* Entry names, without `.` and `..`, sorted so the result is deterministic. */
 static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->fs_on) return lu_fake_fs_list(fk, path, names, count, err);
+    }
     char *cpath = lu_cstr(path);
     DIR *dir = opendir(cpath);
     int saved = errno;
@@ -2382,8 +3142,1686 @@ static bool lu_fs_list_dir(lu_str path, lu_str **names, int64_t *count, lu_error
     return true;
 }
 
+/* ------------------------------------- std/fs: files, directories, temporaries */
+/*
+ * The path natives of `std/fs` (M25). Every one checks its capability first:
+ * `fs.read` or `fs.write` on the path as the system resolves it, except what acts on
+ * a directory entry itself (`remove`, `remove_dir`, `remove_all`, `rename`), which
+ * resolves the directory of the path and keeps its last name as it is. A path with a
+ * NUL byte is an error. Errors read "cannot <verb> `path`: <reason>".
+ */
+
+/* Whether `path` has a NUL byte; then `err` says so ("<before>`path`: the path contains a NUL byte"). */
+static bool lu_fs_nul(const char *before, lu_str path, lu_error *err) {
+    if (!memchr(path.ptr, 0, (size_t)path.len)) return false;
+    *err = lu_durable_note(before, path, ": the path contains a NUL byte");
+    return true;
+}
+
+/* A NUL-terminated copy of a path with its trailing slashes taken off (a lone "/" stays), so that
+ * a system call acts on the last name itself and does not follow it when it is a link. */
+static char *lu_cstr_entry(lu_str path) {
+    char *c = lu_cstr(path);
+    size_t n = strlen(c);
+    while (n > 1 && c[n - 1] == '/') c[--n] = '\0';
+    return c;
+}
+
+/* "cannot <what> `a` to `b`: <reason>" */
+static lu_error lu_error_from_errno2(const char *what, lu_str a, lu_str b) {
+    const char *reason = strerror(errno);
+    int64_t n = (int64_t)strlen(what) + a.len + b.len + (int64_t)strlen(reason) + 16;
+    lu_str m = lu_str_new(n);
+    m.len = snprintf((char *)m.ptr, (size_t)n, "%s `%.*s` to `%.*s`: %s", what, (int)a.len, (const char *)a.ptr, (int)b.len, (const char *)b.ptr, reason);
+    return (lu_error){m};
+}
+
+/* Writes bytes to a file opened with `flags` (plus `O_WRONLY`, `O_CREAT`, `O_CLOEXEC`). */
+static bool lu_fs_put(lu_str path, int flags, const uint8_t *p, int64_t n, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot write ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_write(fk, path, (lu_str){p, n, NULL}, (flags & O_APPEND) != 0, err);
+    }
+    char *cpath = lu_cstr(path);
+    int fd = open(cpath, flags | O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+    int saved = errno;
+    lu_free(cpath);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot write", path);
+        return false;
+    }
+    bool ok = lu_durable_write_all(fd, p, (size_t)n);
+    saved = errno;
+    if (close(fd) != 0 && ok) {
+        ok = false;
+        saved = errno;
+    }
+    if (!ok) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot write", path);
+    }
+    return ok;
+}
+
+/* Adds to the end of a file (created when it is missing): one `write` on an `O_APPEND` descriptor, not synced. */
+static bool lu_fs_append_file(lu_str path, lu_str content, lu_error *err) {
+    return lu_fs_put(path, O_APPEND, content.ptr, content.len, err);
+}
+
+/* The bytes of a file, in a block the caller frees with `lu_free`. */
+static bool lu_fs_read_bytes(lu_str path, uint8_t **items, int64_t *count, lu_error *err) {
+    if (lu_fs_denied("fs.read", path, err)) return false;
+    if (lu_fs_nul("cannot read ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_read_bytes(fk, path, items, count, err);
+    }
+    char *cpath = lu_cstr(path);
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC);
+    int saved = errno;
+    lu_free(cpath);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot read", path);
+        return false;
+    }
+    int64_t cap = 4096, len = 0;
+    uint8_t *buf = lu_alloc(cap);
+    for (;;) {
+        if (len == cap) {
+            buf = lu_realloc(buf, cap * 2);
+            cap *= 2;
+        }
+        ssize_t r = read(fd, buf + len, (size_t)(cap - len));
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) {
+            saved = errno;
+            close(fd);
+            lu_free(buf);
+            errno = saved;
+            *err = lu_error_from_errno("cannot read", path);
+            return false;
+        }
+        if (r == 0) break;
+        len += r;
+    }
+    close(fd);
+    *items = buf;
+    *count = len;
+    return true;
+}
+
+/* Writes the bytes of a `[]byte`. */
+static bool lu_fs_write_bytes(lu_str path, const uint8_t *items, int64_t n, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    return lu_fs_put(path, O_TRUNC, items, n, err);
+}
+
+static bool lu_fs_create_dir(lu_str path, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot create ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_create_dir(fk, path, false, err);
+    }
+    char *c = lu_cstr(path);
+    int r = mkdir(c, 0777);
+    int saved = errno;
+    lu_free(c);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot create", path);
+        return false;
+    }
+    return true;
+}
+
+/* A directory and the ones above it that are missing; a path that is a directory already is fine. */
+static bool lu_fs_create_dir_all(lu_str path, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot create ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_create_dir(fk, path, true, err);
+    }
+    char *c = lu_cstr(path);
+    size_t len = strlen(c);
+    bool ok = true;
+    int saved = 0;
+    for (size_t i = 1; i <= len && ok; i++) {
+        if (c[i] != '/' && c[i] != '\0') continue;
+        if (c[i - 1] == '/') continue;
+        char at = c[i];
+        c[i] = '\0';
+        if (mkdir(c, 0777) != 0 && errno != EEXIST) {
+            ok = false;
+            saved = errno;
+        }
+        c[i] = at;
+    }
+    if (ok) {
+        struct stat st;
+        if (stat(c, &st) != 0) {
+            ok = false;
+            saved = errno;
+        } else if (!S_ISDIR(st.st_mode)) {
+            ok = false;
+            saved = EEXIST;
+        }
+    }
+    lu_free(c);
+    if (!ok) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot create", path);
+    }
+    return ok;
+}
+
+/* A file or a symbolic link (the link, not its target). */
+static bool lu_fs_remove(lu_str path, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot remove ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_remove(fk, path, 0, err);
+    }
+    char *c = lu_cstr_entry(path);
+    struct stat st;
+    bool ok = true;
+    if (lstat(c, &st) == 0 && S_ISDIR(st.st_mode)) {
+        /* (macOS answers EPERM to unlink on a directory, and Linux EISDIR: one message for both) */
+        *err = lu_durable_note("cannot remove ", path, ": it is a directory (use `fs.remove_dir` or `fs.remove_all`)");
+        ok = false;
+    } else if (unlink(c) != 0) {
+        int saved = errno;
+        lu_free(c);
+        errno = saved;
+        *err = lu_error_from_errno("cannot remove", path);
+        return false;
+    }
+    lu_free(c);
+    return ok;
+}
+
+static bool lu_fs_remove_dir(lu_str path, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot remove ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_remove(fk, path, 1, err);
+    }
+    char *c = lu_cstr_entry(path);
+    int r = rmdir(c);
+    int saved = errno;
+    lu_free(c);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot remove", path);
+        return false;
+    }
+    return true;
+}
+
+/* Removes `name` in the directory `parent`: a directory with everything in it, anything else as it is.
+ * A link is removed and never followed (the directories are opened with `O_NOFOLLOW`), so the
+ * tree below the path is all that goes. A name that is not there is fine. */
+typedef struct {
+    char *first;       /* the path of the first entry that could not be removed */
+    int first_errno;
+    int64_t left;      /* how many entries could not be removed */
+} lu_rm;
+
+#define LU_RM_DEPTH 1000 /* a deeper tree is left alone below this level, with an error */
+
+static void lu_rm_fail(lu_rm *rm, const char *full, int err) {
+    rm->left++;
+    if (!rm->first) {
+        rm->first = strdup(full);
+        rm->first_errno = err;
+    }
+}
+
+/* Removes the entry `name` of the directory `*pfd` (`AT_FDCWD`: `name` is a path), whose path as
+ * the caller wrote it is `full`: a directory with everything in it, anything else as it is. A
+ * link is removed and never followed (directories open with `O_NOFOLLOW`). It goes on past an
+ * entry that fails, and says which ones in `rm`.
+ *
+ * Only one descriptor is open for the whole path: a directory closes its parent's descriptor
+ * (`*pfd`) while it works below it, and opens it again through `..` afterwards, checking that it
+ * is the same directory (device and inode). A tree deeper than `LU_RM_DEPTH` is not entered. If
+ * the parent cannot be recovered, `*pfd` is -1 and the caller stops. */
+static void lu_fs_rm_entry(int *pfd, const char *name, const char *full, int depth, lu_rm *rm) {
+    struct stat st;
+    if (fstatat(*pfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno != ENOENT) lu_rm_fail(rm, full, errno);
+        return;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (unlinkat(*pfd, name, 0) != 0 && errno != ENOENT) lu_rm_fail(rm, full, errno);
+        return;
+    }
+    if (depth >= LU_RM_DEPTH) {
+        lu_rm_fail(rm, full, ENAMETOOLONG);
+        return;
+    }
+#ifdef LU_WASM
+    bool detach = false; /* WASI does not let `..` leave the directory a descriptor names: a descriptor per level */
+#else
+    bool detach = *pfd != AT_FDCWD;
+#endif
+    dev_t pdev = 0;
+    ino_t pino = 0;
+    if (detach) {
+        struct stat ps;
+        if (fstat(*pfd, &ps) != 0) {
+            lu_rm_fail(rm, full, errno);
+            return;
+        }
+        pdev = ps.st_dev;
+        pino = ps.st_ino;
+    }
+    int cfd = openat(*pfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (cfd < 0) {
+        lu_rm_fail(rm, full, errno);
+        return;
+    }
+    /* The names first, through a second descriptor that is closed with the listing: taking
+     * entries out while reading may skip some. */
+    int64_t cap = 16, n = 0;
+    char **names = malloc((size_t)cap * sizeof(char *));
+    int lfd = openat(cfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR *dir = lfd >= 0 ? fdopendir(lfd) : NULL;
+    if (lfd >= 0 && !dir) close(lfd);
+    if (!dir) {
+        lu_rm_fail(rm, full, errno);
+    } else {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL) {
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+            if (n == cap) {
+                cap *= 2;
+                names = realloc(names, (size_t)cap * sizeof(char *));
+            }
+            names[n++] = strdup(entry->d_name);
+        }
+        closedir(dir);
+    }
+    int64_t before = rm->left;
+    if (detach) {
+        close(*pfd);
+        *pfd = -1;
+    }
+    size_t flen = strlen(full);
+    for (int64_t i = 0; i < n; i++) {
+        if (cfd < 0) {
+            rm->left += n - i; /* the descriptor was lost below: the rest is left as it is */
+            break;
+        }
+        char *child = malloc(flen + strlen(names[i]) + 2);
+        sprintf(child, "%s/%s", full, names[i]);
+        lu_fs_rm_entry(&cfd, names[i], child, depth + 1, rm);
+        free(child);
+    }
+    for (int64_t i = 0; i < n; i++) free(names[i]);
+    free(names);
+    if (cfd < 0) return;
+    if (detach) {
+        int np = openat(cfd, "..", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat ns;
+        if (np < 0 || fstat(np, &ns) != 0 || ns.st_dev != pdev || ns.st_ino != pino) {
+            if (np >= 0) close(np);
+            close(cfd);
+            lu_rm_fail(rm, full, np < 0 ? errno : EBUSY);
+            return; /* *pfd stays -1 */
+        }
+        *pfd = np;
+    }
+    close(cfd);
+    if (rm->left > before) return; /* something below stays, so the directory cannot go */
+    if (unlinkat(*pfd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) lu_rm_fail(rm, full, errno);
+}
+
+/* A file, or a directory and everything in it; a path that is not there is fine. */
+static bool lu_fs_remove_all(lu_str path, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot remove ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_remove(fk, path, 2, err);
+    }
+    char *c = lu_cstr_entry(path);
+    size_t n = strlen(c);
+    bool dots = strcmp(c, ".") == 0 || strcmp(c, "..") == 0 || (n >= 2 && strcmp(c + n - 2, "/.") == 0) || (n >= 3 && strcmp(c + n - 3, "/..") == 0);
+    char *abs = lu_path_abs_entry(path);
+    bool root = strcmp(abs, "/") == 0;
+    lu_free(abs);
+    if (dots || root) {
+        lu_free(c);
+        *err = lu_durable_note("cannot remove ", path, ": it is the root, `.` or `..`");
+        return false;
+    }
+    lu_rm rm = {0};
+    int top = AT_FDCWD;
+    lu_fs_rm_entry(&top, c, c, 0, &rm);
+    lu_free(c);
+    if (rm.left == 0) return true;
+    const char *reason = strerror(rm.first_errno);
+    int64_t cap = (int64_t)strlen(rm.first) + (int64_t)strlen(reason) + 64;
+    lu_str m = lu_str_new(cap);
+    m.len = snprintf((char *)m.ptr, (size_t)cap, "cannot remove `%s`: %s (%lld %s left)", rm.first, reason, (long long)rm.left,
+                     rm.left == 1 ? "entry" : "entries");
+    free(rm.first);
+    *err = (lu_error){m};
+    return false;
+}
+
+/* Moves a file or a directory; `to` is replaced when it is a file. The two names are entries. */
+static bool lu_fs_rename(lu_str from, lu_str to, lu_error *err) {
+    if (lu_fs_denied_entry("fs.write", from, err)) return false;
+    if (lu_fs_denied_entry("fs.write", to, err)) return false;
+    if (lu_fs_nul("cannot rename ", from, err) || lu_fs_nul("cannot rename ", to, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_rename(fk, from, to, err);
+    }
+    char *a = lu_cstr_entry(from);
+    char *b = lu_cstr_entry(to);
+    int r = rename(a, b);
+    int saved = errno;
+    lu_free(a);
+    lu_free(b);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno2("cannot rename", from, to);
+        return false;
+    }
+    return true;
+}
+
+/* Copies the bytes and, where the system has it, the permission bits. `to` is created or truncated. */
+static bool lu_fs_copy_file(lu_str from, lu_str to, lu_error *err) {
+    if (lu_fs_denied("fs.read", from, err)) return false;
+    if (lu_fs_denied("fs.write", to, err)) return false;
+    if (lu_fs_nul("cannot copy ", from, err) || lu_fs_nul("cannot copy ", to, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_copy(fk, from, to, err);
+    }
+    char *a = lu_cstr(from);
+    char *b = lu_cstr(to);
+    int in = open(a, O_RDONLY | O_CLOEXEC);
+    int saved = errno;
+    lu_free(a);
+    int out = -1;
+    bool ok = false;
+    struct stat si, so;
+    if (in < 0) {
+        errno = saved;
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    if (fstat(in, &si) != 0) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    if (!S_ISREG(si.st_mode)) {
+        *err = lu_durable_note("cannot copy ", from, ": it is not a regular file");
+        goto done;
+    }
+    /* Created with the permissions of the source, so a private file is never readable by others
+     * while it is being copied (the umask only takes more away). */
+    out = open(b, O_WRONLY | O_CREAT | O_CLOEXEC, si.st_mode & 0777);
+    if (out < 0) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    /* Truncating the source into itself would lose it. */
+    if (fstat(out, &so) == 0 && so.st_dev == si.st_dev && so.st_ino == si.st_ino) {
+        *err = lu_durable_note("cannot copy ", from, ": it is the same file as the destination");
+        goto done;
+    }
+#ifndef LU_WASM
+    /* A destination that was there keeps its old, maybe wider, permissions: set them before a byte
+     * of the source is written. */
+    if (fchmod(out, si.st_mode & 07777) != 0 && errno != EPERM) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+#endif
+    if (ftruncate(out, 0) != 0) {
+        *err = lu_error_from_errno2("cannot copy", from, to);
+        goto done;
+    }
+    {
+        uint8_t *buf = lu_alloc(65536);
+        bool good = true;
+        for (;;) {
+            ssize_t r = read(in, buf, 65536);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                good = r == 0;
+                break;
+            }
+            if (!lu_durable_write_all(out, buf, (size_t)r)) {
+                good = false;
+                break;
+            }
+        }
+        saved = errno;
+        lu_free(buf);
+        if (!good) {
+            errno = saved;
+            *err = lu_error_from_errno2("cannot copy", from, to);
+            goto done;
+        }
+    }
+    ok = true;
+done:
+    saved = errno;
+    if (in >= 0) close(in);
+    if (out >= 0 && close(out) != 0 && ok) {
+        ok = false;
+        *err = lu_error_from_errno2("cannot copy", from, to);
+    }
+    errno = saved;
+    lu_free(b);
+    return ok;
+}
+
+/* `$TMPDIR` without a trailing `/`, else `/tmp`. */
+static lu_str lu_fs_temp_dir(void) {
+    const char *t = getenv("TMPDIR");
+    if (!t || !*t) t = "/tmp";
+    size_t n = strlen(t);
+    while (n > 1 && t[n - 1] == '/') n--;
+    lu_str s = lu_str_new((int64_t)n);
+    memcpy((uint8_t *)s.ptr, t, n);
+    return s;
+}
+
+/* Hard to guess, not secret: `O_EXCL` is what makes a temporary name safe. */
+static uint64_t lu_fs_random(void) {
+    static uint64_t counter = 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t n = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+#ifdef LU_WASM
+    uint64_t pid = 0;
+#else
+    uint64_t pid = (uint64_t)getpid();
+#endif
+    uint64_t x = (uint64_t)ts.tv_nsec * 0x9E3779B97F4A7C15ull ^ (uint64_t)ts.tv_sec ^ (pid << 20) ^ (n * 0xBF58476D1CE4E5B9ull) ^ (uint64_t)(uintptr_t)&ts;
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x;
+}
+
+/* A new empty file (mode 0600) or directory (mode 0700) named `dir/<prefix><12 hex digits>`. */
+static bool lu_fs_make_temp_any(lu_str dir, lu_str prefix, bool is_dir, lu_str *out, lu_error *err) {
+    if (lu_fs_denied("fs.write", dir, err)) return false;
+    if (lu_fs_nul("cannot create ", dir, err) || lu_fs_nul("cannot create ", prefix, err)) return false;
+    if (memchr(prefix.ptr, '/', (size_t)prefix.len)) {
+        *err = lu_durable_note("cannot create ", prefix, ": the prefix has a `/` in it");
+        return false;
+    }
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_temp(fk, dir, prefix, is_dir, out, err);
+    }
+    lu_str base = dir.len == 0 ? LU_STR(".", 1) : dir;
+    bool slash = base.ptr[base.len - 1] == '/';
+    int64_t total = base.len + (slash ? 0 : 1) + prefix.len + 12;
+    lu_str full = lu_str_new(total);
+    uint8_t *p = (uint8_t *)full.ptr;
+    memcpy(p, base.ptr, (size_t)base.len);
+    int64_t at = base.len;
+    if (!slash) p[at++] = '/';
+    if (prefix.len > 0) memcpy(p + at, prefix.ptr, (size_t)prefix.len);
+    at += prefix.len;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        uint64_t r = lu_fs_random();
+        for (int i = 0; i < 12; i++) p[at + i] = (uint8_t)"0123456789abcdef"[(r >> (i * 5)) & 15];
+        char *c = lu_cstr(full);
+        int fd = 0;
+        if (is_dir) {
+            fd = mkdir(c, 0700);
+        } else {
+            int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+            flags |= O_NOFOLLOW;
+#endif
+            fd = open(c, flags, 0600);
+        }
+        int saved = errno;
+        lu_free(c);
+        if (fd >= 0 && !is_dir) close(fd);
+        if (fd >= 0 || (is_dir && fd == 0)) {
+            *out = full;
+            return true;
+        }
+        errno = saved;
+        if (errno != EEXIST) break;
+    }
+    *err = lu_error_from_errno("cannot create", full);
+    lu_str_release(full);
+    return false;
+}
+
+static bool lu_fs_make_temp(lu_str dir, lu_str prefix, lu_str *out, lu_error *err) { return lu_fs_make_temp_any(dir, prefix, false, out, err); }
+
+static bool lu_fs_make_temp_dir(lu_str dir, lu_str prefix, lu_str *out, lu_error *err) { return lu_fs_make_temp_any(dir, prefix, true, out, err); }
+
+/* ---------------------------------------------------------- open files */
+/*
+ * `File` of `std/fs` (M25) is a struct of Lu that holds an id from this table. An id is a 62-bit
+ * serial that is never used twice: opening a file takes the next one (scrambled, so ids are not
+ * guessable and a `File{h: 7, at: ""}` written by hand finds nothing), and closing it takes the
+ * entry out of the table. A copy of the struct (`clone()`), or an id kept after `close`, finds "the
+ * file is closed": it never touches a file that opened later, and a descriptor is never closed twice.
+ * The table is plain malloc, as the journals are: an open file at the end of the process is not a
+ * leak (the process closes it; the buffered text of a file that is open when the program ends with
+ * `os.exit` or a panic is not written). Every descriptor is `O_CLOEXEC`.
+ *
+ * Every entry has its own lock, held for the whole of an operation, and entries are never freed
+ * (a closed one waits for the next open). So a clone that reads in one task while the original is
+ * closed in another is safe: `close` waits for the read to finish (a read on a pipe that has no
+ * data holds it until some arrives), and the read after it finds the file closed.
+ * Reads and writes check the capabilities of the frame that does them against the path as it was
+ * resolved when the file was opened; closing needs none (a release).
+ */
+
+#define LU_FILE_BUF 65536
+#define LU_FILE_ID_MASK ((((uint64_t)1) << 62) - 1)
+#define LU_FILE_MAX 1048576 /* open files at once */
+
+typedef struct lu_file {
+    pthread_mutex_t mu;
+    int fd;
+    uint64_t id;               /* 0 while the entry is free */
+    struct lu_file *hnext;     /* the next entry of the same bucket */
+    struct lu_file *next_free; /* the next free entry, while this one is free */
+    bool open;
+    bool writing;
+    char *path; /* as the program gave it, for messages */
+    char *abs;  /* resolved when it was opened, for the capability checks */
+    int64_t line;
+    uint8_t *rbuf;
+    int64_t rcap, rpos, rend;
+    bool eof;
+    uint8_t *wbuf;
+    int64_t wlen;
+} lu_file;
+
+static lu_file **lu_file_buckets = NULL; /* a chain per bucket, a power of two of them */
+static int64_t lu_file_nbuckets = 0, lu_file_live = 0;
+static lu_file *lu_file_free_list = NULL;
+static uint64_t lu_file_serial = 0;
+static pthread_mutex_t lu_files_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* The next id: a counter that starts somewhere unpredictable, times an odd number modulo 2^62
+ * (a bijection, so no id repeats before 2^62 opens, and none is 0). The table lock is held. */
+static uint64_t lu_file_next_id(void) {
+    if (lu_file_serial == 0) lu_file_serial = lu_fs_random() & LU_FILE_ID_MASK;
+    lu_file_serial = (lu_file_serial + 1) & LU_FILE_ID_MASK;
+    uint64_t id = (lu_file_serial * 0x9E3779B97F4A7C15ull) & LU_FILE_ID_MASK;
+    return id ? id : 1;
+}
+
+/* The entry of `h`, locked, if it is open: NULL otherwise. The entry is found under the table lock
+ * and then locked on its own, so the id is checked again once it is: `close` and `open` change it
+ * under that lock. Every caller that gets one unlocks it. */
+static lu_file *lu_file_get(int64_t h) {
+    if (h <= 0) return NULL;
+    uint64_t id = (uint64_t)h;
+    pthread_mutex_lock(&lu_files_mu);
+    lu_file *f = NULL;
+    if (lu_file_nbuckets) {
+        for (f = lu_file_buckets[id & (uint64_t)(lu_file_nbuckets - 1)]; f && f->id != id; f = f->hnext) {
+        }
+    }
+    pthread_mutex_unlock(&lu_files_mu);
+    if (!f) return NULL;
+    pthread_mutex_lock(&f->mu);
+    if (!f->open || f->id != id) {
+        pthread_mutex_unlock(&f->mu);
+        return NULL;
+    }
+    return f;
+}
+
+/* Puts `f` in the table (the table lock is held). */
+static void lu_file_link(lu_file *f) {
+    if (lu_file_live >= 2 * lu_file_nbuckets) {
+        int64_t nb = lu_file_nbuckets ? lu_file_nbuckets * 2 : 64;
+        lu_file **nbk = calloc((size_t)nb, sizeof(lu_file *));
+        for (int64_t i = 0; i < lu_file_nbuckets; i++) {
+            for (lu_file *e = lu_file_buckets[i], *next; e; e = next) {
+                next = e->hnext;
+                e->hnext = nbk[e->id & (uint64_t)(nb - 1)];
+                nbk[e->id & (uint64_t)(nb - 1)] = e;
+            }
+        }
+        free(lu_file_buckets);
+        lu_file_buckets = nbk;
+        lu_file_nbuckets = nb;
+    }
+    lu_file **b = &lu_file_buckets[f->id & (uint64_t)(lu_file_nbuckets - 1)];
+    f->hnext = *b;
+    *b = f;
+    lu_file_live++;
+}
+
+/* Takes `f` out of the table and makes it free (the table lock is held). */
+static void lu_file_unlink(lu_file *f) {
+    lu_file **b = &lu_file_buckets[f->id & (uint64_t)(lu_file_nbuckets - 1)];
+    while (*b != f) b = &(*b)->hnext;
+    *b = f->hnext;
+    lu_file_live--;
+    f->hnext = NULL;
+    f->id = 0;
+    f->next_free = lu_file_free_list;
+    lu_file_free_list = f;
+}
+
+/* Opens a file for reading, or for writing (truncating it, or at its end when `append`). */
+static bool lu_file_open(lu_str path, bool writing, bool append, int64_t *out, lu_error *err) {
+    if (lu_fs_denied(writing ? "fs.write" : "fs.read", path, err)) return false;
+    const char *verb = writing && !append ? "cannot create " : "cannot open ";
+    if (lu_fs_nul(verb, path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_file_open(fk, path, writing, append, out, err);
+    }
+    char *c = lu_cstr(path);
+    int flags = (writing ? (O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC)) : O_RDONLY) | O_CLOEXEC;
+    int fd = open(c, flags, 0666);
+    int saved = errno;
+    lu_free(c);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno(writing && !append ? "cannot create" : "cannot open", path);
+        return false;
+    }
+    struct stat st;
+    if (!writing && fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = EISDIR;
+        *err = lu_error_from_errno("cannot open", path);
+        return false;
+    }
+    char *abs = lu_path_abs(path);
+    char *abs_copy = strdup(abs);
+    lu_free(abs);
+    char *path_copy = malloc((size_t)path.len + 1);
+    if (path.len > 0) memcpy(path_copy, path.ptr, (size_t)path.len);
+    path_copy[path.len] = '\0';
+    pthread_mutex_lock(&lu_files_mu);
+    lu_file *f = lu_file_free_list;
+    if (f) {
+        lu_file_free_list = f->next_free;
+        f->next_free = NULL;
+    } else if (lu_file_live < LU_FILE_MAX) {
+        f = calloc(1, sizeof(lu_file));
+        pthread_mutex_init(&f->mu, NULL);
+    }
+    pthread_mutex_unlock(&lu_files_mu);
+    if (f) {
+        /* The entry is private to this call until it is linked: it is in no chain, and its old id was 0. */
+        pthread_mutex_lock(&f->mu);
+        f->fd = fd;
+        f->open = true;
+        f->writing = writing;
+        f->path = path_copy;
+        f->abs = abs_copy;
+        f->line = 0;
+        f->rpos = f->rend = 0;
+        f->eof = false;
+        f->wlen = 0;
+        pthread_mutex_lock(&lu_files_mu);
+        f->id = lu_file_next_id();
+        lu_file_link(f);
+        *out = (int64_t)f->id;
+        pthread_mutex_unlock(&lu_files_mu);
+        pthread_mutex_unlock(&f->mu);
+    }
+    if (!f) {
+        close(fd);
+        free(path_copy);
+        free(abs_copy);
+        *err = lu_durable_note("cannot open ", path, ": too many open files");
+        return false;
+    }
+    return true;
+}
+
+static bool lu_file_open_read(lu_str path, int64_t *out, lu_error *err) { return lu_file_open(path, false, false, out, err); }
+
+static bool lu_file_open_write(lu_str path, bool append, int64_t *out, lu_error *err) { return lu_file_open(path, true, append, out, err); }
+
+/* The open file for an operation, or NULL with `err` set: the file is closed, it is open the other
+ * way, or the frame that does this may not (SPEC §10). `verb` is "cannot read " or "cannot write ".
+ * The file comes back locked: the caller ends with `LU_FILE_DONE(f, result)`. */
+static lu_file *lu_file_use(int64_t h, lu_str path, bool write, lu_error *err) {
+    const char *verb = write ? "cannot write " : "cannot read ";
+    lu_file *f = lu_file_get(h);
+    if (!f) {
+        *err = lu_durable_note(verb, path, ": the file is closed");
+        return NULL;
+    }
+    if (f->writing != write) {
+        *err = lu_durable_note(verb, path, write ? ": the file is open for reading" : ": the file is open for writing");
+        pthread_mutex_unlock(&f->mu);
+        return NULL;
+    }
+    if (lu_caps_top) {
+        lu_caps *c = lu_caps_deny_res(lu_caps_top, write ? "fs.write" : "fs.read", path, f->abs);
+        if (c) {
+            *err = lu_caps_error(c, write ? "write" : "read", path, write ? "`fs.write(\"...\")`" : "`fs.read(\"...\")`");
+            pthread_mutex_unlock(&f->mu);
+            return NULL;
+        }
+    }
+    return f;
+}
+
+/* The result is worked out first, then the lock goes: the operation runs under it. */
+#define LU_FILE_DONE(f, ok) ({ bool lu_done_ = (ok); pthread_mutex_unlock(&(f)->mu); lu_done_; })
+
+/* Sends the buffered text to the system. What fails is dropped: the error is reported once. */
+static bool lu_file_flush_buf(lu_file *f, lu_error *err) {
+    if (f->wlen == 0) return true;
+    bool ok = lu_durable_write_all(f->fd, f->wbuf, (size_t)f->wlen);
+    int saved = errno;
+    f->wlen = 0;
+    if (!ok) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot write", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+    }
+    return ok;
+}
+
+static bool lu_file_put(lu_file *f, const uint8_t *p, int64_t n, lu_error *err) {
+    if (!f->wbuf) f->wbuf = malloc(LU_FILE_BUF);
+    if (f->wlen + n > LU_FILE_BUF && !lu_file_flush_buf(f, err)) return false;
+    if (n >= LU_FILE_BUF) {
+        if (!lu_durable_write_all(f->fd, p, (size_t)n)) {
+            *err = lu_error_from_errno("cannot write", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+            return false;
+        }
+        return true;
+    }
+    if (n > 0) memcpy(f->wbuf + f->wlen, p, (size_t)n);
+    f->wlen += n;
+    return true;
+}
+
+static bool lu_file_write(int64_t h, lu_str path, lu_str text, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_write(h, path, text.ptr, text.len, err);
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_put(f, text.ptr, text.len, err));
+}
+
+static bool lu_file_write_bytes(int64_t h, lu_str path, const uint8_t *items, int64_t n, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_write(h, path, items, n, err);
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_put(f, items, n, err));
+}
+
+static bool lu_file_flush(int64_t h, lu_str path, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_flush(h, path, err);
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_flush_buf(f, err));
+}
+
+/* Flushes, then waits until the bytes are on the disk (`F_FULLFSYNC` on macOS, as a durable journal does). */
+static bool lu_file_sync(int64_t h, lu_str path, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_flush(h, path, err);
+    lu_file *f = lu_file_use(h, path, true, err);
+    if (!f) return false;
+    if (!lu_file_flush_buf(f, err)) return LU_FILE_DONE(f, false);
+    if (!lu_durable_sync(f->fd)) {
+        *err = lu_error_from_errno("cannot sync", path);
+        return LU_FILE_DONE(f, false);
+    }
+    return LU_FILE_DONE(f, true);
+}
+
+/* Flushes and closes. A file that is closed already, or an id from before it was, is fine: the
+ * operation is the same for `close` and for `drop`, and it needs no capability. */
+static bool lu_file_close(int64_t h, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_close(h);
+    lu_file *f = lu_file_get(h);
+    if (!f) return true;
+    bool ok = true;
+    if (f->writing) ok = lu_file_flush_buf(f, err);
+    if (close(f->fd) != 0 && ok && f->writing) {
+        ok = false;
+        *err = lu_error_from_errno("cannot write", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+    }
+    free(f->path);
+    free(f->abs);
+    free(f->rbuf);
+    free(f->wbuf);
+    f->path = f->abs = NULL;
+    f->rbuf = f->wbuf = NULL;
+    f->rcap = f->rpos = f->rend = f->wlen = 0;
+    f->open = false;
+    f->fd = -1;
+    pthread_mutex_lock(&lu_files_mu); /* the entry's lock first, then the table's, always */
+    lu_file_unlink(f);
+    pthread_mutex_unlock(&lu_files_mu);
+    return LU_FILE_DONE(f, ok);
+}
+
+/* Reads more into the buffer: 1 if bytes came, 0 at the end of the file, -1 for an error (in `err`). */
+static int lu_file_fill(lu_file *f, lu_error *err) {
+    if (f->eof) return 0;
+    if (!f->rbuf) {
+        f->rcap = LU_FILE_BUF;
+        f->rbuf = malloc((size_t)f->rcap);
+    }
+    if (f->rpos == f->rend) f->rpos = f->rend = 0;
+    if (f->rend == f->rcap && f->rpos > 0) {
+        memmove(f->rbuf, f->rbuf + f->rpos, (size_t)(f->rend - f->rpos));
+        f->rend -= f->rpos;
+        f->rpos = 0;
+    }
+    if (f->rend == f->rcap) {
+        f->rcap *= 2;
+        f->rbuf = realloc(f->rbuf, (size_t)f->rcap);
+    }
+    ssize_t r;
+    do r = read(f->fd, f->rbuf + f->rend, (size_t)(f->rcap - f->rend)); while (r < 0 && errno == EINTR);
+    if (r < 0) {
+        *err = lu_error_from_errno("cannot read", (lu_str){(const uint8_t *)f->path, (int64_t)strlen(f->path), NULL});
+        return -1;
+    }
+    if (r == 0) {
+        f->eof = true;
+        return 0;
+    }
+    f->rend += r;
+    return 1;
+}
+
+/* Drops the rest of the current line (up to and with its `\n`), after a line that was too long. */
+static void lu_file_skip_line(lu_file *f) {
+    lu_error ignored = {0};
+    for (;;) {
+        const uint8_t *nl = f->rend > f->rpos ? memchr(f->rbuf + f->rpos, '\n', (size_t)(f->rend - f->rpos)) : NULL;
+        if (nl) {
+            f->rpos = nl - f->rbuf + 1;
+            return;
+        }
+        f->rpos = f->rend;
+        if (lu_file_fill(f, &ignored) <= 0) return;
+    }
+}
+
+/* A line without its `\n` (and `\r`); `some` is false at the end of the file. With `max` > 0 a line
+ * of more than `max` bytes is an error (and the rest of it is skipped); with 0 there is no limit,
+ * and a file of one huge line is read into memory whole. */
+static bool lu_file_read_line_in(lu_file *f, lu_str path, int64_t max, bool *some, lu_str *out, lu_error *err) {
+    int64_t off = 0, len = 0, used = 0;
+    for (;;) {
+        int64_t avail = f->rend - f->rpos;
+        const uint8_t *nl = avail > off ? memchr(f->rbuf + f->rpos + off, '\n', (size_t)(avail - off)) : NULL;
+        if (nl) {
+            len = nl - (f->rbuf + f->rpos);
+            used = len + 1;
+            break;
+        }
+        if (max > 0 && avail > max + 1) { /* more than `max` bytes and a possible `\r`, and no end yet */
+            lu_file_skip_line(f);
+            f->line++;
+            int64_t m = path.len + 96;
+            lu_str s = lu_str_new(m);
+            s.len = snprintf((char *)s.ptr, (size_t)m, "cannot read `%.*s`: the line is longer than %lld bytes", (int)path.len, (const char *)path.ptr, (long long)max);
+            *err = (lu_error){s};
+            return false;
+        }
+        off = avail;
+        int r = lu_file_fill(f, err);
+        if (r < 0) return false;
+        if (r == 0) {
+            avail = f->rend - f->rpos;
+            if (avail == 0) {
+                *some = false;
+                return true;
+            }
+            len = used = avail;
+            break;
+        }
+    }
+    const uint8_t *line = f->rbuf + f->rpos;
+    int64_t shown = len;
+    if (shown > 0 && line[shown - 1] == '\r') shown--;
+    f->line++;
+    if (max > 0 && shown > max) {
+        f->rpos += used;
+        int64_t m = path.len + 96;
+        lu_str s = lu_str_new(m);
+        s.len = snprintf((char *)s.ptr, (size_t)m, "cannot read `%.*s`: the line is longer than %lld bytes", (int)path.len, (const char *)path.ptr, (long long)max);
+        *err = (lu_error){s};
+        return false;
+    }
+    if (!lu_utf8_valid(line, shown)) {
+        f->rpos += used;
+        int64_t m = path.len + 64;
+        lu_str s = lu_str_new(m);
+        s.len = snprintf((char *)s.ptr, (size_t)m, "cannot read `%.*s`: line %lld is not valid UTF-8", (int)path.len, (const char *)path.ptr, (long long)f->line);
+        *err = (lu_error){s};
+        return false;
+    }
+    lu_str s = lu_str_new(shown);
+    if (shown > 0) memcpy((uint8_t *)s.ptr, line, (size_t)shown);
+    f->rpos += used;
+    *some = true;
+    *out = s;
+    return true;
+}
+
+static bool lu_file_read_line(int64_t h, lu_str path, int64_t max, bool *some, lu_str *out, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_read(1, h, path, max, some, out, NULL, NULL, err);
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_read_line_in(f, path, max, some, out, err));
+}
+
+/* Fills the buffer until it holds more than `max` bytes, or the file ends; how many bytes are there. */
+static int64_t lu_file_want(lu_file *f, int64_t max, lu_error *err) {
+    for (;;) {
+        int64_t avail = f->rend - f->rpos;
+        if (avail > max) return avail;
+        int r = lu_file_fill(f, err);
+        if (r < 0) return -1;
+        if (r == 0) return f->rend - f->rpos;
+    }
+}
+
+/* Up to `max` bytes as text, cut at a character boundary. An incomplete character at the end of what is
+ * read waits for the next call, and `max` smaller than the first character gives that whole character. */
+static bool lu_file_read_in(lu_file *f, lu_str path, int64_t max, lu_str *out, lu_error *err);
+static bool lu_file_read(int64_t h, lu_str path, int64_t max, lu_str *out, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_read(2, h, path, max, NULL, out, NULL, NULL, err);
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_read_in(f, path, max, out, err));
+}
+
+static bool lu_file_read_in(lu_file *f, lu_str path, int64_t max, lu_str *out, lu_error *err) {
+    if (max <= 0) {
+        *err = lu_durable_note("cannot read ", path, ": the count must be positive");
+        return false;
+    }
+    int64_t avail = lu_file_want(f, max, err);
+    if (avail < 0) return false;
+    int64_t n = avail > max ? max : avail;
+    const uint8_t *p = f->rbuf + f->rpos;
+    if (n < avail) {
+        while (n > 0 && (p[n] & 0xC0) == 0x80) n--;
+        if (n == 0) {
+            n = 1;
+            while (n < avail && (p[n] & 0xC0) == 0x80) n++;
+        }
+    }
+    if (!lu_utf8_valid(p, n)) {
+        f->rpos += n;
+        *err = lu_durable_note("cannot read ", path, ": the file is not valid UTF-8");
+        return false;
+    }
+    lu_str s = lu_str_new(n);
+    if (n > 0) memcpy((uint8_t *)s.ptr, p, (size_t)n);
+    f->rpos += n;
+    *out = s;
+    return true;
+}
+
+/* Up to `max` bytes (fewer only at the end of the file), in a block the caller frees. */
+static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, uint8_t **items, int64_t *count, lu_error *err);
+static bool lu_file_read_bytes(int64_t h, lu_str path, int64_t max, uint8_t **items, int64_t *count, lu_error *err) {
+    if (h >= LU_FAKE_H) return lu_fake_file_read(3, h, path, max, NULL, NULL, items, count, err);
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    return LU_FILE_DONE(f, lu_file_read_bytes_in(f, path, max, items, count, err));
+}
+
+static bool lu_file_read_bytes_in(lu_file *f, lu_str path, int64_t max, uint8_t **items, int64_t *count, lu_error *err) {
+    if (max <= 0) {
+        *err = lu_durable_note("cannot read ", path, ": the count must be positive");
+        return false;
+    }
+    int64_t avail = lu_file_want(f, max, err);
+    if (avail < 0) return false;
+    int64_t n = avail > max ? max : avail;
+    uint8_t *out = lu_alloc(n > 0 ? n : 1);
+    for (int64_t i = 0; i < n; i++) out[i] = f->rbuf[f->rpos + i];
+    f->rpos += n;
+    *items = out;
+    *count = n;
+    return true;
+}
+
+/* What `std/fs`' `metadata` is made of:[kind (0 file, 1 directory, 2 link, 3 other), size, milliseconds
+ * since 1970 of the last change of the content], in a block the caller frees with `lu_free`. `follow`
+ * false is `link_metadata`: the last name is not followed, and the capability is checked on the entry. */
+static bool lu_fs_stat(lu_str path, bool follow, int64_t **items, int64_t *count, lu_error *err) {
+    if (follow ? lu_fs_denied("fs.read", path, err) : lu_fs_denied_entry("fs.read", path, err)) return false;
+    if (lu_fs_nul("cannot inspect ", path, err)) return false;
+    {
+        lu_fake *fk;
+        if (lu_fake_fs_on(&fk)) return lu_fake_fs_stat(fk, path, items, count, err);
+    }
+    char *c = follow ? lu_cstr(path) : lu_cstr_entry(path);
+    struct stat st;
+    int r = follow ? stat(c, &st) : lstat(c, &st);
+    int saved = errno;
+    lu_free(c);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot inspect", path);
+        return false;
+    }
+#ifdef __APPLE__
+    struct timespec mt = st.st_mtimespec;
+#else
+    struct timespec mt = st.st_mtim;
+#endif
+    int64_t *out = lu_alloc(3 * (int64_t)sizeof(int64_t));
+    out[0] = S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3;
+    out[1] = (int64_t)st.st_size;
+    out[2] = (int64_t)mt.tv_sec * 1000 + (int64_t)(mt.tv_nsec / 1000000);
+    *items = out;
+    *count = 3;
+    return true;
+}
+
+/* ------------------------------------------------- the fake file system */
+/*
+ * What every file native of `std/fs` does when the test has fake files (`fake.file`, `fake.dir`):
+ * the same, in memory and on the keys of `lu_fake_key` (the text of the path worked out, links do not
+ * exist), with the errors the system gives (`ENOENT`, `ENOTDIR`, `EISDIR`, `EEXIST`, `ENOTEMPTY`).
+ * A directory is there if it was declared or something is inside it; the root and the current directory
+ * always are. The callers have checked the capabilities and the NUL bytes, so these do neither.
+ * Each operation holds the lock of the fake from start to end, so it is atomic for the test's tasks.
+ */
+
+static lu_fake_item *lu_fake_find_locked(lu_fake *f, int64_t kind, lu_str key) {
+    lu_fake_item *hit = NULL;
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == kind && lu_fake_same(it->a, key)) hit = it;
+    }
+    return hit;
+}
+
+static bool lu_fake_isdir_locked(lu_fake *f, lu_str key) {
+    if (key.len == 0 || (key.len == 1 && key.ptr[0] == '/')) return true;
+    for (lu_fake_item *it = f->head; it; it = it->next) {
+        if (it->kind == LU_FK_DIR && lu_fake_same(it->a, key)) return true;
+        if ((it->kind == LU_FK_FILE || it->kind == LU_FK_DIR) && lu_fake_inside(key, it->a)) return true;
+    }
+    return false;
+}
+
+static bool lu_fake_isfile_locked(lu_fake *f, lu_str key) { return lu_fake_find_locked(f, LU_FK_FILE, key) != NULL; }
+
+/* Why `key` is not there: a file is in the way (ENOTDIR) or nothing is (ENOENT). */
+static int lu_fake_missing_locked(lu_fake *f, lu_str key) {
+    for (int64_t i = 1; i < key.len; i++) {
+        if (key.ptr[i] != '/') continue;
+        lu_str up = {key.ptr, i, NULL};
+        if (lu_fake_isfile_locked(f, up)) return ENOTDIR;
+    }
+    return ENOENT;
+}
+
+/* What is wrong with the directory a new entry `key` would be in: 0 if nothing. */
+static int lu_fake_parent_errno_locked(lu_fake *f, lu_str key) {
+    int64_t slash = -1;
+    for (int64_t i = 0; i < key.len; i++) {
+        if (key.ptr[i] == '/') slash = i;
+    }
+    lu_str parent = slash < 0 ? (lu_str){0} : slash == 0 ? (lu_str){key.ptr, 1, NULL} : (lu_str){key.ptr, slash, NULL};
+    if (lu_fake_isdir_locked(f, parent)) return 0;
+    if (lu_fake_isfile_locked(f, parent)) return ENOTDIR;
+    return lu_fake_missing_locked(f, key);
+}
+
+static void lu_fake_unlink_locked(lu_fake *f, lu_fake_item *dead) {
+    lu_fake_item *prev = NULL;
+    for (lu_fake_item *it = f->head; it; prev = it, it = it->next) {
+        if (it != dead) continue;
+        if (prev) prev->next = it->next;
+        else f->head = it->next;
+        if (f->tail == it) f->tail = prev;
+        lu_str_release(it->a);
+        lu_str_release(it->b);
+        lu_str_release(it->c);
+        lu_free(it);
+        return;
+    }
+}
+
+/* The directories above `key` that are there only because something is inside them become real ones, so
+ * they stay when that goes (the real file system keeps a directory when its last entry is removed). */
+static void lu_fake_keep_parents_locked(lu_fake *f, lu_str key) {
+    for (int64_t i = 1; i < key.len; i++) {
+        if (key.ptr[i] != '/') continue;
+        lu_str up = {key.ptr, i, NULL};
+        if (!lu_fake_find_locked(f, LU_FK_DIR, up)) lu_fake_push_locked(f, LU_FK_DIR, up, (lu_str){0}, (lu_str){0}, 0);
+    }
+}
+
+/* Takes every file and directory with this key (and, with `below`, inside it) away. */
+static void lu_fake_drop_locked(lu_fake *f, lu_str key, bool below) {
+    for (lu_fake_item *it = f->head, *next; it; it = next) {
+        next = it->next;
+        if (it->kind != LU_FK_FILE && it->kind != LU_FK_DIR) continue;
+        if (lu_fake_same(it->a, key) || (below && lu_fake_inside(key, it->a))) lu_fake_unlink_locked(f, it);
+    }
+}
+
+static bool lu_fake_fail(const char *what, lu_str path, int code, lu_error *err) {
+    errno = code;
+    *err = lu_error_from_errno(what, path);
+    return false;
+}
+
+/* Sets what is in a file, creating it (the caller has looked at its directory). */
+static void lu_fake_put_locked(lu_fake *f, lu_str key, lu_str content, bool append) {
+    lu_fake_item *at = lu_fake_find_locked(f, LU_FK_FILE, key);
+    if (!at) {
+        lu_fake_push_locked(f, LU_FK_FILE, key, (lu_str){0}, content, 1);
+        return;
+    }
+    if (append && at->c.len > 0) {
+        lu_str joined = lu_str_new(at->c.len + content.len);
+        memcpy((uint8_t *)joined.ptr, at->c.ptr, (size_t)at->c.len);
+        if (content.len > 0) memcpy((uint8_t *)joined.ptr + at->c.len, content.ptr, (size_t)content.len);
+        lu_str_release(at->c);
+        at->c = joined;
+    } else {
+        lu_str_release(at->c);
+        at->c = lu_fake_dup(content);
+    }
+    at->n = 1;
+    at->m = lu_clock_ms();
+}
+
+static bool lu_fake_fs_read(lu_fake *f, lu_str path, lu_str *out, lu_error *err) {
+    lu_str key = lu_fake_key(path);
+    lu_fake_lock(f);
+    lu_fake_item *at = lu_fake_find_locked(f, LU_FK_FILE, key);
+    int code = at ? 0 : lu_fake_isdir_locked(f, key) ? EISDIR : lu_fake_missing_locked(f, key);
+    if (at) *out = lu_fake_dup(at->c);
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    return at ? true : lu_fake_fail("cannot read", path, code, err);
+}
+
+static bool lu_fake_fs_read_bytes(lu_fake *f, lu_str path, uint8_t **items, int64_t *count, lu_error *err) {
+    lu_str text = {0};
+    if (!lu_fake_fs_read(f, path, &text, err)) return false;
+    uint8_t *buf = lu_alloc(text.len > 0 ? text.len : 1);
+    if (text.len > 0) memcpy(buf, text.ptr, (size_t)text.len);
+    *items = buf;
+    *count = text.len;
+    lu_str_release(text);
+    return true;
+}
+
+static bool lu_fake_fs_write(lu_fake *f, lu_str path, lu_str content, bool append, lu_error *err) {
+    lu_str key = lu_fake_key(path);
+    lu_fake_lock(f);
+    int code = lu_fake_isdir_locked(f, key) && !lu_fake_isfile_locked(f, key) ? EISDIR : lu_fake_parent_errno_locked(f, key);
+    if (code == 0) lu_fake_put_locked(f, key, content, append);
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    return code == 0 ? true : lu_fake_fail("cannot write", path, code, err);
+}
+
+static bool lu_fake_fs_exists(lu_fake *f, lu_str path) {
+    lu_str key = lu_fake_key(path);
+    lu_fake_lock(f);
+    bool yes = lu_fake_isfile_locked(f, key) || lu_fake_isdir_locked(f, key);
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    return yes;
+}
+
+static int lu_fake_name_order(const void *a, const void *b) {
+    const lu_str *x = a, *y = b;
+    int64_t n = x->len < y->len ? x->len : y->len;
+    int c = n > 0 ? memcmp(x->ptr, y->ptr, (size_t)n) : 0;
+    if (c != 0) return c;
+    return (x->len > y->len) - (x->len < y->len);
+}
+
+/* The names inside a directory: the first part of what is under it, sorted, each once. */
+static bool lu_fake_fs_list(lu_fake *f, lu_str path, lu_str **names, int64_t *count, lu_error *err) {
+    lu_str dir = lu_fake_key(path);
+    int64_t skip = dir.len == 0 ? 0 : (dir.len == 1 && dir.ptr[0] == '/') ? 1 : dir.len + 1;
+    int64_t cap = 16, n = 0;
+    lu_str *items = lu_alloc(cap * (int64_t)sizeof(lu_str));
+    lu_fake_lock(f);
+    int code = lu_fake_isfile_locked(f, dir) ? ENOTDIR : lu_fake_isdir_locked(f, dir) ? 0 : lu_fake_missing_locked(f, dir);
+    for (lu_fake_item *it = f->head; it && code == 0; it = it->next) {
+        if (it->kind != LU_FK_FILE && it->kind != LU_FK_DIR) continue;
+        if (!lu_fake_inside(dir, it->a)) continue;
+        lu_str rest = {it->a.ptr + skip, it->a.len - skip, NULL};
+        int64_t end = 0;
+        while (end < rest.len && rest.ptr[end] != '/') end++;
+        lu_str name = {rest.ptr, end, NULL};
+        bool seen = false;
+        for (int64_t i = 0; i < n && !seen; i++) seen = lu_fake_same(items[i], name);
+        if (seen) continue;
+        if (n == cap) {
+            items = lu_realloc(items, cap * 2 * (int64_t)sizeof(lu_str));
+            cap *= 2;
+        }
+        items[n++] = lu_fake_dup(name);
+    }
+    lu_fake_unlock(f);
+    lu_str_release(dir);
+    if (code != 0) {
+        for (int64_t i = 0; i < n; i++) lu_str_release(items[i]);
+        lu_free(items);
+        return lu_fake_fail("cannot list", path, code, err);
+    }
+    qsort(items, (size_t)n, sizeof(lu_str), lu_fake_name_order);
+    *names = items;
+    *count = n;
+    return true;
+}
+
+static bool lu_fake_fs_create_dir(lu_fake *f, lu_str path, bool all, lu_error *err) {
+    lu_str key = lu_fake_key(path);
+    lu_fake_lock(f);
+    int code = 0;
+    if (all) {
+        for (int64_t i = 1; i <= key.len && code == 0; i++) {
+            if (i < key.len && key.ptr[i] != '/') continue;
+            lu_str up = {key.ptr, i, NULL};
+            if (lu_fake_isfile_locked(f, up)) code = i == key.len ? EEXIST : ENOTDIR;
+        }
+        if (code == 0 && !lu_fake_isdir_locked(f, key)) lu_fake_push_locked(f, LU_FK_DIR, key, (lu_str){0}, (lu_str){0}, 0);
+    } else if (lu_fake_isfile_locked(f, key) || lu_fake_isdir_locked(f, key)) {
+        code = EEXIST;
+    } else {
+        code = lu_fake_parent_errno_locked(f, key);
+        if (code == 0) lu_fake_push_locked(f, LU_FK_DIR, key, (lu_str){0}, (lu_str){0}, 0);
+    }
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    return code == 0 ? true : lu_fake_fail("cannot create", path, code, err);
+}
+
+/* mode 0 `remove` (a file), 1 `remove_dir` (an empty directory), 2 `remove_all`. */
+static bool lu_fake_fs_remove(lu_fake *f, lu_str path, int mode, lu_error *err) {
+    lu_str key = lu_fake_key(path);
+    bool top = key.len == 0 || (key.len == 1 && key.ptr[0] == '/');
+    bool dots = (key.len == 2 && key.ptr[0] == '.' && key.ptr[1] == '.') || (key.len >= 3 && memcmp(key.ptr + key.len - 3, "/..", 3) == 0);
+    if (mode == 2 && (top || dots)) {
+        lu_str_release(key);
+        *err = lu_durable_note("cannot remove ", path, ": it is the root, `.` or `..`");
+        return false;
+    }
+    lu_fake_lock(f);
+    int code = 0;
+    bool is_dir_error = false;
+    bool is_file = lu_fake_isfile_locked(f, key);
+    bool is_dir = !is_file && lu_fake_isdir_locked(f, key);
+    if (is_file || is_dir) lu_fake_keep_parents_locked(f, key);
+    if (mode == 0) {
+        if (is_file) lu_fake_drop_locked(f, key, false);
+        else if (is_dir) is_dir_error = true;
+        else code = lu_fake_missing_locked(f, key);
+    } else if (mode == 1) {
+        if (is_file) code = ENOTDIR;
+        else if (!is_dir) code = lu_fake_missing_locked(f, key);
+        else if (top) code = EBUSY;
+        else {
+            for (lu_fake_item *it = f->head; it && code == 0; it = it->next) {
+                if ((it->kind == LU_FK_FILE || it->kind == LU_FK_DIR) && lu_fake_inside(key, it->a)) code = ENOTEMPTY;
+            }
+            if (code == 0) lu_fake_drop_locked(f, key, false);
+        }
+    } else {
+        lu_fake_drop_locked(f, key, true);
+    }
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    if (is_dir_error) {
+        *err = lu_durable_note("cannot remove ", path, ": it is a directory (use `fs.remove_dir` or `fs.remove_all`)");
+        return false;
+    }
+    return code == 0 ? true : lu_fake_fail("cannot remove", path, code, err);
+}
+
+static bool lu_fake_fs_rename(lu_fake *f, lu_str from, lu_str to, lu_error *err) {
+    lu_str a = lu_fake_key(from), b = lu_fake_key(to);
+    lu_fake_lock(f);
+    int code = 0;
+    bool file = lu_fake_isfile_locked(f, a);
+    bool dir = !file && lu_fake_isdir_locked(f, a);
+    bool top = a.len == 0 || (a.len == 1 && a.ptr[0] == '/');
+    if (!file && !dir) {
+        code = lu_fake_missing_locked(f, a);
+    } else if (top) {
+        code = EBUSY;
+    } else if (!lu_fake_same(a, b)) {
+        code = lu_fake_parent_errno_locked(f, b);
+        bool to_file = lu_fake_isfile_locked(f, b);
+        bool to_dir = !to_file && lu_fake_isdir_locked(f, b);
+        if (code == 0 && file && to_dir) code = EISDIR;
+        if (code == 0 && dir && to_file) code = ENOTDIR;
+        if (code == 0 && dir && lu_fake_inside(a, b)) code = EINVAL;
+        if (code == 0 && dir && to_dir) {
+            for (lu_fake_item *it = f->head; it && code == 0; it = it->next) {
+                if ((it->kind == LU_FK_FILE || it->kind == LU_FK_DIR) && lu_fake_inside(b, it->a)) code = ENOTEMPTY;
+            }
+        }
+        if (code == 0) {
+            lu_fake_keep_parents_locked(f, a);
+            lu_fake_drop_locked(f, b, false); /* what `to` replaces: a file, or an empty directory */
+            int64_t now = lu_clock_ms();
+            for (lu_fake_item *it = f->head; it; it = it->next) {
+                if (it->kind != LU_FK_FILE && it->kind != LU_FK_DIR) continue;
+                if (!lu_fake_same(it->a, a) && !lu_fake_inside(a, it->a)) continue;
+                lu_buf nk = {0};
+                lu_buf_raw(&nk, b);
+                if (it->a.len > a.len) lu_buf_put(&nk, it->a.ptr + a.len, it->a.len - a.len);
+                lu_str_release(it->a);
+                it->a = lu_buf_str(&nk);
+                it->m = now;
+            }
+        }
+    }
+    lu_fake_unlock(f);
+    lu_str_release(a);
+    lu_str_release(b);
+    if (code == 0) return true;
+    errno = code;
+    *err = lu_error_from_errno2("cannot rename", from, to);
+    return false;
+}
+
+static bool lu_fake_fs_copy(lu_fake *f, lu_str from, lu_str to, lu_error *err) {
+    lu_str a = lu_fake_key(from), b = lu_fake_key(to);
+    lu_fake_lock(f);
+    lu_fake_item *src = lu_fake_find_locked(f, LU_FK_FILE, a);
+    int code = src ? 0 : lu_fake_isdir_locked(f, a) ? EISDIR : lu_fake_missing_locked(f, a);
+    if (code == 0) code = lu_fake_isdir_locked(f, b) && !lu_fake_isfile_locked(f, b) ? EISDIR : lu_fake_parent_errno_locked(f, b);
+    if (code == 0) {
+        lu_str text = lu_fake_dup(src->c);
+        lu_fake_put_locked(f, b, text, false);
+        lu_str_release(text);
+    }
+    lu_fake_unlock(f);
+    lu_str_release(a);
+    lu_str_release(b);
+    if (code == 0) return true;
+    errno = code;
+    *err = lu_error_from_errno2("cannot copy", from, to);
+    return false;
+}
+
+/* `dir/<prefix><12 hex digits>`: the digits count up in the test, so a run gives the same names. */
+static bool lu_fake_fs_temp(lu_fake *f, lu_str dir, lu_str prefix, bool is_dir, lu_str *out, lu_error *err) {
+    lu_str base = dir.len == 0 ? LU_STR(".", 1) : dir;
+    lu_str dkey = lu_fake_key(base);
+    lu_str tmp = lu_fs_temp_dir();
+    lu_str tkey = lu_fake_key(tmp);
+    bool real_tmp = lu_fake_same(dkey, tkey); /* the system's temporary directory is there, as it is for any program */
+    lu_str_release(tmp);
+    lu_str_release(tkey);
+    lu_fake_lock(f);
+    int code = real_tmp || lu_fake_isdir_locked(f, dkey) ? 0 : lu_fake_isfile_locked(f, dkey) ? ENOTDIR : lu_fake_missing_locked(f, dkey);
+    lu_buf full = {0};
+    if (code == 0) {
+        char digits[16];
+        snprintf(digits, sizeof digits, "%012llx", (unsigned long long)++f->temp_seq);
+        lu_buf_raw(&full, base);
+        if (base.ptr[base.len - 1] != '/') lu_buf_put(&full, "/", 1);
+        lu_buf_raw(&full, prefix);
+        lu_buf_put(&full, digits, 12);
+        lu_str name = lu_buf_view(&full);
+        lu_str key = lu_fake_key(name);
+        lu_fake_push_locked(f, is_dir ? LU_FK_DIR : LU_FK_FILE, key, (lu_str){0}, (lu_str){0}, is_dir ? 0 : 1);
+        lu_str_release(key);
+    }
+    lu_fake_unlock(f);
+    lu_str_release(dkey);
+    if (code == 0) {
+        *out = lu_buf_str(&full);
+        return true;
+    }
+    return lu_fake_fail("cannot create", dir, code, err);
+}
+
+/* `metadata` and `link_metadata`: [kind, size, last change in ms]. */
+static bool lu_fake_fs_stat(lu_fake *f, lu_str path, int64_t **items, int64_t *count, lu_error *err) {
+    lu_str key = lu_fake_key(path);
+    lu_fake_lock(f);
+    lu_fake_item *at = lu_fake_find_locked(f, LU_FK_FILE, key);
+    int64_t kind = at ? 0 : 1, size = at ? at->c.len : 0, when = at ? at->m : lu_clock_ms();
+    bool dir = !at && lu_fake_isdir_locked(f, key);
+    if (dir) {
+        for (lu_fake_item *it = f->head; it; it = it->next) {
+            if ((it->kind == LU_FK_FILE || it->kind == LU_FK_DIR) && (lu_fake_same(it->a, key) || lu_fake_inside(key, it->a)) && it->m > 0) when = it->m;
+        }
+    }
+    int code = at || dir ? 0 : lu_fake_missing_locked(f, key);
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    if (code != 0) return lu_fake_fail("cannot inspect", path, code, err);
+    int64_t *out = lu_alloc(3 * (int64_t)sizeof(int64_t));
+    out[0] = kind;
+    out[1] = size;
+    out[2] = when;
+    *items = out;
+    *count = 3;
+    return true;
+}
+
+/* ---- open files: the id says which handle of the fake, and the operations work on the file as it is */
+
+static lu_fake_h *lu_fake_h_get_locked(lu_fake *f, int64_t h) {
+    if (h < LU_FAKE_H) return NULL;
+    int64_t i = (h & ~LU_FAKE_H) - 1;
+    if (i < 0 || i >= f->nhandles || !f->handles[i].open) return NULL;
+    return &f->handles[i];
+}
+
+static bool lu_fake_file_open(lu_fake *f, lu_str path, bool writing, bool append, int64_t *out, lu_error *err) {
+    lu_str key = lu_fake_key(path);
+    lu_fake_lock(f);
+    const char *verb = writing && !append ? "cannot create" : "cannot open";
+    lu_fake_item *at = lu_fake_find_locked(f, LU_FK_FILE, key);
+    int code = 0;
+    if (!writing) {
+        code = at ? 0 : lu_fake_isdir_locked(f, key) ? EISDIR : lu_fake_missing_locked(f, key);
+    } else {
+        code = at ? 0 : lu_fake_isdir_locked(f, key) ? EISDIR : lu_fake_parent_errno_locked(f, key);
+        if (code == 0) lu_fake_put_locked(f, key, (lu_str){0}, append);
+    }
+    if (code == 0) {
+        if (f->nhandles == f->caphandles) {
+            f->caphandles = f->caphandles ? f->caphandles * 2 : 8;
+            f->handles = lu_realloc(f->handles, f->caphandles * (int64_t)sizeof(lu_fake_h));
+        }
+        lu_fake_h *h = &f->handles[f->nhandles++];
+        h->key = lu_fake_dup(key);
+        h->writing = writing;
+        h->open = true;
+        h->pos = 0;
+        *out = LU_FAKE_H | f->nhandles;
+    }
+    lu_fake_unlock(f);
+    lu_str_release(key);
+    return code == 0 ? true : lu_fake_fail(verb, path, code, err);
+}
+
+/* The open handle for an operation (the fake is locked), or NULL with `err` set. */
+static lu_fake_h *lu_fake_file_use_locked(lu_fake *f, int64_t h, lu_str path, bool write, lu_error *err) {
+    lu_fake_h *e = lu_fake_h_get_locked(f, h);
+    const char *verb = write ? "cannot write " : "cannot read ";
+    if (!e) {
+        *err = lu_durable_note(verb, path, ": the file is closed");
+        return NULL;
+    }
+    if (e->writing != write) {
+        *err = lu_durable_note(verb, path, write ? ": the file is open for reading" : ": the file is open for writing");
+        return NULL;
+    }
+    return e;
+}
+
+static bool lu_fake_file_write(int64_t h, lu_str path, const uint8_t *p, int64_t n, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        *err = lu_durable_note("cannot write ", path, ": the file is closed");
+        return false;
+    }
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    lu_fake_lock(f);
+    lu_fake_h *e = lu_fake_file_use_locked(f, h, path, true, err);
+    if (e) {
+        lu_str text = {p, n, NULL};
+        lu_fake_put_locked(f, e->key, text, true);
+    }
+    lu_fake_unlock(f);
+    return e != NULL;
+}
+
+static bool lu_fake_file_flush(int64_t h, lu_str path, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        *err = lu_durable_note("cannot write ", path, ": the file is closed");
+        return false;
+    }
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    lu_fake_lock(f);
+    lu_fake_h *e = lu_fake_file_use_locked(f, h, path, true, err);
+    lu_fake_unlock(f);
+    return e != NULL;
+}
+
+static bool lu_fake_file_close(int64_t h) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) return true;
+    lu_fake_lock(f);
+    lu_fake_h *e = lu_fake_h_get_locked(f, h);
+    if (e) e->open = false;
+    lu_fake_unlock(f);
+    return true;
+}
+
+/* What is left of the file from the read position: `line` 1 reads a line, 2 reads text, 3 reads bytes. */
+static bool lu_fake_file_read(int mode, int64_t h, lu_str path, int64_t max, bool *some, lu_str *out, uint8_t **items, int64_t *count, lu_error *err) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        *err = lu_durable_note("cannot read ", path, ": the file is closed");
+        return false;
+    }
+    if (lu_fs_denied("fs.read", path, err)) return false;
+    if (mode != 1 && max <= 0) {
+        *err = lu_durable_note("cannot read ", path, ": the count must be positive");
+        return false;
+    }
+    lu_fake_lock(f);
+    lu_fake_h *e = lu_fake_file_use_locked(f, h, path, false, err);
+    bool ok = e != NULL;
+    if (ok) {
+        lu_fake_item *at = lu_fake_find_locked(f, LU_FK_FILE, e->key);
+        const uint8_t *data = at ? at->c.ptr : NULL;
+        int64_t len = at ? at->c.len : 0;
+        int64_t avail = e->pos < len ? len - e->pos : 0;
+        const uint8_t *p = data ? data + e->pos : NULL;
+        if (mode == 1) {
+            const uint8_t *nl = avail > 0 ? memchr(p, '\n', (size_t)avail) : NULL;
+            int64_t used = nl ? (nl - p) + 1 : avail, text = nl ? used - 1 : avail;
+            int64_t shown = text > 0 && p[text - 1] == '\r' ? text - 1 : text;
+            if (avail == 0) {
+                *some = false;
+            } else if (max > 0 && shown > max) {
+                e->pos += used;
+                lu_buf m = {0};
+                lu_buf_cstr(&m, "cannot read `");
+                lu_buf_raw(&m, path);
+                lu_buf_cstr(&m, "`: the line is longer than ");
+                char digits[24];
+                snprintf(digits, sizeof digits, "%lld", (long long)max);
+                lu_buf_cstr(&m, digits);
+                lu_buf_cstr(&m, " bytes");
+                *err = (lu_error){lu_buf_str(&m)};
+                ok = false;
+            } else if (!lu_utf8_valid(p, shown)) {
+                int64_t line = 1;
+                for (int64_t i = 0; i < e->pos; i++) line += data[i] == '\n';
+                e->pos += used;
+                lu_buf m = {0};
+                lu_buf_cstr(&m, "cannot read `");
+                lu_buf_raw(&m, path);
+                char digits[48];
+                snprintf(digits, sizeof digits, "`: line %lld is not valid UTF-8", (long long)line);
+                lu_buf_cstr(&m, digits);
+                *err = (lu_error){lu_buf_str(&m)};
+                ok = false;
+            } else {
+                lu_str s = lu_str_new(shown);
+                if (shown > 0) memcpy((uint8_t *)s.ptr, p, (size_t)shown);
+                e->pos += used;
+                *some = true;
+                *out = s;
+            }
+        } else {
+            int64_t n = avail > max ? max : avail;
+            if (mode == 2 && n < avail) {
+                while (n > 0 && (p[n] & 0xC0) == 0x80) n--;
+                if (n == 0) {
+                    n = 1;
+                    while (n < avail && (p[n] & 0xC0) == 0x80) n++;
+                }
+            }
+            if (mode == 2 && !lu_utf8_valid(p, n)) {
+                e->pos += n;
+                *err = lu_durable_note("cannot read ", path, ": the file is not valid UTF-8");
+                ok = false;
+            } else if (mode == 2) {
+                lu_str s = lu_str_new(n);
+                if (n > 0) memcpy((uint8_t *)s.ptr, p, (size_t)n);
+                e->pos += n;
+                *out = s;
+            } else {
+                uint8_t *buf = lu_alloc(n > 0 ? n : 1);
+                if (n > 0) memcpy(buf, p, (size_t)n);
+                e->pos += n;
+                *items = buf;
+                *count = n;
+            }
+        }
+    }
+    lu_fake_unlock(f);
+    return ok;
+}
+
 static bool lu_os_env(lu_str name, lu_str *out) {
+    if (memchr(name.ptr, 0, (size_t)name.len)) return false; /* `SAFE\0SECRET` would match `SAFE*` and read `SAFE` */
     if (lu_caps_deny("env", name)) return false;
+    {
+        lu_fake *fk = lu_fake_cur();
+        if (fk && fk->env_on) return lu_fake_env(fk, name, out);
+    }
     char *cname = lu_cstr(name);
     const char *value = getenv(cname);
     lu_free(cname);
@@ -2401,6 +4839,17 @@ __attribute__((noreturn)) static void lu_os_exit(int64_t code) {
         fprintf(stderr, "panic: %.*s\n", (int)e.message.len, (const char *)e.message.ptr);
         exit(LU_PANIC_EXIT);
     }
+#if defined(LU_TESTING) && defined(LU_UNWIND)
+    /* Under `lu test` the tests run in tasks, and the runner (the main thread)
+     * is the code that ends the program with the result: a test that exits
+     * must not make the run look like it passed, so it fails the run. */
+    if (lu_catchable) {
+        lu_abnormal_exit = 1;
+        fflush(stdout);
+        fprintf(stderr, "panic: os.exit(%lld) called in a test\n", (long long)code);
+        exit(LU_PANIC_EXIT);
+    }
+#endif
     lu_abnormal_exit = 1;
     fflush(stdout);
     exit((int)code);
@@ -2418,6 +4867,29 @@ static lu_error lu_error_from_msg(const char *verb, lu_str what, const char *why
     return (lu_error){lu_buf_str(&b)};
 }
 
+static bool lu_cancel_armed(void);
+static bool lu_cancel_io(void);
+
+#ifndef LU_WASM
+/* After a cancel, with SIGTERM sent to the process group of `pid`: reaps `pid` (SIGKILL to
+ * the group after two seconds), then kills whatever of the group is left. */
+static void lu_reap_killed(pid_t pid, int *status) {
+    int64_t start = lu_now_ms();
+    bool hard = false;
+    for (;;) {
+        pid_t w = waitpid(pid, status, WNOHANG);
+        if (w == pid || (w < 0 && errno != EINTR)) break;
+        if (!hard && lu_now_ms() - start > 2000) {
+            kill(-pid, SIGKILL);
+            hard = true;
+        }
+        struct timespec nap = {0, 1000000};
+        nanosleep(&nap, NULL);
+    }
+    kill(-pid, SIGKILL);
+}
+#endif
+
 /* Runs `program` (looked up in PATH when it has no slash) with `args`, waits
  * for it and gives its exit status; a program ended by a signal gives 128 plus
  * the signal number, as a shell does. Its standard streams are ours. */
@@ -2426,6 +4898,10 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
     if (c) {
         *err = lu_caps_error(c, "run", program, "`process(\"...\")`");
         return false;
+    }
+    {
+        int faked = lu_fake_run(program, args, nargs, code, err);
+        if (faked) return faked == 1;
     }
 #ifdef LU_WASM
     (void)args;
@@ -2463,7 +4939,11 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
     sigaddset(&dfl, SIGPIPE);
     posix_spawnattr_setsigmask(&attr, &none);
     posix_spawnattr_setsigdefault(&attr, &dfl);
-    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    /* A task that can be cancelled runs the program in a process group of its own, so that
+     * a cancel reaches what the program started too. */
+    bool armed = lu_cancel_armed();
+    if (armed) posix_spawnattr_setpgroup(&attr, 0);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | (armed ? POSIX_SPAWN_SETPGROUP : 0));
     pid_t pid;
     int rc = posix_spawnp(&pid, argv[0], NULL, &attr, argv, environ);
     posix_spawnattr_destroy(&attr);
@@ -2475,10 +4955,35 @@ static bool lu_os_run(lu_str program, const lu_str *args, int64_t nargs, int64_t
         return false;
     }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) {
-            *err = lu_error_from_errno("cannot wait for", program);
-            return false;
+    if (!armed) {
+        while (waitpid(pid, &status, 0) < 0) {
+            if (errno != EINTR) {
+                *err = lu_error_from_errno("cannot wait for", program);
+                return false;
+            }
+        }
+    } else {
+        /* A task under a token polls (the naps start short, so a quick program is not
+         * slowed down), and a cancel stops the program and what it started: SIGTERM to its
+         * process group, SIGKILL after two seconds. */
+        long nap_us = 100;
+        for (;;) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid) break;
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                *err = lu_error_from_errno("cannot wait for", program);
+                return false;
+            }
+            if (lu_cancel_io()) {
+                kill(-pid, SIGTERM);
+                lu_reap_killed(pid, &status);
+                *err = (lu_error){0};
+                return false; /* the cancel is recorded: the check after the call leaves */
+            }
+            struct timespec nap = {0, nap_us * 1000};
+            nanosleep(&nap, NULL);
+            if (nap_us < 10000) nap_us *= 2;
         }
     }
     *code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
@@ -2514,8 +5019,10 @@ static void lu_io_write(lu_str s) {
 
 static void lu_io_eprint(lu_str s) {
     fflush(stdout);
+    flockfile(stderr); /* one line at a time, also from several tasks */
     if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stderr);
     fputc('\n', stderr);
+    funlockfile(stderr);
 }
 
 /* ---------------------------------------------------------------- hashing */
@@ -2597,8 +5104,22 @@ static void lu_notify(void) {
 #endif
 }
 
-/* With the lock held: waits for the next notification. */
+/* The fake clock of a test (`lu_fake_sleep`): a task that waits for something else counts as idle,
+ * and when every task of the test is idle or asleep the clock moves to the next wake-up time. */
+static lu_fake *lu_fake_idle_enter(void);
+static void lu_fake_idle_leave(lu_fake *f, int64_t epoch);
+
+/* With the lock held: waits for the next notification, as a task that is idle on the fake clock. */
+static void lu_wait_raw(void);
 static void lu_wait(void) {
+    lu_fake *fk = lu_fake_idle_enter();
+    int64_t epoch = lu_epoch;
+    lu_wait_raw();
+    if (fk) lu_fake_idle_leave(fk, epoch);
+}
+
+/* With the lock held: waits for the next notification. */
+static void lu_wait_raw(void) {
     int64_t epoch = lu_epoch;
     lu_awake--;
     lu_asleep++;
@@ -2653,7 +5174,353 @@ static int64_t lu_deadline(int64_t ms) {
     return lu_now_ms() + (ms < 0 ? 0 : ms > year ? year : ms);
 }
 
+#ifdef LU_UNWIND
+/* ------------------------------------------------------- cancellation */
+/*
+ * SPEC §9, "Cancellation". A cancelled task unwinds like a panicked one, with a
+ * record of kind 1, and only at a *cancellation point*: a wait of the runtime
+ * that calls `lu_cancel_point`, or `task.check()`. Nothing is interrupted
+ * in between. Every task and every `scope` has a token; a token is cancelled
+ * when it, or one of its parents, was fired or passed its deadline, so
+ * cancelling a task cancels what it spawned, and a scope's tasks can be
+ * cancelled without the scope's own code (whose chain starts at the task's
+ * token, not at the scope's).
+ */
+typedef struct lu_cancel {
+    int64_t rc;
+    struct lu_cancel *parent; /* counted */
+    int64_t flag;             /* atomic: 0, or the reason (LU_CANCEL_*) of the first request */
+    int64_t deadline_ms;      /* 0: none; a scope's time budget */
+} lu_cancel;
+
+enum { LU_CANCEL_NONE, LU_CANCEL_ASKED, LU_CANCEL_SIBLING, LU_CANCEL_SCOPE, LU_CANCEL_TIME };
+
+/* This task's token (NULL in `main`, which cannot be cancelled), and the token
+ * a task spawned now gets as its parent: the innermost open `scope`'s, else this task's. */
+static __thread lu_cancel *lu_cancel_self = NULL;
+static __thread lu_cancel *lu_cancel_cur = NULL;
+/* Above 0 while the task runs the closure of `Mutex.with`: no point fires there. */
+static __thread int64_t lu_cancel_mask = 0;
+/* Atomic: how many tokens were ever fired or given a deadline. While 0, every
+ * check is one load. */
+static int64_t lu_cancel_any = 0;
+
+static lu_cancel *lu_cancel_new(lu_cancel *parent) {
+    lu_cancel *t = lu_alloc(sizeof *t);
+    t->rc = 1;
+    t->parent = parent;
+    if (parent) __atomic_add_fetch(&parent->rc, 1, __ATOMIC_RELAXED);
+    t->flag = 0;
+    t->deadline_ms = 0;
+    return t;
+}
+
+static void lu_cancel_release(lu_cancel *t) {
+    while (t && __atomic_sub_fetch(&t->rc, 1, __ATOMIC_ACQ_REL) == 0) {
+        lu_cancel *parent = t->parent;
+        lu_free(t);
+        t = parent;
+    }
+}
+
+/* Asks the task or scope of `t`, and everything under it, to stop. Idempotent;
+ * the first reason stays. Every waiter wakes (the epoch) and looks at its chain. */
+static void lu_cancel_fire(lu_cancel *t, int64_t reason) {
+    if (!t) return;
+    int64_t none = 0;
+    if (!__atomic_compare_exchange_n(&t->flag, &none, reason, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    __atomic_add_fetch(&lu_cancel_any, 1, __ATOMIC_ACQ_REL);
+    lu_lock();
+    lu_notify();
+    lu_unlock();
+}
+
+/* A deadline on a scope's token (before its tasks exist). */
+static void lu_cancel_set_deadline(lu_cancel *t, int64_t ms) {
+    t->deadline_ms = ms;
+    __atomic_add_fetch(&lu_cancel_any, 1, __ATOMIC_ACQ_REL);
+}
+
+/* The reason this task is cancelled, or 0: not now, while it is masked (inside
+ * `Mutex.with`, in a `drop` that runs during an unwind) or unwinding already. */
+static int64_t lu_cancel_reason(void) {
+    if (__builtin_expect(__atomic_load_n(&lu_cancel_any, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    if (!lu_catchable || lu_cancel_mask > 0 || lu_pan_hold || lu_pan_cur) return 0;
+    int64_t now = 0;
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        int64_t f = __atomic_load_n(&t->flag, __ATOMIC_ACQUIRE);
+        if (f) return f;
+        if (t->deadline_ms) {
+            if (!now) now = lu_clock_ms(); /* a scope's deadline is on the clock of its test */
+            if (now >= t->deadline_ms) return LU_CANCEL_TIME;
+        }
+    }
+    return 0;
+}
+
+/* The nearest deadline on the chain of this task, or 0. */
+static int64_t lu_cancel_deadline(void) {
+    if (__builtin_expect(__atomic_load_n(&lu_cancel_any, __ATOMIC_ACQUIRE) == 0, 1)) return 0;
+    /* Under a fake clock the deadlines are fake time, which no real wait ends: advancing the
+     * clock wakes the waiters instead (`lu_fake_clock_op`), and they look at their chain. */
+    lu_fake *fk = lu_fake_cur();
+    if (fk && fk->clock_on) return 0;
+    int64_t d = 0;
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        if (t->deadline_ms && (!d || t->deadline_ms < d)) d = t->deadline_ms;
+    }
+    return d;
+}
+
+/* Records a cancel as the record of this task's unwind. */
+static void lu_pan_cancel(int64_t reason) {
+    static const char *why[] = {"", "", ": a task of its scope panicked", ": the code of its scope panicked", ": the budget ran out of time"};
+    char msg[128];
+    int n = snprintf(msg, sizeof msg, "task cancelled%s", why[reason < 0 || reason > LU_CANCEL_TIME ? 0 : reason]);
+    lu_panic_rec *p = lu_alloc(sizeof *p);
+    p->msg = lu_pan_copy((const uint8_t *)msg, n);
+    p->site = 0;
+    p->note = (lu_str){0};
+    p->kind = 1;
+    lu_pan_cur = p;
+    __atomic_fetch_add(&lu_pan_any, 1, __ATOMIC_RELAXED);
+}
+
+/* A cancellation point: true (the cancel is recorded) when this task must
+ * unwind now. The caller returns a harmless value, as after a panic. */
+static bool lu_cancel_point(void) {
+    int64_t r = lu_cancel_reason();
+    if (!r) return false;
+    lu_pan_cancel(r);
+    return true;
+}
+
+/* With the lock held: waits for a notification, or for the first deadline that
+ * ends the wait (the task's chain of tokens, and `deadline` when it is not 0).
+ * False when `deadline` is what ended it. */
+static bool lu_wait_c(int64_t deadline) {
+    int64_t cd = lu_cancel_deadline();
+    if (!cd && !deadline) {
+        lu_wait();
+        return true;
+    }
+    if (!cd || (deadline && deadline <= cd)) return lu_wait_until(deadline);
+    lu_wait_until(cd);
+    return true; /* the token's deadline: the caller looks at its chain */
+}
+
+static void lu_cancel_enter(lu_cancel *t) {
+    lu_cancel_self = lu_cancel_cur = t;
+    lu_cancel_mask = 0;
+}
+
+static void lu_cancel_mask_enter(void) { lu_cancel_mask++; }
+static void lu_cancel_mask_leave(void) { lu_cancel_mask--; }
+
+/* `task.cancelled()` and `task.check()`. */
+static bool lu_task_cancelled(void) {
+    if (!lu_cancel_self) return false;
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        if (__atomic_load_n(&t->flag, __ATOMIC_ACQUIRE)) return true;
+        if (t->deadline_ms && lu_clock_ms() >= t->deadline_ms) return true;
+    }
+    return false;
+}
+static void lu_task_check(void) { (void)lu_cancel_point(); }
+/* A task that runs under a token waits for I/O in short slices, so a cancel ends the wait. */
+static bool lu_cancel_armed(void) { return lu_cancel_self && lu_catchable; }
+/* A cancellation point of blocking I/O: true when the task was cancelled (the cancel is recorded). */
+static bool lu_cancel_io(void) { return lu_cancel_armed() && lu_cancel_point(); }
+#else
+static bool lu_task_cancelled(void) { return false; }
+static void lu_task_check(void) {}
+static bool lu_cancel_armed(void) { return false; }
+static bool lu_cancel_io(void) { return false; }
+#endif
+
+static int64_t lu_fake_clock_op(int64_t op, int64_t ms);
+
+/* ---- the fake clock is virtual time
+ *
+ * A sleep under a fake clock takes no time, and it does not add its length to the clock: it
+ * waits until the clock of the test gets to `now + d` (its deadline, fixed when it starts).
+ * Nothing moves the clock but `fake.advance` and this rule: when every task of the test is
+ * asleep on the clock or blocked on something else of the test (a join, a channel, a mutex),
+ * the clock jumps to the earliest deadline among the sleepers, and those whose deadline it
+ * reached wake. So sleepers wake in the order of their deadlines (equal ones together), the
+ * clock reads exactly the deadline when they do, and a later one waits for the earlier ones.
+ * A task of the test that is running (not blocked) holds the clock where it is; so does one
+ * blocked on I/O or on a timed wait, which counts as running.
+ * The count of tasks is the ones the test spawned that have not ended, plus the test's own
+ * task until it returns. Everything here is done with the lock of the scheduler. */
+
+/* With the lock held: the waiters that were counted idle in an older epoch have been woken. */
+static void lu_fake_norm(lu_fake *f) {
+    if (f->idle_epoch != lu_epoch) {
+        f->idle = 0;
+        f->idle_epoch = lu_epoch;
+    }
+}
+
+/* With the lock held: moves the clock to the earliest limit among the sleepers if every task of the
+ * test is idle (`extra` counts the caller, who is about to wait), and wakes those that reached it. */
+static void lu_fake_settle(lu_fake *f, int64_t extra) {
+    if (!f->sleepers) return;
+    lu_fake_norm(f);
+    int64_t n = lu_test_live(f->tag) + (f->ended ? 0 : 1);
+    int64_t asleep = f->idle + extra;
+    int64_t first = 0;
+    for (lu_fake_sleeper *s = f->sleepers; s; s = s->next) {
+        if (s->woken) continue;
+        asleep++;
+        if (!first || s->limit < first) first = s->limit;
+    }
+    if (first == 0 || asleep < n) return;
+    int64_t now = __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+    if (first > now) {
+        __atomic_store_n(&f->clock_ms, first, __ATOMIC_RELEASE);
+        now = first;
+    }
+    for (lu_fake_sleeper *s = f->sleepers; s; s = s->next) {
+        if (!s->woken && s->limit <= now) s->woken = true;
+    }
+    lu_notify();
+}
+
+/* A task is about to wait on a plain wait (the lock is held): it is idle for the clock. */
+static lu_fake *lu_fake_idle_enter(void) {
+    lu_fake *f = lu_fake_cur();
+    if (!f || !f->clock_on) return NULL;
+    lu_fake_settle(f, 1);
+    lu_fake_norm(f);
+    f->idle++;
+    return f;
+}
+
+static void lu_fake_idle_leave(lu_fake *f, int64_t epoch) {
+    if (f->idle_epoch == epoch && f->idle > 0) f->idle--;
+}
+
+/* A task of the test ended (it has been counted out already). */
+static void lu_fake_task_ended(lu_fake *f) {
+    if (!f || !f->clock_on) return;
+    lu_lock();
+    lu_fake_settle(f, 0);
+    lu_unlock();
+}
+
+/* The test's own task returned: only the tasks it spawned are left. */
+static void lu_fake_owner_left(lu_fake *f) {
+    lu_lock();
+    f->ended = true;
+    if (f->clock_on) lu_fake_settle(f, 0);
+    lu_unlock();
+}
+
+/* The nearest time on the clock of this task at which its scope's budget cancels it, or 0. */
+static int64_t lu_fake_chain_deadline(void) {
+    int64_t d = 0;
+#ifdef LU_UNWIND
+    for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+        if (t->deadline_ms && (!d || t->deadline_ms < d)) d = t->deadline_ms;
+    }
+#endif
+    return d;
+}
+
+/* A sleep under a fake clock, as above (a cancel or a scope's deadline stops it, as for a real sleep). */
+static bool lu_fake_sleep(int64_t ms) {
+    lu_fake *f = lu_fake_cur();
+    if (!f || !f->clock_on) return false;
+#ifdef LU_UNWIND
+    if (lu_cancel_self && lu_catchable && lu_cancel_point()) return true;
+#endif
+    if (ms > 0) {
+        lu_fake_sleeper s = {0};
+        lu_lock();
+        int64_t until = __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+        if (ms > INT64_MAX - until) until = INT64_MAX;
+        else until += ms;
+        int64_t cd = lu_fake_chain_deadline();
+        s.deadline = until;
+        s.limit = cd && cd < until ? cd : until;
+        s.next = f->sleepers;
+        f->sleepers = &s;
+        bool cancelled = false;
+        for (;;) {
+            int64_t now = __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+            if (now >= s.deadline) break;
+#ifdef LU_UNWIND
+            if (lu_cancel_self && lu_catchable && lu_cancel_reason()) {
+                cancelled = true;
+                break;
+            }
+#endif
+            if (s.woken) { /* woken for its scope's deadline, which does not cancel it here: wait for its own */
+                s.woken = false;
+                s.limit = s.deadline;
+            }
+            lu_fake_settle(f, 0);
+            if (s.woken) continue;
+            lu_wait_raw();
+        }
+        for (lu_fake_sleeper **p = &f->sleepers; *p; p = &(*p)->next) {
+            if (*p == &s) {
+                *p = s.next;
+                break;
+            }
+        }
+        lu_fake_settle(f, 0); /* it is no longer a sleeper: the others may be the only ones left */
+        lu_unlock();
+#ifdef LU_UNWIND
+        if (cancelled && lu_cancel_point()) return true;
+#else
+        (void)cancelled;
+#endif
+    }
+#ifdef LU_WASM_TASKS
+    lu_sched_sleep(0);
+#elif !defined(LU_WASM)
+    sched_yield();
+#endif
+    return true;
+}
+
 static void lu_sleep_ms(int64_t ms) {
+    if (lu_fake_sleep(ms)) return;
+#ifdef LU_UNWIND
+    /* A task sleeps on the same wait as everything else, so a cancel wakes it. */
+    if (lu_cancel_self && lu_catchable) {
+        if (lu_cancel_point()) return;
+        if (ms <= 0) {
+#ifdef LU_WASM_TASKS
+            lu_sched_sleep(0);
+#endif
+            return;
+        }
+        int64_t end = lu_deadline(ms);
+#ifdef LU_WASM_TASKS
+        lu_lock();
+        while (lu_now_ms() < end) {
+            if (lu_cancel_point()) break;
+            lu_wait_c(end);
+        }
+        lu_unlock();
+#else
+        /* Not on the shared condition variable (every notification would wake every
+         * sleeper): short naps, looking at the token between them. */
+        for (;;) {
+            int64_t left = end - lu_now_ms();
+            if (left <= 0) break;
+            if (lu_cancel_point()) break;
+            if (left > 10) left = 10;
+            struct timespec nap = {0, (long)left * 1000000};
+            nanosleep(&nap, NULL);
+        }
+#endif
+        return;
+    }
+#endif
 #ifdef LU_WASM_TASKS
     lu_sched_sleep(ms); /* other tasks run meanwhile; 0 only lets them run */
     return;
@@ -2672,6 +5539,7 @@ typedef struct {
     lu_caps *caps;
     lu_str key; /* the spawner's `durable.key()` */
     lu_bframe *budget; /* and its budgets */
+    int64_t test; /* and its test (`lu test`) */
 } lu_task_boot;
 
 static void *lu_task_boot_run(void *p) {
@@ -2681,10 +5549,16 @@ static void *lu_task_boot_run(void *p) {
     lu_task_key_cur = boot->key; /* so does the count of the key */
     lu_budget_base = boot->budget; /* and that of the budgets */
     lu_budget_top = lu_budget_base;
+    int64_t test = boot->test;
+    lu_test_cur = test;
     void *(*run)(void *) = boot->run;
     void *arg = boot->arg;
     lu_free(boot);
     void *result = run(arg);
+    lu_fake *fk = lu_fake_cur(); /* a task of a test with a fake clock: the others may be waiting for it */
+    lu_test_cur = 0;
+    lu_test_live_add(test, -1);
+    lu_fake_task_ended(fk);
     lu_caps_thread_end(); /* the task normally did it in lu_task_finish */
     return result;
 }
@@ -2782,10 +5656,13 @@ typedef struct {
     void *arg;
     lu_caps *caps_top, *caps_base; /* these are per thread natively */
     lu_str key;                    /* so is the key of `durable.key()` */
+    int64_t test;                  /* and the test of `lu test` */
     lu_bframe *budget_top, *budget_base; /* and the budgets */
 #ifdef LU_UNWIND
     lu_panic_rec *pan_cur, *pan_hold; /* and the panic it unwinds with */
     bool catchable;
+    lu_cancel *cancel_self, *cancel_cur; /* and its cancellation tokens */
+    int64_t cancel_mask;
 #endif
 } lu_wtask;
 
@@ -3005,12 +5882,16 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         lu_caps_top = t->caps_top;
         lu_caps_base = t->caps_base;
         lu_task_key_cur = t->key;
+        lu_test_cur = t->test;
         lu_budget_top = t->budget_top;
         lu_budget_base = t->budget_base;
 #ifdef LU_UNWIND
         lu_pan_cur = t->pan_cur;
         lu_pan_hold = t->pan_hold;
         lu_catchable = t->catchable;
+        lu_cancel_self = t->cancel_self;
+        lu_cancel_cur = t->cancel_cur;
+        lu_cancel_mask = t->cancel_mask;
 #endif
         lu_depth = t->depth;
         lu_stack_floor = t->floor;
@@ -3026,14 +5907,21 @@ __attribute__((noinline, export_name("lu_sched_loop"))) void lu_sched_loop(void)
         t->caps_top = lu_caps_top;
         t->caps_base = lu_caps_base;
         t->key = lu_task_key_cur;
+        t->test = lu_test_cur;
+        lu_test_cur = 0;
         t->budget_top = lu_budget_top;
         t->budget_base = lu_budget_base;
 #ifdef LU_UNWIND
         t->pan_cur = lu_pan_cur;
         t->pan_hold = lu_pan_hold;
         t->catchable = lu_catchable;
+        t->cancel_self = lu_cancel_self;
+        t->cancel_cur = lu_cancel_cur;
+        t->cancel_mask = lu_cancel_mask;
         lu_pan_cur = lu_pan_hold = NULL;
         lu_catchable = false; /* the loop itself is not a task */
+        lu_cancel_self = lu_cancel_cur = NULL;
+        lu_cancel_mask = 0;
 #endif
         t->depth = lu_depth;
         if (t->parked) {
@@ -3086,14 +5974,14 @@ int main(int argc, char **argv) {
 /* A busy loop on the clock polls too. */
 static int64_t lu_time_now_ms(void) {
     LU_POLL();
-    return lu_now_ms();
+    return lu_clock_ms();
 }
 #elif defined(LU_WASM)
 static int64_t lu_task_id(void) { return 0; } /* one task */
 LU_NORETURN static void lu_stack_overflow(void) { lu_wpanic("stack overflow"); }
-static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
+static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #else
-static int64_t lu_time_now_ms(void) { return lu_now_ms(); }
+static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #endif
 
 #if !defined(LU_WASM) && !defined(LU_WASM_TASKS)
@@ -3126,6 +6014,9 @@ static void *lu_pool_worker(void *first_arg) {
             lu_pan_cur = NULL;
             lu_pan_hold = NULL;
             lu_catchable = false;
+            lu_cancel_self = NULL;
+            lu_cancel_cur = NULL;
+            lu_cancel_mask = 0;
 #endif
             lu_task_boot_run(boot);
             boot = NULL;
@@ -3168,6 +6059,57 @@ static void *lu_pool_worker(void *first_arg) {
 }
 #endif
 
+/* `fake.clock`, `fake.advance` and `fake.now_ms`: op 0 starts the fake clock at `ms`, 1 moves it
+ * forward by `ms` (and wakes the tasks that wait), 2 reads it. A test that never starts a clock
+ * reads 0 and moves nothing. */
+static int64_t lu_fake_clock_op(int64_t op, int64_t ms) {
+    lu_fake *f = lu_fake_cur();
+    if (!f) {
+        lu_fake_say("a fake can only be set up inside a test");
+        return 0;
+    }
+    if (op == 0) {
+        /* The deadlines of the scopes that are open (and the start of their budgets) are on the clock
+         * in force, the real one or the earlier fake one: they move to the new one by the same amount,
+         * so a `scope(Limits{time: 5s})` opened before this call ends 5 seconds on from now. */
+        int64_t delta = ms - lu_clock_ms();
+#ifdef LU_UNWIND
+        for (lu_cancel *t = lu_cancel_self; t; t = t->parent) {
+            if (t->deadline_ms) t->deadline_ms += delta;
+        }
+#endif
+        lu_budget_lock();
+        LU_BUDGETS_EACH(bf) {
+            if (bf->b->active > 0) bf->b->since += delta;
+        }
+        lu_budget_unlock();
+        lu_lock();
+        __atomic_store_n(&f->clock_ms, ms, __ATOMIC_RELEASE);
+        __atomic_store_n(&f->clock_on, true, __ATOMIC_RELEASE);
+        lu_unlock();
+        return ms;
+    }
+    if (!f->clock_on) return 0;
+    if (op == 1) {
+        if (ms < 0) ms = 0;
+        lu_lock();
+        int64_t now = __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+        now = ms > INT64_MAX - now ? INT64_MAX : now + ms;
+        __atomic_store_n(&f->clock_ms, now, __ATOMIC_RELEASE);
+        for (lu_fake_sleeper *s = f->sleepers; s; s = s->next) {
+            if (s->limit <= now) s->woken = true;
+        }
+        lu_notify(); /* the waiters look at the clock again: the sleepers, and the scopes with a deadline */
+        lu_unlock();
+        return now;
+    }
+    return __atomic_load_n(&f->clock_ms, __ATOMIC_ACQUIRE);
+}
+
+/* The real time: what the runner times the tests with, whatever clock a test fakes. */
+static int64_t lu_real_ms(void) { return lu_now_ms(); }
+
+/* (lu_fake_task_ended is defined above, with the clock.) */
 static void lu_task_start(void *(*run)(void *), void *arg) {
 #ifdef LU_WASM_TASKS
     lu_task_boot *boot = lu_alloc(sizeof *boot);
@@ -3176,6 +6118,8 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->caps = lu_caps_retain(lu_caps_top);
     boot->key = lu_str_retain(lu_task_key_cur);
     boot->budget = lu_bframe_retain(lu_budget_top);
+    boot->test = lu_test_cur;
+    lu_test_live_add(lu_test_cur, 1);
     lu_lock();
     lu_awake++;
     lu_unlock();
@@ -3191,11 +6135,13 @@ static void lu_task_start(void *(*run)(void *), void *arg) {
     boot->caps = lu_caps_retain(lu_caps_top);
     boot->key = lu_str_retain(lu_task_key_cur);
     boot->budget = lu_bframe_retain(lu_budget_top);
+    boot->test = lu_test_cur;
+    lu_test_live_add(lu_test_cur, 1);
     lu_lock();
     lu_awake++;
     lu_unlock();
     pthread_mutex_lock(&lu_pool_mu);
-    if (lu_pool_idle > 0 && lu_pool_count < LU_POOL_CAP) {
+    if (lu_pool_idle > lu_pool_count && lu_pool_count < LU_POOL_CAP) {
         lu_pool_q[lu_pool_tail] = boot;
         lu_pool_tail = (lu_pool_tail + 1) % LU_POOL_CAP;
         lu_pool_count++;
@@ -3255,6 +6201,20 @@ static void lu_task_join(bool *done) {
     lu_unlock();
 }
 
+#ifdef LU_UNWIND
+/* `wait()` and `join()` in a task that can be cancelled: a task that is done is
+ * never refused its result, but one that would have to wait gives up if this
+ * task is cancelled. Returns with the cancel recorded and `*done` false then. */
+static void lu_task_wait_c(bool *done) {
+    lu_lock();
+    while (!*done) {
+        if (lu_cancel_point()) break;
+        lu_wait_c(0);
+    }
+    lu_unlock();
+}
+#endif
+
 /* The tasks spawned directly inside a `scope`, joined at its end. In
  * `lu`'s C, a task also holds a count of its task block for the scope
  * (`lu_scope_add2`), released when the scope has seen it done. */
@@ -3267,8 +6227,31 @@ typedef struct {
     /* Takes the panic record of a task of the scope (NULL: it did not panic, or
      * somebody observed it). */
     lu_panic_rec *(**take)(void *);
+    /* The token its tasks hang from, and the one that was current before it opened. */
+    lu_cancel *tok, *prev;
 #endif
 } lu_scope;
+
+#ifdef LU_UNWIND
+/* The scope opens: tasks spawned from now on (by this task) are under its token. */
+static void lu_scope_open(lu_scope *s) {
+    s->prev = lu_cancel_cur;
+    s->tok = lu_cancel_new(lu_cancel_cur);
+    lu_cancel_cur = s->tok;
+}
+
+/* The code of the scope leaves with a panic that is its own (not the cancel of its
+ * task, which reaches the tasks through the chain anyway): the tasks stop too. */
+static void lu_scope_unwound(lu_scope *s) {
+    lu_panic_rec *p = lu_pan_hold ? lu_pan_hold : lu_pan_cur;
+    if (p && p->kind == 0) lu_cancel_fire(s->tok, LU_CANCEL_SCOPE);
+}
+
+/* `scope(Limits{ time: d })`: the budget gives the scope's token a deadline. */
+static void lu_cancel_scope_deadline(int64_t at_ms) {
+    if (lu_cancel_cur && lu_cancel_cur != lu_cancel_self && !lu_cancel_cur->deadline_ms) lu_cancel_set_deadline(lu_cancel_cur, at_ms);
+}
+#endif
 
 static void lu_scope_add2(lu_scope *s, bool *done, void *task, void (*release)(void *)) {
     if (s->len == s->cap) {
@@ -3319,7 +6302,8 @@ static void lu_scope_join(lu_scope *s
     for (int64_t i = 0; i < s->len; i++) {
         lu_panic_rec *p = s->take[i] ? s->take[i](s->task[i]) : NULL;
         if (!p) continue;
-        if (first && !*first) *first = p;
+        /* A cancelled task is not "the first panic": it is reported as nothing. */
+        if (first && !*first && p->kind == 0) *first = p;
         else lu_pan_report(p);
     }
 #endif
@@ -3337,6 +6321,14 @@ static void lu_scope_join(lu_scope *s
     s->take = NULL;
 #endif
     s->len = s->cap = 0;
+#ifdef LU_UNWIND
+    /* Its tasks are done: the scope's token is no longer the parent of new ones. */
+    if (s->tok) {
+        lu_cancel_cur = s->prev;
+        lu_cancel_release(s->tok);
+        s->tok = NULL;
+    }
+#endif
 }
 
 #ifdef LU_UNWIND
@@ -3450,13 +6442,29 @@ static void lu_chan_pop(lu_chan *c, void *out) {
 static void lu_chan_handoff(lu_chan *c) {
     if (c->cap > 0) return;
     int64_t mine = c->sent;
-    while (c->taken < mine) lu_wait();
+    while (c->taken < mine) {
+#ifdef LU_UNWIND
+        /* The value is in the channel already: it stays there. */
+        if (lu_cancel_point()) return;
+        lu_wait_c(0);
+#else
+        lu_wait();
+#endif
+    }
 }
 
 static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
     LU_POLL();
     lu_lock();
     for (;;) {
+#ifdef LU_UNWIND
+        /* Cancelled: the value never entered the channel, so it dies as on a closed one. */
+        if (lu_cancel_point()) {
+            lu_unlock();
+            if (c->drop_item) c->drop_item((void *)value);
+            return;
+        }
+#endif
         if (c->closed) {
             lu_unlock();
             /* The channel owns the value once `send` is called. */
@@ -3465,20 +6473,41 @@ static void lu_chan_send(lu_chan *c, const void *value, int64_t line) {
             return;
         }
         if (lu_chan_can_send(c)) break;
+#ifdef LU_UNWIND
+        lu_wait_c(0);
+#else
         lu_wait();
+#endif
     }
     lu_chan_push(c, value);
     lu_chan_handoff(c);
     lu_unlock();
 }
 
-/* False once the channel is closed and empty. */
+/* False once the channel is closed and empty (or the task was cancelled while it waited). */
 static bool lu_chan_recv(lu_chan *c, void *out) {
     LU_POLL();
     lu_lock();
+#ifdef LU_UNWIND
+    if (lu_cancel_point()) {
+        lu_unlock();
+        return false;
+    }
+#endif
     c->receivers++;
     lu_notify();
-    while (c->len == 0 && !c->closed) lu_wait();
+    while (c->len == 0 && !c->closed) {
+#ifdef LU_UNWIND
+        if (lu_cancel_point()) {
+            c->receivers--;
+            lu_unlock();
+            return false;
+        }
+        lu_wait_c(0);
+#else
+        lu_wait();
+#endif
+    }
     c->receivers--;
     bool ok = c->len > 0;
     if (ok) lu_chan_pop(c, out);
@@ -3519,6 +6548,13 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
     lu_lock();
     int64_t deadline = timeout >= 0 ? lu_deadline(timeout) : 0;
     for (;;) {
+#ifdef LU_UNWIND
+        /* Cancelled: no case ran, and the values to send are still the caller's, who drops them. */
+        if (lu_cancel_point()) {
+            lu_unlock();
+            return -1;
+        }
+#endif
         for (int64_t i = 0; i < n; i++) {
             if (!cases[i].send) cases[i].chan->receivers++;
         }
@@ -3550,11 +6586,22 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
                 }
             }
             if (chosen >= 0 || timed_out) break;
+#ifdef LU_UNWIND
+            if (lu_cancel_point()) {
+                for (int64_t j = 0; j < n; j++) {
+                    if (!cases[j].send) cases[j].chan->receivers--;
+                }
+                lu_unlock();
+                return -1;
+            }
+            timed_out = !lu_wait_c(timeout >= 0 ? deadline : 0);
+#else
             if (timeout >= 0) {
                 timed_out = !lu_wait_until(deadline);
             } else {
                 lu_wait();
             }
+#endif
         }
         for (int64_t i = 0; i < n; i++) {
             if (!cases[i].send) cases[i].chan->receivers--;
@@ -3574,11 +6621,22 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
         lu_chan_push(ch, c->data);
         int64_t mine = ch->sent;
         bool undo = false;
+        bool cancelled = false;
         while (ch->cap == 0 && ch->taken < mine) {
             if (ch->receivers == 0) {
                 undo = true; /* the receiver went elsewhere */
                 break;
             }
+#ifdef LU_UNWIND
+            if (lu_cancel_point()) {
+                undo = cancelled = true; /* the value is taken back, and dies with the caller's other cases */
+                break;
+            }
+            if (!lu_wait_c(timeout >= 0 ? deadline : 0) && ch->taken < mine) {
+                undo = true;
+                break;
+            }
+#else
             if (timeout >= 0) {
                 if (!lu_wait_until(deadline) && ch->taken < mine) {
                     undo = true;
@@ -3587,6 +6645,7 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
             } else {
                 lu_wait();
             }
+#endif
         }
         if (!undo) {
             lu_unlock();
@@ -3595,6 +6654,10 @@ static int64_t lu_select(lu_case *cases, int64_t n, int64_t timeout, int64_t lin
         ch->len--; /* the value nobody took */
         ch->sent--;
         lu_notify();
+        if (cancelled) {
+            lu_unlock();
+            return -1;
+        }
         if (timeout >= 0 && lu_now_ms() >= deadline) {
             lu_unlock();
             return n;
@@ -3625,10 +6688,18 @@ static void lu_mutex_destroy(lu_lock_t *l) { (void)l; }
 /* False (the lock is not held) when the call panicked. */
 static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
     LU_POLL();
+#ifdef LU_UNWIND
+    if (lu_cancel_point()) return false; /* cancelled: the lock is not taken */
+#endif
     while (l->held) {
         if (l->owner == lu_task_id()) { lu_panic("the Mutex is already locked by this task", line); return false; }
         lu_lock();
+#ifdef LU_UNWIND
+        if (lu_cancel_point()) { lu_unlock(); return false; }
+        lu_wait_c(0);
+#else
         lu_wait();
+#endif
         lu_unlock();
     }
     if (l->poisoned) { lu_panic(LU_POISONED, line); return false; }
@@ -3661,6 +6732,9 @@ static void lu_mutex_destroy(lu_lock_t *l) { pthread_mutex_destroy(&l->mu); }
 
 /* False (the lock is not held) when the call panicked. */
 static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
+#ifdef LU_UNWIND
+    if (lu_cancel_point()) return false; /* cancelled: the lock is not taken */
+#endif
     for (;;) {
         if (pthread_mutex_trylock(&l->mu) == 0) break;
         /* `held` and `owner` are written by the holder right after it locks `mu` and
@@ -3674,7 +6748,14 @@ static bool lu_mutex_lock(lu_lock_t *l, int64_t line) {
         }
         lu_lock();
         bool got = pthread_mutex_trylock(&l->mu) == 0;
+#ifdef LU_UNWIND
+        if (!got) {
+            if (lu_cancel_point()) { lu_unlock(); return false; }
+            lu_wait_c(0);
+        }
+#else
         if (!got) lu_wait();
+#endif
         lu_unlock();
         if (got) break;
     }
@@ -4224,6 +7305,10 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
         *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
         return false;
     }
+    {
+        int faked = lu_fake_http(method, url, body, has_body, out, err);
+        if (faked) return faked == 1;
+    }
 #ifdef LU_WASM
     (void)method;
     (void)headers;
@@ -4294,19 +7379,72 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     lu_shell_quote(&cmd, url);
     lu_buf_cstr(&cmd, " 2>&1");
     lu_buf_put(&cmd, "", 1);
-    FILE *pipe = popen((const char *)cmd.ptr, "r");
+    /* `sh -c` in a process group of its own, its output through a pipe: a cancel kills the
+     * whole group (SIGTERM), so no curl is left behind. */
     lu_buf res = {0};
-    if (pipe) {
-        char chunk[4096];
-        size_t n;
-        while ((n = fread(chunk, 1, sizeof chunk, pipe)) > 0) lu_buf_put(&res, chunk, (int64_t)n);
+    int status = -1;
+    bool cancelled = false;
+    int pfd[2];
+    if (pipe(pfd) == 0) {
+        fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+        posix_spawnattr_t attr;
+        posix_spawnattr_init(&attr);
+        sigset_t none, dfl;
+        sigemptyset(&none);
+        sigemptyset(&dfl);
+        sigaddset(&dfl, SIGPIPE);
+        posix_spawnattr_setsigmask(&attr, &none);
+        posix_spawnattr_setsigdefault(&attr, &dfl);
+        posix_spawnattr_setpgroup(&attr, 0);
+        posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
+        char *argv[] = {"sh", "-c", (char *)cmd.ptr, NULL};
+        fflush(stdout);
+        fflush(stderr);
+        pid_t pid;
+        int rc = posix_spawn(&pid, "/bin/sh", &fa, &attr, argv, environ);
+        posix_spawn_file_actions_destroy(&fa);
+        posix_spawnattr_destroy(&attr);
+        close(pfd[1]);
+        if (rc == 0) {
+            bool armed = lu_cancel_armed();
+            char chunk[4096];
+            for (;;) {
+                if (armed) {
+                    if (lu_cancel_io()) {
+                        kill(-pid, SIGTERM);
+                        cancelled = true;
+                        break;
+                    }
+                    struct pollfd p = {pfd[0], POLLIN, 0};
+                    int pr = poll(&p, 1, 50);
+                    if (pr == 0 || (pr < 0 && errno == EINTR)) continue;
+                }
+                ssize_t n = read(pfd[0], chunk, sizeof chunk);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                lu_buf_put(&res, chunk, (int64_t)n);
+            }
+            close(pfd[0]);
+            if (cancelled) lu_reap_killed(pid, &status);
+            else while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        } else {
+            close(pfd[0]);
+        }
     }
-    int status = pipe ? pclose(pipe) : -1;
     lu_buf_free(&cmd);
     remove(hfile);
     lu_free(hfile);
     if (bfile) remove(bfile);
     lu_free(bfile);
+    if (cancelled) {
+        lu_buf_free(&res);
+        *err = (lu_error){0};
+        return false; /* the cancel is recorded: the check after the call leaves */
+    }
     lu_str text = lu_buf_view(&res);
     /* The last line is the status code. */
     int64_t nl = text.len;
@@ -4430,6 +7568,15 @@ static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
 static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err) {
     lu_no_sigpipe();
     if (lu_sock_denied(addr, listening ? "listen on" : "connect to", err)) return false;
+    {
+        /* A test connects to the real network only if its own `uses` says so (`fake.http` does not cover sockets). */
+        lu_fake *fk = lu_fake_cur();
+        if (fk && !listening && !lu_fake_real_ok(fk, "net")) {
+            lu_fake_unfaked(fk, "network access", addr, "`uses net(\"...\")`");
+            *err = (lu_error){0};
+            return false;
+        }
+    }
     char host[256], port[16];
     if (!lu_split_addr(addr, host, sizeof host, port, sizeof port)) {
         *err = lu_error_msg("not an address (host:port): ", addr);
@@ -4487,6 +7634,43 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 #endif
 }
 
+#ifndef LU_WASM
+/* A task under a token waits for a socket in slices of 100 ms, so a cancel ends the wait.
+ * 1: ready (or something the call itself reports), 0: cancelled (the cancel is recorded),
+ * 2: the read timeout of the socket (`sys.timeout`) went by. */
+static int lu_sock_ready(int fd, short events) {
+    if (!lu_cancel_armed()) return 1;
+    struct timeval tv = {0, 0};
+    socklen_t tl = sizeof tv;
+    int64_t limit = 0;
+    if (events == POLLIN && getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0) limit = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    int64_t start = lu_now_ms();
+    for (;;) {
+        if (lu_cancel_io()) return 0;
+        struct pollfd p = {fd, events, 0};
+        int r = poll(&p, 1, 100);
+        if (r > 0 || (r < 0 && errno != EINTR)) return 1;
+        if (limit > 0 && lu_now_ms() - start >= limit) return 2;
+    }
+}
+
+/* `recv` that a cancel ends (-2, the cancel is recorded). The data that is there is read at
+ * once, as without a token: the sliced wait only starts when there is nothing yet. */
+static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
+    if (!lu_cancel_armed()) return recv(fd, buf, n, flags);
+    for (;;) {
+        ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
+        if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
+        int ready = lu_sock_ready(fd, POLLIN);
+        if (ready == 0) return -2;
+        if (ready == 2) {
+            errno = EAGAIN; /* as the receive itself ends at the timeout */
+            return -1;
+        }
+    }
+}
+#endif
+
 static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
 #ifdef LU_WASM
     (void)fd;
@@ -4496,6 +7680,10 @@ static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
     return false;
 #else
     for (;;) {
+        if (lu_sock_ready((int)fd, POLLIN) == 0) {
+            *err = (lu_error){0};
+            return false;
+        }
         int c = accept((int)fd, NULL, NULL);
         if (c >= 0) {
             fcntl(c, F_SETFD, FD_CLOEXEC);
@@ -4525,9 +7713,17 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
 #else
     int64_t done = 0;
     while (done < data.len) {
-        ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), 0);
+        bool armed = lu_cancel_armed();
+        ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), armed ? MSG_DONTWAIT : 0);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (armed && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (lu_sock_ready((int)fd, POLLOUT) == 0) {
+                    *err = (lu_error){0};
+                    return false;
+                }
+                continue;
+            }
             *err = lu_sock_error("cannot write to the connection", (lu_str){0});
             return false;
         }
@@ -4550,7 +7746,11 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
 #else
     *got = 0;
     while (*got < n) {
-        ssize_t r = recv((int)fd, buf + *got, (size_t)(n - *got), 0);
+        ssize_t r = lu_sock_recv((int)fd, buf + *got, (size_t)(n - *got), 0);
+        if (r == -2) {
+            *err = (lu_error){0};
+            return false;
+        }
         if (r == 0) return true;
         if (r < 0) {
             if (errno == EINTR) continue;
@@ -4567,6 +7767,62 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
  * "" when the peer closed before sending anything. */
 static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out, lu_error *err) {
     lu_buf b = {0};
+#ifndef LU_WASM
+    /* Looks at what is there (MSG_PEEK) and takes the bytes up to `end` and no more: a
+     * system call or two for a message, not one for each byte. */
+    for (;;) {
+        uint8_t tmp[4096];
+        ssize_t n = lu_sock_recv((int)fd, tmp, sizeof tmp, MSG_PEEK);
+        if (n == -2) {
+            *err = (lu_error){0};
+            lu_buf_free(&b);
+            return false;
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+            lu_buf_free(&b);
+            return false;
+        }
+        if (n == 0) {
+            if (b.len == 0) {
+                *out = (lu_str){0};
+                return true;
+            }
+            *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+            lu_buf_free(&b);
+            return false;
+        }
+        ssize_t take = n;
+        bool found = false;
+        for (ssize_t i = 0; i < n; i++) {
+            lu_buf_put(&b, &tmp[i], 1);
+            if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
+                take = i + 1;
+                found = true;
+                break;
+            }
+            if (b.len > max) {
+                *err = lu_error_msg("the message is too long", (lu_str){0});
+                lu_buf_free(&b);
+                return false;
+            }
+        }
+        for (ssize_t got = 0; got < take;) {
+            ssize_t r = recv((int)fd, tmp + got, (size_t)(take - got), 0);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+                lu_buf_free(&b);
+                return false;
+            }
+            got += r;
+        }
+        if (found) break;
+    }
+    *out = lu_buf_str(&b);
+    return true;
+#endif
     for (;;) {
         uint8_t c;
         int64_t got;
@@ -4635,6 +7891,23 @@ static void lu_sock_timeout(int64_t fd, int64_t ms) {
 #else
     struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
     setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+#endif
+}
+
+/* Whether the connection broke: a reset or another error of the socket. End of file is not
+ * a hang-up: a client that has sent its request and shut its sending side (`shutdown(WR)`)
+ * still waits for the answer, and a poll cannot tell that from a client that closed. */
+static bool lu_sock_hung_up(int64_t fd) {
+#ifdef LU_WASM
+    (void)fd;
+    return false;
+#else
+    struct pollfd p = {(int)fd, POLLIN, 0};
+    if (poll(&p, 1, 0) <= 0) return false;
+    if (p.revents & (POLLERR | POLLNVAL)) return true;
+    char c;
+    ssize_t n = recv((int)fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
 #endif
 }
 

@@ -1,0 +1,12 @@
+// error: `fake.of` needs an interface without type parameters, and `Source` has some
+// mode: test
+import "std/fake"
+
+interface Source[T] {
+    fn next() -> T
+}
+
+test fn fakes_a_generic_interface() {
+    let source = fake.of[Source]()
+    assert_eq(source.count_next(), 0)
+}

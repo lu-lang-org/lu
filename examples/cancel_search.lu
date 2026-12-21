@@ -1,0 +1,56 @@
+// Cancelling the searches that lost (SPEC §9, "Cancellation").
+//
+// Three researchers look for the answer to the same question at the same time. The first to
+// answer wins, and the other two are cancelled: the model call each of them was waiting for
+// stops (a real one would be a request that is closed), and `join()` tells that they were
+// cancelled instead of waiting a minute. The whole search has 20 seconds: when they run
+// out, whoever is still going is cancelled too.
+// The models here only wait and answer, so that the program runs on its own (put
+// `ai.model("anthropic/claude-opus-5-5")` in their place for real ones).
+//
+//     lu run examples/cancel_search.lu
+import "std/ai"
+import "std/time"
+
+/// A model that takes `ms` milliseconds to answer.
+struct Slow {
+    ms: int
+    answer: str
+}
+
+fn (m: Slow) complete(request: ModelRequest) -> ModelResponse! {
+    time.sleep(m.ms)
+    return ModelResponse{ text: m.answer, tool_calls: [] }
+}
+
+fn researcher(ms: int, answer: str) -> Agent[str] {
+    return Agent{ model: Slow{ ms: ms, answer: answer }, instructions: "Answer in one line.", tools: [] }
+}
+
+fn main() {
+    let answers = chan[str](3)
+    scope(Limits{ time: 20s }) {
+        let quick = spawn {
+            let said = researcher(100, "see the install guide").ask("How do I install it?") or err { "failed" }
+            answers <- said
+            return said
+        }
+        let careful = spawn {
+            let said = researcher(500, "see the whole manual").ask("How do I install it?") or err { "failed" }
+            answers <- said
+            return said
+        }
+        let stuck = spawn {
+            let said = researcher(60000, "never").ask("How do I install it?") or err { "failed" }
+            answers <- said
+            return said
+        }
+        // The first answer wins; the others are not needed any more.
+        print("winner: {<-answers ?? "no answer"}")
+        careful.cancel()
+        stuck.cancel()
+        print("quick: {quick.join() or err { err.message() }}")
+        print("careful: {careful.join() or err { err.message() }}")
+        print("stuck: {stuck.join() or err { err.message() }}")
+    }
+}

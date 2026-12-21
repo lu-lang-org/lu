@@ -126,15 +126,140 @@ fn run_command(args: []str) -> ! {
         program_args.push(args[i])
         i += 1
     }
+    var backend = "c"
     if js {
-        run_js(module, program_args)?
+        backend = "js"
+    } else if wasm {
+        backend = "wasm"
+    } else if llvm {
+        backend = "llvm"
+    }
+    let code = run_program(backend, module, program_args)?
+    os.exit(code)
+}
+
+/// `lu test [--js|--wasm|--llvm] [--json] [-j N] [--filter text] [path ...]`:
+/// builds each module with its tests and runs it (the runner is `std/testing`).
+/// The exit code is 0 when every test passed (or none was selected) and 1 when a
+/// test failed or a module did not compile.
+fn test_command(args: []str) -> ! {
+    var backend = "c"
+    var json = false
+    var runner_args: []str = []
+    var paths: []str = []
+    var i = 1
+    for i < args.len() {
+        let a = args[i]
+        if a == "--js" || a == "--wasm" || a == "--llvm" {
+            backend = a.slice(2, a.len())
+        } else if a == "--json" {
+            json = true
+            runner_args.push(a)
+        } else if a == "-j" || a == "--filter" {
+            if i + 1 >= args.len() {
+                return error("`{a}` needs a value")
+            }
+            let value = args[i + 1]
+            if a == "-j" && (value.parse_int() ?? 0) < 1 {
+                return error("`-j` takes how many tests run at once, 1 or more: `{value}`")
+            }
+            runner_args.push(a)
+            runner_args.push(value)
+            i += 1
+        } else if a.starts_with("-") {
+            return error("unknown option `{a}` for `lu test`")
+        } else {
+            paths.push(a)
+        }
+        i += 1
+    }
+    if paths.len() == 0 {
+        paths.push(".")
+    }
+    var modules: []str = []
+    for p in paths {
+        for m in test_modules(p)? {
+            modules.push(m)
+        }
+    }
+    var failed = false
+    for m in modules {
+        let code = run_program(backend, m, runner_args) or err {
+            if json {
+                print("\{\"event\":\"compile_error\",\"message\":{json_text(err.message())}\}")
+                os.exit(1)
+            }
+            return error(err.message())
+        }
+        if code != 0 {
+            failed = true
+        }
+    }
+    if failed {
+        os.exit(1)
+    }
+    os.exit(0)
+}
+
+/// The modules a path of `lu test` names: the path itself, or with `dir/...`
+/// every directory below `dir` that has tests (a `*_test.lu` file, or a `test fn`).
+fn test_modules(path: str) -> []str! {
+    var root = path
+    if path == "..." {
+        root = "."
+    } else if path.ends_with("/...") {
+        root = path.slice(0, path.len() - 4)
+        if root == "" {
+            root = "/"
+        }
+    } else {
+        return [path]
+    }
+    if !is_dir(root) {
+        return error("`{root}` is not a directory")
+    }
+    var found: []str = []
+    collect_test_modules(root, mut found)
+    return found
+}
+
+fn collect_test_modules(dir: str, found: mut []str) {
+    let names = fs.list_dir(dir) or err {
         return
     }
-    if wasm {
-        run_wasm(module, program_args)?
-        return
+    let sep = if dir.ends_with("/") { "" } else { "/" }
+    var tests = false
+    for name in names {
+        if name.starts_with(".") {
+            continue
+        }
+        let p = "{dir}{sep}{name}"
+        if is_dir(p) {
+            collect_test_modules(p, mut found)
+        } else if name.ends_with("_test.lu") {
+            tests = true
+        } else if name.ends_with(".lu") {
+            let src = fs.read_file(p) or ""
+            if declares_test(src) {
+                tests = true
+            }
+        }
     }
-    if llvm {
+    if tests {
+        found.push(dir)
+    }
+}
+
+/// Compiles a module with a backend (`c`, `js`, `wasm` or `llvm`) and runs it
+/// with the arguments: the exit code of the program.
+fn run_program(backend: str, module: str, program_args: []str) -> int! {
+    if backend == "js" {
+        return run_js(module, program_args)
+    }
+    if backend == "wasm" {
+        return run_wasm(module, program_args)
+    }
+    if backend == "llvm" {
         let l = compile_to_ll(module)?
         let work = make_work_dir()?
         let exe = "{work}/program"
@@ -151,7 +276,7 @@ fn run_command(args: []str) -> ! {
             return error("cannot run the program: {err.message()}")
         }
         remove_dir(work)
-        os.exit(code)
+        return code
     }
     let c = compile_to_c(module, false)?
     let work = make_work_dir()?
@@ -169,10 +294,10 @@ fn run_command(args: []str) -> ! {
         return error("cannot run the program: {err.message()}")
     }
     remove_dir(work)
-    os.exit(code)
+    return code
 }
 
-fn run_js(module: str, program_args: []str) -> ! {
+fn run_js(module: str, program_args: []str) -> int! {
     let f = front(module, false)?
     let checked = compile(f)
     let script_text = browser_js(checked, RUNTIME_JS)
@@ -191,14 +316,14 @@ fn run_js(module: str, program_args: []str) -> ! {
         return error("running JavaScript needs Node (`node`): {err.message()}")
     }
     remove_dir(work)
-    os.exit(code)
+    return code
 }
 
 /// Builds the module for WebAssembly and runs it, with wasmtime when it is
 /// installed and with Node's WASI otherwise (the runner `lu_wasi.js` is written
 /// next to the module). The program may use the files of the current directory,
 /// `/tmp` and `TMPDIR`, and sees the environment.
-fn run_wasm(module: str, program_args: []str) -> ! {
+fn run_wasm(module: str, program_args: []str) -> int! {
     let c = compile_to_c(module, true)?
     let work = make_work_dir()?
     let exe = "{work}/program.wasm"
@@ -243,7 +368,7 @@ fn run_wasm(module: str, program_args: []str) -> ! {
         return error("running WebAssembly needs wasmtime or Node (`{runner}`): {err.message()}")
     }
     remove_dir(work)
-    os.exit(code)
+    return code
 }
 
 /// Parses, checks and generates C for a module (a file or a directory). For
@@ -631,110 +756,6 @@ fn js_name(name: str) -> str {
 /// `name` with the extension `.wasm` instead of its own.
 fn wasm_name(name: str) -> str {
     return "{stem(name)}.wasm"
-}
-
-/// `lu test <path>`: compiles and runs all `test fn` functions in `<path>`.
-fn test_command(args: []str) -> ! {
-    if args.len() != 2 {
-        usage()
-    }
-    let path = args[1]
-    var f = front(path, false)?
-    var test_names: []str = []
-    var test_fallible: []bool = []
-    var kept: []Item = []
-    for item in f.program.items {
-        match item {
-            Fn(fn_decl) => {
-                if fn_decl.is_test {
-                    test_names.push(fn_decl.name)
-                    var fallible = false
-                    if let r = fn_decl.ret {
-                        match r.kind {
-                            Result(v, e) => {
-                                fallible = true
-                            }
-                            _ => {}
-                        }
-                    }
-                    test_fallible.push(fallible)
-                    kept.push(Item.Fn(fn_decl.clone()))
-                } else if fn_decl.name != "main" || fn_decl.receiver.is_some() {
-                    kept.push(Item.Fn(fn_decl.clone()))
-                }
-            }
-            _ => {
-                kept.push(item.clone())
-            }
-        }
-    }
-    if test_names.len() == 0 {
-        print("0 tests found")
-        return
-    }
-    var lines: []str = []
-    lines.push("fn main() \{")
-    lines.push("    var passed = 0")
-    lines.push("    var failed = 0")
-    lines.push("    print(\"running {test_names.len()} tests\")")
-    for i in 0..test_names.len() {
-        let name = test_names[i]
-        if test_fallible[i] {
-            lines.push("    var _ok_{i} = true")
-            lines.push("    {name}() or err \{")
-            lines.push("        print(\"test {name} ... FAILED: \" + err.message())")
-            lines.push("        failed += 1")
-            lines.push("        _ok_{i} = false")
-            lines.push("    \}")
-            lines.push("    if _ok_{i} \{")
-            lines.push("        print(\"test {name} ... ok\")")
-            lines.push("        passed += 1")
-            lines.push("    \}")
-        } else {
-            lines.push("    {name}()")
-            lines.push("    print(\"test {name} ... ok\")")
-            lines.push("    passed += 1")
-        }
-    }
-    lines.push("    print(\"test result: \" + \"\{passed\} passed, \{failed\} failed\")")
-    lines.push("    if failed > 0 \{")
-    lines.push("        panic(\"tests failed\")")
-    lines.push("    \}")
-    lines.push("\}")
-    let runner_src = lines.join("\n") + "\n"
-    var base = 0
-    if f.map.files.len() > 0 {
-        let last = f.map.files[f.map.files.len() - 1].clone()
-        base = last.base + last.src.len() + 1
-    }
-    f.map.files.push(SourceFile{ path: "<test-runner>", src: runner_src, base: base })
-    let parsed_runner = parse_at(runner_src, base, 9000000)
-    if let d = parsed_runner.result.error {
-        report(f.map, [d.clone()], false)
-        os.exit(1)
-    }
-    for item in (parsed_runner.result.program ?? Program{}).items {
-        kept.push(item.clone())
-    }
-    f.program.items = kept
-    let checked = compile(f)
-    let c = native_c(checked, RUNTIME_C, RUNTIME_JS)
-    let work = make_work_dir()?
-    let exe = "{work}/lu_test"
-    let built = build_binary(c, work, exe) or err {
-        remove_dir(work)
-        return error(err.message())
-    }
-    if !built {
-        remove_dir(work)
-        os.exit(1)
-    }
-    let code = os.run(exe, []) or err {
-        remove_dir(work)
-        return error("cannot run tests: {err.message()}")
-    }
-    remove_dir(work)
-    os.exit(code)
 }
 
 extern "C" fn getchar() -> i32

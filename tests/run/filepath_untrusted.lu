@@ -1,0 +1,25 @@
+// `std/filepath` is pure, so it lifts over `Untrusted`: what it computes from untrusted
+// text is untrusted, and it leaves that type only with `.trust`.
+import "std/filepath"
+
+fn main() {
+    let u: Untrusted[str] = "/inbox/ann/report.final.csv"
+    let ext: Untrusted[str] = filepath.ext(u)
+    let base: Untrusted[str] = filepath.base(u)
+    let dir: Untrusted[str] = filepath.dir(u)
+    let stem: Untrusted[str] = filepath.stem(u)
+    let clean: Untrusted[str] = filepath.normalize(u)
+    let joined: Untrusted[str] = filepath.join("/srv", u)
+    let rooted: Untrusted[bool] = filepath.is_abs(u)
+    print(ext)
+    print(base)
+    print(dir)
+    print(stem)
+    print(clean)
+    print(joined)
+    print(rooted)
+    print(filepath.join(u, "next.txt"))
+    // The only way out is to vouch for it.
+    let known: str = ext.trust("only the extension is looked at, and it is compared with a constant")
+    print(known == ".csv")
+}

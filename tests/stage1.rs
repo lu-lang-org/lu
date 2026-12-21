@@ -581,6 +581,140 @@ fn driver_builds_and_runs() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// `lu test`: which modules a path names, the options, exit codes, errors as
+/// JSON, and what the other commands do with tests (leave them out).
+#[test]
+fn lu_test_driver() {
+    let dir = scratch("lu-test");
+    let write = |path: &str, text: &str| {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("tree/ok/ok_test.lu", "test fn passes() {\n    assert_eq(1, 1)\n}\n");
+    // A comment or a string that says `test fn ` does not make a module of tests, and neither does `assert_eq(`.
+    write("tree/nothing/lib.lu", "// a test fn is not here, nor is assert_eq(1, 1)\nfn main() {\n    print(\"not a test module: test fn x() assert_eq(2, 2)\")\n}\n");
+    write("tree/bad/bad.lu", "fn two() -> int {\n    return 2\n}\n\ntest fn fails() {\n    assert_eq(two(), 3)\n}\n");
+    write("tree/deep/er/er_test.lu", "test fn also_passes() {\n    assert(true)\n}\n");
+    let lu_test = |args: &[&str]| Command::new(lu()).arg("test").args(args).current_dir(&dir).output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut failures = Vec::new();
+
+    // `dir/...`: every module below it that has tests, each built and run, and the exit code of the worst.
+    let out = lu_test(&["tree/..."]);
+    let stdout = text(&out.stdout);
+    if out.status.code() != Some(1) || stdout.matches("result: ok. 1 passed").count() != 2 || stdout.matches("result: FAILED. 0 passed, 1 failed").count() != 1 || stdout.contains("not a test module") {
+        failures.push(format!("lu test tree/...: {:?}\n{stdout}\n{}", out.status.code(), text(&out.stderr)));
+    }
+    // A module on its own; no path means the current directory (`tree/ok` has one).
+    let out = lu_test(&["tree/ok"]);
+    if out.status.code() != Some(0) || !text(&out.stdout).contains("test ok_test.lu:1 passes ... ok") {
+        failures.push(format!("lu test tree/ok: {:?}\n{}", out.status.code(), text(&out.stdout)));
+    }
+    let out = Command::new(lu()).arg("test").current_dir(dir.join("tree/ok")).output().unwrap();
+    if out.status.code() != Some(0) || !text(&out.stdout).contains("1 passed") {
+        failures.push(format!("lu test (no path): {:?}\n{}", out.status.code(), text(&out.stdout)));
+    }
+
+    // Options: unknown ones and bad values are refused before anything is built.
+    for (args, want) in [(&["--nope"][..], "unknown option `--nope`"), (&["-j", "0", "tree/ok"], "`-j` takes how many tests"), (&["-j"], "`-j` needs a value"), (&["--filter"], "`--filter` needs a value"), (&["missing_dir/..."], "is not a directory")] {
+        let out = lu_test(args);
+        if out.status.code() != Some(1) || !text(&out.stderr).contains(want) {
+            failures.push(format!("lu test {args:?}: {:?}, expected `{want}`:\n{}", out.status.code(), text(&out.stderr)));
+        }
+    }
+
+    // A program that does not compile: the errors as usual, or as JSON, and exit code 1.
+    write("broken/broken_test.lu", "test fn wrong() {\n    let n: int = \"text\"\n}\n");
+    let out = lu_test(&["broken"]);
+    if out.status.code() != Some(1) || !text(&out.stderr).contains("broken_test.lu:2:18") {
+        failures.push(format!("lu test of a program that does not compile:\n{}", text(&out.stderr)));
+    }
+    let out = lu_test(&["--json", "broken"]);
+    let stdout = text(&out.stdout);
+    if out.status.code() != Some(1) || !stdout.starts_with("{\"event\":\"compile_error\",\"file\":\"broken/broken_test.lu\",\"line\":2,\"col\":18,\"message\":\"") || stdout.lines().count() != 1 {
+        failures.push(format!("lu test --json of a program that does not compile:\n{stdout}"));
+    }
+    // A syntax error in a test too, and in JSON a missing path.
+    write("syntax/syntax_test.lu", "test fn wrong(n: int) {\n}\n");
+    let out = lu_test(&["--json", "syntax"]);
+    if out.status.code() != Some(1) || !text(&out.stdout).contains("\"message\":\"a test function takes no parameters") {
+        failures.push(format!("lu test --json of a bad test function:\n{}", text(&out.stdout)));
+    }
+    let out = lu_test(&["--json", "nowhere.lu"]);
+    if out.status.code() != Some(1) || !text(&out.stdout).starts_with("{\"event\":\"compile_error\"") {
+        failures.push(format!("lu test --json of a file that is not there:\n{}{}", text(&out.stdout), text(&out.stderr)));
+    }
+
+    // The names a test cannot have, and calling one.
+    write("names/main_test.lu", "test fn main() {\n}\n");
+    write("calls/calls_test.lu", "test fn helper() {\n}\n\ntest fn calls_it() {\n    helper()\n}\n");
+    write("clash/clash.lu", "fn shared() {\n}\n\ntest fn shared() {\n}\n");
+    for (module, want) in [("names", "a test cannot be named `main`"), ("calls", "`helper` is a test function: only `lu test` runs it"), ("clash", "`shared` is declared more than once")] {
+        let out = lu_test(&[module]);
+        if out.status.code() != Some(1) || !text(&out.stderr).contains(want) {
+            failures.push(format!("lu test {module}: {:?}, expected `{want}`:\n{}", out.status.code(), text(&out.stderr)));
+        }
+    }
+
+    // Every other command leaves the tests, and the `*_test.lu` files, out.
+    let cases = tests().join("test");
+    let out = Command::new(lu()).arg("run").arg("main_kept.lu").current_dir(&cases).output().unwrap();
+    if out.status.code() != Some(7) || text(&out.stdout) != "main ran 42\n" {
+        failures.push(format!("lu run of a module with tests: {:?}\n{}", out.status.code(), text(&out.stdout)));
+    }
+    let exe = dir.join("module_dir_exe");
+    let built = Command::new(lu()).arg("build").arg("module_dir").arg("-o").arg(&exe).current_dir(&cases).output().unwrap();
+    let ran = Command::new(&exe).output();
+    if !built.status.success() || ran.map(|r| text(&r.stdout)).unwrap_or_default() != "hello world\n" {
+        failures.push(format!("lu build of a module with a `*_test.lu` file:\n{}", text(&built.stderr)));
+    }
+    let c = Command::new(lu()).arg("emit-c").arg("module_dir").current_dir(&cases).output().unwrap();
+    if !c.status.success() || text(&c.stdout).contains("fixture") || text(&c.stdout).contains("greets_nobody") {
+        failures.push("lu emit-c of a module with a `*_test.lu` file has its tests".to_string());
+    }
+    for program in ["main_kept.lu", "module_dir"] {
+        let out = Command::new(lu()).arg("check").arg(program).current_dir(&cases).output().unwrap();
+        if !out.status.success() {
+            failures.push(format!("lu check {program}:\n{}", text(&out.stderr)));
+        }
+    }
+    // `*_test.lu` is part of a directory only for `lu test`: alone, the helper is not there.
+    let out = Command::new(lu()).arg("check").arg("module_dir/lib.lu").current_dir(&cases).output().unwrap();
+    if !out.status.success() {
+        failures.push(format!("lu check module_dir/lib.lu:\n{}", text(&out.stderr)));
+    }
+
+    // The same tests reported as JSON, one object per line, by every module of a tree.
+    let out = lu_test(&["--json", "tree/..."]);
+    let stdout = text(&out.stdout);
+    if out.status.code() != Some(1) || stdout.lines().any(|l| !l.starts_with("{\"event\":\"") || !l.ends_with('}')) || stdout.matches("\"event\":\"summary\"").count() != 3 {
+        failures.push(format!("lu test --json tree/...:\n{stdout}"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// `-j N` runs N tests at once: the five tests of `tests/test/parallel.lu` sleep
+/// for 1.1 seconds together, and `-j 4` takes about half a second, where one at a
+/// time takes more than a second. The summary says how long the run took.
+#[test]
+fn lu_test_runs_tests_at_once() {
+    let cases = tests().join("test");
+    let elapsed = |jobs: &str| -> u64 {
+        let out = Command::new(lu()).args(["test", "-j", jobs, "parallel.lu"]).current_dir(&cases).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let last = stdout.lines().last().unwrap_or("").to_string();
+        let ms = last.rsplit('(').next().unwrap().trim_end_matches(" ms)").parse::<u64>().unwrap_or_else(|_| panic!("no time in `{last}`"));
+        assert!(stdout.contains("4 passed, 1 failed"), "{stdout}");
+        ms
+    };
+    let together = elapsed("4");
+    let alone = elapsed("1");
+    assert!(together < 900, "-j 4 took {together} ms");
+    assert!(alone >= 1100, "-j 1 took {alone} ms: the tests did not run one after the other");
+}
+
 /// A Lu string literal for arbitrary text.
 fn lu_literal(text: &str) -> String {
     let mut out = String::from("\"");
@@ -607,7 +741,7 @@ fn render_stdlib() -> String {
     let mut out = String::from(
         "// Generated from `std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
     );
-    let modules = ["http", "ai", "ui", "durable", "budget"];
+    let modules = ["http", "ai", "ui", "durable", "budget", "task", "assert", "testing", "log", "filepath", "iter", "fs", "fake"];
     for m in modules {
         let src = std::fs::read_to_string(repo().join("std").join(format!("{m}.lu"))).unwrap();
         out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));
@@ -699,6 +833,279 @@ fn runtime_panic_sites_are_audited() {
     }
     assert!(sites >= 20, "found only {sites} panic sites: the audit lost them");
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Every `.lu` file of the repository that `lu fmt` is about: the compiler,
+/// the standard modules, the examples and the tests.
+fn repo_lu_files() -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for dir in ["stage1", "std", "examples", "tests"] {
+        lu_files(&repo().join(dir), &mut files);
+    }
+    files.retain(|f| !f.components().any(|c| c.as_os_str() == "target"));
+    files.sort();
+    files
+}
+
+/// Whether `lu parse` accepts the file: the ones that do not (the error cases
+/// of the lexer and the parser) are not formatted.
+fn parses(file: &Path) -> bool {
+    let out = Command::new(lu()).arg("parse").arg(file).output().unwrap();
+    !String::from_utf8_lossy(&out.stdout).starts_with("error ")
+}
+
+/// The files of `repo_lu_files` that parse.
+fn parseable_repo_files() -> Vec<PathBuf> {
+    let all = repo_lu_files();
+    let flags = in_parallel(&all, |f| parses(f));
+    all.into_iter().zip(flags).filter(|(_, ok)| *ok).map(|(f, _)| f).collect()
+}
+
+/// `work` on every item, on a few threads, in order.
+fn in_parallel<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = 8;
+    let size = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        let handles: Vec<_> = items.chunks(size).map(|chunk| s.spawn(|| chunk.iter().map(&work).collect::<Vec<R>>())).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    })
+}
+
+/// What `lu fmt --stdout` prints for a file.
+fn fmt_stdout(file: &Path) -> std::process::Output {
+    Command::new(lu()).args(["fmt", "--stdout"]).arg(file).output().unwrap()
+}
+
+/// A syntax tree dump without the positions (`@12-34`).
+fn without_spans(tree: &str) -> String {
+    let bytes = tree.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b'-' {
+                let mut k = j + 1;
+                while k < bytes.len() && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k > j + 1 {
+                    i = k;
+                    continue;
+                }
+            }
+        }
+        let c = tree[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// `lu fmt` on the fixtures of `tests/fmt`: `<name>.lu` is a messy file whose
+/// first line is the `// fmt: no` header (it keeps the repository's own check
+/// off the fixture); the test formats the rest, and `<name>.fmt` is the
+/// result. The result is already formatted: it is a fixed point.
+/// `LU_UPDATE_SNAPSHOTS=1` rewrites the `.fmt` files.
+#[test]
+fn fmt_cases() {
+    let dir = scratch("fmt-cases");
+    let mut failures = Vec::new();
+    let cases = common::cases("fmt");
+    assert!(cases.len() >= 5, "too few formatter cases: {}", cases.len());
+    for case in cases {
+        let input = std::fs::read_to_string(&case).unwrap();
+        let (header, body) = input.split_once('\n').unwrap();
+        assert!(header.starts_with("// fmt: no"), "{}: the first line must be the `// fmt: no` header", case.display());
+        let file = dir.join(common::name(&case));
+        std::fs::write(&file, body).unwrap();
+        let out = fmt_stdout(&file);
+        let actual = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !out.status.success() {
+            failures.push(format!("{}: lu fmt failed:\n{}", case.display(), String::from_utf8_lossy(&out.stderr)));
+            continue;
+        }
+        let expected_path = case.with_extension("fmt");
+        if std::env::var("LU_UPDATE_SNAPSHOTS").is_ok() {
+            std::fs::write(&expected_path, &actual).unwrap();
+        }
+        let expected = std::fs::read_to_string(&expected_path).unwrap_or_default();
+        if actual != expected {
+            failures.push(format!("{} differs from {}: {}", case.display(), expected_path.display(), first_difference(expected.as_bytes(), actual.as_bytes())));
+        }
+        // The result needs no more formatting, and means the same.
+        std::fs::write(&file, &actual).unwrap();
+        let again = Command::new(lu()).args(["fmt", "--check"]).arg(&file).output().unwrap();
+        if !again.status.success() {
+            failures.push(format!("{}: the result of lu fmt is not a fixed point", case.display()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The formatter on every file of the repository that parses: formatting the
+/// result changes nothing, and the syntax tree (positions aside) is the one of
+/// the source.
+#[test]
+fn fmt_is_idempotent_and_keeps_the_tree() {
+    let files = parseable_repo_files();
+    assert!(files.len() > 500, "too few files: {}", files.len());
+    let dir = scratch("fmt-idempotent");
+    let problems: Vec<Option<String>> = in_parallel(&files.iter().enumerate().collect::<Vec<_>>(), |(n, file)| {
+        let once = fmt_stdout(file);
+        if !once.status.success() {
+            return Some(format!("{}: lu fmt failed:\n{}", file.display(), String::from_utf8_lossy(&once.stderr)));
+        }
+        let copy = dir.join(format!("{n}.lu"));
+        std::fs::write(&copy, &once.stdout).unwrap();
+        let twice = fmt_stdout(&copy);
+        if twice.stdout != once.stdout {
+            return Some(format!("{}: formatting twice is not the same as once: {}", file.display(), first_difference(&once.stdout, &twice.stdout)));
+        }
+        let tree = |f: &Path| without_spans(&String::from_utf8_lossy(&Command::new(lu()).arg("parse").arg(f).output().unwrap().stdout));
+        if tree(file) != tree(&copy) {
+            return Some(format!("{}: the syntax tree changed", file.display()));
+        }
+        None
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+    let failures: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(failures.is_empty(), "{} of {} files:\n{}", failures.len(), files.len(), failures.join("\n"));
+}
+
+/// The driver: `--check` lists and exits 1, a file is rewritten in place only
+/// when it changes, `--stdout` writes nothing, a file with a syntax error is
+/// left alone, `// fmt: no` skips a file, and directories and `dir/...`.
+#[test]
+fn fmt_check_and_stdout() {
+    let dir = scratch("fmt-driver");
+    let write = |path: &str, text: &str| {
+        let file = dir.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    let read = |path: &str| std::fs::read_to_string(dir.join(path)).unwrap();
+    let fmt = |args: &[&str]| Command::new(lu()).arg("fmt").args(args).current_dir(&dir).output().unwrap();
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let clean = "fn main() {\n    print(\"hi\")\n}\n";
+    let messy = "fn main(){\r\n\tprint( \"hi\" )   \r\n\r\n\r\n}\r\n";
+    write("clean.lu", clean);
+    write("messy.lu", messy);
+    write("skipped.lu", "// fmt: no, the layout is the test\nfn main(){ }\n");
+    write("broken.lu", "fn main( {\n");
+    write("sub/deep.lu", messy);
+    write("sub/notes.txt", "not a Lu file");
+    let mut failures = Vec::new();
+
+    // `--check`: nothing is written; the files that would change are listed, exit code 1.
+    let out = fmt(&["--check", "clean.lu", "skipped.lu"]);
+    if out.status.code() != Some(0) || !out.stdout.is_empty() {
+        failures.push(format!("--check of formatted files: {:?} {}", out.status.code(), text(&out.stdout)));
+    }
+    let out = fmt(&["--check", "messy.lu"]);
+    if out.status.code() != Some(1) || text(&out.stdout) != "messy.lu\n" || read("messy.lu") != messy {
+        failures.push(format!("--check of a messy file: {:?} {}", out.status.code(), text(&out.stdout)));
+    }
+    // A directory: its own files, with the syntax error reported and the rest still listed.
+    let out = fmt(&["--check", "."]);
+    if out.status.code() != Some(1) || text(&out.stdout) != "./messy.lu\n" || !text(&out.stderr).contains("error: ./broken.lu:1:") {
+        failures.push(format!("--check .: {:?} {} / {}", out.status.code(), text(&out.stdout), text(&out.stderr)));
+    }
+    let out = fmt(&["--check", "./..."]);
+    if text(&out.stdout) != "./messy.lu\n./sub/deep.lu\n" {
+        failures.push(format!("--check ./...: {}", text(&out.stdout)));
+    }
+    let out = fmt(&["--check", "sub"]);
+    if out.status.code() != Some(1) || text(&out.stdout) != "sub/deep.lu\n" {
+        failures.push(format!("--check sub: {:?} {}", out.status.code(), text(&out.stdout)));
+    }
+
+    // `--stdout` prints the result and leaves the file.
+    let out = fmt(&["--stdout", "messy.lu"]);
+    if out.status.code() != Some(0) || text(&out.stdout) != clean || read("messy.lu") != messy {
+        failures.push(format!("--stdout: {:?} {:?}", out.status.code(), text(&out.stdout)));
+    }
+    let out = fmt(&["--stdout", "clean.lu", "messy.lu"]);
+    if out.status.code() != Some(1) || !text(&out.stderr).contains("`--stdout` takes one file") {
+        failures.push(format!("--stdout of two files: {:?} {}", out.status.code(), text(&out.stderr)));
+    }
+    let out = fmt(&["--check", "--stdout", "clean.lu"]);
+    if out.status.code() != Some(1) || !text(&out.stderr).contains("cannot be used together") {
+        failures.push(format!("--check --stdout: {:?} {}", out.status.code(), text(&out.stderr)));
+    }
+    let out = fmt(&["--nope"]);
+    if out.status.code() != Some(1) || !text(&out.stderr).contains("unknown option `--nope`") {
+        failures.push(format!("--nope: {:?} {}", out.status.code(), text(&out.stderr)));
+    }
+
+    // A syntax error leaves the file alone, with exit code 1; a path that is not there too.
+    let out = fmt(&["broken.lu"]);
+    if out.status.code() != Some(1) || read("broken.lu") != "fn main( {\n" || !text(&out.stderr).contains("error: broken.lu:1:") {
+        failures.push(format!("a file with a syntax error: {:?} {}", out.status.code(), text(&out.stderr)));
+    }
+    let out = fmt(&["nowhere.lu"]);
+    if out.status.code() != Some(1) || !text(&out.stderr).contains("`nowhere.lu` does not exist") {
+        failures.push(format!("a missing file: {:?} {}", out.status.code(), text(&out.stderr)));
+    }
+
+    // In place: the changed files are rewritten (LF only), the others are not touched, nothing is printed.
+    let before = std::fs::metadata(dir.join("clean.lu")).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let out = fmt(&["clean.lu", "skipped.lu", "messy.lu", "sub"]);
+    let after = std::fs::metadata(dir.join("clean.lu")).unwrap().modified().unwrap();
+    if out.status.code() != Some(0) || !out.stdout.is_empty() || read("messy.lu") != clean || read("sub/deep.lu") != clean {
+        failures.push(format!("in place: {:?} {} / {}", out.status.code(), text(&out.stdout), text(&out.stderr)));
+    }
+    if before != after || read("clean.lu") != clean || read("skipped.lu") != "// fmt: no, the layout is the test\nfn main(){ }\n" {
+        failures.push("in place: a file that does not change was written, or the `// fmt: no` file was formatted".to_string());
+    }
+    let out = fmt(&["--check", "./..."]);
+    if out.status.code() != Some(1) || text(&out.stdout) != "" || !text(&out.stderr).contains("broken.lu") {
+        // only `broken.lu` is left, and it is reported, not listed
+        failures.push(format!("--check after formatting: {:?} {} / {}", out.status.code(), text(&out.stdout), text(&out.stderr)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The repository is formatted: `lu fmt --check` lists no file of `stage1`,
+/// `std`, `examples` or `tests` (the files that do not parse, the error cases
+/// of the lexer and the parser, are left out, and so are the ones that start
+/// with `// fmt: no`, which `lu fmt` skips by itself). Fix it with `lu fmt`.
+#[test]
+fn repo_is_fmt_clean() {
+    let files = parseable_repo_files();
+    assert!(files.len() > 500, "too few files: {}", files.len());
+    let mut unformatted = Vec::new();
+    for chunk in files.chunks(100) {
+        let out = Command::new(lu()).args(["fmt", "--check"]).args(chunk).current_dir(repo()).output().unwrap();
+        unformatted.extend(String::from_utf8_lossy(&out.stdout).lines().map(str::to_string));
+        assert!(out.status.code().is_some_and(|c| c <= 1), "lu fmt failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    assert!(unformatted.is_empty(), "{} files are not formatted; run `lu fmt` on them:\n{}", unformatted.len(), unformatted.join("\n"));
+}
+
+/// An expression nested 301 deep, the limit the compiler promises, formats on
+/// one line and still compiles.
+#[test]
+fn fmt_depth_301() {
+    let dir = scratch("fmt-depth");
+    let file = dir.join("deep.lu");
+    let deep = format!("fn main() {{\n    let x = {}1{}\n    print(\"{{x}}\")\n}}\n", "(1+".repeat(301), ")".repeat(301));
+    std::fs::write(&file, &deep).unwrap();
+    let out = fmt_stdout(&file);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "lu fmt failed on the deep expression:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("let x = (1 + (1 + (1 + (1 + "), "{}", &text[..text.len().min(120)]);
+    assert_eq!(text.lines().count(), 4);
+    std::fs::write(&file, &text).unwrap();
+    let c = emit_c(&file);
+    assert!(c.status.success(), "lu emit-c cannot compile the formatted expression:\n{}", String::from_utf8_lossy(&c.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The seed as `compiler` emits it. The C names the source files, so it is

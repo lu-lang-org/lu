@@ -1,0 +1,127 @@
+// A fake of an interface: it records the calls, answers what the test scripted,
+// and a copy of it shares both with the code under test.
+import "std/fake"
+
+struct Item {
+    id: int
+    name: str
+}
+
+interface Store {
+    fn get(key: str) -> ?Item
+    fn put(key: str, item: Item) -> !
+    fn mut next_id() -> int
+    fn log(line: str)
+}
+
+struct Service {
+    store: Store
+}
+
+fn (s: Service) load(key: str) -> Item! {
+    let found = s.store.get(key)
+    if let item = found {
+        s.store.log("hit {key}")
+        return item
+    }
+    let made = Item{ id: 1, name: key }
+    s.store.put(key, made)?
+    return made
+}
+
+test fn records_calls_and_answers_what_was_scripted() -> ! {
+    let store = fake.of[Store]()
+    store.on_get(Item{ id: 7, name: "seven" })
+    let svc = Service{ store: store.clone() }
+    let item = svc.load("a")?
+    assert_eq(item.id, 7)
+    svc.load("b")?
+    assert_eq(store.count_get(), 2)
+    assert_eq(store.calls_get()[0].key, "a")
+    assert_eq(store.calls_get()[1].key, "b")
+    assert_eq(store.count_log(), 2)
+    assert_eq(store.calls_log()[1].line, "hit b")
+    assert_eq(store.count_put(), 0)
+}
+
+test fn scripted_answers_are_used_in_order_and_the_last_stays() {
+    let store = fake.of[Store]()
+    store.on_get(none)
+    store.on_get(Item{ id: 2, name: "two" })
+    assert(store.get("x").is_none())
+    assert_eq((store.get("x") ?? Item{ id: 0, name: "" }).id, 2)
+    assert_eq((store.get("x") ?? Item{ id: 0, name: "" }).id, 2)
+    assert_eq(store.count_get(), 3)
+}
+
+test fn a_method_that_returns_an_error_can_be_told_to_fail() -> ! {
+    let store = fake.of[Store]()
+    store.on_get(none)
+    store.fail_put("disk full")
+    let svc = Service{ store: store.clone() }
+    let failed = svc.load("a") or err { Item{ id: -1, name: err.message() } }
+    assert_eq(failed.id, -1)
+    assert_eq(failed.name, "disk full")
+    // A failure is for one call: the next one succeeds.
+    let again = svc.load("a")?
+    assert_eq(again.id, 1)
+    assert_eq(store.calls_put()[1].item.name, "a")
+}
+
+test fn a_mut_method_is_scripted_too() {
+    var store = fake.of[Store]()
+    store.on_next_id(10)
+    assert_eq(store.next_id(), 10)
+    assert_eq(store.next_id(), 10)
+    assert_eq(store.count_next_id(), 2)
+}
+
+enum Denied {
+    Locked(who: str)
+    Closed
+}
+
+interface Gate {
+    fn open(who: str) -> int!Denied
+    fn shut() -> !Denied
+}
+
+fn enter(g: Gate, who: str) -> str {
+    let n = g.open(who) or err {
+        return match err {
+            Locked(name) => "locked {name}"
+            Closed => "closed"
+        }
+    }
+    return "in {n}"
+}
+
+test fn a_method_with_a_typed_error_fails_with_that_error() {
+    let gate = fake.of[Gate]()
+    gate.on_open(3)
+    gate.fail_open(Denied.Locked("ana"))
+    gate.fail_open(Denied.Closed)
+    assert_eq(enter(gate.clone(), "x"), "in 3")
+    assert_eq(enter(gate.clone(), "ana"), "locked ana")
+    assert_eq(enter(gate.clone(), "bo"), "closed")
+    assert_eq(gate.count_open(), 3)
+    var closed = false
+    gate.shut() or err {
+        closed = true
+    }
+    assert(!closed)
+    gate.fail_shut(Denied.Closed)
+    gate.shut() or err {
+        closed = true
+    }
+    assert(closed)
+}
+
+test fn copies_of_a_fake_share_what_it_recorded() {
+    let store = fake.of[Store]()
+    let other = store.clone()
+    other.log("one")
+    store.log("two")
+    assert_eq(store.count_log(), 2)
+    assert_eq(other.calls_log()[0].line, "one")
+}

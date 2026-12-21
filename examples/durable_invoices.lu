@@ -155,7 +155,7 @@ fn (d: Disk) fail_at(id: str) {
 fn process(store: RunStore, bank: Mutex[map[str]bool], title: str, script: own []ModelResponse) -> ! {
     print("== {title}")
     let run = durable.run(store, "invoices", "1")?
-    let said = run.ask("pay", payer(script, bank),"Pay what is due this week.") or err {
+    let said = run.ask("pay", payer(script, bank), "Pay what is due this week.") or err {
         if run.suspended() {
             for call in run.waiting() {
                 let doubt = if call.in_doubt { " (in doubt: it may have run already)" } else { "" }

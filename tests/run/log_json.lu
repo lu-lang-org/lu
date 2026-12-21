@@ -1,0 +1,61 @@
+import "std/log"
+
+struct Row {
+    id: int
+    tags: []str
+    note: ?str
+}
+
+struct Job {
+    id: int
+    name: str
+}
+
+fn (j: Job) log_value() -> LogValue {
+    return LogValue.Group([log.int("id", j.id), log.str("name", j.name)])
+}
+
+fn main() -> ! {
+    let l = log.new(log.handler(log.json_format(LogOptions{ omit_time: true }), log.stdout())).level(LOG_TRACE)
+
+    // Escaping: quotes, newlines, control characters and Unicode.
+    l.info("say \"hi\"\n", [
+        log.str("newline", "a\nb"),
+        log.str("tab", "a\tb"),
+        log.str("control", "x" + chr(1) + "y"),
+        log.str("backslash", "a\\b"),
+        log.str("unicode", "caf" + chr(233) + " " + chr(128512)),
+        log.str("key \"quoted\"", "v"),
+    ])
+
+    // Scalars, durations (integer milliseconds under `_ms`) and times.
+    l.warn("values", [
+        log.int("n", -3),
+        log.bool("ok", true),
+        log.dur("took", 1500ms),
+        log.dur("zero", 0s),
+        log.time("at", 1797760800123),
+    ])
+
+    // Raw JSON, any JSON type, a type that chooses its own form, and an error.
+    l.info("json", [
+        log.json("raw", json("\{\"a\":[1,2]\}")?),
+        log.any("row", Row{ id: 1, tags: ["x", "y"] }),
+        log.any("list", [1, 2, 3]),
+        log.any("text", "a\"b"),
+        log.of("job", Job{ id: 7, name: "build" }),
+        log.err(error("boom")),
+    ])
+
+    // Groups nest, a group opened with `group` joins the one with the same name, and empty ones are left out.
+    let r = l.named("db").with([log.str("pool", "main")]).group("req").with([log.int("id", 42)])
+    r.info("grouped", [log.group("client", [log.str("ip", "1.2.3.4"), log.group("tls", [log.bool("on", true)])]), log.group("empty", []), log.group("also_empty", [log.group("none", [])])])
+    r.group("deep").info("deeper", [log.int("n", 1)])
+
+    // The time, when it is not left out, is the first key.
+    let timed = log.new(log.handler(log.json_format(LogOptions{}), log.to_fn(fn(line: str) {
+        print(line.starts_with("\{\"time\":\"20"))
+        print(line.slice(33, 44))
+    })))
+    timed.info("hi", [])
+}

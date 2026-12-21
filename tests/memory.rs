@@ -238,6 +238,77 @@ fn no_leaks_in_llvm() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+/// `std/fs` does not leak descriptors (M24): `tests/fixtures/fs_fd_leak.lu` counts the open
+/// descriptors of its own process (`/dev/fd`) before and after 300 rounds of every way a `File`
+/// can die (closed, dropped, left by an error, a task that panics, a copy of a closed one) and
+/// of the operations that open a descriptor and fail. The two counts must be the same, in C and
+/// in LLVM. (A program whose `/dev/fd` cannot be listed says `-1 -1`.)
+#[test]
+fn fs_does_not_leak_descriptors() {
+    let program = common::repo().join("tests").join("fixtures").join("fs_fd_leak.lu");
+    let mut targets: Vec<Option<&str>> = vec![None];
+    if common::llvm_unavailable().is_none() {
+        targets.push(Some("llvm"));
+    }
+    for target in targets {
+        let mut command = Command::new(common::lu());
+        command.arg("run");
+        if let Some(target) = target {
+            command.arg(format!("--{target}"));
+        }
+        let output = command.arg(&program).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert!(output.status.success(), "{target:?}: {}", String::from_utf8_lossy(&output.stderr));
+        let counts: Vec<&str> = stdout.split_whitespace().collect();
+        assert_eq!(counts.len(), 2, "{target:?}: unexpected output {stdout:?}");
+        if counts[0] == "-1" {
+            eprintln!("note: /dev/fd cannot be listed here; the descriptor check did not run");
+            continue;
+        }
+        assert_eq!(counts[0], counts[1], "{target:?}: open descriptors before and after");
+    }
+}
+
+/// A clone that reads in a task while the original is closed in another: the program of
+/// `tests/run/fs_file_tasks.lu` (200 rounds) built with AddressSanitizer, which finds a use after
+/// free or a double free of the buffers of a `File`. Skipped where the sanitizer does not start.
+#[test]
+fn fs_clone_race_under_asan() {
+    let flags = "-fsanitize=address -fno-omit-frame-pointer -g -O1";
+    let probe = std::panic::catch_unwind(|| check_sanitizers_start(flags));
+    if probe.is_err() {
+        eprintln!("note: AddressSanitizer does not start here; the File race check did not run under it");
+        return;
+    }
+    let program = common::repo().join("tests").join("run").join("fs_file_tasks.lu");
+    let output = Command::new(common::lu())
+        .arg("run")
+        .arg(&program)
+        .env("LU_CFLAGS", flags)
+        .env("ASAN_OPTIONS", "abort_on_error=1:detect_leaks=0")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let expected = std::fs::read_to_string(program.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+}
+
+/// `remove_all` holds one descriptor whatever the depth of the tree: the same program as
+/// `tests/run/fs_remove_tree.lu` (a tree 300 levels deep) with a limit of 64 open files.
+#[test]
+fn remove_all_needs_few_descriptors() {
+    let program = common::repo().join("tests").join("run").join("fs_remove_tree.lu");
+    // The program is built first, outside the limit (the C compiler needs descriptors too).
+    let exe = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("fs-remove-tree-{}", std::process::id()));
+    let built = Command::new(common::lu()).arg("build").arg(&program).arg("-o").arg(&exe).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let output = Command::new("sh").arg("-c").arg("ulimit -n 64 && exec \"$0\"").arg(&exe).output().unwrap();
+    let _ = std::fs::remove_file(&exe);
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let expected = std::fs::read_to_string(program.with_extension("out")).unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+}
+
 #[test]
 fn asan() {
     if !std::env::var("LU_ASAN").is_ok_and(|v| v == "1") {

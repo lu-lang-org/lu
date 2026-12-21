@@ -1,0 +1,104 @@
+// Reading a paginated API lazily (SPEC §6, "Iterators").
+//
+// An agent tool lists the open tickets of a service that answers a page at a time. The pages
+// are not all fetched up front: `iter.try_unfold` asks for one when the loop needs the next
+// item, so a tool that only wants the first 20 matches stops asking after them. An error of
+// the service (here, the page 3 of the last listing) ends the sequence and is kept:
+// `finish()` gives it after the loop.
+// The service is a function here, so that the program runs on its own (a real one would be
+// `http.get` of the page's URL).
+//
+//     lu run examples/paginate.lu
+import "std/iter"
+
+struct Ticket {
+    id: int
+    open: bool
+    title: str
+}
+
+struct Page {
+    tickets: []Ticket
+}
+
+/// Where the next request goes, and how many were made.
+struct Cursor {
+    next: int
+    requests: int
+    fail_at: int
+}
+
+const PAGE_SIZE = 10
+const TOTAL = 95
+
+/// The service: ten tickets a page (every third one is closed), and `fail_at` is a page that fails.
+fn fetch_page(c: mut Cursor) -> ?Page! {
+    if c.next >= TOTAL {
+        return none
+    }
+    c.requests += 1
+    let page = c.next / PAGE_SIZE
+    if page == c.fail_at {
+        return error("the service answered 503 for page {page}")
+    }
+    var tickets: []Ticket = []
+    for id in c.next..min(c.next + PAGE_SIZE, TOTAL) {
+        tickets.push(Ticket{ id: id, open: id % 3 != 0, title: "ticket {id}" })
+    }
+    c.next += PAGE_SIZE
+    return Page{ tickets: tickets }
+}
+
+fn min(a: int, b: int) -> int {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+/// Every ticket of the service, one page at a time.
+fn tickets(cursor: own Cursor) -> Seq[Ticket] {
+    return iter.try_unfold(cursor, fetch_page).flat_map(fn(p: own Page) -> Seq[Ticket] { return iter.of(p.tickets) })
+}
+
+/// The tool: the open tickets, in batches of 20 for the model.
+fn open_tickets(cursor: own Cursor) -> Seq[[]Ticket] {
+    return tickets(cursor).filter(fn(t: Ticket) -> bool { return t.open }).batch(20)
+}
+
+fn main() {
+    // A tool that wants five open tickets: the first page has them, and no other is asked for.
+    var first = tickets(Cursor{ next: 0, requests: 0, fail_at: -1 }).filter(fn(t: Ticket) -> bool { return t.open }).take(5)
+    var ids: []str = []
+    for t in first {
+        ids.push("{t.id}")
+    }
+    print("first five open: {ids.join(" ")}")
+
+    // All of them, in batches of 20.
+    var batches = 0
+    var total = 0
+    var all = open_tickets(Cursor{ next: 0, requests: 0, fail_at: -1 })
+    for batch in all {
+        batches += 1
+        total += batch.len()
+        print("batch {batches}: {batch.len()} tickets, from {batch[0].title}")
+    }
+    all.finish() or err {
+        print("stopped: {err.message()}")
+    }
+    print("{total} open tickets in {batches} batches")
+
+    // The service fails on page 3: the batches before it come through, then the error.
+    batches = 0
+    total = 0
+    var broken = open_tickets(Cursor{ next: 0, requests: 0, fail_at: 3 })
+    for batch in broken {
+        batches += 1
+        total += batch.len()
+    }
+    print("before the error: {total} open tickets in {batches} batches")
+    broken.finish() or err {
+        print("stopped: {err.message()}")
+    }
+}

@@ -1,0 +1,17 @@
+// exit: 1
+// The runner gives the tasks a test left running a moment (100 ms) to end. A task
+// that panics after that cannot fail its test any more, but the run fails (exit 1)
+// and the panic is said under the name of the test that spawned the task, not
+// under whichever test happens to be running.
+import "std/time"
+
+test fn spawns_a_slow_task() {
+    spawn {
+        time.sleep(300ms)
+        panic("late child")
+    }
+}
+
+test fn runs_meanwhile() {
+    time.sleep(700ms)
+}

@@ -55,7 +55,8 @@ fn (d: mut Dump) doc(doc: ?str) {
 fn (d: mut Dump) item(item: Item) {
     match item {
         Fn(f) => {
-            d.open("fn {f.name} {at(f.name_span)}")
+            let test_mark = if f.is_test { " test" } else { "" }
+            d.open("fn {f.name}{test_mark} {at(f.name_span)}")
             d.doc(f.doc)
             if let caps = f.caps {
                 d.open("uses")

@@ -49,7 +49,8 @@ fn main() {
         check("after select")
     }
 
-    // ... during `t.wait()`, in a task that inherited the deadline.
+    // ... during `t.join()`, in a task that inherited the deadline: the time limit of a
+    // scope cancels its tasks (SPEC §9, "Cancellation"), so the sleep ends there.
     scope(Limits{ time: 10ms }) {
         let slow = spawn {
             time.sleep(60)
@@ -58,7 +59,7 @@ fn main() {
             }
             return "finished in time"
         }
-        print("task: {slow.wait()}")
+        print("task: {slow.join() or err { err.message() }}")
     }
 
     // A loop of your own stops when it checks.

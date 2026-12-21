@@ -4,6 +4,9 @@
 struct ParseResult {
     program: ?Program
     error: ?Diagnostic
+    /// The `{` that open a map literal (true) or a struct literal (false), by
+    /// byte offset: `lu fmt` tells them from the braces of blocks.
+    lit_braces: map[int]bool
 }
 
 struct Parser {
@@ -16,6 +19,8 @@ struct Parser {
     no_struct_lit: bool
     /// `///` comments, by the offset of the token they document.
     docs: map[int]str
+    /// The `{` of map literals (true) and struct literals (false), by offset.
+    lit_braces: map[int]bool
     /// Set by `fail` when parsing stops at an error.
     diag: ?Diagnostic
 }
@@ -88,7 +93,7 @@ fn parse_at(src: str, base: int, next_id: int) -> Parsed {
     if let at = budget_use(p.tokens) {
         program.items.push(Item.Import("std/budget", at))
     }
-    return Parsed{ result: ParseResult{ program: program }, next_id: p.next_id }
+    return Parsed{ result: ParseResult{ program: program, lit_braces: p.lit_braces }, next_id: p.next_id }
 }
 
 /// Where a file first uses budgets (SPEC §10, "Budgets"): `scope(...)`, or the
@@ -394,7 +399,27 @@ fn (p: mut Parser) item() -> Item! {
     }
     if k == Kind.Test {
         p.bump()
+        if !p.at(Kind.Fn) {
+            return p.expected("`fn` after `test`")
+        }
         var f = p.fn_decl()?
+        // A test has nothing to be given and nothing to give back but a failure.
+        var plain = f.receiver.is_none() && f.type_params.len() == 0 && f.params.len() == 0
+        if let r = f.ret {
+            match r.kind {
+                Result(value, err) => {
+                    if value.is_some() {
+                        plain = false
+                    }
+                }
+                _ => {
+                    plain = false
+                }
+            }
+        }
+        if !plain {
+            return p.fail_help("a test function takes no parameters and returns nothing or `!`", f.name_span, "write `test fn name() \{ ... \}` or `test fn name() -> ! \{ ... \}`")
+        }
         f.doc = doc
         f.is_test = true
         return Item.Fn(f)
@@ -1086,6 +1111,10 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
                 continue
             }
             let field = p.ident("field or method name after `.`")?
+            if field.name == "of" && p.at(Kind.LBracket) && p.is_fake_module(e) {
+                e = p.fake_of(e.span, field.span)?
+                continue
+            }
             if p.at(Kind.LParen) {
                 let a = p.args()?
                 let span = join(e.span, a.end)
@@ -1124,6 +1153,63 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
         }
     }
     return e
+}
+
+/// Whether `e` is the name `fake` and what follows is `fake.of[...](`, a call that is
+/// not Lu otherwise (an index cannot be called), so a struct, a variable or a field that
+/// is called `fake` or `of` and is indexed (`fake.of[1]`) is not touched. Whether `fake` is
+/// the module `std/fake` is checked after the parse, by the imports.
+fn (p: Parser) is_fake_module(e: Expr) -> bool {
+    match e.kind {
+        Ident(name) => {
+            if name != "fake" {
+                return false
+            }
+        }
+        _ => {
+            return false
+        }
+    }
+    var depth = 0
+    var i = p.pos
+    for i < p.tokens.len() {
+        let k = p.tokens[i].kind
+        if k == Kind.LBracket {
+            depth += 1
+        } else if k == Kind.RBracket {
+            depth -= 1
+            if depth == 0 {
+                return i + 1 < p.tokens.len() && p.tokens[i + 1].kind == Kind.LParen
+            }
+        } else if k == Kind.Eof {
+            return false
+        }
+        i += 1
+    }
+    return false
+}
+
+/// `fake.of[Store]()` (`std/fake`, SPEC §13, "Fakes") is a call of
+/// `Store__Fake__new`, the function that makes the fake of the interface `Store`,
+/// which `lu test` generates. A module call has no type arguments, so this one
+/// is read here.
+fn (p: mut Parser) fake_of(start: Span, name_span: Span) -> Expr! {
+    let ta = p.type_args()?
+    var name = ""
+    if ta.args.len() == 1 {
+        match ta.args[0].kind {
+            Named(n) => {
+                name = n
+            }
+            _ => {}
+        }
+    }
+    if name == "" {
+        return p.fail_help("`fake.of` takes the name of an interface", join(start, ta.end), "write `fake.of[Store]()`")
+    }
+    p.expect(Kind.LParen, "after the interface: `fake.of[Store]()`")?
+    let end = p.expect(Kind.RParen, "`fake.of` takes no arguments")?
+    return p.node(ExprKind.Call("{name}__Fake__new", name_span, [], []), join(start, end))
 }
 
 fn (p: mut Parser) primary() -> Expr! {
@@ -1387,6 +1473,7 @@ fn (p: mut Parser) args() -> Args! {
 
 /// `{key: value, ...}`; `{}` is the empty map.
 fn (p: mut Parser) map_lit() -> Expr! {
+    p.lit_braces.set(p.tokens[p.pos].start, true)
     let start = p.expect(Kind.LBrace, "")?
     let saved = p.no_struct_lit
     p.no_struct_lit = false
@@ -1606,6 +1693,7 @@ fn (p: mut Parser) pattern() -> Pattern! {
 }
 
 fn (p: mut Parser) struct_lit(name: str, name_span: Span, type_args: own []TypeExpr) -> Expr! {
+    p.lit_braces.set(p.tokens[p.pos].start, false)
     p.expect(Kind.LBrace, "")?
     var fields: []FieldInit = []
     for {
@@ -1731,7 +1819,7 @@ fn is_type_name(name: str) -> bool {
         name == "i8" || name == "i16" || name == "i32" || name == "i64" ||
         name == "u8" || name == "u16" || name == "u32" || name == "u64" ||
         name == "byte" || name == "f32" || name == "f64" || name == "rune" {
-        return true
-    }
+            return true
+        }
     return name != "" && name.byte(0) >= 65 && name.byte(0) <= 90
 }

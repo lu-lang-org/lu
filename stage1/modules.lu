@@ -432,7 +432,7 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
             let alias = module_alias(imp)
             loaded.set(imp, true)
             any_loaded = true
-            let sub_map = load_module(mod_path, wasm) or err {
+            let sub_map = load_module(mod_path, wasm, false) or err {
                 return Diagnostic{ message: "cannot load module `{imp}`: {err.message()}", start: imp_span.start, end: imp_span.end }
             }
             var mod_items: []Item = []

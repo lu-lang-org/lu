@@ -137,11 +137,11 @@ fn sender() -> Agent[str] {
 }
 
 fn quarantine() -> ! {
-    let contacts = load_contacts()?                        // []str, trusted
-    for email in read_inbox(10)? {                         // email: Untrusted[Email]
+    let contacts = load_contacts()? // []str, trusted
+    for email in read_inbox(10)? { // email: Untrusted[Email]
         let digest = reader().ask_about("Summarize this email.", to_json(email))?
-        print("{email.from}: {digest.summary}")            // Untrusted[str]: shown, fine
-        if let to = email.from.one_of(contacts) {          // to: str, one of ours
+        print("{email.from}: {digest.summary}") // Untrusted[str]: shown, fine
+        if let to = email.from.one_of(contacts) { // to: str, one of ours
             send_email(to, "Got it", "I'll read it today.")?
         } else {
             print("  not in the address book: no reply")

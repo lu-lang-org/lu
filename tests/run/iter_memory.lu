@@ -1,0 +1,82 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// What a `Seq` holds is freed when it is dropped early: items not reached, the
+// sequences of a `flat_map`, a handle to shared data. (`no_leaks` runs this with
+// the allocation counter: nothing may be alive at exit.)
+import "std/iter"
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn guards(names: own []str) -> Seq[Guard] {
+    return iter.of(names).map(fn(n: own str) -> Guard { return Guard{ name: n } })
+}
+
+fn first_only() -> str {
+    for g in guards(["a", "b", "c"]) {
+        return g.name.clone()
+    }
+    return "none"
+}
+
+fn boxed(items: own []str) -> int! {
+    var n = 0
+    for s in iter.of(items) {
+        if s == "stop" {
+            return error("stopped at {n}")
+        }
+        n += 1
+    }
+    return n
+}
+
+fn boom() {
+    for s in iter.of(["p", "q", "r"].map(fn(s: str) -> str { return s + s })) {
+        if s == "qq" {
+            panic("boom")
+        }
+    }
+}
+
+fn main() {
+    // Half consumed: the rest is dropped with the sequence.
+    var seq = guards(["x", "y", "z"])
+    if let g = seq.next() {
+        print("got {g.name}")
+    }
+    print("dropping")
+    for g in seq {
+        break
+    }
+    print("first {first_only()}")
+    // `take` leaves the rest of the source to be dropped.
+    let taken = guards(["1", "2", "3", "4"]).take(2).collect()
+    print("taken {taken.len()}")
+    // A `flat_map` drops the sequence it was in the middle of.
+    let flat = iter.range(0, 3).flat_map(fn(n: own int) -> Seq[str] { return iter.of(["{n}a", "{n}b", "{n}c"]) }).take(4).collect()
+    print("flat {flat.len()}")
+    // `?` and a panic drop the sequence.
+    let r = boxed(["a", "b", "stop", "c"]) or err {
+        print(err.message())
+        0
+    }
+    print("boxed {r}")
+    let t = spawn {
+        boom()
+        return 1
+    }
+    let joined = t.join() or err {
+        print("joined with a panic")
+        0
+    }
+    // A pipeline over shared data keeps the data alive, and gives it back.
+    let data = Shared(["one", "two", "three"])
+    let lens = iter.shared(data).map(fn(s: own str) -> int { return s.len() }).collect()
+    print("{lens[0]} {lens[1]} {lens[2]} {data.get().len()}")
+    let partial = iter.shared(data).take(1).collect()
+    print("{partial[0]} {data.get().len()}")
+}

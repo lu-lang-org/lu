@@ -1,0 +1,165 @@
+// js: no, uses files
+// Capabilities of the std/fs natives, checked at run time against the path
+// as the system resolves it. The static check cannot follow a function value,
+// so the operations are in functions that the limited ones receive and call.
+import "std/fs"
+
+fn clean(message: str, dir: str) -> str {
+    return message.split(dir).join("<dir>")
+}
+
+/// Everything a function that may only read can try, and what it can do.
+fn try_read_only(dir: str) -> str {
+    var lines: []str = []
+    fs.write_file("{dir}/w", "x") or err { lines.push(clean(err.message(), dir)) }
+    fs.append_file("{dir}/a", "x") or err { lines.push(clean(err.message(), dir)) }
+    fs.write_bytes("{dir}/b", [1]) or err { lines.push(clean(err.message(), dir)) }
+    fs.create_dir("{dir}/d") or err { lines.push(clean(err.message(), dir)) }
+    fs.create_dir_all("{dir}/d/e") or err { lines.push(clean(err.message(), dir)) }
+    fs.remove("{dir}/f") or err { lines.push(clean(err.message(), dir)) }
+    fs.remove_dir("{dir}/sub") or err { lines.push(clean(err.message(), dir)) }
+    fs.remove_all("{dir}/sub") or err { lines.push(clean(err.message(), dir)) }
+    fs.rename("{dir}/f", "{dir}/g") or err { lines.push(clean(err.message(), dir)) }
+    fs.copy_file("{dir}/f", "{dir}/h") or err { lines.push(clean(err.message(), dir)) }
+    let t = fs.make_temp(dir, "t-") or err {
+        lines.push(clean(err.message(), dir))
+        ""
+    }
+    let td = fs.make_temp_dir(dir, "t-") or err {
+        lines.push(clean(err.message(), dir))
+        ""
+    }
+    lines.push("{t.len()} {td.len()}")
+    // Reading is allowed, and so is asking where the temporaries go.
+    lines.push(fs.read_file("{dir}/f") or err { "no" })
+    let bytes = fs.read_bytes("{dir}/f") or err { [1] }
+    lines.push("{bytes.len()}")
+    let names = fs.list_dir(dir) or err { ["denied"] }
+    lines.push(names.join(" "))
+    lines.push("{fs.exists("{dir}/f")} {fs.temp_dir().len() > 0}")
+    return lines.join("\n")
+}
+
+/// What a function that may write in one directory finds outside it.
+fn try_outside(dir: str, other: str) -> str {
+    var lines: []str = []
+    lines.push(fs.read_file("{other}/f") or err { clean(err.message(), other) })
+    let bytes = fs.read_bytes("{other}/f") or err { [] }
+    lines.push("{bytes.len()}")
+    lines.push("{fs.exists("{other}/f")}")
+    fs.copy_file("{dir}/f", "{other}/c") or err { lines.push(clean(err.message(), other)) }
+    fs.copy_file("{other}/f", "{dir}/c") or err { lines.push(clean(err.message(), other)) }
+    let t = fs.make_temp(other, "t-") or err {
+        lines.push(clean(err.message(), other))
+        ""
+    }
+    lines.push("{t.len()}")
+    fs.rename("{dir}/f", "{other}/f2") or err { lines.push(clean(err.message(), other)) }
+    fs.append_file("{other}/f", "no") or err { lines.push(clean(err.message(), other)) }
+    fs.append_file("{dir}/f", " and more") or err { lines.push("append in dir: {err.message()}") }
+    return lines.join("\n")
+}
+
+/// What a `File` can be asked to do by a function that is limited: the static check cannot
+/// follow an interface, so a `File` that is used where it may not be fails at run time.
+interface FileOp {
+    fn go(f: mut File, dir: str) -> str
+}
+
+struct WriteOp {
+    n: int
+}
+
+fn (w: WriteOp) go(f: mut File, dir: str) -> str {
+    var lines: []str = []
+    f.write("x") or err { lines.push(clean(err.message(), dir)) }
+    f.write_bytes([65]) or err { lines.push(clean(err.message(), dir)) }
+    f.flush() or err { lines.push(clean(err.message(), dir)) }
+    f.sync() or err { lines.push(clean(err.message(), dir)) }
+    return lines.join("\n")
+}
+
+struct ReadOp {
+    n: int
+}
+
+fn (r: ReadOp) go(f: mut File, dir: str) -> str {
+    var lines: []str = []
+    let line = f.read_line() or err {
+        lines.push(clean(err.message(), dir))
+        none
+    }
+    lines.push(line ?? "-")
+    let text = f.read(2) or err {
+        lines.push(clean(err.message(), dir))
+        ""
+    }
+    lines.push(text)
+    let bytes = f.read_bytes(2) or err {
+        lines.push(clean(err.message(), dir))
+        []
+    }
+    lines.push("{bytes.len()}")
+    return lines.join("\n")
+}
+
+fn file_as_reader(op: FileOp, f: mut File, dir: str) -> str uses fs.read("/tmp/lu-fs-caps") {
+    return op.go(mut f, dir)
+}
+
+fn file_as_writer(op: FileOp, f: mut File, dir: str) -> str uses fs.write("/tmp/lu-fs-caps") {
+    return op.go(mut f, dir)
+}
+
+fn file_elsewhere(op: FileOp, f: mut File, dir: str) -> str uses fs.write("/tmp/lu-fs-caps/nowhere") {
+    return op.go(mut f, dir)
+}
+
+/// Closing needs no capability, and what was buffered still goes out.
+fn close_elsewhere(f: mut File) -> str uses fs.read("/tmp/lu-fs-caps/nowhere") {
+    f.close() or err { return err.message() }
+    return "closed"
+}
+
+fn as_reader(task: fn(str) -> str, dir: str) -> str uses fs.read("/tmp/lu-fs-caps") {
+    return task(dir)
+}
+
+fn as_writer(task: fn(str, str) -> str, dir: str, other: str) -> str uses fs.write("/tmp/lu-fs-caps") {
+    return task(dir, other)
+}
+
+fn main() -> ! {
+    fs.create_dir_all("/tmp/lu-fs-caps")?
+    let dir = fs.make_temp_dir("/tmp/lu-fs-caps", "ws-")?
+    let other = fs.make_temp_dir("/tmp", "lu-fs-other-")?
+    fs.write_file("{dir}/f", "file")?
+    fs.create_dir("{dir}/sub")?
+    fs.write_file("{other}/f", "other")?
+    print(as_reader(try_read_only, dir).split(dir).join("<dir>"))
+    print("--")
+    print(as_writer(try_outside, dir, other).split(other).join("<other>"))
+    // A File opened here is checked again where it is used.
+    print("-- files")
+    fs.write_file("{dir}/lines.txt", "first\nsecond line\n")?
+    var out = fs.create("{dir}/out.txt")?
+    print(file_as_reader(WriteOp{ n: 0 }, mut out, dir))
+    print(fs.read_file("{dir}/out.txt")?.len())
+    print(file_as_writer(WriteOp{ n: 0 }, mut out, dir).len())
+    print(fs.read_file("{dir}/out.txt")?)
+    print(file_elsewhere(WriteOp{ n: 0 }, mut out, dir))
+    out.write("buffered")?
+    print(close_elsewhere(mut out))
+    print(fs.read_file("{dir}/out.txt")?)
+    var input = fs.open("{dir}/lines.txt")?
+    print(file_elsewhere(ReadOp{ n: 0 }, mut input, dir))
+    print(file_as_reader(ReadOp{ n: 0 }, mut input, dir))
+    print(file_as_writer(ReadOp{ n: 0 }, mut input, dir))
+    print(close_elsewhere(mut input))
+    // Nothing the limited functions were denied took effect.
+    print(fs.list_dir(dir)?.join(" "))
+    print(fs.read_file("{dir}/f")?)
+    print(fs.read_file("{other}/f")?)
+    fs.remove_all(dir)?
+    fs.remove_all(other)?
+}

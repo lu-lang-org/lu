@@ -1,0 +1,14 @@
+// `fake` is the module of `std/fake` only where it is imported (which `lu run` never allows):
+// anywhere else it is a name like any other, and `fake.of[1]` is an index of a field.
+import "std/io"
+
+struct Fk {
+    of: []int
+}
+
+fn main() {
+    let fake = Fk{ of: [4, 5] }
+    io.write("{fake.of[1]}\n")
+    let again = fake.of[0] + fake.of[1]
+    io.write("{again}\n")
+}

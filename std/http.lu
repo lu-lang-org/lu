@@ -194,16 +194,47 @@ fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
         // The handler runs in a task of its own: if it panics the client gets a 500
         // and the connection ends as any other (the socket is closed, and the caller
         // gives the connection back), instead of the panic ending this task halfway.
-        let call = spawn { return handler(req) }
-        let response = call.join() or err { Http__failed(err.message()) }
-        Http__respond(socket, response)
+        //
+        // While it runs, the connection watches the client: one that hangs up cancels the
+        // handler (it stops at its next wait, and its drops run), and gets no answer.
+        let done = chan[int](1)
+        let request = spawn {
+            let call = spawn { return handler(req) }
+            let response = call.join() or err { Http__failed(err.message()) }
+            done <- 1
+            return response
+        }
+        var waiting = true
+        var hung = false
+        for waiting {
+            select {
+                v = <-done => {
+                    waiting = false
+                }
+                after(100) => {
+                    if sys.hung_up(socket) {
+                        request.cancel()
+                        hung = true
+                        waiting = false
+                    }
+                }
+            }
+        }
+        let response = request.join() or err { Http__failed(err.message()) }
+        if !hung {
+            Http__respond(socket, response)
+        }
     }
     sys.close(socket)
 }
 
 /// The answer to a request whose handler panicked (`why` is what `join()` said).
 fn Http__failed(why: str) -> Response {
-    io.eprint("http: the handler panicked: {why}")
+    // A handler that was cancelled (its client hung up, or the server is shutting down)
+    // did not panic: nobody is told.
+    if !why.starts_with("task cancelled") {
+        io.eprint("http: the handler panicked: {why}")
+    }
     return http__text(500, "internal server error")
 }
 

@@ -1,0 +1,84 @@
+// Counts the open descriptors of the process (`/dev/fd`) before and after everything `std/fs`
+// can do with a `File`, on the way out of a function, through an error and through a panic.
+// `tests/memory.rs` runs it and wants the two counts to be the same. It prints `-1 -1` where
+// `/dev/fd` cannot be listed.
+import "std/fs"
+
+fn fds() -> int {
+    let names = fs.list_dir("/dev/fd") or err { return -1 }
+    return names.len()
+}
+
+fn opens(path: str) -> bool {
+    let f = fs.open(path) or err { return false }
+    return f.path() == path
+}
+
+fn creates(path: str) -> bool {
+    let f = fs.create(path) or err { return false }
+    return f.path() == path
+}
+
+fn leave_early(path: str) -> ! {
+    var f = fs.create(path)?
+    f.write("x")?
+    return error("early")
+}
+
+fn read_all(path: str) -> int {
+    var f = fs.open(path) or err { return -1 }
+    var n = 0
+    for true {
+        let line = f.read_line() or err { return -2 }
+        if line.is_none() {
+            break
+        }
+        n += 1
+    }
+    return n
+}
+
+fn panics(path: str) -> int {
+    var f = fs.create(path) or err { return -1 }
+    f.write("x") or err { return -2 }
+    panic("task failed")
+    return 0
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-fdleak-")?
+    let path = "{dir}/f.txt"
+    // Everything lazy that the runtime opens once (the directory listing itself).
+    let _ = fds()
+    let before = fds()
+    for i in 0..300 {
+        var f = fs.create(path)?
+        f.write("line one\nline two\n")?
+        f.close()?
+        f.close()?
+        let _ = read_all(path)
+        leave_early(path) or err {}
+        // dropped without closing; a clone of the closed one is not a second close
+        var g = fs.open_append(path)?
+        let twin = g.clone()
+        g.write("more\n")?
+        g.close()?
+        var h = fs.open(path)?
+        let _ = h.read_bytes(4)?
+        let _ = opens(dir)
+        let t = spawn {
+            return panics(path)
+        }
+        let _ = t.join() or err { 0 }
+        fs.copy_file(path, "{dir}/copy")?
+        let tmp = fs.make_temp(dir, "t-")?
+        fs.remove(tmp)?
+        let _ = fs.read_bytes(path)?
+        fs.write_bytes(path, [1, 2, 3])?
+        let _ = opens("{dir}/no/such/dir")
+        let _ = creates("{dir}/no/such/dir")
+    }
+    let after = fds()
+    fs.remove_all(dir)?
+    print("{before} {after}")
+}

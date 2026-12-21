@@ -177,7 +177,14 @@ fn (g: mut LGen) drop_helper(t: Ty) {
                 let run = g.label("alive")
                 g.term("br i1 {alive}, label %{run}, label %{done}")
                 g.open(run)
+                // A drop is never a cancellation point.
+                if g.unwind {
+                    g.call_rt("cancel_mask_enter", "")
+                }
                 g.ins("call void @{method_name(name, "drop")}(ptr %p)")
+                if g.unwind {
+                    g.call_rt("cancel_mask_leave", "")
+                }
             }
             if let s = g.info.structs.get(name) {
                 for i in 0..s.fields.len() {
@@ -314,7 +321,13 @@ fn (g: mut LGen) drop_enum(name: str) {
     g.term("br i1 {full}, label %{run}, label %{done}")
     g.open(run)
     if g.info.method(name, "drop").is_some() {
+        if g.unwind {
+            g.call_rt("cancel_mask_enter", "")
+        }
         g.ins("call void @{method_name(name, "drop")}(ptr %p)")
+        if g.unwind {
+            g.call_rt("cancel_mask_leave", "")
+        }
     }
     if let e = g.info.enums.get(name) {
         for idx in 0..e.variants.len() {

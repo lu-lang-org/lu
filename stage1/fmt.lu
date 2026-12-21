@@ -1,167 +1,513 @@
-// Canonical formatter for Lu source files (`lu fmt`).
-// Preserves all comments, doc comments, and string literals while enforcing
-// 4-space indentation, single blank lines, trimmed trailing whitespace, and a
-// final trailing newline.
+// `lu fmt`: the canonical layout of a Lu file.
+//
+// A formatter of tokens, not of the syntax tree: it never adds, removes or
+// moves a token, and never joins or splits a line. It only rewrites the
+// whitespace between tokens: the indentation of each line (four spaces per
+// open bracket), the spaces inside a line, and runs of blank lines. Comments
+// are kept as written. Before anything is written, the tokens of the result
+// are compared with those of the source.
 
-fn format_lu(src: str) -> str {
-    let raw_lines = src.split("\n")
-    var out: []str = []
-    var depth = 0
-    var blank_run = 0
-    for i in 0..raw_lines.len() {
-        let raw = raw_lines[i]
-        let stripped = raw.trim()
-        if stripped == "" {
-            if out.len() > 0 && blank_run == 0 {
-                out.push("")
-                blank_run = 1
-            }
-            continue
-        }
-        blank_run = 0
-        let leading_close = count_leading_closes(stripped)
-        var line_depth = depth - leading_close
-        if line_depth < 0 {
-            line_depth = 0
-        }
-        out.push("{indent_str(line_depth)}{stripped}")
-        depth += brace_delta(stripped)
-        if depth < 0 {
-            depth = 0
-        }
-    }
-    for out.len() > 0 && out[out.len() - 1] == "" {
-        out.pop()
-    }
-    if out.len() == 0 {
-        return ""
-    }
-    return out.join("\n") + "\n"
+import "std/fs"
+import "std/io"
+import "std/os"
+
+/// Kinds of open bracket, for `FmtOpen.kind`.
+const FMT_GROUP = 0
+const FMT_BLOCK = 1
+const FMT_STRUCT = 2
+const FMT_MAP = 3
+
+/// What `format` makes of a file.
+struct FmtResult {
+    text: str
+    /// The file does not lex or parse.
+    error: ?Diagnostic
+    /// The result would not have the tokens of the source (a bug of `lu fmt`).
+    changed_tokens: bool
 }
 
-fn indent_str(depth: int) -> str {
-    var s = ""
-    for i in 0..depth {
-        s += "    "
+/// An open bracket, with the indent of the line it was opened on.
+struct FmtOpen {
+    indent: int
+    kind: int
+}
+
+struct Fmt {
+    src: str
+    /// The tokens of the file, and where they are.
+    kinds: []Kind
+    starts: []int
+    ends: []int
+    /// Whether the token before each one ends an operand: `-` is then
+    /// binary, `?` and `!` follow a type or a call.
+    after_operand: []bool
+    /// The `{` of map literals (true) and struct literals (false), by offset.
+    braces: map[int]bool
+    out: []str
+    opens: []FmtOpen
+    /// Something was written.
+    any: bool
+    /// What ends the line so far: 0 nothing (a new line), 1 a token, 2 a
+    /// block comment, 3 a line comment.
+    item: int
+    /// The last token written, or -1.
+    last: int
+    /// The indent of the current line.
+    line_indent: int
+}
+
+/// Whether a file asks to be left alone: its first line is `// fmt: no, why`.
+fn fmt_skips(src: str) -> bool {
+    var line = src
+    if let at = src.find("\n") {
+        line = src.slice(0, at)
+    }
+    return trim_end(line) == "// fmt: no" || line.starts_with("// fmt: no,")
+}
+
+/// The file in canonical layout.
+fn format(src: str) -> FmtResult {
+    if fmt_skips(src) {
+        return FmtResult{ text: src }
+    }
+    let parsed = parse(src)
+    if let d = parsed.error {
+        return FmtResult{ error: d }
+    }
+    let lexed = lex(src)
+    var f = Fmt{ src: src, braces: parsed.lit_braces, last: -1 }
+    for i in 0..lexed.tokens.len() {
+        let kind = lexed.tokens[i].kind
+        f.kinds.push(kind)
+        f.starts.push(lexed.tokens[i].start)
+        f.ends.push(lexed.tokens[i].end)
+        var after = i > 0 && f.ender(i - 1)
+        // `[]?int` and `map[str]?int`: a `?` after `]` that is followed by a type.
+        if after && kind == Kind.Question && f.kinds[i - 1] == Kind.RBracket && i + 1 < lexed.tokens.len() {
+            let next = lexed.tokens[i + 1].kind
+            if next == Kind.Ident || next == Kind.Fn || next == Kind.Chan {
+                after = false
+            }
+        }
+        f.after_operand.push(after)
+    }
+    f.run()
+    let text = f.out.join("")
+    if !same_tokens(src, text) {
+        return FmtResult{ changed_tokens: true }
+    }
+    return FmtResult{ text: text }
+}
+
+/// What a token is, for comparing two lexings.
+fn fmt_signature(t: Token) -> str {
+    var s = "{t.kind.name()} {t.text} {t.neg_value}"
+    for part in t.parts {
+        s += match part {
+            Text(text) => " t:" + text
+            Code(code, offset) => " c:" + code
+        }
     }
     return s
 }
 
-fn count_leading_closes(line: str) -> int {
-    var n = 0
-    for i in 0..line.len() {
-        let b = line.byte(i)
-        if b == 125 || b == 93 || b == 41 {
-            n += 1
+/// Whether two sources have the same tokens, whatever their positions.
+fn same_tokens(a: str, b: str) -> bool {
+    let x = lex(a).tokens
+    let y = lex(b).tokens
+    if x.len() != y.len() {
+        return false
+    }
+    for i in 0..x.len() {
+        if fmt_signature(x[i]) != fmt_signature(y[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (f: Fmt) ender(i: int) -> bool {
+    let k = f.kinds[i]
+    if k == Kind.Ident || k == Kind.Int || k == Kind.Float || k == Kind.Rune || k == Kind.Duration || k == Kind.Str || k == Kind.True || k == Kind.False || k == Kind.None {
+        return true
+    }
+    if k == Kind.RParen || k == Kind.RBracket || k == Kind.RBrace {
+        return true
+    }
+    return k == Kind.Question && f.after_operand[i]
+}
+
+/// Whether token `i` is an operator written before its operand: `-x`, `!x`,
+/// `<-ch`, `?T`.
+fn (f: Fmt) prefix(i: int) -> bool {
+    let k = f.kinds[i]
+    if k == Kind.Minus || k == Kind.Plus || k == Kind.Star || k == Kind.Bang || k == Kind.ChanArrow || k == Kind.Question {
+        return !f.after_operand[i]
+    }
+    return false
+}
+
+/// Whether an operator at the end of a line makes the next line continue it.
+fn fmt_continues(k: Kind) -> bool {
+    if k == Kind.Plus || k == Kind.Minus || k == Kind.Star || k == Kind.Slash || k == Kind.Percent {
+        return true
+    }
+    if k == Kind.EqEq || k == Kind.NotEq || k == Kind.Lt || k == Kind.LtEq || k == Kind.Gt || k == Kind.GtEq {
+        return true
+    }
+    if k == Kind.AndAnd || k == Kind.OrOr || k == Kind.QuestionQuestion || k == Kind.Assign {
+        return true
+    }
+    if k == Kind.PlusAssign || k == Kind.MinusAssign || k == Kind.StarAssign || k == Kind.SlashAssign || k == Kind.PercentAssign {
+        return true
+    }
+    return k == Kind.Arrow || k == Kind.FatArrow || k == Kind.Dot
+}
+
+fn (f: mut Fmt) put(text: str) {
+    f.out.push(text)
+    f.any = true
+}
+
+/// The kind of the innermost open bracket (a block outside any).
+fn (f: Fmt) top_kind() -> int {
+    if f.opens.len() == 0 {
+        return FMT_BLOCK
+    }
+    return f.opens[f.opens.len() - 1].kind
+}
+
+/// What the `{` at token `i` opens.
+fn (f: Fmt) brace_kind(i: int) -> int {
+    if let is_map = f.braces.get(f.starts[i]) {
+        if is_map {
+            return FMT_MAP
+        }
+        return FMT_STRUCT
+    }
+    return FMT_BLOCK
+}
+
+/// Whether the `(` at token `i`, after `fn`, starts the receiver of a method
+/// (`fn (l: Lexer) peek()`) and not the parameters of a closure or a type.
+fn (f: Fmt) is_method_decl(i: int) -> bool {
+    var depth = 0
+    var j = i
+    for j < f.kinds.len() {
+        if f.kinds[j] == Kind.LParen {
+            depth += 1
+        } else if f.kinds[j] == Kind.RParen {
+            depth -= 1
+            if depth == 0 {
+                return j + 1 < f.kinds.len() && f.kinds[j + 1] == Kind.Ident
+            }
+        }
+        j += 1
+    }
+    return false
+}
+
+/// Whether token `i`, on the same line as the item before it, has a space
+/// before it.
+fn (f: Fmt) space_before(i: int) -> bool {
+    let c = f.kinds[i]
+    if f.item == 2 {
+        return !(c == Kind.RParen || c == Kind.RBracket || c == Kind.Comma || c == Kind.Semi)
+    }
+    let p = f.last
+    let pk = f.kinds[p]
+    if c == Kind.RParen || c == Kind.RBracket || c == Kind.Comma || c == Kind.Colon || c == Kind.Dot || c == Kind.DotDot || c == Kind.Semi {
+        return false
+    }
+    if pk == Kind.LParen || pk == Kind.LBracket || pk == Kind.Dot || pk == Kind.DotDot {
+        return false
+    }
+    if c == Kind.RBrace {
+        return pk != Kind.LBrace && f.top_kind() != FMT_MAP
+    }
+    if pk == Kind.LBrace {
+        return f.top_kind() != FMT_MAP
+    }
+    if c == Kind.LBrace {
+        return f.brace_kind(i) != FMT_STRUCT
+    }
+    // `T!` and `f()?` follow what they apply to.
+    if (c == Kind.Question || c == Kind.Bang) && f.after_operand[i] {
+        return false
+    }
+    // `-x`, `!x`, `<-ch`, `?T`: the operand follows without a space.
+    if f.prefix(p) {
+        return c == Kind.Uses
+    }
+    // `T!E`.
+    if pk == Kind.Bang && f.after_operand[p] {
+        return c != Kind.Ident
+    }
+    if c == Kind.LParen {
+        if pk == Kind.Fn {
+            return f.is_method_decl(i)
+        }
+        if pk == Kind.Chan || pk == Kind.Scope {
+            return false
+        }
+        return !f.ender(p)
+    }
+    if c == Kind.LBracket {
+        if pk == Kind.Chan {
+            return false
+        }
+        return !f.ender(p)
+    }
+    // `[]T`, `map[K]V`, `[]fn(int)`.
+    if pk == Kind.RBracket && (c == Kind.Ident || c == Kind.Fn || c == Kind.Chan || c == Kind.Question) {
+        return false
+    }
+    return true
+}
+
+/// Starts a line: `nl` line breaks (two or more leave one blank line) and the
+/// indent. `closer`: the line starts with a closing bracket.
+fn (f: mut Fmt) new_line(nl: int, closer: bool, comment: bool) {
+    if f.any {
+        f.put("\n")
+        // One blank line at most, and none right after a `{` or before a closer.
+        let after_open = f.item == 1 && f.kinds[f.last] == Kind.LBrace
+        if nl >= 2 && !closer && !after_open {
+            f.put("\n")
+        }
+    }
+    var level = 0
+    if f.opens.len() > 0 {
+        let top = f.opens[f.opens.len() - 1].indent
+        if closer {
+            level = top
         } else {
-            break
+            level = top + 1
         }
     }
-    return n
+    // A line that follows an operator at the end of the one before goes one
+    // level deeper (inside parentheses it is already an item).
+    if !closer && !comment && f.last >= 0 && f.item != 0 && fmt_continues(f.kinds[f.last]) && f.top_kind() != FMT_GROUP {
+        level += 1
+    }
+    f.line_indent = level
+    if level > 0 {
+        f.put("    ".repeat(level))
+    }
+    f.item = 0
 }
 
-/// Net change in `{`/`}`/`[`/`]`/`(`/`)` depth on a single line, ignoring
-/// comments and string/rune literals.
-fn brace_delta(line: str) -> int {
-    var delta = 0
-    var in_str = false
-    var in_rune = false
-    var escaped = false
-    var i = 0
-    for i < line.len() {
-        let b = line.byte(i)
-        if in_str {
-            if escaped {
-                escaped = false
-            } else if b == 92 {
-                escaped = true
-            } else if b == 34 {
-                in_str = false
-            }
+fn (f: mut Fmt) comment(text: str, block: bool, nl: int) {
+    if nl > 0 || f.item == 0 {
+        f.new_line(nl, false, true)
+    } else if !(block && f.item == 1 && (f.kinds[f.last] == Kind.LParen || f.kinds[f.last] == Kind.LBracket)) {
+        f.put(" ")
+    }
+    f.put(text)
+    if block {
+        f.item = 2
+    } else {
+        f.item = 3
+    }
+}
+
+fn (f: mut Fmt) token(i: int, nl: int) {
+    let k = f.kinds[i]
+    let closer = k == Kind.RParen || k == Kind.RBracket || k == Kind.RBrace
+    if nl > 0 || f.item == 0 {
+        f.new_line(nl, closer, false)
+    } else if f.space_before(i) {
+        f.put(" ")
+    }
+    f.put(f.src.slice(f.starts[i], f.ends[i]))
+    if k == Kind.LParen || k == Kind.LBracket {
+        f.opens.push(FmtOpen{ indent: f.line_indent, kind: FMT_GROUP })
+    } else if k == Kind.LBrace {
+        f.opens.push(FmtOpen{ indent: f.line_indent, kind: f.brace_kind(i) })
+    } else if closer {
+        let _ = f.opens.pop()
+    }
+    f.last = i
+    f.item = 1
+}
+
+/// Writes the comments between two tokens, and gives the line breaks that
+/// are left before the next token.
+fn (f: mut Fmt) gap(from: int, to: int) -> int {
+    var nl = 0
+    var i = from
+    for i < to {
+        let c = f.src.byte(i)
+        if c == 10 {
+            nl += 1
             i += 1
+        } else if c == 47 && f.src.byte(i + 1) == 47 {
+            var e = i
+            for e < to && f.src.byte(e) != 10 {
+                e += 1
+            }
+            f.comment(trim_end(f.src.slice(i, e)), false, nl)
+            nl = 0
+            i = e
+        } else if c == 47 && f.src.byte(i + 1) == 42 {
+            var e = i + 2
+            for !(f.src.byte(e) == 42 && f.src.byte(e + 1) == 47) {
+                e += 1
+            }
+            e += 2
+            f.comment(f.src.slice(i, e), true, nl)
+            nl = 0
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    return nl
+}
+
+fn (f: mut Fmt) run() {
+    var prev_end = 0
+    for i in 0..f.kinds.len() {
+        // A statement end that the lexer inserted is not text.
+        if f.kinds[i] == Kind.Semi && f.starts[i] == f.ends[i] {
             continue
         }
-        if in_rune {
-            if escaped {
-                escaped = false
-            } else if b == 92 {
-                escaped = true
-            } else if b == 39 {
-                in_rune = false
-            }
-            i += 1
-            continue
-        }
-        if b == 47 && i + 1 < line.len() && line.byte(i + 1) == 47 {
+        let nl = f.gap(prev_end, f.starts[i])
+        if f.kinds[i] == Kind.Eof {
             break
         }
-        if b == 34 {
-            in_str = true
-        } else if b == 39 {
-            in_rune = true
-        } else if b == 123 || b == 91 || b == 40 {
-            delta += 1
-        } else if b == 125 || b == 93 || b == 41 {
-            delta -= 1
-        }
-        i += 1
+        f.token(i, nl)
+        prev_end = f.ends[i]
     }
-    return delta
+    if f.any {
+        f.put("\n")
+    }
 }
 
+// ---------------------------------------------------------------- lu fmt
+
+/// `lu fmt [--check | --stdout] [path ...]`. Exit code 0 when all went well
+/// (with `--check`: when nothing would change), 1 when a file would change
+/// under `--check` or does not parse, 2 when the formatter itself failed.
 fn fmt_command(args: []str) -> ! {
-    var check_only = false
+    var check = false
     var to_stdout = false
     var paths: []str = []
     for i in 1..args.len() {
         let a = args[i]
         if a == "--check" {
-            check_only = true
+            check = true
         } else if a == "--stdout" {
             to_stdout = true
+        } else if a.starts_with("-") {
+            return error("unknown option `{a}` for `lu fmt`")
         } else {
             paths.push(a)
         }
     }
+    if check && to_stdout {
+        return error("`--check` and `--stdout` cannot be used together")
+    }
     if paths.len() == 0 {
-        usage()
+        paths.push(".")
     }
     var files: []str = []
     for p in paths {
-        collect_lu_files(p, mut files)?
-    }
-    var unformatted = 0
-    for file in files {
-        let src = fs.read_file(file)?
-        let formatted = format_lu(src)
-        if to_stdout {
-            io.write(formatted)
-        } else if check_only {
-            if formatted != src {
-                io.eprint("needs formatting: {file}")
-                unformatted += 1
-            }
-        } else if formatted != src {
-            fs.write_file(file, formatted)?
+        for file in fmt_files(p)? {
+            files.push(file)
         }
     }
-    if check_only && unformatted > 0 {
+    if to_stdout && files.len() != 1 {
+        return error("`--stdout` takes one file")
+    }
+    var failed = false
+    for path in files {
+        let src = fs.read_file(path) or err {
+            io.eprint("error: {err.message()}")
+            failed = true
+            continue
+        }
+        let result = format(src)
+        if let d = result.error {
+            io.eprint("error: {path}:{line_col(src, d.start)}: {d.message}")
+            failed = true
+            continue
+        }
+        if result.changed_tokens {
+            io.eprint("internal error: lu fmt would change the meaning of {path}")
+            os.exit(2)
+        }
+        if to_stdout {
+            io.write(result.text)
+        } else if result.text != src {
+            if check {
+                print(path)
+                failed = true
+            } else {
+                fs.write_file(path, result.text)?
+            }
+        }
+    }
+    if failed {
         os.exit(1)
+    }
+    os.exit(0)
+}
+
+/// The files a path of `lu fmt` names: a file, the `.lu` files of a
+/// directory, or with `dir/...` those of every directory below it.
+fn fmt_files(path: str) -> []str! {
+    var root = path
+    var deep = false
+    if path == "..." {
+        root = "."
+        deep = true
+    } else if path.ends_with("/...") {
+        root = path.slice(0, path.len() - 4)
+        if root == "" {
+            root = "/"
+        }
+        deep = true
+    }
+    if !is_dir(root) {
+        if deep {
+            return error("`{root}` is not a directory")
+        }
+        if !fs.exists(root) {
+            return error("`{root}` does not exist")
+        }
+        return [root]
+    }
+    var found: []str = []
+    collect_fmt_files(root, deep, mut found)
+    return found
+}
+
+fn collect_fmt_files(dir: str, deep: bool, found: mut []str) {
+    let names = fs.list_dir(dir) or err {
+        return
+    }
+    let sep = if dir.ends_with("/") { "" } else { "/" }
+    for name in names {
+        if name.starts_with(".") {
+            continue
+        }
+        let p = "{dir}{sep}{name}"
+        if is_dir(p) {
+            if deep {
+                collect_fmt_files(p, deep, mut found)
+            }
+        } else if name.ends_with(".lu") {
+            found.push(p)
+        }
     }
 }
 
-fn collect_lu_files(path: str, out: mut []str) -> ! {
-    if path.ends_with(".lu") {
-        out.push(path)
-        return
+/// Formats Lu source for LSP documentFormatting.
+fn format_lu(src: str) -> str {
+    let r = format(src)
+    if r.error.is_none() && !r.changed_tokens {
+        return r.text
     }
-    let entries = fs.list_dir(path) or err {
-        out.push(path)
-        return
-    }
-    for name in entries {
-        if name.ends_with(".lu") {
-            out.push("{path}/{name}")
-        }
-    }
+    return src
 }

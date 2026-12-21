@@ -1,0 +1,10 @@
+// error: `fake` is a module of the standard library: add `import "std/fake"`
+// mode: test
+interface Store {
+    fn get(key: str) -> ?str
+}
+
+test fn forgets_the_import() {
+    let store = fake.of[Store]()
+    assert_eq(store.count_get(), 0)
+}

@@ -1,0 +1,221 @@
+// `lu test` (SPEC §13, "Testing"): the tests of a program and the code that
+// runs them. A `test fn` is parsed everywhere but only `lu test` keeps it. Under
+// `lu test` the compiler adds `std/testing` (the runner, written in Lu) and a
+// generated file, `<tests>`, with a function for each test and `testing__main`, the
+// entry of the program (the program's own `main` stays the user's), which gives
+// each test a task of its own. The panic of a test then ends that task only
+// (SPEC §8, "Panics"), and `join` reports it.
+
+import "std/os"
+
+/// A `test fn` of the program.
+struct TestCase {
+    name: str
+    /// The name of the file it is in (without its directory) and its line.
+    file: str
+    line: int
+    /// Whether it returns `!`.
+    fallible: bool
+    span: Span
+}
+
+/// Whether the command is `lu test`. The command is the first argument; it
+/// decides which files of a directory are part of the program, which tests are
+/// kept and how errors are reported.
+fn testing_mode() -> bool {
+    let args = os.args()
+    return args.len() > 0 && args[0] == "test"
+}
+
+/// Whether `lu test --json` asked for one JSON object per line.
+fn json_output() -> bool {
+    if !testing_mode() {
+        return false
+    }
+    for a in os.args() {
+        if a == "--json" {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a file of the program (not of the standard library) may call
+/// `assert_eq`, whose message is made by `std/assert`: the name followed by `(`
+/// in its tokens, so a comment or a string that says it does not count.
+fn uses_eq_assertion(sources: SourceMap) -> bool {
+    for f in sources.files {
+        if f.path.starts_with("<std>") {
+            continue
+        }
+        let lexed = lex(f.src)
+        if lexed.error.is_some() {
+            continue
+        }
+        let tokens = lexed.tokens
+        for i in 0..tokens.len() {
+            if tokens[i].kind == Kind.Ident && tokens[i].text == "assert_eq" && i + 1 < tokens.len() && tokens[i + 1].kind == Kind.LParen {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Whether the source of a file declares a `test fn` (`lu test dir/...` looks for
+/// the directories that have tests). It is parsed, so a comment or a string that
+/// says `test fn` does not count; a file that does not parse is kept, so that
+/// `lu test` reports it.
+fn declares_test(src: str) -> bool {
+    let parsed = parse_at(src, 0, 0)
+    if parsed.result.error.is_some() {
+        return src.contains("test fn ")
+    }
+    if let program = parsed.result.program {
+        for item in program.items {
+            match item {
+                Fn(f) => {
+                    if f.is_test {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+/// The last part of a path.
+fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    return parts[parts.len() - 1]
+}
+
+/// The name of the module in `module`: the directory's name, or the file's
+/// without `.lu`. `.` and `..` are resolved against `PWD`.
+fn module_name(module: str) -> str {
+    var full = module
+    if !module.starts_with("/") {
+        let here = os.env("PWD") ?? ""
+        full = "{here}/{module}"
+    }
+    var parts: []str = []
+    for part in full.split("/") {
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            parts.pop()
+        } else {
+            parts.push(part)
+        }
+    }
+    var last = parts.pop() ?? "module"
+    if last.ends_with(".lu") && last.len() > 3 {
+        last = last.slice(0, last.len() - 3)
+    }
+    return last
+}
+
+/// The tests of a program, in the order they are written (files by name). A
+/// test with the name of another function is left out: the checker reports the
+/// two declarations.
+fn find_tests(program: Program, sources: SourceMap) -> []TestCase {
+    var plain: map[str]bool = {}
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.receiver.is_none() && !f.is_test {
+                    plain.set(f.name, true)
+                }
+            }
+            _ => {}
+        }
+    }
+    var found: []TestCase = []
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_test && !plain.has(f.name) {
+                    let file = sources.files[sources.file_index(f.name_span.start)].clone()
+                    let at = line_col(file.src, f.name_span.start - file.base).split(":")
+                    found.push(TestCase{ name: f.name, file: base_name(file.path), line: at[0].parse_int() ?? 0, fallible: f.ret.is_some(), span: f.name_span })
+                }
+            }
+            _ => {}
+        }
+    }
+    return found
+}
+
+/// A string literal for `text`.
+fn lu_literal(text: str) -> str {
+    var out = "\""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == 34 {
+            out += "\\\""
+        } else if b == 92 {
+            out += "\\\\"
+        } else if b == 123 {
+            out += "\\\{"
+        } else if b == 10 {
+            out += "\\n"
+        } else {
+            out += text.slice(i, i + 1)
+        }
+    }
+    return out + "\""
+}
+
+/// The Lu source of the runner: one function for each test, which gives the
+/// runner what the test returned, and `testing__main`, which starts the tests the
+/// filter selects, each in a task, and reports (`std/testing`).
+fn runner_source(module: str, tests: []TestCase) -> str {
+    var out = "// The runner of `lu test`, generated: each test runs in a task of its own.\n\n"
+    var names: []str = []
+    var files: []str = []
+    var lines: []str = []
+    var i = 0
+    for t in tests {
+        out += "fn testing__t{i}() -> Testing__Result \{\n"
+        out += "    testing__enter({i}, {lu_literal(t.name)})\n"
+        out += "    let start = testing__clock()\n"
+        if t.fallible {
+            out += "    {t.name}() or err \{\n        return testing__fail(err.message(), start)\n    \}\n"
+        } else {
+            out += "    {t.name}()\n"
+        }
+        out += "    return testing__pass(start)\n\}\n\n"
+        names.push(lu_literal(t.name))
+        files.push(lu_literal(t.file))
+        lines.push("{t.line}")
+        i += 1
+    }
+    out += "fn testing__main() \{\n"
+    out += "    var r = testing__new({lu_literal(module)}, [{names.join(", ")}], [{files.join(", ")}], [{lines.join(", ")}])\n"
+    for k in 0..tests.len() {
+        out += "    if r.wanted({k}) \{\n        r.submit({k}, spawn \{ return testing__t{k}() \})\n    \}\n"
+    }
+    out += "    r.done()\n\}\n"
+    return out
+}
+
+/// The program without its `test fn`s, which only `lu test` runs.
+fn without_tests(program: Program) -> Program {
+    var items: []Item = []
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if !f.is_test {
+                    items.push(item.clone())
+                }
+            }
+            _ => {
+                items.push(item.clone())
+            }
+        }
+    }
+    return Program{ items: items, std_from: program.std_from, std_files: program.std_files.clone() }
+}

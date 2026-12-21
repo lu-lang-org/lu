@@ -1,0 +1,119 @@
+// js: no, uses files
+// Whole-file operations of std/fs: text, appending, and binary data as `[]byte`.
+import "std/fs"
+
+/// The bytes 0-255 once each, in an order that is not the natural one.
+fn all_bytes() -> []byte {
+    var bytes: []byte = []
+    for i in 0..256 {
+        bytes.push(((i * 7 + 3) % 256) as byte)
+    }
+    return bytes
+}
+
+/// The message without the directory the test made.
+fn scrub(message: str, dir: str) -> str {
+    return message.split(dir).join("<dir>")
+}
+
+fn show(items: []byte) -> str {
+    var parts: []str = []
+    for i in items {
+        parts.push("{i}")
+    }
+    return parts.join(",")
+}
+
+fn same(a: []byte, b: []byte) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-files-")?
+    let text = "{dir}/text.txt"
+
+    // Text: write, append, read.
+    fs.write_file(text, "one\n")?
+    fs.append_file(text, "two\n")?
+    fs.append_file("{dir}/new.txt", "made by append")?
+    print(fs.read_file(text)?.len())
+    print(fs.read_file("{dir}/new.txt")?)
+    fs.write_file(text, "again")?
+    print(fs.read_file(text)?)
+
+    // Binary: every byte value comes back as it went.
+    let bin = "{dir}/all.bin"
+    let bytes = all_bytes()
+    fs.write_bytes(bin, bytes)?
+    let back = fs.read_bytes(bin)?
+    print(back.len())
+    print(same(bytes, back))
+    var seen = 0
+    var counted: []bool = []
+    for i in 0..256 {
+        counted.push(false)
+    }
+    for b in back {
+        let at = b as int
+        if !counted[at] {
+            counted[at] = true
+            seen += 1
+        }
+    }
+    print(seen)
+
+    // Bytes that are not text are fine as bytes, and an error as text.
+    fs.write_bytes(bin, [0, 255, 254, 65, 0, 10])?
+    print(show(fs.read_bytes(bin)?))
+    let as_text = fs.read_file(bin) or err {
+        print(err.message().ends_with("the file is not valid UTF-8"))
+        ""
+    }
+    print(as_text.len())
+    // The text of a file read as bytes is UTF-8.
+    fs.write_file(text, "é")?
+    print(show(fs.read_bytes(text)?))
+
+    // Empty files.
+    fs.write_bytes(bin, [])?
+    print(fs.read_bytes(bin)?.len())
+
+    // Writing again replaces the content.
+    fs.write_bytes(bin, [1, 2, 3])?
+    print(show(fs.read_bytes(bin)?))
+
+    // What is not there.
+    let nothing: []byte = []
+    let missing = fs.read_bytes("{dir}/missing") or err {
+        print(scrub(err.message(), dir))
+        nothing.clone()
+    }
+    print(missing.len())
+    fs.append_file("{dir}/no/such/dir/f", "x") or err {
+        print(scrub(err.message(), dir))
+    }
+    fs.write_bytes("{dir}/no/such/dir/f", [1]) or err {
+        print(scrub(err.message(), dir))
+    }
+    // A NUL byte in a path is an error, not a shorter path.
+    let bad = fs.read_bytes("{dir}/a\0b") or err {
+        print(err.message().ends_with("the path contains a NUL byte"))
+        nothing.clone()
+    }
+    print(bad.len())
+    fs.append_file("{dir}/a\0b", "x") or err {
+        print(err.message().ends_with("the path contains a NUL byte"))
+    }
+    print(fs.exists("{dir}/a"))
+
+    fs.remove_all(dir)?
+    print(fs.exists(dir))
+}

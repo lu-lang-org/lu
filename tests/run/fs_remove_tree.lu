@@ -1,0 +1,54 @@
+// js: no, uses files
+// wasm: no, uses chmod
+// `remove_all` on a deep tree, and on a tree it cannot remove all of. It works with a few
+// descriptors whatever the depth (`tests/memory.rs` runs the same code with `ulimit -n 64`),
+// it goes on past an entry that fails, and it says which entry that was and how many are left.
+import "std/fs"
+import "std/os"
+
+fn clean(message: str, dir: str) -> str {
+    return message.split(dir).join("<dir>")
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-tree-")?
+
+    // A tree 300 levels deep, with a file at the bottom and one on the way.
+    var p = "{dir}/deep"
+    fs.create_dir(p)?
+    for i in 0..300 {
+        p = "{p}/d"
+        fs.create_dir(p)?
+        if i == 150 {
+            fs.write_file("{p}/on-the-way", "x")?
+        }
+    }
+    fs.write_file("{p}/bottom", "x")?
+    print(fs.exists("{p}/bottom"))
+    fs.remove_all("{dir}/deep")?
+    print(fs.exists("{dir}/deep"))
+    // Gone already is fine.
+    fs.remove_all("{dir}/deep")?
+
+    // A directory that cannot be emptied: everything else goes, and the error names the entry.
+    fs.create_dir_all("{dir}/t/locked")?
+    fs.create_dir_all("{dir}/t/sub/inner")?
+    fs.write_file("{dir}/t/a", "x")?
+    fs.write_file("{dir}/t/z", "x")?
+    fs.write_file("{dir}/t/sub/inner/f", "x")?
+    fs.write_file("{dir}/t/locked/x", "x")?
+    let locked = os.run("chmod", ["500", "{dir}/t/locked"])?
+    fs.remove_all("{dir}/t") or err { print(clean(err.message(), dir)) }
+    print(fs.exists("{dir}/t/a"))
+    print(fs.exists("{dir}/t/z"))
+    print(fs.exists("{dir}/t/sub"))
+    print(fs.exists("{dir}/t/locked/x"))
+    print(fs.exists("{dir}/t"))
+    // Once it can be, it goes.
+    let unlocked = os.run("chmod", ["700", "{dir}/t/locked"])?
+    fs.remove_all("{dir}/t")?
+    print(fs.exists("{dir}/t"))
+
+    fs.remove_all(dir)?
+    print(fs.exists(dir))
+}

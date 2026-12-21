@@ -67,6 +67,8 @@ struct PureWalker {
     /// The declared type of some variables (see `type_head`). A name that is
     /// declared again loses it.
     heads: map[str]str
+    /// The function walked is a `drop` method.
+    in_drop: bool
 }
 
 /// What a declared type says about the methods its values can have: `#builtin`
@@ -196,6 +198,40 @@ fn (w: mut PureWalker) touches(target: Expr) {
     }
 }
 
+/// `for x in iter` over an iterator calls its `next` method each round, and
+/// advances it in place. Without types here, any `next` of the program may
+/// run, unless the declared type of a variable says what it is.
+fn (w: mut PureWalker) iterates(iter: Expr, strict: bool) {
+    var head = ""
+    match iter.kind {
+        Ident(r) => {
+            if w.local(r) {
+                head = w.heads.get(r) ?? ""
+            }
+        }
+        List(items) => {
+            head = "#builtin"
+        }
+        _ => {}
+    }
+    if head == "#builtin" {
+        return
+    }
+    let keys = w.methods.get("next") ?? []
+    let narrow = "{head}.next"
+    for key in keys {
+        if head != "" && key == narrow {
+            // The loop advances the iterator in place.
+            w.touches(iter)
+            w.dep(narrow, narrow, iter.span.start, strict)
+            return
+        }
+    }
+    for key in keys {
+        w.dep(key, key, iter.span.start, strict)
+    }
+}
+
 fn (w: mut PureWalker) block(b: Block) {
     w.enter([])
     for s in b.stmts {
@@ -258,9 +294,12 @@ fn (w: mut PureWalker) stmt(s: Stmt) {
                     w.declare(name)
                 }
                 Each(name, name_span, owned, mutable, iter) => {
+                    let before = w.outer_reads
                     w.expr(iter)
                     if mutable {
                         w.touches(iter)
+                    } else {
+                        w.iterates(iter, w.outer_reads > before)
                     }
                     w.declare(name)
                 }
@@ -429,7 +468,9 @@ fn (w: mut PureWalker) expr(e: Expr) {
             }
             if module != "" {
                 let effect = effect_of(module, method)
-                if effect >= 0 {
+                // A release (closing what the value owns) inside a `drop` method is not a
+                // capability, so a `drop` that only does that is pure.
+                if effect >= 0 && !(effect == RELEASE && w.in_drop) {
                     w.fail("may {effect_doing(effect)}", "`{module}.{method}` is called here", e.span.start)
                 }
                 let lu_name = "{module}__{method}"
@@ -732,6 +773,7 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
             Fn(f) => {
                 let key = caps_fn_key(f)
                 var w = base.unit([], false)
+                w.in_drop = f.receiver.is_some() && f.name == "drop"
                 // A guard (see `tools.lu`) is as pure as the function it guards.
                 if key.ends_with("__guard") && f.receiver.is_none() {
                     walks.push(FnWalk{ key: key })

@@ -1,0 +1,12 @@
+// error: the parameter `t` is a `Task[int]`, which cannot be copied
+// mode: test
+import "std/fake"
+
+interface Sink {
+    fn send(name: str, t: Task[int])
+}
+
+test fn records_a_task() {
+    let sink = fake.of[Sink]()
+    assert_eq(sink.count_send(), 0)
+}

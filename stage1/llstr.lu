@@ -35,6 +35,8 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
             g.call_rt("io_eprint", all)
         } else if key == "time.sleep" {
             g.call_rt("sleep_ms", all)
+            // A cancellation point: a task cancelled while it sleeps leaves here.
+            g.pan_check()
         } else if key == "os.exit" {
             g.call_rt("os_exit", all)
             g.term("unreachable")
@@ -93,9 +95,14 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         let flag = g.val("icmp ne i64 {ok}, 0")
         let fp = g.gep_at(sig.ret, out, 0)
         g.store(fp, "i8", flag)
+        if key == "os.run" {
+            // A cancellation point: a task cancelled while the program runs leaves here.
+            g.pan_check()
+        }
         return out
     }
-    if module == "sys" || key == "http.get" || key == "http.post" {
+    // The natives of M25 (`std/fs`) that are not above go the way of the `sys` ones.
+    if module == "sys" || module == "fs" || key == "http.get" || key == "http.post" {
         return g.sys_call(e, key, name, sig, modes, tys, exprs)
     }
     g.fail("`{key}`")
@@ -111,12 +118,26 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
     g.at = e.span.start
     // A boolean goes to the runtime as a number.
     var args: []str = []
-    for op in ops {
-        if op.ty == "i1" {
-            let wide = g.val("zext i1 {op.v} to i64")
+    for i in 0..ops.len() {
+        var is_list = false
+        match tys[i] {
+            List(item) => {
+                is_list = true
+            }
+            _ => {}
+        }
+        if ops[i].ty == "i1" {
+            let wide = g.val("zext i1 {ops[i].v} to i64")
             args.push("i64 {wide}")
+        } else if is_list && key != "http.get" && key != "http.post" {
+            // A list of bytes (`fs.write_bytes`) goes as its items and its length.
+            let data_p = g.gep_list(ops[i].v, 0)
+            let data = g.val("load ptr, ptr {data_p}")
+            let len_p = g.gep_list(ops[i].v, 1)
+            let len = g.load(len_p, "i64")
+            args.push("ptr {data}, i64 {len}")
         } else {
-            args.push("{op.ty} {op.v}")
+            args.push("{ops[i].ty} {ops[i].v}")
         }
     }
     match sig.ret {
@@ -144,11 +165,23 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     has_body = "1"
                 }
                 ok = g.call_rt_val("http", "i64", "i64 {post}, ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {body}, i64 {has_body}, ptr {vp}, ptr {ep}")
-            } else if name == "ws_recv" {
+            } else if name == "ws_recv" || name == "file_read_line" {
                 // The optional text: whether there was one, and the text.
                 let some_p = g.gep_at(value, vp, 0)
                 let text_p = g.gep_at(value, vp, 1)
-                ok = g.call_rt_val("ws_recv", "i64", "{args.join(", ")}, ptr {some_p}, ptr {text_p}, ptr {ep}")
+                ok = g.call_rt_val(name, "i64", "{args.join(", ")}, ptr {some_p}, ptr {text_p}, ptr {ep}")
+            } else if key.starts_with("fs.") || name.starts_with("file_") || name == "fs_stat" {
+                // M24: the runtime function of the same name (`fs_` before a `fs` one),
+                // then where the value goes, if there is one, and the error.
+                var rt = name
+                if key.starts_with("fs.") {
+                    rt = "fs_{name}"
+                }
+                var tail = ""
+                if has_value(value) {
+                    tail = ", ptr {vp}"
+                }
+                ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
             } else {
                 var rt = name
                 var tail = ""
@@ -175,6 +208,10 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
             let flag = g.val("icmp ne i64 {ok}, 0")
             let fp = g.gep_at(sig.ret, out, 0)
             g.store(fp, "i8", flag)
+            // Blocking I/O is a cancellation point: a cancelled task leaves here.
+            if key == "http.get" || key == "http.post" || name == "accept" || name == "write" || name == "read_until" || name == "read_n" {
+                g.pan_check()
+            }
             return out
         }
         _ => {}
@@ -190,7 +227,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" {
         var rt = name
         if name == "close" {
             rt = "sock_close"
@@ -202,10 +239,19 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.call_rt(rt, args.join(", "))
         return ""
     }
-    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" {
+    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" || name == "test_live" || name == "test_late_tag" || name == "fake_len" || name == "fake_clock" || name == "real_ms" {
         return g.call_rt_val(name, "i64", args.join(", "))
     }
-    if name == "budget_reserve" || name == "utf8_valid" {
+    if name == "task_cancelled" {
+        let r = g.call_rt_val("task_cancelled", "i64", "")
+        return g.val("icmp ne i64 {r}, 0")
+    }
+    if name == "task_check" {
+        g.call_rt("task_check", "")
+        g.pan_check()
+        return ""
+    }
+    if name == "budget_reserve" || name == "utf8_valid" || name == "hung_up" {
         let r = g.call_rt_val(name, "i64", args.join(", "))
         return g.val("icmp ne i64 {r}, 0")
     }
@@ -213,6 +259,9 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
     var rt = name
     if name == "lower" {
         rt = "lower_ascii"
+    }
+    if key.starts_with("fs.") {
+        rt = "fs_{name}"
     }
     let out = g.new_slot(Ty.Str)
     var all = ["ptr {out}"]

@@ -1,0 +1,11 @@
+// error: `chan[int]` has no JSON form
+import "std/log"
+
+struct Job {
+    id: int
+    results: chan[int]
+}
+
+fn main() {
+    log.info("job", [log.any("job", Job{ id: 1, results: chan[int](1) })])
+}

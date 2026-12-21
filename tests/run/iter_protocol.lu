@@ -1,0 +1,156 @@
+// `for x in it` over any type with `fn mut next() -> ?T`: the three modes.
+struct Countdown {
+    n: int
+}
+
+fn (c: mut Countdown) next() -> ?int {
+    if c.n <= 0 {
+        return none
+    }
+    c.n -= 1
+    return c.n + 1
+}
+
+struct Words {
+    items: []str
+    i: int
+}
+
+fn (w: mut Words) next() -> ?str {
+    if w.i >= w.items.len() {
+        return none
+    }
+    w.i += 1
+    return w.items[w.i - 1].clone()
+}
+
+// An enum is an iterator too.
+enum Phase {
+    Warm(left: int)
+    Done
+}
+
+fn (p: mut Phase) next() -> ?str {
+    match p {
+        Warm(left) => {
+            if left <= 1 {
+                p = Phase.Done
+                return "last"
+            }
+            p = Phase.Warm(left - 1)
+            return "warm"
+        }
+        Done => {
+            return none
+        }
+    }
+}
+
+// A generic iterator.
+struct Cycle[T] {
+    items: []T
+    i: int
+    laps: int
+}
+
+fn (c: mut Cycle[T]) next() -> ?T {
+    if c.laps <= 0 {
+        return none
+    }
+    let item = c.items[c.i].clone()
+    c.i += 1
+    if c.i == c.items.len() {
+        c.i = 0
+        c.laps -= 1
+    }
+    return item
+}
+
+struct Holder {
+    words: Words
+}
+
+fn total(it: mut Countdown) -> int {
+    var sum = 0
+    for x in it {
+        sum += x
+        if x == 2 {
+            break
+        }
+    }
+    return sum
+}
+
+fn first_long(w: own Words) -> ?str {
+    for s in own w {
+        if s.len() > 1 {
+            return s
+        }
+    }
+    return none
+}
+
+fn make(n: int) -> Countdown {
+    return Countdown{ n: n }
+}
+
+fn cycle() -> Cycle[str] {
+    return Cycle{ items: ["x", "y"], i: 0, laps: 2 }
+}
+
+fn main() {
+    // A place is advanced in place: `break`, then go on from there.
+    var c = Countdown{ n: 5 }
+    for x in c {
+        print("{x}")
+        if x == 4 {
+            break
+        }
+    }
+    print("rest {total(mut c)} left {c.n}")
+    // A temporary belongs to the loop.
+    for x in make(3) {
+        print("t{x}")
+    }
+    // `own` moves it into the loop, and the items are owned.
+    var out: []str = []
+    let ws = Words{ items: ["a", "bb", "c"], i: 0 }
+    for s in own ws {
+        out.push(s)
+    }
+    print(out.join(","))
+    print(first_long(Words{ items: ["a", "bb", "c"], i: 0 }) ?? "none")
+    // `continue` goes on with the next item.
+    var w = Words{ items: ["p", "q", "r"], i: 0 }
+    for s in w {
+        if s == "p" {
+            continue
+        }
+        print(s)
+    }
+    for _ in make(2) {
+        print("tick")
+    }
+    // Nested loops over iterators.
+    for a in make(2) {
+        for b in make(a) {
+            print("{a}{b}")
+        }
+    }
+    // A field of a `var` is a place too.
+    var h = Holder{ words: Words{ items: ["u", "v"], i: 0 } }
+    for s in h.words {
+        print(s)
+        break
+    }
+    let upcoming = h.words.next() ?? "-"
+    print("next {upcoming}")
+    // An enum, and a generic iterator.
+    var phase = Phase.Warm(2)
+    for s in phase {
+        print(s)
+    }
+    for s in cycle() {
+        print(s)
+    }
+}

@@ -1,0 +1,19 @@
+// error: cannot advance `it`: `it` is not `var`
+struct Countdown {
+    n: int
+}
+
+fn (c: mut Countdown) next() -> ?int {
+    if c.n <= 0 {
+        return none
+    }
+    c.n -= 1
+    return c.n
+}
+
+fn main() {
+    let it = Countdown{ n: 3 }
+    for x in it {
+        print("{x}")
+    }
+}

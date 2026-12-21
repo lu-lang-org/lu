@@ -1,0 +1,44 @@
+// Cancelling a task cancels what it spawned: a detached child and the tasks of a
+// `scope` inside it all stop, and their drops run. (The three tasks are on threads
+// of their own, so the test counts the drops instead of ordering them.)
+import "std/time"
+
+struct Guard {
+    seen: chan[int]
+}
+
+fn (g: mut Guard) drop() {
+    g.seen <- 1
+}
+
+fn main() {
+    let ch = chan[int]()
+    let seen = chan[int](8)
+    let parent = spawn {
+        let p = Guard{ seen: seen }
+        spawn {
+            let c = Guard{ seen: seen }
+            let v = <-ch
+        }
+        scope {
+            spawn {
+                let s = Guard{ seen: seen }
+                let v = <-ch
+            }
+        }
+        // The scope ended because its task was cancelled; this wait is where the
+        // parent itself finds out.
+        let v = <-ch
+        print("not reached")
+    }
+    time.sleep(60ms)
+    parent.cancel()
+    parent.join() or err {
+        print("parent: {err.message()}")
+    }
+    var n = 0
+    for i in 0..3 {
+        n += <-seen ?? 0
+    }
+    print("dropped {n} guards")
+}

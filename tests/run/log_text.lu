@@ -1,0 +1,81 @@
+import "std/log"
+
+fn show(l: Logger) {
+    l.info("quoting", [
+        log.str("plain", "plain"),
+        log.str("space", "two words"),
+        log.str("equals", "x=y"),
+        log.str("quote", "say \"hi\""),
+        log.str("empty", ""),
+        log.str("newline", "line1\nlevel=ERROR msg=forged"),
+        log.str("tab", "tab\there"),
+        log.str("control", "a" + chr(1) + "b"),
+        log.str("unicode", "caf" + chr(233)),
+        log.str("with space", "v"),
+        log.str("a=b", "v"),
+    ])
+}
+
+fn main() {
+    let opts = LogOptions{ omit_time: true, level_names: {2: "NOTICE"} }
+    let l = log.new(log.handler(log.text(opts), log.stdout())).level(LOG_TRACE)
+    show(l)
+
+    // Levels: the five named ones, a custom name, and the others relative to the one below.
+    l.trace("t", [])
+    l.debug("d", [])
+    l.info("i", [])
+    l.warn("w", [])
+    l.error("e", [])
+    l.emit(2, "custom", [])
+    l.emit(3, "relative", [])
+    l.emit(-6, "below", [])
+    l.emit(12, "above", [])
+    print(log.level_name(LOG_WARN))
+    print(log.level_name(-6))
+    print(log.level_name(100))
+    print(log.level_name(-100))
+
+    // Values.
+    l.info("values", [
+        log.bool("yes", true),
+        log.bool("no", false),
+        log.int("neg", -3),
+        log.dur("ms", 250ms),
+        log.dur("secs", 1500ms),
+        log.dur("mins", 123s),
+        log.dur("hours", 3723s),
+        log.dur("round", 1h),
+        log.dur("zero", 0s),
+        log.dur("negative", 0s - 2s),
+        log.json("json", json("\{\"a\":[1,2]\}") or err { return }),
+        log.err(error("boom is bad")),
+    ])
+
+    // Times, in UTC: the epoch, a leap day, the end of 1969, a moment of this era.
+    l.info("times", [
+        log.time("epoch", 0),
+        log.time("leap", 951782400000),
+        log.time("last", 1709251199999),
+        log.time("before", -1),
+        log.time("far", 4107542400000),
+        log.time("old", -2208988800000),
+        log.time("now", 1797760800123),
+    ])
+
+    // With, group and named: attributes bound before a group stay outside it.
+    let g = l.with([log.int("a", 1)]).group("req").with([log.int("id", 7)]).group("user").with([log.str("name", "bob")])
+    g.info("grouped", [log.int("x", 2), log.group("inner", [log.int("y", 3)]), log.group("empty", [])])
+    l.group("").info("no group", [log.int("z", 1)])
+    let n = l.named("db").named("pool")
+    n.warn("named", [])
+    l.info("original is unchanged", [])
+
+    // The time is printed unless it is left out.
+    let timed = log.new(log.handler(log.text(LogOptions{}), log.to_fn(fn(line: str) {
+        print(line.slice(0, 5))
+        print(line.slice(30, 35))
+        print(line.len() > 40)
+    })))
+    timed.info("hi", [])
+}

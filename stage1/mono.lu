@@ -94,6 +94,10 @@ struct Mono {
     generic_ifaces: map[str]InterfaceDecl
     /// Methods of generic types, by type name.
     generic_methods: map[str][]FnDecl
+    /// Methods with type parameters of their own, by `Type.method`: each
+    /// instantiation becomes a function `Type__method__<codes>` that takes
+    /// the receiver first.
+    own_methods: map[str]FnDecl
     requested: map[str]bool
     queue: []Request
     /// The next request of `queue` to expand.
@@ -147,6 +151,14 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
                             var methods = m.generic_methods.get(name) ?? []
                             methods.push(f.clone())
                             m.generic_methods.set(name, methods)
+                            if f.type_params.len() > 0 {
+                                m.own_methods.set("{name}.{f.name}", f.clone())
+                            }
+                        }
+                        Named(name) => {
+                            if f.type_params.len() > 0 {
+                                m.own_methods.set("{name}.{f.name}", f.clone())
+                            }
                         }
                         _ => {}
                     }
@@ -408,6 +420,33 @@ fn (m: mut Mono) instantiate(r: Request) {
         }
         return
     }
+    if r.kind == "ownmethod" {
+        if let f = m.own_methods.get("{r.name}.{r.method}") {
+            if let receiver = f.receiver {
+                var names: []str = []
+                match receiver.ty.kind {
+                    App(n, recv_args) => {
+                        for a in recv_args {
+                            match a.kind {
+                                Named(p) => {
+                                    names.push(p)
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                for p in f.type_params {
+                    names.push(p.name)
+                }
+                let env = param_map(names, r.args)
+                let item = m.free_method_decl(f, receiver, env, mangle_name("{r.name}__{r.method}", r.args))
+                m.items.push(Item.Fn(item))
+            }
+        }
+        return
+    }
     // Methods are expanded only when called, so a method returning a larger
     // type (`W[W[T]]`) does not expand forever.
     let mangled = m.request(r.name, r.args, false)
@@ -437,6 +476,36 @@ fn (m: mut Mono) instantiate(r: Request) {
         }
         return
     }
+}
+
+/// The name of the function an instantiation of a method with type parameters
+/// of its own becomes (`Seq__map__LiLs` for `Seq[int].map` giving `[]str`),
+/// requesting its expansion the first time.
+fn (m: mut Mono) request_own_method(type_name: str, method: str, args: []Ty) -> str {
+    let name = "{type_name}__{method}"
+    if m.too_large(name, args) {
+        return "{name}__runaway"
+    }
+    let mangled = mangle_name(name, args)
+    if !m.requested.has(mangled) {
+        m.requested.set(mangled, true)
+        m.queue.push(Request{ kind: "ownmethod", name: type_name, args: args.clone(), method: method })
+    }
+    return mangled
+}
+
+/// A method written as a function: the receiver is the first parameter.
+fn (m: mut Mono) free_method_decl(f: FnDecl, receiver: Param, env: map[str]Ty, name: str) -> FnDecl {
+    var params: []Param = [Param{ name: receiver.name, doc: none, mode: receiver.mode, ty: m.type_expr(receiver.ty, env), span: receiver.span }]
+    for p in f.params {
+        params.push(Param{ name: p.name, doc: p.doc, mode: p.mode, ty: m.type_expr(p.ty, env), span: p.span })
+    }
+    var ret: ?TypeExpr = none
+    if let t = f.ret {
+        ret = m.type_expr(t, env)
+    }
+    let body = m.block(f.body, env)
+    return FnDecl{ name: name, name_span: f.name_span, doc: f.doc, caps: f.caps.clone(), receiver: none, params: params, ret: ret, body: body }
 }
 
 /// Nothing calls `drop` by name (the compiler runs it when a value dies), so
@@ -757,24 +826,119 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
         Break(span) => Stmt.Break(span)
         Continue(span) => Stmt.Continue(span)
         For(kind, body) => {
-            let k = match kind {
-                Infinite => ForKind.Infinite
-                Cond(cond) => ForKind.Cond(m.expr(cond, env))
-                Range(name, name_span, start, end) => {
-                    let a = m.expr(start, env)
-                    ForKind.Range(name, name_span, a, m.expr(end, env))
+            var lowered: ?Stmt = none
+            match kind {
+                Each(name, name_span, owned, mutable, iter) => {
+                    if !mutable {
+                        lowered = m.iter_loop(name, name_span, owned, iter, body, env)
+                    }
                 }
-                Each(name, name_span, owned, mutable, iter) => ForKind.Each(name, name_span, owned, mutable, m.expr(iter, env))
+                _ => {}
             }
-            Stmt.For(k, m.block(body, env))
+            if let loop = lowered {
+                loop
+            } else {
+                let k = match kind {
+                    Infinite => ForKind.Infinite
+                    Cond(cond) => ForKind.Cond(m.expr(cond, env))
+                    Range(name, name_span, start, end) => {
+                        let a = m.expr(start, env)
+                        ForKind.Range(name, name_span, a, m.expr(end, env))
+                    }
+                    Each(name, name_span, owned, mutable, iter) => ForKind.Each(name, name_span, owned, mutable, m.expr(iter, env))
+                }
+                Stmt.For(k, m.block(body, env))
+            }
         }
         Defer(body, span) => Stmt.Defer(m.block(body, env), span)
     }
 }
 
+/// `for x in it { body }` over an iterator (a type with `fn mut next() -> ?T`,
+/// SPEC §6, "Iterators") becomes a loop over `next`, so no code generator
+/// knows about it. A place that is not `own` is advanced in place; a
+/// temporary, or one the loop takes (`own`), moves into a variable of the
+/// loop, which drops it when the loop ends however it ends:
+///
+///     if true {
+///         var __it7 = make()
+///         for { if let x = __it7.next() { body } else { break } }
+///     }
+///
+/// (A plain block, not a `scope`: that one waits for tasks.) Lists and channels
+/// keep their own loops.
+fn (m: mut Mono) iter_loop(name: str, name_span: Span, owned: bool, iter: Expr, body: Block, env: map[str]Ty) -> ?Stmt {
+    let t = subst(m.info.ty(iter), env)
+    match t {
+        List(item) => {
+            return none
+        }
+        Array(n, item) => {
+            return none
+        }
+        Handle(kind, item) => {
+            return none
+        }
+        Bad => {
+            return none
+        }
+        _ => {}
+    }
+    m.request_method_of(t, "next")
+    let span = iter.span
+    let source = m.expr(iter, env)
+    let is_place = place_path(iter).len() > 0
+    var held = false
+    var target = source.clone()
+    var var_name = ""
+    var var_span = span
+    if owned || !is_place {
+        held = true
+        var_name = "__it{m.fresh_id()}"
+        var_span = m.fresh_span()
+        target = m.ident(var_name, span)
+    }
+    let call = m.make(ExprKind.MethodCall(target, "next", span, []), span)
+    let then = m.block(body, env)
+    let step = m.make(ExprKind.If(Binding{ name: name, span: name_span }, call, then, Else.Block(Block{ stmts: [Stmt.Break(span)], span: span })), span)
+    let each = Stmt.For(ForKind.Infinite, Block{ stmts: [Stmt.Expr(step)], span: body.span })
+    if !held {
+        return each
+    }
+    let hold = Stmt.Let(var_name, var_span, true, none, source)
+    let inner = Block{ stmts: [hold, each], span: body.span }
+    let always = m.make(ExprKind.Bool(true), span)
+    return Stmt.Expr(m.make(ExprKind.If(none, always, inner, none), span))
+}
+
 // ------------------------------------------------------------- expressions
 
 // ------------------------------------------------- checking untrusted data
+
+/// `s.map(f)` where `map` has type parameters of its own: a call of the
+/// function that instantiation became, with the receiver first.
+fn (m: mut Mono) own_method_call(e: Expr, receiver: Expr, method: str, args: []Arg, env: map[str]Ty) -> ?ExprKind {
+    if m.own_methods.is_empty() || m.info.variant_refs.has(e.id) || m.info.module_calls.has(e.id) {
+        return none
+    }
+    let t = untrusted_inner(subst(m.info.ty(receiver), env))
+    let tn = type_name(t) ?? ""
+    if !m.own_methods.has("{tn}.{method}") {
+        return none
+    }
+    let targs = m.args_of(e.id, env)
+    let name = m.request_own_method(tn, method, targs)
+    m.note_origin(name, instance_label("{show(t)}.{method}", targs), e.span)
+    var mut_recv = false
+    if let sig = m.info.method(tn, method) {
+        mut_recv = sig.recv_mode == Mode.Mut
+    }
+    var call_args: []Arg = [Arg{ mut_mark: mut_recv, e: m.expr(receiver, env) }]
+    for a in m.args(args, env) {
+        call_args.push(a.clone())
+    }
+    return ExprKind.Call(name, e.span, [], call_args)
+}
 
 /// A span of its own, for a declaration the expansion writes.
 fn (m: mut Mono) fresh_span() -> Span {
@@ -1046,6 +1210,8 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
                 ExprKind.Call(callee_name, e.span, [], call_args)
             } else if (method == "one_of" || method == "validate") && m.info.is_trusted_receiver(receiver) && args.len() == 1 {
                 m.vouch_call(e, receiver, method, args[0].e, env)
+            } else if let call = m.own_method_call(e, receiver, method, args, env) {
+                call
             } else {
                 if !is_variant && !m.info.module_calls.has(e.id) {
                     m.request_method(receiver, method, env, method_span)

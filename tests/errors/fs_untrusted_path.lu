@@ -1,0 +1,7 @@
+// error: expected `str`, found `Untrusted[str]`
+import "std/fs"
+
+fn main() {
+    let name: Untrusted[str] = "old.txt"
+    fs.remove(name) or err {}
+}

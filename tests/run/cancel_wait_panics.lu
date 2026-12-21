@@ -1,0 +1,17 @@
+// panic: task cancelled
+// `wait()` of a task that was cancelled panics in the waiter, with the same message
+// (`join()` is the way to ask for the result without that).
+import "std/time"
+
+fn main() {
+    let ch = chan[int]()
+    let t = spawn {
+        let v = <-ch
+        return 1
+    }
+    time.sleep(30ms)
+    t.cancel()
+    print("waiting")
+    let r = t.wait()
+    print("not reached {r}")
+}

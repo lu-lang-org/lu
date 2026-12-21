@@ -1,0 +1,19 @@
+// A task of a `scope` whose handle is kept (`let t = spawn ...`) is the escape hatch of
+// fail-fast: its panic does not cancel its siblings, they run to their end, and
+// `join()` hands the panic to whoever asked.
+import "std/time"
+
+fn main() {
+    scope {
+        let t = spawn {
+            time.sleep(20ms)
+            panic("kept")
+        }
+        spawn {
+            time.sleep(80ms)
+            print("sibling finished")
+        }
+        t.join() or err { print("joined: {err.message().split(" (at ")[0]}") }
+    }
+    print("scope ended")
+}

@@ -1,0 +1,62 @@
+// `t.cancel()` ends a task that waits on a channel: it unwinds at the receive, its
+// drops run, and `join()` says it was cancelled. A task that sleeps, or waits for a
+// task, is cancelled the same way.
+import "std/time"
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn main() {
+    let ch = chan[int]()
+    let t = spawn {
+        let a = Guard{ name: "recv" }
+        let v = <-ch
+        print("not reached {v ?? 0}")
+        return 1
+    }
+    time.sleep(30ms)
+    t.cancel()
+    let r = t.join() or err {
+        print("recv: {err.message()}")
+        0
+    }
+    print("r {r}")
+
+    let s = spawn {
+        let b = Guard{ name: "sleep" }
+        time.sleep(60s)
+        return 2
+    }
+    time.sleep(30ms)
+    s.cancel()
+    let rs = s.join() or err {
+        print("sleep: {err.message()}")
+        0
+    }
+    print("rs {rs}")
+
+    // The task a task waits for goes on; only the waiter stops.
+    let res = chan[int](1)
+    let inner = spawn {
+        time.sleep(120ms)
+        res <- 7
+        return 7
+    }
+    let waiter = spawn {
+        let c = Guard{ name: "waiter" }
+        return inner.join() or err { 0 }
+    }
+    time.sleep(30ms)
+    waiter.cancel()
+    let rw = waiter.join() or err {
+        print("waiter: {err.message()}")
+        0
+    }
+    print("rw {rw}")
+    print("inner {<-res ?? 0}")
+}

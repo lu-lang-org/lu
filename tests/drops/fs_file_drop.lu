@@ -1,0 +1,75 @@
+// js: no, the program is about `drop` methods, which JavaScript cannot run
+// A `File` is flushed and closed wherever it dies: at the end of a function, at a `?` that
+// leaves early, and when a task panics and unwinds (SPEC §6 "Destruction", §8 "Panics").
+// An open descriptor that a panic leaked would run out of the process's limit: a task per
+// iteration, more than the default of 256 on macOS.
+import "std/fs"
+
+fn work(path: str, fail: bool) -> int {
+    var f = fs.create(path) or err { return -1 }
+    f.write("written by work") or err { return -2 }
+    if fail {
+        panic("task failed")
+    }
+    return 1
+}
+
+fn early(path: str, fail: bool) -> ! {
+    var f = fs.create(path)?
+    f.write("first")?
+    if fail {
+        return error("left early")
+    }
+    f.write(" second")?
+}
+
+fn read_back(path: str) -> str {
+    return fs.read_file(path) or err { "no file: {err.message().len() > 0}" }
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-filedrop-")?
+    print("-- end of function")
+    print(work("{dir}/a", false))
+    print(read_back("{dir}/a"))
+    print("-- early exit")
+    early("{dir}/b", true) or err { print(err.message()) }
+    print(read_back("{dir}/b"))
+    early("{dir}/c", false)?
+    print(read_back("{dir}/c"))
+    print("-- a task that panics")
+    let t = spawn {
+        return work("{dir}/d", true)
+    }
+    print(t.join() or err { -1 })
+    print(read_back("{dir}/d"))
+    print("-- many")
+    var opened = 0
+    var panicked = 0
+    for i in 0..600 {
+        let task = spawn {
+            return work("{dir}/many", true)
+        }
+        let r = task.join() or err { -1 }
+        if r == -1 {
+            panicked += 1
+        }
+        if read_back("{dir}/many") == "written by work" {
+            opened += 1
+        }
+    }
+    print("{opened} {panicked}")
+    print("-- a task that panics holding two")
+    let u = spawn {
+        var one = fs.create("{dir}/e1") or err { return 1 }
+        var two = fs.create("{dir}/e2") or err { return 2 }
+        one.write("one") or err { return 3 }
+        two.write("two") or err { return 4 }
+        panic("both open")
+        return 0
+    }
+    print(u.join() or err { -1 })
+    print("{read_back("{dir}/e1")} {read_back("{dir}/e2")}")
+    fs.remove_all(dir)?
+    print("-- end")
+}

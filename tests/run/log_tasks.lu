@@ -1,0 +1,69 @@
+import "std/log"
+
+const TASKS = 8
+const RECORDS = 200
+
+/// Each task logs lines of different lengths with its own attributes.
+fn produce(l: Logger, id: int) {
+    let mine = l.with([log.int("task", id)])
+    for n in 0..RECORDS {
+        mine.info("record", [log.int("n", n), log.str("pad", "x".repeat(n % 37)), log.str("text", "a b=\"c\"")])
+    }
+}
+
+/// Reads every line and checks it is whole: starts with `level=`, ends with the
+/// last attribute, and has the `msg=record` of one record.
+fn collect(c: chan[str], done: chan[int]) {
+    var lines = 0
+    var broken = 0
+    var seen: map[str]bool = {}
+    for line in c {
+        lines += 1
+        let whole = line.starts_with("level=INFO msg=record task=") && line.ends_with(" text=\"a b=\\\"c\\\"\"") && line.split("level=").len() == 2
+        if !whole {
+            broken += 1
+        }
+        seen.set(line, true)
+    }
+    print("lines {lines} broken {broken} distinct {seen.len()}")
+    done <- 1
+}
+
+fn main() {
+    let c = chan[str](32)
+    let done = chan[int](1)
+    let l = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.to_chan(c)))
+    spawn collect(c, done)
+    scope {
+        for id in 0..TASKS {
+            spawn produce(l, id)
+        }
+    }
+    c.close()
+    let _ = <-done
+
+    // A shared memory handler gets every record too.
+    let mem = log.memory()
+    let m = log.new(mem)
+    scope {
+        for id in 0..TASKS {
+            spawn produce(m, id)
+        }
+    }
+    var per_task: map[int]int = {}
+    for r in mem.records() {
+        match r.attrs[0].value {
+            Int(n) => {
+                per_task.set(n, (per_task.get(n) ?? 0) + 1)
+            }
+            _ => {}
+        }
+    }
+    var ok = per_task.len() == TASKS
+    for id in per_task.keys() {
+        if (per_task.get(id) ?? 0) != RECORDS {
+            ok = false
+        }
+    }
+    print("tasks {per_task.len()} each {RECORDS} {ok}")
+}

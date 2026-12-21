@@ -1,0 +1,16 @@
+// error: cannot branch on an untrusted value
+struct Countdown {
+    n: int
+}
+
+fn (c: mut Countdown) next() -> ?int {
+    return none
+}
+
+fn run(it: mut Untrusted[Countdown]) {
+    for x in it {
+        print("{x}")
+    }
+}
+
+fn main() {}

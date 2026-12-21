@@ -1,0 +1,50 @@
+import "std/log"
+
+struct Expensive {
+    n: int
+}
+
+fn (e: Expensive) log_value() -> LogValue {
+    print("log_value of {e.n} called")
+    return LogValue.Int(e.n)
+}
+
+fn load(what: str) -> int {
+    print("{what} called")
+    return 1
+}
+
+fn main() {
+    let l = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.stdout()))
+    let quiet = l.level(LOG_ERROR)
+
+    // A `lazy` value is worked out only when the record is written.
+    l.info("on", [log.lazy("v", fn() { return LogValue.Int(load("lazy on")) })])
+    quiet.info("off", [log.lazy("v", fn() { return LogValue.Int(load("lazy off")) })])
+
+    // A lazy value may be lazy again, and may be a group.
+    l.info("nested", [log.lazy("v", fn() { return LogValue.Lazy(fn() { return LogValue.Group([log.int("a", 1)]) }) })])
+
+    // `emit_with` does not call its function when the level is disabled.
+    l.emit_with(LOG_INFO, "emit_with on", fn() { return [log.int("n", load("emit_with on"))] })
+    quiet.emit_with(LOG_INFO, "emit_with off", fn() { return [log.int("n", load("emit_with off"))] })
+    quiet.emit_with(LOG_ERROR, "emit_with error", fn() { return [log.int("n", load("emit_with error"))] })
+
+    // `enabled` is the guard for work done before the call.
+    if quiet.enabled(LOG_DEBUG) {
+        load("guarded off")
+    }
+    if l.enabled(LOG_DEBUG) {
+        load("guarded debug")
+    }
+    print(quiet.enabled(LOG_ERROR))
+    print(l.enabled(LOG_INFO))
+
+    // `of` asks the value when the attribute is built, as `lazy` does when it is written.
+    l.info("of", [log.of("e", Expensive{ n: 5 })])
+
+    // A bound lazy value is worked out for every record.
+    let counter = l.with([log.lazy("seq", fn() { return LogValue.Int(load("bound")) })])
+    counter.info("a", [])
+    counter.info("b", [])
+}

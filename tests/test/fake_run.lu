@@ -1,0 +1,39 @@
+// js: no, the fakes of effects are native only
+// wasm: no, runs programs
+// `os.run` of a test: `fake.run` stands for a program (its exit code and its output), the
+// programs that ran are recorded with their arguments, and a test that names the process
+// in its own `uses` clause may run the real one.
+import "std/fake"
+import "std/os"
+
+fn deploy() -> int! {
+    let code = os.run("git", ["push", "origin", "main"])?
+    if code != 0 {
+        return os.run("git", ["status"])?
+    }
+    return code
+}
+
+test fn a_fake_program_answers_with_its_code() -> ! {
+    fake.run("git", 0, "")
+    assert_eq(deploy()?, 0)
+    let ran = fake.runs()
+    assert_eq(ran.len(), 1)
+    assert_eq(ran[0].program, "git")
+    assert_eq(ran[0].args.join(" "), "push origin main")
+}
+
+test fn the_newest_rule_wins_and_every_run_is_recorded() -> ! {
+    fake.run("*", 7, "")
+    fake.run("git", 1, "")
+    assert_eq(deploy()?, 1)
+    assert_eq(os.run("make", [])?, 7)
+    let ran = fake.runs()
+    assert_eq(ran.len(), 3)
+    assert_eq(ran[2].program, "make")
+    assert_eq(ran[2].args.len(), 0)
+}
+
+test fn a_test_that_uses_the_process_runs_the_real_one() -> ! uses process("true") {
+    assert_eq(os.run("true", [])?, 0)
+}

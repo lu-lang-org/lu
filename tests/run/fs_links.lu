@@ -1,0 +1,213 @@
+// js: no, uses files
+// wasm: no, makes symbolic links with os.run
+// Symbolic links and the capability check (SPEC §10): removing and renaming act on the
+// directory entry, so a link inside the allowed directory can be removed or replaced
+// whatever it points at; writing *through* a link is a write where the link points.
+import "std/fs"
+import "std/os"
+
+const ALLOWED = "/tmp/lu-fs-links"
+
+struct Places {
+    ws: str
+    out: str
+}
+
+fn clean(message: str, p: Places) -> str {
+    return message.split(p.ws).join("<ws>").split(p.out).join("<out>")
+}
+
+fn link(target: str, name: str) -> ! {
+    let code = os.run("ln", ["-s", target, name])?
+    if code != 0 {
+        return error("ln failed")
+    }
+}
+
+/// Runs the system's `test` on a path.
+fn test_path(flag: str, path: str) -> bool {
+    let code = os.run("test", [flag, path]) or err { 99 }
+    return code == 0
+}
+
+fn mode_is(path: str, text: str) -> bool {
+    let script = "[ \"$(ls -ld \"$1\" | cut -c1-10)\" = \"{text}\" ]"
+    let code = os.run("sh", ["-c", script, "sh", path]) or err { 99 }
+    return code == 0
+}
+
+fn write_to(path: str, p: Places) -> str uses fs.write("/tmp/lu-fs-links") {
+    fs.write_file(path, "x") or err { return clean(err.message(), p) }
+    return "written"
+}
+
+fn remove_it(path: str, p: Places) -> str uses fs.write("/tmp/lu-fs-links") {
+    fs.remove(path) or err { return clean(err.message(), p) }
+    return "removed"
+}
+
+fn remove_tree(path: str, p: Places) -> str uses fs.write("/tmp/lu-fs-links") {
+    fs.remove_all(path) or err { return clean(err.message(), p) }
+    return "removed all"
+}
+
+fn rename_it(from: str, to: str, p: Places) -> str uses fs.write("/tmp/lu-fs-links") {
+    fs.rename(from, to) or err { return clean(err.message(), p) }
+    return "renamed"
+}
+
+fn copy_it(from: str, to: str, p: Places) -> str uses fs.write("/tmp/lu-fs-links") {
+    fs.copy_file(from, to) or err { return clean(err.message(), p) }
+    return "copied"
+}
+
+fn kind_name(kind: FileKind) -> str {
+    return match kind {
+        File => "file"
+        Dir => "dir"
+        Link => "link"
+        Other => "other"
+    }
+}
+
+fn peek(path: str, p: Places) -> str uses fs.read("/tmp/lu-fs-links") {
+    let m = fs.metadata(path) or err { return clean(err.message(), p) }
+    return kind_name(m.kind)
+}
+
+fn peek_entry(path: str, p: Places) -> str uses fs.read("/tmp/lu-fs-links") {
+    let m = fs.link_metadata(path) or err { return clean(err.message(), p) }
+    return kind_name(m.kind)
+}
+
+fn create_in(path: str, p: Places) -> str uses fs.write("/tmp/lu-fs-links") {
+    fs.create_dir_all(path) or err { return clean(err.message(), p) }
+    return "created"
+}
+
+fn main() -> ! {
+    fs.create_dir_all(ALLOWED)?
+    let p = Places{
+        ws: fs.make_temp_dir(ALLOWED, "ws-")?,
+        out: fs.make_temp_dir("/tmp", "lu-fs-out-")?,
+    }
+    let ws = p.ws
+    let out = p.out
+    fs.write_file("{out}/secret", "secret")?
+    fs.create_dir("{out}/dir")?
+    fs.write_file("{out}/dir/inner", "inner")?
+    link(out, "{ws}/dirlink")?
+    link("{out}/secret", "{ws}/filelink")?
+    link("{out}/missing", "{ws}/dangling")?
+
+    // metadata follows a link, link_metadata tells about the link itself.
+    print(kind_name(fs.metadata("{ws}/dirlink")?.kind))
+    print(kind_name(fs.link_metadata("{ws}/dirlink")?.kind))
+    print(kind_name(fs.metadata("{ws}/filelink")?.kind))
+    print(kind_name(fs.link_metadata("{ws}/filelink")?.kind))
+    print(fs.metadata("{ws}/filelink")?.size)
+    print(kind_name(fs.link_metadata("{ws}/dangling")?.kind))
+    fs.metadata("{ws}/dangling") or err {
+        print(clean(err.message(), p))
+        fs.link_metadata("{ws}/dangling")?
+    }
+    // Under `fs.read`, the entry is in the allowed directory and its target is not.
+    print(peek_entry("{ws}/dirlink", p))
+    print(peek("{ws}/dirlink", p))
+    print(peek("{ws}/filelink", p))
+    print(peek_entry("{ws}/dirlink/secret", p))
+    print(peek_entry("{ws}/filelink", p))
+
+    // Writing through a link is a write where it points: denied.
+    print(write_to("{ws}/plain", p))
+    print(write_to("{ws}/dirlink/new", p))
+    print(write_to("{ws}/filelink", p))
+    print(write_to("{ws}/dangling", p))
+    print(fs.exists("{out}/missing"))
+    print(create_in("{ws}/dirlink/made/deep", p))
+    print(fs.exists("{out}/made"))
+
+    // A directory that is a link to the outside: what is inside it is outside.
+    print(remove_it("{ws}/dirlink/secret", p))
+    print(fs.read_file("{out}/secret")?)
+
+    // Removing the link itself is a change in the allowed directory.
+    print(remove_it("{ws}/filelink", p))
+    print(fs.exists("{ws}/filelink"))
+    print(fs.read_file("{out}/secret")?)
+    print(remove_it("{ws}/dangling", p))
+    print(remove_it("{ws}/dirlink/", p))
+    print(test_path("-d", out))
+    print(fs.read_file("{out}/dir/inner")?)
+    print(fs.exists("{ws}/dirlink"))
+
+    // Replacing a link with a rename replaces the link, not its target.
+    link("{out}/secret", "{ws}/filelink")?
+    fs.write_file("{ws}/new", "replacement")?
+    print(rename_it("{ws}/new", "{ws}/filelink", p))
+    print(fs.read_file("{ws}/filelink")?)
+    print(fs.read_file("{out}/secret")?)
+    // A move out of the allowed directory, and one into it from outside, are denied.
+    print(rename_it("{ws}/filelink", "{out}/moved", p))
+    print(rename_it("{out}/secret", "{ws}/stolen", p))
+    print(fs.exists("{out}/secret"))
+    link(out, "{ws}/dirlink")?
+    print(rename_it("{ws}/plain-missing", "{ws}/dirlink/x", p))
+    print(rename_it("{ws}/dirlink", "{ws}/dirlink2", p))
+    print(test_path("-L", "{ws}/dirlink2"))
+
+    // copy_file: the destination is checked as a path that is followed.
+    fs.write_file("{ws}/src", "copy me")?
+    print(copy_it("{ws}/src", "{ws}/copy", p))
+    print(copy_it("{ws}/src", "{ws}/dirlink2/copy", p))
+    print(copy_it("{ws}/src", "{out}/copy", p))
+    print(fs.exists("{out}/copy"))
+
+    // remove_all removes links in a tree and never follows them out.
+    fs.create_dir_all("{ws}/tree/sub")?
+    fs.write_file("{ws}/tree/sub/file", "f")?
+    link(out, "{ws}/tree/sub/escape")?
+    link("{out}/dir", "{ws}/tree/dirlink")?
+    link("{out}/secret", "{ws}/tree/filelink")?
+    print(remove_tree("{ws}/tree", p))
+    print(fs.exists("{ws}/tree"))
+    print(fs.read_file("{out}/secret")?)
+    print(fs.read_file("{out}/dir/inner")?)
+    print(fs.list_dir(out)?.join(" "))
+    // remove_all of a link, with or without a trailing slash, leaves what it points at.
+    link("{out}/dir", "{ws}/l1")?
+    link("{out}/dir", "{ws}/l2")?
+    print(remove_tree("{ws}/l1", p))
+    print(remove_tree("{ws}/l2/", p))
+    print(fs.read_file("{out}/dir/inner")?)
+    print(remove_tree("{ws}/dirlink2/dir", p))
+    print(fs.exists("{out}/dir"))
+
+    // remove through the real path outside is denied, and the real path inside is not.
+    print(remove_it(out, p))
+    print(remove_it("{ws}/../..", p))
+
+    // Modes of what make_temp makes.
+    let file = fs.make_temp(ws, "mode-")?
+    let dir = fs.make_temp_dir(ws, "mode-")?
+    print(mode_is(file, "-rw-------"))
+    print(mode_is(dir, "drwx------"))
+    // copy_file keeps the permission bits of the source.
+    let code = os.run("chmod", ["754", "{ws}/src"])?
+    fs.copy_file("{ws}/src", "{ws}/src-copy")?
+    print(mode_is("{ws}/src-copy", "-rwxr-xr--"))
+    // A private file is not readable by others at any moment of the copy: the destination is
+    // made with the source's permissions (a new one) or given them before the first byte (an old one).
+    let private = os.run("chmod", ["600", "{ws}/src"])?
+    fs.write_file("{ws}/old-dst", "old")?
+    let wide = os.run("chmod", ["644", "{ws}/old-dst"])?
+    fs.copy_file("{ws}/src", "{ws}/old-dst")?
+    print(mode_is("{ws}/old-dst", "-rw-------"))
+    fs.copy_file("{ws}/src", "{ws}/new-dst")?
+    print(mode_is("{ws}/new-dst", "-rw-------"))
+
+    fs.remove_all(ws)?
+    fs.remove_all(out)?
+    print(fs.exists(ws))
+    print(fs.exists(out))
+}

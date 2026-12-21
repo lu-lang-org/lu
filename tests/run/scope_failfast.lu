@@ -1,0 +1,26 @@
+// panic: boom
+// A task spawned as a statement of a `scope` that panics cancels the other tasks of
+// the scope: the ones blocked on a channel or asleep stop (instead of keeping the
+// scope waiting for ever) and the scope panics with the panic that started it.
+// Cancelled tasks are not reported, so stderr only has the panic of the scope.
+import "std/time"
+
+fn main() {
+    let ch = chan[int]()
+    print("start")
+    scope {
+        spawn {
+            let v = <-ch
+            print("not reached: receive")
+        }
+        spawn {
+            time.sleep(60s)
+            print("not reached: sleep")
+        }
+        spawn {
+            time.sleep(40ms)
+            panic("boom")
+        }
+    }
+    print("not reached: after the scope")
+}

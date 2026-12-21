@@ -1,0 +1,18 @@
+// error: its method `show` has type parameters of its own, which an interface method cannot
+interface Shower {
+    fn show(x: int) -> str
+}
+
+struct Box[T] {
+    v: T
+}
+
+fn (b: Box[T]) show[U](x: int) -> str {
+    return "x"
+}
+
+fn use(s: Shower) {}
+
+fn main() {
+    use(Box{ v: 1 })
+}

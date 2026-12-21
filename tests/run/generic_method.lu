@@ -1,0 +1,85 @@
+// A method may declare type parameters of its own, after the receiver's.
+struct Box[T] {
+    v: T
+}
+
+fn (b: Box[T]) map[U](f: fn(T) -> U) -> Box[U] {
+    return Box{ v: f(b.v) }
+}
+
+fn (b: own Box[T]) pair[U](other: own Box[U]) -> Box[Pair[T, U]] {
+    return Box{ v: Pair{ a: b.v, b: other.v } }
+}
+
+fn (b: mut Box[T]) replace[U](f: fn(T) -> U, fallback: U) -> U {
+    return f(b.v)
+}
+
+struct Pair[A, B] {
+    a: A
+    b: B
+}
+
+// A method of a type that is not generic.
+struct Counter {
+    n: int
+}
+
+fn (c: Counter) show[T](x: T, label: fn(T) -> str) -> str {
+    return "{c.n}:{label(x)}"
+}
+
+fn (c: mut Counter) add[T](x: T, weight: fn(T) -> int) {
+    c.n += weight(x)
+}
+
+// A method with a bound on its own parameter, calling another generic method.
+fn (b: Box[T]) both[U: Eq](x: U, y: U) -> Box[bool] {
+    return b.map(fn(v: T) -> bool { return x == y })
+}
+
+fn (b: Box[T]) twice[U](f: fn(T) -> U) -> Box[Box[U]] {
+    let one = b.map(f)
+    return Box{ v: one }
+}
+
+struct Stack[T] {
+    items: []T
+}
+
+fn (s: own Stack[T]) into_strs[U](f: fn(own T) -> U) -> []U {
+    var out: []U = []
+    for x in own s.items {
+        out.push(f(x))
+    }
+    return out
+}
+
+fn main() {
+    let a = Box{ v: 20 }
+    let b = a.map(fn(x: int) -> str { return "n{x}" })
+    print(b.v)
+    // Two instantiations of one method.
+    let c = a.map(fn(x: int) -> bool { return x > 10 })
+    print("{c.v}")
+    let d = a.map(fn(x: int) -> str { return "m{x + 1}" })
+    print(d.v)
+    // `own` receiver: moved into the call.
+    let p = Box{ v: 1 }.pair(Box{ v: "one" })
+    print("{p.v.a} {p.v.b}")
+    var m = Box{ v: 5 }
+    print("{m.replace(fn(x: int) -> int { return x * 2 }, 0)}")
+    // A type that is not generic.
+    var counter = Counter{ n: 1 }
+    print(counter.show(7, fn(x: int) -> str { return "i{x}" }))
+    print(counter.show("s", fn(x: str) -> str { return x + "!" }))
+    counter.add("four", fn(x: str) -> int { return x.len() })
+    print("{counter.n}")
+    // A bound, and a generic method calling another.
+    print("{a.both(1, 1).v} {a.both("x", "y").v}")
+    print("{a.twice(fn(x: int) -> int { return x + 1 }).v.v}")
+    let s = Stack{ items: ["a", "b"] }
+    print(s.into_strs(fn(x: own str) -> int { return x.len() + 10 }).len())
+    // The inner `own` of a chain.
+    print(Box{ v: 3 }.map(fn(x: int) -> int { return x + 1 }).map(fn(x: int) -> str { return "{x}!" }).v)
+}

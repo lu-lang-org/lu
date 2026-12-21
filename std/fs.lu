@@ -1,0 +1,199 @@
+// std/fs: what is written in Lu of the file system module (SPEC §11, "Standard library").
+//
+// The path operations (`read_file`, `remove`, `make_temp`...) are natives of the
+// compiler and its runtime. This file adds what needs a type: `Metadata`, `FileKind`
+// and, over the file primitives of `std/sys`, `File`. The compiler adds it to every
+// program that imports `std/fs`, the compiler's own included (which uses none of what
+// is here), so these are plain structs, enums and functions, and every global name
+// has to stay clear of the names of the compiler: `Fs__` is the internal prefix.
+
+import "std/sys"
+
+/// What a path names.
+enum FileKind {
+    File
+    Dir
+    Link
+    Other
+}
+
+/// What `fs.metadata` tells about a path.
+copy struct Metadata {
+    kind: FileKind
+    /// In bytes (a directory's is what the system says).
+    size: int
+    /// The last change of the content, in milliseconds since 1970.
+    modified_ms: int
+}
+
+/// An open file, for reading or for writing (not both). It is closed when it dies, and
+/// `close` closes it earlier and tells what closing found. Writes are buffered (64 KiB),
+/// so `flush` or `close` is where a write error may show up, and `sync` waits for the disk.
+/// `h` is an id of the runtime, not a descriptor: a copy of a `File` (`clone()`) that is used
+/// after the original is closed finds "the file is closed", and never closes anything twice.
+/// The id is an unguessable 62-bit number that is never used again, and it must name a file that
+/// is open: a `File` written by hand, with an id made up, is "closed". (Lu does not hide the
+/// fields of a type from `std`, so this is what stands in for private fields.)
+/// Binary data is `[]byte`. A `File` re-checks the capabilities of the
+/// function that uses it, not of the one that opened it.
+struct File {
+    h: int
+    at: str
+}
+
+fn (f: mut File) drop() {
+    // A release: it needs no capability, and the flush it ends with is not checked again.
+    sys.file_close(f.h) or err {}
+}
+
+/// A line without its `\n` (and `\r`), or `none` at the end of the file. An error if the line is not UTF-8.
+/// There is no limit to the length of a line: a file that is one huge line is read into memory whole.
+/// Use `read_line_max` for input that is not trusted.
+fn (f: mut File) read_line() -> ?str! {
+    return sys.file_read_line(f.h, f.at, 0)
+}
+
+/// As `read_line`, but a line of more than `n` bytes is an error (``the line is longer than n bytes``)
+/// and the rest of that line is skipped, so the next call reads the next line. `n` must be positive.
+fn (f: mut File) read_line_max(n: int) -> ?str! {
+    if n <= 0 {
+        return error("cannot read `{f.at}`: the count must be positive")
+    }
+    return sys.file_read_line(f.h, f.at, n)
+}
+
+/// Up to `max` bytes as text, cut at a character boundary (a character cut by `max` is
+/// left for the next call; `max` smaller than the first character gives that character).
+/// `""` at the end of the file.
+fn (f: mut File) read(max: int) -> str! {
+    return sys.file_read(f.h, f.at, max)
+}
+
+/// Up to `max` bytes (fewer only at the end of the file); `[]` at the end.
+fn (f: mut File) read_bytes(max: int) -> []byte! {
+    return sys.file_read_bytes(f.h, f.at, max)
+}
+
+/// Adds text to what is written. Needs `fs.write`.
+fn (f: mut File) write(text: str) -> ! {
+    return sys.file_write(f.h, f.at, text)
+}
+
+/// Adds bytes.
+fn (f: mut File) write_bytes(data: []byte) -> ! {
+    return sys.file_write_bytes(f.h, f.at, data)
+}
+
+/// Sends what is buffered to the system.
+fn (f: mut File) flush() -> ! {
+    return sys.file_flush(f.h, f.at)
+}
+
+/// Flushes and waits until the bytes are on the disk.
+fn (f: mut File) sync() -> ! {
+    return sys.file_sync(f.h, f.at)
+}
+
+/// Flushes and closes, and says what that found. Closing twice is fine, and every other
+/// operation on a closed file is an error. Needs no capability.
+fn (f: mut File) close() -> ! {
+    let h = f.h
+    f.h = -1
+    return sys.file_close(h)
+}
+
+/// The path the file was opened with.
+fn (f: File) path() -> str {
+    return f.at
+}
+
+/// The lines of a file (`File.lines()`): an iterator (`for line in lines`), so it needs no
+/// import to be used in a loop. It owns the file and closes it when it is dropped. A line that
+/// is not UTF-8, or a read that fails, ends it, and `finish()` (or `error()`) gives the error.
+struct Lines {
+    f: File
+    message: ?str
+    done: bool
+}
+
+fn (l: mut Lines) next() -> ?str {
+    if l.done {
+        return none
+    }
+    let line = l.f.read_line() or err {
+        l.message = err.message()
+        l.done = true
+        return none
+    }
+    if line.is_none() {
+        l.done = true
+    }
+    return line
+}
+
+/// The error that ended the lines, if one did.
+fn (l: Lines) error() -> ?str {
+    return l.message
+}
+
+/// `!` with the error that ended the lines: `var lines = f.lines()`, the loop, then `lines.finish()?`.
+fn (l: Lines) finish() -> ! {
+    if let message = l.message {
+        return error(message)
+    }
+    return
+}
+
+/// The lines of a file, one at a time, without their `\n` (and `\r`). `iter.fallible(f.lines())`
+/// (`std/iter`) gives the adapters (`map`, `filter`, `take`...) with the error kept.
+fn (f: own File) lines() -> Lines {
+    return Lines{ f: f, message: none, done: false }
+}
+
+/// Opens a file for reading. Needs `fs.read`.
+fn fs__open(path: str) -> File! {
+    let h = sys.file_open_read(path)?
+    return File{ h: h, at: path }
+}
+
+/// Opens a file for writing: created, or emptied. Needs `fs.write`.
+fn fs__create(path: str) -> File! {
+    let h = sys.file_open_write(path, false)?
+    return File{ h: h, at: path }
+}
+
+/// Opens a file for writing at its end; created if it is missing. Needs `fs.write`.
+fn fs__open_append(path: str) -> File! {
+    let h = sys.file_open_write(path, true)?
+    return File{ h: h, at: path }
+}
+
+/// The kind that `sys.fs_stat` numbers 0-3.
+fn Fs__kind(code: int) -> FileKind {
+    if code == 0 {
+        return FileKind.File
+    }
+    if code == 1 {
+        return FileKind.Dir
+    }
+    if code == 2 {
+        return FileKind.Link
+    }
+    return FileKind.Other
+}
+
+fn Fs__metadata(path: str, follow: bool) -> Metadata! {
+    let v = sys.fs_stat(path, follow)?
+    return Metadata{ kind: Fs__kind(v[0]), size: v[1], modified_ms: v[2] }
+}
+
+/// What a path names, following links: the `kind` is never `Link`. Needs `fs.read`.
+fn fs__metadata(path: str) -> Metadata! {
+    return Fs__metadata(path, true)
+}
+
+/// Like `metadata`, but the last name is not followed: a link tells about itself, and the
+/// capability is checked on the entry. Needs `fs.read`.
+fn fs__link_metadata(path: str) -> Metadata! {
+    return Fs__metadata(path, false)
+}

@@ -241,6 +241,7 @@ for i in 0..10 { }       // range
 for x in items { }       // iteration
 for count < 10 { }       // while-style
 for { }                  // infinite
+for x in it { }          // any iterator: a type with fn mut next() -> ?T
 ```
 
 `if` and `match` are expressions:
@@ -367,6 +368,43 @@ for mut item in list { }      // mutable borrow, `list` must be `var`
 for item in own list { }      // consumes the list, `item` is owned
 ```
 
+### Iterators
+
+An **iterator** of `T` is a value with a method `fn mut next() -> ?T`. It gives owned items, one per call, and `none` when it is done. An iterator never borrows: it owns what it walks, or holds a handle to it (`Shared`, a channel, a `File`) and a position.
+
+```lu
+struct Countdown { n: int }
+
+fn (c: mut Countdown) next() -> ?int {
+    if c.n <= 0 { return none }
+    c.n -= 1
+    return c.n + 1
+}
+
+var c = Countdown{ n: 5 }
+for x in c { if x == 4 { break } }   // advances `c` in place: 5, 4
+for x in c { }                       // goes on from there: 3, 2, 1
+for x in make() { }                  // a temporary: the loop owns it and drops it at the end
+for x in own c { }                   // moves `c` into the loop
+```
+
+`for x in it` calls `next` until `none`. The item `x` is owned, so it can be moved (`out.push(x)`).
+
+- When `it` is a temporary, the loop owns the iterator and drops it when the loop ends, however it ends (`break`, `return`, `?`, a panic).
+- When `it` is a place, the loop advances it in place: it must be `var` (or a `mut` parameter or field), and the body may read it but not modify, move or advance it, so the rest stays usable after a `break`. Only a name or a chain of fields (`a.b.c`) is advanced in place: an indexed place (`xs[i]`) is an error, since the index would be evaluated again at every step; bind it first (`var it = xs[i]`) or use `own`.
+- `for x in own it` moves it into the loop.
+
+Structs, enums, interface values whose interface declares `fn mut next() -> ?T`, and type parameters with such a bound are all iterators. The compiler writes the loop out as a `for { if let x = it.next() { ... } else { break } }` while it expands generics (§7), so every backend runs it the same way, and the capabilities and purity of `next` count at the loop.
+
+`std/iter` provides `Iter[T]` (the interface), `Seq[T]` (a lazy pipeline over a boxed `Iter[T]`, itself an iterator), sources (`iter.of(own xs)`, `iter.shared(s)`, `iter.range`, `iter.from`, `iter.once`, `iter.empty`, `iter.repeat`, `iter.unfold`, `iter.recv(ch)`, `iter.seq(it)`: `T` is solved from the value's `next`), adapters (`map`, `filter`, `filter_map`, `flat_map`, `take`, `skip`, `take_while`, `skip_while`, `step_by`, `chain`, `enumerate` (items are `Enumerated[T]`, with `i` and `v`), `zip` (items are `Zip2[A, B]`, with `a` and `b`), `batch`, `inspect`) and terminals (`collect`, `count`, `last`, `nth`, `fold`, `any`, `all`, `find`, `position`, `for_each`).
+
+- Nothing is computed until an item is asked for. A `Seq` dropped early drops what it holds: the list items it has not reached, a channel handle.
+- `iter.of(own xs)` takes the list (no copy); `iter.shared(s)` holds a `Shared[[]T]` and clones each item when it is asked for; `iter.of(xs.clone())` is the explicit copy.
+- Adapters keep their closures (`own fn`), so those closures escape and copy what they capture; use a `Shared` or an `Atomic`, or a terminal. Terminals run at once, so their closures may borrow and modify variables.
+- Pipelines are all `Seq[U]`, so one can be named in a signature: `fn evens() -> Seq[int]`.
+- `iter.recv(ch)` ends when the channel is closed and empty; waiting for an item is a cancellation point.
+- **Sources that can fail.** `iter.try_unfold(own state, own fn(mut S) -> ?T!)` is `unfold` with a step that may fail, and `f.lines()` (a `File`, `std/fs`, no import of `std/iter` needed) is the lines of a file, a `Lines` iterator with its own `finish()` and `error()`; `iter.fallible(f.lines())` makes it a `Seq` with the adapters. The sequence stops at the first error and keeps it in a cell that every adapter carries (`chain`, `zip` and `flat_map` join the cells of their parts: the first error of any part ends the sequence). Items before the error are seen as usual. `seq.finish()` is `!` with that error after the loop (`for x in seq { ... }`, then `seq.finish()?`), and `seq.try_collect()` is `[]T!`: the items, or the error. The error is not reported if nobody asks for it. `File.lines()` owns the file and closes it when the sequence is dropped (the end of the loop, `break`, `return`, `?` or a panic); a line that is not UTF-8 is the error.
+
 ### Closures
 
 A function literal creates a closure: `fn(x: int) -> int { return x + base }`. Its type is a function type, written the same way without names: `fn(int) -> int`. Parameter modes are part of the type (`fn(mut []str)`), and `fn()` returns nothing.
@@ -447,9 +485,9 @@ fn add_child(parent: Shared[Mutex[Node]], name: str) -> Shared[Mutex[Node]] {
 Destruction is deterministic: a value is destroyed when its owner goes out of scope (or is overwritten), never later and never by a collector. Destroying a value runs its `drop` method, if the type has one, and then destroys its fields.
 
 ```lu
-struct File { fd: int }
+struct Fd { fd: int }
 
-fn (f: mut File) drop() {
+fn (f: mut Fd) drop() {
     close_fd(f.fd)
 }
 
@@ -590,6 +628,8 @@ fn (u: own User) into_name() -> str {  // consuming receiver
 ```
 
 Receivers are not marked at the call site (`user.birthday()`); the compiler requires `user` to be a `var`.
+
+A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. Interface methods cannot be generic, and a type whose method has type parameters of its own does not meet an interface that declares a method of that name.
 
 ### Enums and match
 
@@ -866,6 +906,7 @@ A panic in a spawned task ends **that task only**. Nothing inside the task can c
 - A `scope` waits for all its tasks, even after one panicked, and then panics with the first panic of its tasks (in spawn order) that nobody waited for or joined; it reports the others on stderr.
 - A panic nobody can see any more (the task's handle was dropped, and the task is not in a scope that takes it) is printed on stderr as `panic in task: <message>`, the program goes on, and it exits with 101 when `main` returns.
 - Every runtime panic counts (an index out of bounds, an integer overflow, a send on a closed channel, a poisoned Mutex), and so does `panic(msg)`.
+- A task that was cancelled (§9, "Cancellation") unwinds the same way; `join()` and `wait()` say "task cancelled" instead of "task panicked", and nobody reports it.
 
 What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (the C and LLVM backends crash, as any native program does; give a deep recursion a thread of its own and a bigger stack with care); and the panics of the WebAssembly scheduler.
 
@@ -965,9 +1006,22 @@ fn sum_parallel(nums: []int) -> int {
 - A `scope` cannot be left early: `return`, `break`, `continue` and a `?` that would leave it are errors inside it (inside a `try` within the scope, `?` is fine).
 - A variable that a task of the scope borrows cannot be moved until the scope ends. Calling a borrowed function (a function-typed parameter) counts as modifying it, since the closure behind it may modify what it borrows.
 
-A panic in a task of the scope does not stop the others: the scope waits for all of them, then panics with the first panic (in the order the tasks were spawned) that no `wait()` or `join()` saw; the other panics are reported on stderr. A panic in the scope's own code also waits for the tasks before it leaves the scope (so what they borrow is still alive). Keep the handle and `join()` it to deal with a task's panic inside the scope. There is no cancellation: the siblings of a task that panicked run to their end.
+A panic in a task of the scope does not stop the others: the scope waits for all of them, then panics with the first panic (in the order the tasks were spawned) that no `wait()` or `join()` saw; the other panics are reported on stderr. A panic in the scope's own code also waits for the tasks before it leaves the scope (so what they borrow is still alive). Keep the handle and `join()` it to deal with a task's panic inside the scope. Its siblings are cancelled when that task was spawned as a statement (see "Cancellation").
 
 A `scope` can also bound what the code inside it spends: `scope(Limits{ tokens: 50_000, time: 30s }) { ... }` (§10, "Budgets").
+
+### Cancellation
+
+`t.cancel()` asks a task to stop. It returns at once and does not consume the handle. Cancellation is cooperative: the task stops the next time it waits (a send or receive on a channel, `select`, `time.sleep`, `wait()` or `join()`, waiting for a `Mutex`, a request of `std/http` or a model call of `std/ai`, a socket, `os.run`) or calls `task.check()`. There it unwinds as a panic would (§8): every function returns at once and drops what it owns, and the scopes it leaves wait for their tasks. Nothing else is interrupted: code between two such points runs to its end, and a task inside `Mutex.with` is cancelled only after the lock is released, so cancellation never poisons a `Mutex`. The drops that run while a task unwinds are not cancelled themselves.
+
+Cancelling a task cancels every task it spawned, and theirs, detached or not.
+
+- `t.join()` gives the result if the task finished first, or an `Error` "task cancelled". `t.wait()` panics in the waiter with that message.
+- A cancelled task that nobody waits for is not reported and does not change the exit code.
+- Inside a task, `task.cancelled()` (`std/task`) says whether it was asked to stop, without stopping it; `task.check()` stops it there if so. `main` is never cancelled.
+- A `scope` cancels its tasks when its own code panics, and when a task spawned in it as a statement (its handle not kept) panics: the others stop at their next cancellation point, and the scope then panics with that panic. A task whose handle is kept is its owner's to `join()`; its panic does not stop the others. The code of the scope itself is not cancelled by the scope.
+- `scope(Limits{ time: d })` cancels its tasks when `d` has passed ("task cancelled: the budget ran out of time"). The scope's own code goes on, and the points that check a budget fail as before.
+- Every backend cancels at the same points; JavaScript runs no drops (§6). A loop that never waits is not stopped without `task.check()`, and in JavaScript and WebAssembly (where tasks do not run in parallel) it keeps the others from running.
 
 ### Shared mutable state
 
@@ -1244,18 +1298,20 @@ fn delete_file(path: str) -> ! uses fs.write("./workspace") {
 | Capability | Allows |
 |---|---|
 | `net("host")` | HTTP requests to `host`; `"*.example.org"` also allows `example.org` and every subdomain, `"*"` any host |
-| `fs.read("dir")` | reading files in `dir` and below (`fs.read_file`, `fs.exists`, `fs.list_dir`) |
-| `fs.write("dir")` | writing files in `dir` and below, and reading them |
+| `fs.read("dir")` | reading in `dir` and below: `read_file`, `read_bytes`, `exists`, `list_dir`, `metadata`, `link_metadata`, `open`, the reads of a `File`, and the source of `copy_file` |
+| `fs.write("dir")` | everything `fs.read` allows, and changing `dir` and below: `write_file`, `append_file`, `write_bytes`, `create_dir`, `create_dir_all`, `remove`, `remove_dir`, `remove_all`, both sides of `rename`, the target of `copy_file`, `make_temp`, `make_temp_dir`, `create`, `open_append`, and the writes, `flush` and `sync` of a `File` |
 | `env("NAME")` | reading the environment variable `NAME`; `"PREFIX_*"` allows every name with the prefix |
 | `process("name")` | running the program `name` with `os.run`; `"*"` allows any program. `name` is compared with the program exactly as the call gives it, with no search of `PATH` and no path normalization: `process("cc")` allows `os.run("cc", ...)`, not `os.run("/usr/bin/cc", ...)` |
 | `exit` | ending the program with `os.exit` |
 
-Printing, the clock, `sleep` and spawning tasks need no capability.
+Printing, the clock, `sleep` and spawning tasks need no capability. `fs.temp_dir` needs none either (it only reads `$TMPDIR`). Closing a `File` (`close`, or its `drop`) is a release, like `sys.close`.
+
+**Directory entries.** Removing, renaming and `link_metadata` act on the directory entry, not on what it points at: the path's directory is resolved, and its last name is not followed. So `fs.remove("ws/link")` removes a link that points outside `ws` and needs `fs.write` where the link is (`ws`), while `fs.write_file("ws/link", ...)` writes where the link points, and is checked there. `remove_all` never follows a link it finds in the tree either: it removes the link.
 
 - A function **without** `uses` is not limited, except when the model calls it as a tool: a function given to `ai.tool` runs with its capabilities, so without a `uses` clause it is pure (it cannot touch the network, the filesystem, the environment or processes). What a model can trigger is limited by default.
 - **At compile time**, the compiler follows the calls of every function with a `uses` clause and of every function given to `ai.tool` (to functions and methods, at any depth) and reports any standard library operation their capabilities do not cover, with where it happens. Calls through interfaces and function values cannot be followed: the runtime covers those.
 - **At run time**, a function with a `uses` clause always runs with its capabilities, however it is called. An operation outside them fails with an error that names the function and the capability to add (`os.env` gives `none` and `fs.exists` gives `false`). The limits also apply to the tasks it spawns and to everything it calls, including agents and models; a limited function called from another one has the capabilities both allow. A closure keeps the capabilities of the place where it was created, wherever it is later called (and also gets those of where it is called), and a `main` with a `uses` clause runs within it. Paths are resolved like the operating system does, one name at a time: a symbolic link (even to a file that does not exist yet) is followed before a later `..` applies.
-- **Drops count.** A function that can drop a value (a local, a temporary, an `own` parameter, or a value inside a list, map, optional, `Shared`, channel, `Task`, interface value, closure environment or generic type) is checked as if it called that value's `drop`. So a function that holds a `TempFile` whose `drop` removes it needs `uses fs.write("dir")`, even though it never calls anything on it. The compiler says so where it happens: `` a `TempFile` can be dropped here, and `TempFile.drop` may write files ``. `sys.close` and `sys.shutdown` are releases and need no capability. A pure function (below, "Computing on untrusted data") may not build a value whose `drop` reaches a capability, and no function is pure in a program whose `drop` reaches one. A tool's arguments and result die inside the tool's limits. The check is conservative for interface and function values: an interface value counts as any type that has its methods (a generic one holding any type with a `drop`), and a function value as every escaping closure of its type.
+- **Drops count.** A function that can drop a value (a local, a temporary, an `own` parameter, or a value inside a list, map, optional, `Shared`, channel, `Task`, interface value, closure environment or generic type) is checked as if it called that value's `drop`. So a function that holds a `TempFile` whose `drop` removes it needs `uses fs.write("dir")`, even though it never calls anything on it. The compiler says so where it happens: `` a `TempFile` can be dropped here, and `TempFile.drop` may write files ``. `sys.close`, `sys.shutdown` and closing a `File` are releases and need no capability. A pure function (below, "Computing on untrusted data") may not build a value whose `drop` reaches a capability, and no function is pure in a program whose `drop` reaches one. A tool's arguments and result die inside the tool's limits. The check is conservative for interface and function values: an interface value counts as any type that has its methods (a generic one holding any type with a `drop`), and a function value as every escaping closure of its type.
 - `lu caps <module>` lists the capabilities of every function that declares them and of every function given to `ai.tool`.
 
 ### Untrusted data
@@ -1309,7 +1365,7 @@ Computation that has no effects is **lifted**: applied to untrusted values, it g
 
 A function is **pure** when it has no `uses` clause, reaches no capability (the same analysis as `uses`, at any depth), and takes no `mut` parameters and nothing that holds a handle, a function value or an interface value. The guarantee for a lifted call is the static analysis alone, which follows every call the program can make (running lifted calls with no capabilities, as a tool does, is in "Not yet"). Inside a pure function the parameter is a plain `Email`: the function can branch and loop on it freely, because nothing it does can leave it except its result, which is untrusted.
 
-The compiler works out purity once per program, before it checks any call: every function starts as pure, and the ones that fail the test are removed until nothing changes, so recursion and mutual recursion work. A function that calls an impure one is impure. Methods are followed by name, so a method called on a value whose type is not known yet counts as every method with that name. A method with a `mut` receiver is impure, except on an untrusted receiver: that is the one place where the receiver may change (it already holds untrusted data). Showing (`print`, `io.write`) is not an effect, so a pure function may print. A `drop` method that is not pure makes every function impure, because any function can run it.
+The compiler works out purity once per program, before it checks any call: every function starts as pure, and the ones that fail the test are removed until nothing changes, so recursion and mutual recursion work. A function that calls an impure one is impure. Methods are followed by name, so a method called on a value whose type is not known yet counts as every method with that name. A method with a `mut` receiver is impure, except on an untrusted receiver: that is the one place where the receiver may change (it already holds untrusted data). Showing (`print`, `io.write`) is not an effect, so a pure function may print. A `drop` method that reaches a capability makes every function impure, because any function can run it; a release (closing a file or a connection the value owns) inside a `drop` does not count, so the `drop` of a `File` is pure.
 
 - **Calls.** A call of a pure function or method with an untrusted argument, or on an untrusted receiver, gives `Untrusted[R]` (`Untrusted[R]!` when `R` is `T!`, and so on). Calling an impure function with an untrusted argument is an error whenever the parameter is a plain `T`. A parameter of type `Untrusted[T]` always takes it. As a bound, an interface accepts `Untrusted[X]` when `X` meets it, and the methods called through the bound are lifted when they are pure.
 - **Higher-order methods.** `map`, `filter`, `find`, `any` and `all` on an `Untrusted[[]T]` take a pure function (a closure, or the name of a pure function) that works on plain items. The function must not change anything outside it. The result is untrusted. `join` works on `[]Untrusted[str]` and gives an `Untrusted[str]`.
@@ -2124,7 +2180,7 @@ the budget ran out of time: 2m
 
 An agent loop that gets one of these errors fails its `ask` with it, and `stream` sends it as its `error` event. When a tool gets one from inside (an `http.get` that ran out of time, say), the model sees it as usual, and the model's next call fails too. So the tasks of the scope end soon after, and the scope waits for them as always. The code after the scope decides what to do with the work that finished: the results that tasks stored, `b.spent()` and `b.exceeded()`. Nothing done before the budget ran out is lost.
 
-A budget does not stop code that never reaches one of those points: a loop of pure computation, a channel receive, `t.wait()`, `time.sleep`, or `os.run`. A long loop of your own should call `budget.check()?`.
+A budget does not stop code that never reaches one of those points: a loop of pure computation, a channel receive, `t.wait()`, `time.sleep`, or `os.run`. A long loop of your own should call `budget.check()?`. It does not interrupt the code that opened it either; but a time limit cancels the tasks spawned inside its scope when it runs out (§9, "Cancellation"), so a task that waits on a channel or sleeps stops, and cancelling the task that asks an agent stops the model call in flight and the tools it runs.
 
 | `std/budget` | |
 |---|---|
@@ -2253,7 +2309,7 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 ### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, streaming token by token, and `test fn`. (A timeout for an `ask` or an approval is a time limit of a budget.)
+- **Not yet:** `chat()` and `Conversation`, and streaming token by token. (`test fn` is available: see "Testing" in §13. A timeout for an `ask` or an approval is a time limit of a budget.)
 - `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu
@@ -2304,12 +2360,34 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 
 ### Standard library (first modules)
 
+`std/fs` paths are `/`-separated: macOS, Linux and WebAssembly (Windows is not supported). `std/filepath` is pure Lu, lexical, and needs no capability; it runs in the browser too and lifts over `Untrusted[str]`. **`normalize` is lexical and does not follow links. Capabilities resolve paths like the system does (§10), so never use `normalize` to decide what a capability allows.**
+
 | Module | Function | Result |
 |---|---|---|
 | `std/fs` | `read_file(path)` | `str!`, an error if the file is not valid UTF-8 |
-| | `write_file(path, content)` | `!` |
-| | `exists(path)` | `bool` |
+| | `write_file(path, content)` | `!`, creates or truncates |
+| | `append_file(path, content)` | `!`, creates the file if it is missing; one `write(2)` on an `O_APPEND` descriptor, not synced |
+| | `read_bytes(path)` | `[]byte!` (binary data is `[]byte`: see "Files") |
+| | `write_bytes(path, data)` | `!`; `data` is a `[]byte` |
+| | `exists(path)` | `bool` (`false` when the capabilities deny it) |
 | | `list_dir(path)` | `[]str!`, names sorted |
+| | `create_dir(path)` | `!`; an error if it exists |
+| | `create_dir_all(path)` | `!`; creates the missing parents; fine if it is a directory already |
+| | `remove(path)` | `!`; a file, or a link (the link, not its target); a directory is an error that names `remove_dir` and `remove_all` |
+| | `remove_dir(path)` | `!`; an empty directory |
+| | `remove_all(path)` | `!`; a file, or a directory and everything in it; the links inside are removed, never followed; a path that is not there is fine; `/`, `.` and `..` are refused. It goes on past an entry it cannot remove and removes the rest, then fails naming the first one: ``cannot remove `dir/sub/x`: Permission denied (2 entries left)``. It holds one descriptor whatever the depth (it reopens the parent through `..` and checks it is the same directory); a tree deeper than 1000 levels is not entered below that. In WebAssembly it holds one per level |
+| | `rename(from, to)` | `!`; replaces `to` when it is a file; an error across file systems |
+| | `copy_file(from, to)` | `!`; copies the bytes and, except in WebAssembly, the permission bits; creates or truncates `to`, with the permissions of `from` from the first byte (a private file is never readable by others while it is copied); an error if the two are the same file |
+| | `temp_dir()` | `str`: `$TMPDIR` without a trailing `/`, else `/tmp` |
+| | `make_temp(dir, prefix)` | `str!`: a new empty file `dir/<prefix><12 random hex digits>`, mode 0600, made with `O_CREAT\|O_EXCL\|O_NOFOLLOW` (a name taken is retried) |
+| | `make_temp_dir(dir, prefix)` | `str!`: a new directory, mode 0700 |
+| `std/filepath` | `join(a, b)` | `str`: `b` if it is absolute, else `a/b` with one `/` between them (an empty side gives the other) |
+| | `base(p)` | the last name, ignoring trailing `/`: `"a/b.txt"` gives `"b.txt"`, `"/"` gives `"/"`, `""` gives `"."` |
+| | `dir(p)` | everything before the last name, normalized: `"a/b"` gives `"a"`, `"b"` gives `"."`, `"/b"` gives `"/"` |
+| | `ext(p)` | from the last `.` of `base(p)`, never a leading one: `"a.tar.gz"` gives `".gz"`, `".bashrc"` gives `""` |
+| | `stem(p)` | `base(p)` without `ext(p)` |
+| | `is_abs(p)` | `bool` |
+| | `normalize(p)` | lexical: collapses `//` and `.`, resolves `x/..`, keeps a leading `..` of a relative path, drops one at the root; `""` gives `"."` |
 | `std/os` | `args()` | `[]str`, the arguments after the program name |
 | | `env(name)` | `?str` |
 | | `exit(code)` | does not return |
@@ -2317,8 +2395,10 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
 | | `write(text)` | writes to stdout without a newline |
 | | `eprint(text)` | writes a line to stderr |
-| `std/time` | `sleep(ms)` | pauses the task |
+| `std/time` | `sleep(ms)` | pauses the task (a cancellation point, §9) |
 | | `now_ms()` | `int`, milliseconds since 1970 |
+| `std/task` | `cancelled()` | `bool`: whether this task was asked to stop (§9, "Cancellation"); `false` in `main` |
+| | `check()` | stops the task here if it was cancelled |
 | `std/http` | `get(url, headers)` | `str!`, the body; an error unless the status is 2xx |
 | | `post(url, headers, body)` | `str!`; `headers` are `"Name: value"` strings |
 | | `serve(addr, handler)` | `!`: serves HTTP on `addr` (`"127.0.0.1:8080"`, `":8080"`), each connection in its own task; `handler: own fn(Request) -> Response` |
@@ -2335,6 +2415,62 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `std/ai` | `model(name)` | `Model` for `"anthropic/..."`, `"openai/..."` or `"ollama/..."` (see §10) |
 | `std/ai/mock` | `model(replies)` | a `Model` that gives `replies` in order |
 | | `text(t)`, `answer(value)`, `tool_call(name, input)` | `ModelResponse`s for it |
+| `std/log` | `new(handler)`, `text_logger(opts)`, `json_logger(opts)`, `pretty_logger(opts)` | a `Logger`: structured records, filtered by level and name (see Logging) |
+| | `info(msg, attrs)`, `debug`, `warn`, `error`, `trace` | logs with the default logger: logfmt on stderr, from `LOG_INFO` |
+| | `str(k, v)`, `int`, `bool`, `dur`, `time`, `json`, `any`, `err(e)`, `group(k, attrs)`, `of(k, v)`, `lazy(k, f)`, `untrusted(k, v)`, `secret(k, v)` | `LogAttr`s |
+| | `text(opts)`, `json_format(opts)`, `pretty(opts)`; `stderr()`, `stdout()`, `to_chan(c)`, `to_fn(f)`; `handler(formatter, sink)`, `fanout(handlers)`, `memory()` | the pieces of a pipeline |
+| | `filter(spec)`, `level_name(level)`, `resolve(attrs)` | a `LogFilter!` from `"info,db=debug,http=off"`; the name of a level; the attributes with `Lazy` values worked out (for a handler of your own) |
+
+### Files
+
+`std/fs` also has types, written in Lu: `FileKind` (`File`, `Dir`, `Link`, `Other`), `Metadata` (a `copy struct` with `kind`, `size` in bytes and `modified_ms`), and `File`, an open file. Their names are global like `Request`'s, so a program that imports `std/fs` cannot declare its own `File`, `Metadata` or `FileKind`.
+
+| Function / method | Result |
+|---|---|
+| `fs.metadata(path)` | `Metadata!`; follows links, so `kind` is never `Link`. Needs `fs.read` on the path |
+| `fs.link_metadata(path)` | `Metadata!`; does not follow the last name. Needs `fs.read` on the entry |
+| `fs.open(path)` | `File!` for reading |
+| `fs.create(path)` | `File!` for writing, created or emptied |
+| `fs.open_append(path)` | `File!` for writing at the end, created if missing |
+| `f.read_line()` | `?str!`: a line without its `\n` and `\r`, `none` at the end; an error if the line is not UTF-8 (``cannot read `p`: line 12 is not valid UTF-8``), and the next call goes on. **A line has no length limit**: a file that is one huge line is read into memory whole |
+| `f.read_line_max(n)` | as `read_line`, but a line of more than `n` bytes is an error (``cannot read `p`: the line is longer than n bytes``) and the rest of that line is skipped; `n` must be positive. Use it for input that is not trusted |
+| `f.lines()` | `Lines` (§6 "Iterators"; `for line in f.lines()` needs no import): the lines, lazily, as `read_line` reads them. It takes the file (`own`) and closes it when it is dropped; a bad line ends it, and `lines.finish()` (`!`) or `lines.error()` (`?str`) gives the error. `iter.fallible(f.lines())` (`std/iter`) is a `Seq[str]` that keeps the error. Not in JavaScript, which has no `File` |
+| `f.read(max)` | `str!`: up to `max` bytes cut at a character boundary (a character cut by `max` is left for the next call; a `max` smaller than the first character gives that character); `""` at the end; `max` must be positive |
+| `f.read_bytes(max)` | `[]byte!`: up to `max` bytes, fewer only at the end of the file; `[]` at the end |
+| `f.write(text)`, `f.write_bytes(data)` | `!`; buffered (64 KiB) |
+| `f.flush()` | `!`: the buffer goes to the system |
+| `f.sync()` | `!`: flush, then to the disk (`F_FULLFSYNC` on macOS, `fsync` elsewhere, as for durable journals) |
+| `f.close()` | `!`: flush and close; reports what that found. Closing twice is fine; every other operation on a closed file is an error (``cannot read `p`: the file is closed``) |
+| `f.path()` | `str`: the path it was opened with |
+
+- A `File` is for reading or for writing, not both: ``cannot write `p`: the file is open for reading``.
+- **Dying closes.** The `drop` of a `File` flushes and closes it, with the errors ignored (call `close` to see them). It runs wherever the value dies, a task that panics included. A `File` is not closed by `os.exit` or by a panic that ends the program, and what it had buffered is lost then.
+- **No double close.** A `File` holds an id of the runtime: a 62-bit number that is never used again (it is a counter from an unpredictable start, scrambled by a bijection, so it does not wrap in practice). A copy (`clone()`) used after the original was closed, or an id from before, gets "the file is closed" and never touches another file.
+- **Forged handles.** The fields of a std type are not hidden from user code (the compiler does not enforce `pub` on them), so `File{ h: 1, at: "x" }` can be written. It is "closed": an id names a file only while that file is open, the ids are unguessable, and no descriptor number is ever stored in a `File`. A `File` with another file's id is just a clone of it.
+- **Tasks.** A `File` and its clones can be used from different tasks. Each open file has a lock held for the whole of an operation, so a clone that reads while the original is closed in another task either finishes its read first or finds the file closed; nothing is read after free and nothing is closed twice. `close` waits for an operation in progress (a read on a pipe with no data holds it until some arrives).
+- **Paths with a NUL byte** are refused by every native that takes a path, before the capabilities are looked at (``cannot read `p`: the path contains a NUL byte``): the check resolves `..` over the whole string and the system stops at the NUL, so such a path could pass as one inside an allowed directory and open another. `os.env` refuses a name with a NUL for the same reason (it is "not set"), and `os.run` already did.
+- **Capabilities.** Opening checks `fs.read` or `fs.write` on the path. Each read and write checks again, against the capabilities of the function that does it and the path as it was resolved when the file was opened, so a `File` passed to a function with fewer capabilities fails there. Closing is a release (§10) and checks nothing, and the flush it ends with is not checked either: what a checked `write` took in is not lost when the file dies in a read-only function. The static check names the right operation: a `uses fs.read(...)` function that calls `f.write` is an error.
+- **Binary data is `[]byte`** (`read_bytes`, `write_bytes`, `File.read_bytes`, `File.write_bytes`): one byte an item, and no range to check, since a `byte` is 0-255 by its type. `str` is UTF-8 by definition, so it cannot hold arbitrary bytes.
+- **Durable runs and budgets.** File operations are not journaled: code between steps runs again on resume, so writes belong inside a `step`, and a `File` must not be the result of a step (give its path). They are not charged to a budget and are not deadline checkpoints: a `read_line` on a pipe can block past a `time` limit.
+- **Untrusted data.** No file result is inferred untrusted. A file read returns plain text, and the author writes `Untrusted[...]` on their own function to make a source. Writing is a way out, so path and content parameters are plain `str`: untrusted text has to be checked or vouched for first.
+- **Not in the browser.** `fn browser()` cannot reach `std/fs` (the JavaScript backend is the browser part of a program): a path function is "not available in the browser", and a type with a `drop` is refused. `std/filepath` works there.
+- **WebAssembly.** All of `std/fs` compiles; only the directories the runner preopens are visible (`.`, `/tmp` and `$TMPDIR`), and elsewhere an operation fails with the system's "Capabilities insufficient". `rename` between two preopens fails like a rename across file systems. `copy_file` does not copy the permission bits (WASI has no `fchmod`), and a program cannot make symbolic links there, though `link_metadata` reads them.
+- **Temporary files.** A temporary file that must go away with a value is a type of the program, built over `make_temp` and `remove` (the one §10 "Drops count" refers to):
+
+```lu
+struct TempFile { path: str }
+
+fn (t: mut TempFile) drop() {
+    fs.remove(t.path) or err {}
+}
+
+fn scratch() -> ! uses fs.write("/tmp") {
+    let t = TempFile{ path: fs.make_temp(fs.temp_dir(), "lu-")? }
+    fs.write_file(t.path, "draft")?
+}                          // removed here
+```
+
+Std has no such type on purpose: a `drop` that reaches `fs.write` would make every function of every program that imports `std/fs` impure (§10, "Computing on untrusted data").
 
 ### HTTP servers
 
@@ -2448,6 +2584,38 @@ The built-in functions below convert values of **JSON types**: `int`, `bool`, `s
 - A `none` field is left out when encoding. When decoding, a missing optional, list or map field is `none` or empty, and any other missing field is an error. Unknown keys are ignored.
 - Numbers must be integers (`3.0` is accepted as `3`) until Lu has `f64`.
 
+### Logging
+
+`std/log` writes structured records: a message, a level and typed attributes. It is written in Lu, so it works the same in every backend.
+
+```lu
+import "std/log"
+
+fn main() -> ! {
+    log.info("started", [log.int("port", 8080)])
+    let base = log.json_logger(LogOptions{}).filter(log.filter("info,db=debug")?)
+    let db = base.named("db").with([log.str("pool", "main")])
+    db.debug("query", [log.dur("elapsed", 12ms), log.secret("password", "hunter2")])
+    db.emit_with(LOG_TRACE, "rows", fn() { return [log.any("rows", [1, 2, 3])] })
+}
+```
+
+- **Levels** are `int`s, global constants: `LOG_TRACE` (-8), `LOG_DEBUG` (-4), `LOG_INFO` (0), `LOG_WARN` (4), `LOG_ERROR` (8). Any other `int` is a level of its own, printed relative to the nearest named one below it (`INFO+3`, `TRACE-2`) unless `LogOptions.level_names` names it. `log.level_name(n)` gives the name.
+- **Attributes** are `LogAttr`s made by typed constructors, in a list: `[log.str("user", u), log.int("n", n)]`. A `LogValue` is a `Str`, `Int`, `Uint`, `Float`, `Bool`, `Dur`, `Time` (milliseconds since 1970, printed as RFC 3339 in UTC), `Json`, `Group`, `Lazy`, `Untrusted` or `Secret`. `log.any(k, v)` takes any value of a JSON type (§11, JSON; anything else is a compile-time error), `log.of(k, v)` a value whose type has `fn log_value() -> LogValue` (the `LogValuer` interface), so a type can choose what it shows and hide the rest.
+- **Numbers.** `log.int(k, n)` is an `int`, `log.uint(k, n)` a `uint` (the whole range; in JavaScript exact up to 2^53, like every `uint` there), and `log.float(k, f)` an `f64`; another sized integer or float goes through `as`. A float is written with at most 15 significant digits and no trailing zeros, positional from `0.0001` up to `100000000000000` and as `1e-05`, `2.5e+20` outside that (the `%.15g` of C that `{f}` also gives there, with `-0` as `0`): the logger writes the digits again, so JavaScript, which spells large and small numbers differently, gives the same text. It is not the shortest text that reads back as the same float. `NaN`, `Inf` and `-Inf` are bare words in logfmt and the pretty format, and strings (`"NaN"`, `"Inf"`, `"-Inf"`) in JSON, which has no numbers for them.
+- **A `Logger`** is a copy type (a handle): copies share the handler and go into tasks. `with(attrs)`, `group(name)`, `named(name)`, `level(n)` and `filter(f)` give new loggers and leave the old one as it was. `with` binds attributes to every record, inside the groups opened so far; groups of the same name are joined. `enabled(level)` is a comparison. The arguments of a disabled `info`, `debug`... are still worked out by the caller, so guard expensive ones with `enabled`, wrap them in `log.lazy`, or pass a function to `emit_with`, which is not called when the level is disabled. `span(name, attrs)` starts a span; `end()` logs it at `LOG_INFO` with its attributes and `elapsed`, and `fail(error)` at `LOG_ERROR` with `elapsed` and `error`.
+- **Filters** follow `RUST_LOG`: comma-separated `name=level` rules and one bare default level (`info` when there is none). A rule matches a logger whose name is `name` or starts with `name.`, the longest rule wins, and a level is `trace`, `debug`, `info`, `warn`, `error`, `off` or an `int`. The minimum of a logger is worked out once, when `named` or `filter` makes it.
+- **The pipeline.** A `Logger` gives each enabled record (`LogRecord`: time, level, message, logger name, attributes with groups applied) to its `LogHandler`. The attributes are the values as they were logged: `Lazy` values are not worked out and nothing is redacted, so a handler of your own that prints them calls `log.resolve(r.attrs)` and does its own redaction. `log.handler(formatter, sink)` is the usual handler: a `LogFormatter` turns the record into one line, and a `LogSink` writes it in one call, so lines from different tasks never mix (stderr and stdout are written under a lock). `log.text` writes logfmt (`time=... level=INFO logger=db msg="query done" req.id=42 elapsed=1.5s`, groups as dotted keys), `log.json_format` one JSON object per line (groups nest, a duration is integer milliseconds under `elapsed_ms`, a `Json` value is inserted as an object, rewritten on one line without white space), and `log.pretty` a short line for development (`10:00:00.123 INF db query done  req.id=42`, with ANSI colors when `LogOptions.color` is set; nothing detects a terminal). The sinks are `stderr()`, `stdout()`, `to_chan(c)` and `to_fn(f)`; `fanout(handlers)` gives each record to several handlers, and `memory()` keeps them for a test (`records()`). Any type with `fn handle(r: LogRecord)` is a handler too.
+- **One line per record.** A value is quoted (with the escapes of JSON) when it is empty or has a space, `=`, `"` or a control character, so a value cannot add lines or fields to the output. Control characters are the ones below U+0020, DEL, U+0080 to U+009F and the separators U+2028 and U+2029: all three formats write them as `\u` escapes (a message, a key, a logger name and a level name included; the pretty format quotes a message, logger name or level name that has one).
+- **Reserved keys.** A top-level attribute called `msg`, `level`, `time`, `logger` or `untrusted` is written as `attr.msg`, `attr.level`... in logfmt and JSON (a duration under `time` is `attr.time_ms`), so it cannot pass for a field of the record. The pretty format has no fields to confuse.
+- **Times.** RFC 3339 has four digits for the year: a moment before `0000-01-01T00:00:00.000Z` is written as that one, and one after `9999-12-31T23:59:59.999Z` as that one.
+- **Redaction.** The built-in formatters and `log.memory()` hide values by key; a handler of your own gets the raw values. A key is split into words (letters and digits; `_`, `-`, `.` and spaces end a word, and so does a capital after a lowercase letter), so `passwordHash`, `apiKey`, `X-Api-Key` and `api_key` are `password hash`, `api key`, `x api key` and `api key`. A name in the list matches when its words are in a row among the words of the key. The default list is `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `authorization`, `cookie`, `private_key`, `secret_key`, `access_key`, `client_secret` and `session`; the values under such keys, every `log.secret`, and a whole group under such a key print `[REDACTED]`, and the value is not worked out first (a `log.lazy` under a secret key is never called). The same rule hides the values of the object keys inside `Json` values (`log.json`, `log.any`) at any depth. `LogOptions.redact` replaces the list (`[]` turns key redaction off); `log.memory()` always uses the default list. `LogOptions.replace` runs after it on each attribute that is not a group, with the keys of the groups around it, and can rewrite the attribute or drop it (`none`).
+- **Untrusted data** is logged with `log.untrusted(key, value)` only: `log.str` and the other constructors are pure, so an untrusted value gives an `Untrusted[LogAttr]`, which no logging call takes (§10, "Untrusted data"). The text is quoted and escaped always, and the record ends with the keys of such values: `untrusted=req.subject,from`, or `"untrusted":["req.subject","from"]` in JSON. `std/log` vouches (`.trust`) once, in the function that escapes it, as `ui.text` does for text it shows.
+- **Capabilities.** Logging to stderr, stdout, a channel or a function needs none. Nothing in `std/log` has a `drop` or keeps a buffer, so holding a `Logger` never needs a capability.
+- **The default logger.** `log.info(msg, attrs)` and the other levels write logfmt, with the time, to stderr, from `LOG_INFO`; `trace` and `debug` write nothing.
+- **Durable runs** do not journal logs: code that runs again on a resume logs again (log `durable.key()` to tell the runs apart).
+- **Not yet:** a replaceable default logger, a file sink (`fs` cannot append yet), logging the caller's file and line, span trees across tasks, floats. A `Lazy` or `LogValuer` that panics panics the task that logs.
+
 ---
 
 ## 12. Unsafe and FFI
@@ -2479,14 +2647,80 @@ A single `lu` binary, Go-style:
 | `lu caps module` | List what each function with `uses` and each tool may touch |
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu emit-ll [--shim] module` | Print the generated LLVM IR (`--shim`: the C file it is linked with) |
-| `lu test` | Run `test fn` functions |
-| `lu fmt` | Canonical formatter (no configuration) |
+| `lu test [--js\|--wasm\|--llvm] [--json] [-j N] [--filter text] [path\|dir/...]` | Run the `test fn` functions of a module (the current directory by default), or of every module below a directory |
+| `lu fmt [--check\|--stdout] [path ...]` | Canonical formatter (no configuration): keeps the line breaks, the comments and the tokens, and fixes indentation and spacing; `--check` lists the files that would change and exits 1 |
 
-Built today: `run`, `build`, `check`, `caps`, `emit-c`, `emit-js`, `emit-ll`, and `lex` and `parse` (the token list and the syntax tree). `lu` is stage1 (§17): one binary with the C and JavaScript runtimes and the standard modules inside. It needs `cc` (or `$CC`) to build native programs and `node` to run JavaScript. A clean checkout builds it with a C compiler alone:
+Built today: `run`, `build`, `check`, `test`, `fmt`, `caps`, `emit-c`, `emit-js`, `emit-ll`, and `lex` and `parse` (the token list and the syntax tree). `lu` is stage1 (§17): one binary with the C and JavaScript runtimes and the standard modules inside. It needs `cc` (or `$CC`) to build native programs and `node` to run JavaScript. A clean checkout builds it with a C compiler alone:
 
 ```
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
+
+#### Testing
+
+A test is a function marked `test fn`. It takes no parameters and returns nothing or `!`; it may have a `uses` clause, which limits what the test can touch like any other function's. It cannot be named `main`, and only `lu test` can call it or name it (anywhere else the compiler reports "is a test function").
+
+```
+test fn adds() {
+    assert_eq(1 + 1, 2)
+}
+
+test fn reads_the_fixture() -> ! uses fs.read("./data/in.txt") {
+    let text = fs.read_file("./data/in.txt")?
+    assert(text.contains("ink"), "the fixture lost its ink")
+}
+```
+
+- **Files.** `*_test.lu` files of a module belong to it only under `lu test`; `run`, `build`, `check`, `emit-*` leave the tests and those files out. `lu test` does not run the module's own `main`: the entry is the generated runner (`testing__main`) and `main` stays the user's function, which a test may call, so a module that is a program can be tested.
+- **Assertions.** `assert(cond)` and `assert(cond, "message")`, `assert_eq(a, b)` and `assert_ne(a, b)` are built in: the compiler rewrites each call into a check that panics with the source text of the arguments (`assertion failed: n > 5: n must be above 5`), and the runtime adds `(at file:line)`. `assert_eq` and `assert_ne` show their values, so they take `int`, `bool`, `str` and `Duration`; for a string with line breaks the message shows the first differing line and how many more differ. They can be used in any program: `assert`, `assert_eq` and `assert_ne` are built-in functions in every program, not only under `lu test`, so declaring a function with one of those names is an error.
+- **Running.** One program is built for the module, with a generated `main` that runs each test in its own task and calls `join()`: a test that panics or returns an error fails, and the rest still run. A task a test spawns (and the tasks those spawn) belongs to that test: when the test is over, the runner gives the tasks it left running up to 100 ms to end, and a panic in one of them that nobody observed (no `join` or `wait`, no scope) fails the test, with the panic as its message. A task still running after that is not waited for; if it panics later the run fails (exit code 1) with the panic said under the name of its test (`late_panic` in `--json`). Failures are listed after the results with their message and place; the exit code is 0 when all pass and 1 otherwise (also for a compile error). `-j N` runs N tests at once (default 1) and still reports them in source order; `--filter text` runs the tests whose name contains it. A test that never returns stops the run: there is no timeout yet.
+- **Output.** `test file:line name ... ok (N ms)` for each test, the failures, and `result: ok. P passed, F failed, K filtered out (T ms)`. With `--json` each event is one object on a line: `start` (`module`, `tests`: how many the module has, and `filtered`: how many of them the filter leaves out), `test` (`name`, `file`, `line`, `status`, `ms`, and for a failure `kind` `panic` or `error`, `message` and `at`), `summary`, and `compile_error` (`file`, `line`, `col`, `message`, `help`) for a program that does not compile.
+- **Backends.** `--js`, `--wasm` and `--llvm` run the same tests. `os.exit` in a test aborts the whole run with exit code 101 and a message (C, LLVM and WebAssembly; not JavaScript). In JavaScript tasks do not unwind, so a test that panics in a `drop` is not isolated, and there are no drops to say when a task's handle is gone: a task a test spawned with a handle and did not wait for counts as unobserved once it has ended.
+- **Limits.** The place of a panic is `file:line` (no column). `dir/...` runs each module as its own program, with a summary each. `test fn` of an imported module is not run (only `std/` can be imported).
+
+#### Fakes
+
+`std/fake` (`import "std/fake"`, used as `fake.*`) holds the test doubles. It is only available under `lu test`: any other command refuses the import (and `fake.of`) with "`std/fake` is only available under `lu test`", so a file that fakes things is a `*_test.lu` file, or a program of its own. It is not `std/ai/mock`, which stays as it is and is used outside tests too; the two work together (`fake.model`, below).
+
+**Interfaces.** `fake.of[Store]()` makes a fake of the interface `Store`, one for each interface the program names. There is no reflection: the compiler writes the fake in Lu (the file `<fakes>`), so it runs on every backend. The fake is a value of `Store__Fake`, which has the methods of the interface (so it satisfies `Store`) and these:
+
+| Method | What it does |
+|---|---|
+| `on_m(value)` | Scripts what `m` returns, for a method that returns a value (`T`, `?T`, `T!`). Answers are used in order, and the last one stays for the calls after it. |
+| `fail_m(message)` | Scripts an error, for a method that returns `!` or `T!` (with the general error). For `-> !` it fails the next call and the calls after it succeed; for `T!` it is one more step of the script of answers. For a typed error (`-> T!MyErr`, `-> !MyErr`) it takes a `MyErr` instead of a message. |
+| `calls_m()` | A list with one record for each call, in order, with a field for each parameter by its name (`store.calls_get()[0].key`). A parameter that is a function is not recorded. |
+| `count_m()` | How many calls `m` has had. |
+
+A method that returns a value and has nothing scripted panics with `fake Store.get called with nothing scripted (call 2)` (the place it reports is a line of `<fakes>`, the generated file, not the caller's); a method that returns nothing, or `!`, needs no script. The fake is a handle: `store.clone()` is the same fake, so the test keeps one and gives another to the code under test, and both see the calls and the script (calls from several tasks are safe). The interface must be declared in the program or in a standard module it imports (`fake.of[Model]()` with `import "std/ai"`; a type has no module prefix, so it is `Model`, not `ai.Model`) and have no type parameters, and `fail_m` exists only for the methods that return an error. Two things are refused at the `fake.of` site, with the name in the message: an interface that has a method named like a helper of another one (`count_b` next to `b`), and a parameter of a type that cannot be copied into the record of the calls (a `Task`). `fake.of[...](` is the shape the compiler reads (an index that is not called, as in `fake.of[1]` on a struct of your own, is left alone), and `fake` must be the imported module. Not covered: matchers (filter `calls_m()` instead), fakes of structs or functions (pass a closure).
+
+**Effects.** The fakes of the world outside the program are rules and files kept in the runtime, on the capability frame of the test (§10), so every task the test spawns sees them and no other test does: tests that run at the same time (`-j`) have their own. They work on the native backends (`lu test`, `--llvm`, `--wasm`); `lu test --js` refuses them with an error at the call (`fake.of` works on every backend). A fake never widens a capability: the `uses` clauses of the code under test are checked first, and a request they forbid is denied even if a fake would answer it.
+
+| Call | What it does |
+|---|---|
+| `fake.http(method, url, status, body)`, `fake.http_fail(method, url, message)` | A rule for `http.get`, `http.post` and the other requests: `method` and `url` may have `*` for any text. A status from 200 to 299 is the reply; any other is the error a server's answer gives (`HTTP 404 from <url>: <body>`); `http_fail` is a network failure (`request failed: <message>`). The newest rule that matches wins, and rules are not used up. |
+| `fake.requests()` | The requests the code made, in order, with `method`, `url` and `body`, answered or not. |
+| `fake.file(path, content)`, `fake.dir(path)`, `fake.written(path)` | Files. From the first one on, the file system of the test is only the fake's, for every operation of `std/fs`: `read_file`, `read_bytes`, `write_file`, `write_bytes`, `append_file`, `exists`, `list_dir` (sorted), `create_dir`, `create_dir_all`, `remove`, `remove_dir`, `remove_all`, `rename`, `copy_file`, `make_temp`, `make_temp_dir`, `metadata` and `link_metadata` (the fake has no links), and the `File` handles (`open`, `create`, `open_append` with `read_line`, `read_line_max`, `read`, `read_bytes`, `write`, `write_bytes`, `flush`, `sync`, `close`). What was not set up is missing, and writes stay in memory, where `fake.written` reads what the code wrote (`none` if it did not): so does anything that writes through `fs`, such as a `std/log` sink that appends to a file. Paths are read as `filepath.clean` reads them: `a//b`, `a/./b` and `a/c/../b` are `a/b`, a trailing `/` does not matter, `..` never goes above `/`, and `/` and `.` always exist. A directory is there if it was declared or has something inside it, and it stays when what was inside is removed. The errors are the real ones: a missing path, a file where a directory is needed (`list_dir` of a file, a write under a file), a directory where a file is needed (`read_file` of a directory, `remove` of one, with its note), `create_dir` of what exists, `remove_dir` of one that is not empty, `rename` to a missing directory. `make_temp` and `make_temp_dir` number their names in the test (`<dir>/<prefix>000000000001`, then `...02`), in a directory that the fake has (or the system's `fs.temp_dir()`, where nothing is created on the disk), and `metadata` gives the size and, as `modified_ms`, the time on the clock of the test when the file was set up or last written. The journals of `durable` runs are not covered: they stay real. |
+| `fake.run(program, exit_code, stdout)`, `fake.runs()` | A rule for `os.run` (`*` in the name matches any text), whose `stdout` goes to the output of the test; `runs()` has the program and the arguments of each run. |
+| `fake.env(name, value)` | From the first one on, the environment of the test is only the fake's: `os.env` of a name that was not set up is `none`. |
+| `fake.clock(start_ms)`, `fake.advance(d)`, `fake.now_ms()` | A clock in virtual time. From `fake.clock` on, `time.now_ms` reads it and the time limits of `scope` and `Budget` (§10) are counted on it: a task that sleeps for a minute inside `scope(Limits{ time: 5s })` is cancelled at once. The clock moves only by `fake.advance(d)` and by this rule. A `time.sleep(d)` waits until the clock gets to `now + d`, the `now` of the moment it starts (its deadline), and does not add `d` to anything. When every task of the test is asleep on the clock or waiting for something of the test (a `join`, a channel, a mutex), the clock jumps to the earliest deadline among the sleepers (it never goes back, and never by adding lengths), and those whose deadline it reached wake; the others wait for it. So two tasks that sleep 1s at the same time wake at the same time (the clock reads 1s), and a task that sleeps 10s and one that sleeps 1s wake in that order, at 1s and at 10s, however they are scheduled. The tasks the test spawned count until they end, and the test's own until it returns: a task left sleeping when the test is over does not keep the clock from moving. A task that is running, or blocked on real I/O or on a timed wait, holds the clock where it is. `fake.advance(d)` moves it by `d` at once and wakes the sleepers it reaches. A cancel still stops a sleep, and a scope's deadline that comes first ends it. A scope that was already open when `fake.clock` starts keeps its time limit: its deadline is moved to the new clock by the same amount, so it still ends that long from now. |
+| `fake.model(spec, replies)` | `ai.model(spec)` (`*` matches any text) is a model that answers with `replies`, like `mock.model`, so an agent that builds its own model from a name is deterministic. Each call to `ai.model` starts the replies again. A reply keeps its usage. |
+
+**Hermetic by default.** A test that reaches the real network (`http`, connecting a socket) or runs a real process, when no rule answers it, panics with `unfaked network access in test <name>: GET <url>: add `fake.http(...)` or `uses net("...")` to the test`, so a test cannot depend on something it did not say. The way out is to name it in the `uses` clause of the test itself (`test fn t() uses net("localhost")`): then a request that no rule answers goes to the real network, still checked against that clause. What the code under test says in its own `uses` does not count, whatever its functions are called: the clause of the test is the frame that carries the mark `@test`, which the guard of a `test fn` puts there. Connecting to loopback is not exempt: a test that talks to a server of its own says `uses net("127.0.0.1")`. Listening is not restricted.
+
+**What the clock does not cover.** The fake clock does not drive `select` with `after(...)`, the wait of a lock or a channel, or the deadline of a socket: they stay on the real time, and a task in one of them counts as running, so the clock does not jump while it waits. A task that is blocked forever on a channel is not woken by moving the clock; when it is the only task left, the test deadlocks as it would without a fake. The environment and file fakes apply to the whole test as soon as the first one is set, so set them up before running the code that needs them.
+
+#### Formatting
+
+`lu fmt [--check | --stdout] [path ...]` rewrites `.lu` files in the one layout there is: it has no options for style. A path is a file, a directory (its `.lu` files), or `dir/...` (every directory below it); with none it formats the current directory. It works on tokens, not on the syntax tree, so it only changes whitespace:
+
+- **Tokens and lines stay.** It never adds, removes or reorders a token, and never joins or splits a line: the line breaks are the author's, and so are trailing commas and `;`. Before a file is written, the result is lexed again and its tokens are compared with the source's; if they differ, nothing is written, the message is `internal error: lu fmt would change the meaning of <file>` and the exit code is 2. (Formatting twice gives the same text, and the same syntax tree, positions aside; the test suite checks both on every file of the repository.)
+- **Indentation** is four spaces, computed and never copied. A line is one level deeper than the line where the innermost bracket open at its start was opened, and a line that starts with a closing bracket is at the level of the line of its opener, so `f([` ... `])` indents its items once. A line that follows an operator at the end of the line before (`a &&`, `x =`) is one level deeper.
+- **Spacing** inside a line: no space after `(` and `[` or before `)`, `]`, `,`, `:`, `.` and `?`; none around `.` and `..`, between a name and the `(` or `[` of a call, an index or type arguments, in `[]T`, `map[K]V`, `?T`, `T!E` and `fn(T)`, or after a prefix `-`, `!`, `<-` and `?`; one space around binary operators, `=`, `->`, `=>`, `??` and `<-` (send), after `,` and `:`, after keywords, and before the `{` of a block. A struct literal has no space before its `{` and one inside (`Point{ x: 1 }`), a block has one inside (`{ return x }`), a map literal has none (`{"a": 1}`), and `{}` is empty.
+- **Blank lines.** At most one in a row; none at the start of the file, right after a `{` or before a closing bracket. The file ends with one newline, lines end without trailing whitespace, and `\r\n` becomes `\n`.
+- **Comments** are kept as written, except for the whitespace at the end of a `//` line. A comment after code has one space before it; a comment on its own line is indented like code; the lines of a `/* */` comment that spans several lines are not moved. Strings, numbers and durations are copied byte for byte, interpolations included.
+- **Command.** In place by default, writing only the files that change, and printing nothing. `--check` writes nothing, prints each file that would change and exits 1 if there is any. `--stdout` prints one file formatted. A file that does not lex or parse is reported (`error: path:line:col: message`), left alone and makes the exit code 1; the other files are still formatted. A file whose first line is `// fmt: no, <reason>` is skipped: it is for files whose layout is the test (`tests/lex/layout.lu`).
+
+The repository is fmt-clean, and a test keeps it so: `lu fmt --check` lists no file of `stage1`, `std`, `examples` or `tests` that parses.
 
 #### The LLVM backend
 
@@ -2548,11 +2782,12 @@ Being honest about the cost of "no lifetimes":
 |---|---|---|
 | Struct holding a reference | `struct Parser<'a> { src: &'a str }` | Not allowed. Own the data, or store an index/offset. |
 | Parent pointers in a tree | `Weak<RefCell<Node>>` | `Weak[Mutex[Node]]` to a `Shared[Mutex[Node]]`, or an arena + `int` ids. |
-| Lazy borrowing iterators | `iter().map().filter()` | Open question (§16). v0.1 offers `for` loops and eager `map`/`filter`. |
+| Lazy borrowing iterators | `iter().map().filter()` | Iterators never borrow: a type with `fn mut next() -> ?T`, and `std/iter` with `Seq[T]` (§6, "Iterators"). `for` loops and eager `map`/`filter` on lists stay. |
 | Zero-copy parsing | Slices with lifetimes | Return offsets/ranges into the owned buffer. A `str` slice shares its buffer instead. |
 | Cheap string copies | `Arc<str>` / `&str` | `str` is reference-counted (atomically), so a copy costs a count. A short slice keeps its whole buffer alive. |
 | Cycles | `Rc` cycles leak | Cycles of handles (`Shared`, `Mutex`, channels, closures) leak; break them with `Weak[T]`. |
 | Panics | Unwinding runs `drop` | A panic in `main` aborts; in a task it unwinds that task (drops run) and the waiter sees it (§8). Programs that spawn pay a check after each call that can panic (under 1 % of run time in the measurements; WebAssembly code of such a program grows by 17 to 61 %, see §8; a native recursion that clang used to turn into a loop (`1 + f(n - 1)`) now keeps its frames, about 48 bytes each). Nothing can catch a panic in the middle of a task. |
+| Cancellation | `CancellationToken` / dropping a future | Cooperative, at blocking points; a CPU loop without `task.check()` is not stopped. Native blocking reads poll every 100 ms while a task can be cancelled. |
 | Stack overflow in a task | Aborts (stack overflow) | Native: the process crashes. WebAssembly: the task panics. JavaScript: the whole program fails (the engine's error is not a panic). |
 
 ---
@@ -2610,13 +2845,14 @@ fn main() -> ! {
 - **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
-- Lazy iterators without stored borrows (generators? coroutine-style `yield`?).
+- **Iterators (§6, "Iterators"), not yet:** `yield` generators as sugar for an `Iter[T]` (a state machine written by the expansion of generics); explicit type arguments on generic method calls (`s.map[int](f)`); adapters fused by monomorphisation (bounds on struct type parameters).
 - String slicing semantics (byte offsets vs. rune indices).
-- Cancellation of tasks inside `scope` (cooperative tokens?).
-- **Panics in tasks:** recovering a poisoned `Mutex`; cancelling the siblings of a task that panicked in a `scope` (it needs cancellation points); closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
+- **Cancellation:** a task that outlives its spawner's cancellation (a shield or a root token); cancelling the producer of an `sse` stream when the client leaves; cancellation points in `fs` and `io.read_line`.
+- **Panics in tasks:** recovering a poisoned `Mutex`; closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
 - **Destruction:** a `Weak` that `upgrade()`s to `none` in JavaScript too (it needs counts the JavaScript backend does not keep).
 - Generic interface methods and how far monomorphization goes.
 - Allocator control (custom allocators per scope?).
+- **Files (§11, "Files"), not yet:** `seek`; permissions (`chmod`); rejecting types with a `drop` in JSON and in durable steps; `fs.replace_file` (an atomic write: temp file, sync, rename, sync of the directory); file operations in the browser.
 
 ---
 
@@ -2658,7 +2894,7 @@ cd tests && cargo test                                # the test suites
 
 The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` tests another one):
 
-- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`) and in WebAssembly (those without `// wasm: no`; skipped when the toolchain is missing) and through the LLVM backend (`--llvm`: those without `// llvm: no, <reason>`; skipped without a clang), with a subset built by each installed clang (`run_cases_with_each_clang`), the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics), and the WebAssembly error cases (`tests/wasm_errors`: fine natively, refused by `lu check --wasm` with `// error:` at `// at: <line>:<column>`; no toolchain needed).
+- `golden`: the run cases (`tests/run`, `modules`, `drops`), the same in JavaScript (`js`) and in WebAssembly (those without `// wasm: no`; skipped when the toolchain is missing) and through the LLVM backend (`--llvm`: those without `// llvm: no, <reason>`; skipped without a clang), with a subset built by each installed clang (`run_cases_with_each_clang`), the `lu test` cases (`tests/test`: a `.lu` file or a module directory with its `.out`; headers `// exit:`, `// args:`, `// stderr:` and `// js|wasm|llvm: no, <reason>`; times are normalized to `N`), the error cases (`tests/errors`: the first line is `// error: <message>`, which must appear in the diagnostics), and the WebAssembly error cases (`tests/wasm_errors`: fine natively, refused by `lu check --wasm` with `// error:` at `// at: <line>:<column>`; no toolchain needed).
 - `pages`: pages and full-stack programs against a small DOM, with Node.
 - `memory`: no leaks, drop order, `LU_POISON`, and `LU_GMALLOC=1` on macOS.
 - `stage1`: valid programs are accepted; snapshots of `lex`, `parse`, `caps` and `emit-js` (`tests/snapshots`, `LU_UPDATE_SNAPSHOTS=1`) and of `moves` (`tests/moves`, `LU_UPDATE_MOVES=1`); the driver; the compiler frees its memory; the compiler built as WebAssembly (`lu.wasm`) emits the seed (skipped without the toolchain); the compiler built through LLVM emits the seed and its own IR (skipped without a clang); the IR is valid and its line tables right; and the generated files and the seed are current.
@@ -2694,11 +2930,14 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M19 | Panics local to a task (§8, "Panics"): a panic in a spawned task unwinds that task, running its drops, waiting for the tasks of the scopes it leaves and poisoning the Mutexes it held; `wait()` passes it on, `Task.join() -> T!` gives it as an error, a `scope` panics with its tasks' first unobserved panic, a panic nobody sees is reported and makes the exit code 101; `main` still aborts. Return-flag propagation in the C, WebAssembly and LLVM backends, compiled only into programs that spawn (a task that recurses too deep in WebAssembly panics); JavaScript ends the task the same way but runs no drops. `std/ai` turns a tool's panic into its error result, `std/http` answers 500, and a durable step that panics records nothing | Done |
 | M20 | Drops and capabilities (§6, "The `drop` method"; §10, "Capabilities"): a function is checked as if it called the `drop` of everything it can drop, through generic types, interface values and closure environments; drops during unwinding run with their own frame's capabilities (C, WebAssembly, LLVM); a tool's arguments and result die inside its limits; `sys.close` and `sys.shutdown` are releases; a function that builds a value whose `drop` reaches a capability is not pure | Done |
 | M21 | Numeric types, bytes and runes (§4): `i8`, `i16`, `i32`, `i64` (alias of `int`), `u8`/`byte`, `u16`, `u32`, `u64`/`uint`, `f32`, `f64`, and `rune`; float and rune literals; contextual integer/float literal typing with compile-time range checks; explicit `as` casts; checked overflow arithmetic on all integer types and IEEE-754 arithmetic on floats; `.wrapping_add`, `.wrapping_sub`, `.wrapping_mul`; `str.bytes()`, `str.runes()`, `str.parse_float()`, `[]byte.to_str()`; JSON codecs and schemas for sized ints and floats; full parity across C, LLVM (with DWARF), WebAssembly, and JS backends | Done |
-| M22a | Data ergonomics and control flow: `type` aliases (with cycle detection), block-scoped LIFO `defer` (normal exit, `return`, `break`, `continue`, `?`, and panic unwinding), `for mut x in xs` in-place list mutation loops, and `[a..b]` slicing on `str` and `[]T` across C, LLVM, WebAssembly, and JS backends | Done |
-| M22b | Tuples `(A, B)` with `.0`/`.1` indexing and `let (a, b)` destructuring, and stack-allocated fixed-size arrays `[N]T` (bounds-checked indexing, `.len()`, `.is_empty()`, `for`/`for mut`, RAII drops and clones) across C, LLVM, WebAssembly, and JS backends | Done |
-| M23 | Multi-module system, `pub` visibility, and `lu.mod` manifests (`stage1/modules.lu`): relative `./...` imports, `lu.mod` `require` dependencies, `lu init [name]`, compile-time `pub` visibility enforcement on module functions, and capability propagation across imported modules | Done |
-| M24 | Scoped `unsafe { ... }` blocks, `extern "C" fn` FFI declarations, and the `uses ffi` capability: compile-time FFI-safe type checking, mandatory `unsafe` blocks for `extern "C"` calls, zero-leak `str` <-> `const char *` marshaling in C11 and LLVM IR backends, and capability enforcement via `uses ffi` | Done |
-| M30 | First-class testing and formatting: `test fn` declarations, `lu test <path>` native test runner (handling both void and fallible `!` tests with pass/fail summary and exit status), and `lu fmt [--check|--stdout] <path>` canonical comment-preserving formatter (`stage1/fmt.lu`) | Done |
-| M31 | Diagnostics and Language Server (`stage1/lsp.lu`): stable `E0xxx` diagnostic codes (`E0100` lex, `E0200` parse, `E0300` type, `E0400` ownership, `E0500` capabilities/taint/FFI), `lu check --json [--wasm] <path>` structured diagnostics, and `lu lsp` JSON-RPC 2.0 server over stdio supporting live diagnostics, hover, go-to-definition, and document formatting | Done |
-| M27–M28 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and compact configurable task stacks (8 MiB default, configurable down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
-| M33 | Competitive benchmark suite (`benchmarks/`): `fib(38)`, `sieve(1M)`, and `fanout(2000)` comparing Lu (C11 `-O2` and LLVM `-O2`) against C (`cc -O2`) via `benchmarks/run.sh` | Done |
+| M22 | Cancellation (§9, "Cancellation"): `Task.cancel()`, `std/task` (`cancelled`, `check`); a token per task and scope, inherited by every task spawned under it; cancellation points at every wait (channels, `select`, `sleep`, `wait`/`join`, `Mutex` acquisition, sockets, curl, `os.run`), masked inside `Mutex.with` and drops; a cancelled task unwinds through the M19 path with a "cancelled" record that `join()` reports and nobody else does; a `scope` cancels its tasks on its own panic, on the panic of a task spawned as a statement, and when its time budget runs out; `std/ai` model calls and tools and `std/http` handlers (client hang-up, server shutdown) stop with their task; C, WebAssembly, LLVM and JavaScript | Done |
+| M23 | Testing and formatting. S0: `lu test` (§13, "Testing"): `test fn`, `*_test.lu` files, `assert`, `assert_eq` and `assert_ne` with the source text of the expression, one task per test with its panic caught, text and `--json` output, `--filter`, `-j`. S1-S2: `lu fmt` (§13, "Formatting"): a token formatter that keeps lines and comments, with `--check` and `--stdout`; the repository is fmt-clean and a test keeps it so. S3-S4: `std/fake` (§13, "Fakes"), only under `lu test`: `fake.of[Iface]()` writes a fake of an interface in Lu (typed recorded calls, `on_m`, `fail_m`, `calls_m`, `count_m`; every backend), and the fakes of effects are rules and files on the capability frame of each test (native backends): `fake.http`, `fake.file`, `fake.run`, `fake.env`, `fake.clock` (drives `time.now_ms`, `time.sleep` and time budgets) and `fake.model` (`ai.model`). Tests are hermetic: the real network and processes need `uses` on the test, and the capabilities are checked before a fake answers | Done |
+| M24 | `std/log` (§11, "Logging"): structured logging written in Lu, so it is the same in the C, JavaScript, WebAssembly and LLVM backends. A `Logger` is a copy handle over a handler, with `with`, `group`, `named`, `level`, `filter` and spans; typed attributes (`log.str`, `log.int`, `log.uint`, `log.float`, `log.dur`, `log.any`, `log.of`, `log.lazy`, ...); levels as `int`s; `RUST_LOG`-style filters resolved once per named logger; `emit_with`, which does not work out its attributes for a disabled level; a pipeline of formatter (logfmt, JSON, pretty) and sink (stderr, stdout, channel, function) with `fanout` and `memory()`; key redaction and `log.secret`; `Untrusted[str]` only through `log.untrusted`, escaped and marked. `lu_io_eprint` writes a line under the lock of stderr, so lines of different tasks do not mix | Done |
+| M25 | `std/fs` (§10 "Capabilities", §11 "Filesystem", "Files", `std/filepath`). S1: whole-file and directory operations (append, bytes, create/remove/rename/copy, temp files, `metadata`, `link_metadata`) with entry semantics for `remove`/`rename` (the last name is not followed), `remove_all` that never follows links, and the pure `std/filepath`. S2: link and mode handling in the runtime. S3: the compiler does not use the new APIs; `lu build stage1` costs the same. S4: `File` (read, write, append, buffer, `sync`, `close`; `drop` closes it as a release that purity does not count), caps re-checked on each operation, 62-bit never-reused ids, a lock per open file. After review: NUL bytes refused in every path before the capability check, `copy_file` private from the first byte, `remove_all` that continues past failures with one descriptor, `read_line_max`. C, LLVM and WebAssembly; JavaScript refuses | Done |
+| M26 | Lazy iterators (§6, "Iterators"): the `next` protocol, so `for x in it` works on any type with `fn mut next() -> ?T` (owned items; a temporary iterator is owned by the loop, a place is advanced in place, `own` consumes it), lowered during the expansion of generics so every backend runs it unchanged; methods with their own type parameters (§7); `std/iter` with `Iter[T]`, `Seq[T]` (adapters over a boxed iterator: one instantiation per item type), sources that never borrow (`of`, `shared`, `range`, `from`, `once`, `empty`, `repeat`, `unfold`, `recv`, `seq`, `fallible`), adapters and terminals (`enumerate` and `zip` give `Enumerated[T]` and `Zip2[A, B]`; `iter.seq(v)` solves `Iter[T]` from `v`'s `next`). S3: sticky errors (`try_unfold`, `finish`, `try_collect`, carried by every adapter) and `File.lines()`, `examples/paginate.lu`. C, LLVM and WebAssembly; JavaScript runs everything but `File.lines()` | Done |
+| M27 | Data ergonomics and control flow: `type` aliases (with cycle detection), block-scoped LIFO `defer` (normal exit, `return`, `break`, `continue`, `?`, and panic unwinding), `for mut x in xs` in-place mutation loops, `[a..b]` slicing on `str` and `[]T`, tuples `(A, B)` with `.0`/`.1` indexing and `let (a, b)` destructuring, and stack-allocated fixed-size arrays `[N]T` across C, LLVM, WebAssembly, and JS backends | Done |
+| M28 | Multi-module system, `pub` visibility, and `lu.mod` manifests (`stage1/modules.lu`): relative `./...` imports, `lu.mod` `require` dependencies, `lu init [name]`, compile-time `pub` visibility enforcement on module functions, and capability propagation across imported modules | Done |
+| M29 | Scoped `unsafe { ... }` blocks, `extern "C" fn` FFI declarations, and the `uses ffi` capability: compile-time FFI-safe type checking, mandatory `unsafe` blocks for `extern "C"` calls, zero-leak `str` <-> `const char *` marshaling in C11 and LLVM IR backends, and capability enforcement via `uses ffi` | Done |
+| M30 | Diagnostics and Language Server (`stage1/lsp.lu`): stable `E0xxx` diagnostic codes (`E0100` lex, `E0200` parse, `E0300` type, `E0400` ownership, `E0500` capabilities/taint/FFI), `lu check --json [--wasm] <path>` structured diagnostics, and `lu lsp` JSON-RPC 2.0 server over stdio supporting live diagnostics, hover, go-to-definition, and document formatting | Done |
+| M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and compact configurable task stacks (8 MiB default, configurable down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
+| M32 | Competitive benchmark suite (`benchmarks/`): `fib(38)`, `sieve(1M)`, and `fanout(2000)` comparing Lu (C11 `-O2` and LLVM `-O2`) against C (`cc -O2`) via `benchmarks/run.sh` | Done |

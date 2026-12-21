@@ -1,0 +1,141 @@
+// std/filepath: paths as text, written in Lu (SPEC §11, "Standard library").
+//
+// The compiler adds this file to programs that import `std/filepath`. A function
+// `filepath__join` is `filepath.join`; `Filepath__` names are internal. Paths are
+// `/`-separated (macOS, Linux and WebAssembly; there are no drive letters).
+//
+// Everything here is lexical and pure: it never looks at the file system, needs no
+// capability, runs in the browser too, and lifts over `Untrusted[str]` like any pure
+// function. `normalize` does not follow links, and the capabilities of §10 do: never
+// use `normalize` to decide what a capability allows.
+
+/// Whether the path starts at the root.
+fn filepath__is_abs(p: str) -> bool {
+    return p.starts_with("/")
+}
+
+/// The index where the trailing slashes of `p` start, or 1 for a path of slashes only (the root).
+fn Filepath__end(p: str) -> int {
+    var end = p.len()
+    for end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    return end
+}
+
+/// `b` when it is absolute, else `a/b` with one `/` between them. An empty side gives the other.
+fn filepath__join(a: str, b: str) -> str {
+    if b.starts_with("/") || a.is_empty() {
+        return b
+    }
+    if b.is_empty() {
+        return a
+    }
+    let end = Filepath__end(a)
+    let head = a.slice(0, end)
+    if head == "/" {
+        return "/{b}"
+    }
+    return "{head}/{b}"
+}
+
+/// The last name of the path, ignoring trailing slashes: `"a/b.txt"` gives `"b.txt"`, `"/"`
+/// gives `"/"` and `""` gives `"."`.
+fn filepath__base(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let end = Filepath__end(p)
+    if end == 1 && p.starts_with("/") {
+        return "/"
+    }
+    var start = end
+    for start > 0 && p.byte(start - 1) != 47 {
+        start -= 1
+    }
+    return p.slice(start, end)
+}
+
+/// Everything before the last name, normalized: `"a/b"` gives `"a"`, `"b"` gives `"."` and
+/// `"/b"` gives `"/"`.
+fn filepath__dir(p: str) -> str {
+    let end = Filepath__end(p)
+    var start = end
+    for start > 0 && p.byte(start - 1) != 47 {
+        start -= 1
+    }
+    if start == 0 {
+        return "."
+    }
+    return filepath__normalize(p.slice(0, start))
+}
+
+/// Where the extension of the last name starts (its last `.`, never a leading one), or -1.
+fn Filepath__dot(name: str) -> int {
+    if name == "." || name == ".." {
+        return -1
+    }
+    var dot = -1
+    for i in 0..name.len() {
+        if name.byte(i) == 46 {
+            dot = i
+        }
+    }
+    if dot <= 0 {
+        return -1
+    }
+    return dot
+}
+
+/// The extension of the last name, with its dot: `"a.tar.gz"` gives `".gz"` and `".bashrc"`
+/// gives `""`.
+fn filepath__ext(p: str) -> str {
+    let name = filepath__base(p)
+    let dot = Filepath__dot(name)
+    if dot < 0 {
+        return ""
+    }
+    return name.slice(dot, name.len())
+}
+
+/// The last name without its extension.
+fn filepath__stem(p: str) -> str {
+    let name = filepath__base(p)
+    let dot = Filepath__dot(name)
+    if dot < 0 {
+        return name
+    }
+    return name.slice(0, dot)
+}
+
+/// Cleans a path without looking at the file system: `//` and `.` go, `x/..` goes, a `..`
+/// at the start of a relative path stays and one at the root is dropped. `""` gives `"."`.
+fn filepath__normalize(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let absolute = p.starts_with("/")
+    var kept: []str = []
+    for part in p.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if kept.len() > 0 && kept[kept.len() - 1] != ".." {
+                let _ = kept.pop()
+            } else if !absolute {
+                kept.push(part)
+            }
+            continue
+        }
+        kept.push(part)
+    }
+    let joined = kept.join("/")
+    if absolute {
+        return "/{joined}"
+    }
+    if joined.is_empty() {
+        return "."
+    }
+    return joined
+}

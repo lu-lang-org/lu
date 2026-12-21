@@ -1,0 +1,19 @@
+// The `limits` of an agent run in a budget of their own, inside the scope that asks: they
+// do not give that scope a deadline. Only `scope(Limits{ time: d })` cancels its tasks when
+// `d` has passed, so the sibling here (which outlives the 150 ms of the ask) finishes.
+import "std/ai"
+import "std/ai/mock"
+import "std/time"
+
+fn main() {
+    var a = Agent[str]{ model: mock.model([mock.text("hi")]), instructions: "x", tools: [] }
+    a.limits = Limits{ time: 150ms }
+    scope {
+        spawn {
+            time.sleep(400ms)
+            print("sibling finished")
+        }
+        let r = a.ask("q") or err { "failed" }
+        print("ask: {r}")
+    }
+}

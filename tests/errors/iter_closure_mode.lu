@@ -1,0 +1,8 @@
+// error: parameter 1 is taken as a borrow (no `own`), but the function must take it as `own`
+// The adapters give their closures owned items: `fn(x: int)` is not `fn(x: own int)`.
+import "std/iter"
+
+fn main() {
+    let a = iter.range(0, 3).map(fn(x: int) -> int { return x })
+    print("{a.count()}")
+}

@@ -1,0 +1,44 @@
+// js: no, a type with a `drop` method
+// wasm: no, tasks are coroutines there: a loop that does not wait is not preempted
+// A cancel that is pending when a task ends does not reach its drops: a drop is never a
+// cancellation point, on any path (this one is not an unwind). The task here is cancelled
+// while it computes; its body finishes, its `drop` sends twice on a channel (sends are
+// cancellation points elsewhere) and the task still returns its result.
+import "std/task"
+import "std/time"
+
+struct Notifier {
+    out: chan[str]
+}
+
+fn (n: mut Notifier) drop() {
+    n.out <- "drop start"
+    n.out <- "drop finished"
+}
+
+fn body(out: chan[str], started: chan[int]) -> int {
+    let n = Notifier{ out: out }
+    started <- 1
+    var spins = 0
+    for !task.cancelled() {
+        spins += 1
+    }
+    return 5
+}
+
+fn main() {
+    let out = chan[str](8)
+    let started = chan[int](1)
+    let t = spawn { return body(out, started) }
+    let s = <-started
+    t.cancel()
+    let r = t.join() or err {
+        print("join: {err.message()}")
+        -1
+    }
+    print("r {r}")
+    out.close()
+    for m in out {
+        print(m)
+    }
+}

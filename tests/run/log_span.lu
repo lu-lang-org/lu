@@ -1,0 +1,52 @@
+import "std/log"
+
+fn find(r: LogRecord, key: str) -> ?LogValue {
+    for a in r.attrs {
+        if a.key == key {
+            return a.value.clone()
+        }
+    }
+    return none
+}
+
+fn describe(r: LogRecord) -> str {
+    var keys: []str = []
+    for a in r.attrs {
+        keys.push(a.key)
+    }
+    var took = "none"
+    if let v = find(r, "elapsed") {
+        match v {
+            Dur(d) => {
+                took = if d.ms() >= 0 && d.ms() < 5000 { "ok" } else { "bad" }
+            }
+            _ => {}
+        }
+    }
+    return "{log.level_name(r.level)} {r.logger} {r.msg} [{keys.join(",")}] elapsed {took}"
+}
+
+fn main() {
+    let mem = log.memory()
+    let l = log.new(mem).named("job")
+    let s = l.span("compile", [log.str("file", "main.lu")])
+    s.end()
+    let f = l.span("upload", [log.int("size", 10)])
+    f.fail(error("connection reset"))
+
+    // A span of a level that is not enabled writes nothing.
+    log.new(mem).level(LOG_ERROR).span("quiet", []).end()
+
+    for r in mem.records() {
+        print(describe(r))
+    }
+    let r = mem.records()[1]
+    if let e = find(r, "error") {
+        match e {
+            Str(text) => {
+                print(text)
+            }
+            _ => {}
+        }
+    }
+}

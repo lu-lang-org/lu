@@ -1,0 +1,20 @@
+// exit: 1
+// args: --json
+// One JSON object per line: the start, each test, and the summary. The message
+// of a failure is escaped, and where a panic happened is a field of its own.
+test fn passes() {
+    assert_eq(2 + 2, 4)
+}
+
+test fn fails_with_a_quote() {
+    let said = "he said \"no\"\tand left"
+    assert_eq(said, "yes")
+}
+
+test fn panics_with_a_line_break() {
+    panic("first line\nsecond line")
+}
+
+test fn returns_an_error() -> ! {
+    return error("it did not work")
+}

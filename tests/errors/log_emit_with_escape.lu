@@ -1,0 +1,15 @@
+// error: `make` is a borrowed function: it can only be called or passed to a function parameter
+import "std/log"
+
+struct Pending {
+    attrs: fn() -> []LogAttr
+}
+
+fn keep(make: fn() -> []LogAttr) -> Pending {
+    return Pending{ attrs: make }
+}
+
+fn main() {
+    let p = keep(fn() { return [log.int("n", 1)] })
+    log.info("x", p.attrs())
+}

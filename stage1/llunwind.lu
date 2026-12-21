@@ -67,6 +67,8 @@ fn (g: mut LGen) join_scope(c: LCleanup) {
         g.call_rt("caps_pop_free", "")
         return
     }
+    // Leaving because the scope's own code panicked cancels its tasks; any other way out only waits.
+    g.call_rt("scope_unwound", "ptr {c.tasks}")
     g.call_rt("scope_wait", "ptr {c.tasks}")
     if c.budget {
         g.call_rt("budget_pop", "")
@@ -197,7 +199,17 @@ fn (g: mut LGen) panic_exit() {
 /// Either way the handle is given up.
 fn (g: mut LGen) task_wait_unwinding(recv_ty: Ty, inner: Ty, joining: bool, handle: str, blk: str, site: int, ret: Ty) -> str {
     let done_p = g.blk_field(recv_ty, blk, 1)
-    g.call_rt("task_join", "ptr {done_p}")
+    // The wait is a cancellation point: a waiter that was cancelled before the task ended
+    // gives up the handle (the task goes on, and its result dies with it) and leaves.
+    let gave = g.call_rt_val("task_wait_c", "i64", "ptr {done_p}")
+    let gave_up = g.val("icmp ne i64 {gave}, 0")
+    let stay = g.label("waited")
+    let leave = g.label("gaveup")
+    g.term("br i1 {gave_up}, label %{leave}, label %{stay}")
+    g.open(leave)
+    g.drop_at(handle, recv_ty)
+    g.leave_now()
+    g.open(stay)
     let pp = g.panic_field(recv_ty, blk)
     let rec = g.val("load ptr, ptr {pp}")
     let failed = g.val("icmp ne ptr {rec}, null")

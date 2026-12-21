@@ -1088,6 +1088,10 @@ error 5 9 expected `struct` after `copy`, found `enum`
 error 18 19 expected `,` or a new line after the field, found identifier `b`
 === tests/parse/err_struct_lit.lu (exit 0)
 error 28 29 expected `,` or `}` after the field value, found identifier `b`
+=== tests/parse/err_test_fn.lu (exit 0)
+error 5 10 expected `fn` after `test`, found identifier `works`
+=== tests/parse/err_test_fn_params.lu (exit 0)
+error 8 13 a test function takes no parameters and returns nothing or `!`
 === tests/parse/err_type.lu (exit 0)
 error 8 9 expected a type, found integer `1`
 === tests/parse/err_uses_close.lu (exit 0)
@@ -1098,7 +1102,7 @@ error 16 21 a capability takes a plain string, without interpolation
 error 16 20 expected a string, such as `"*.example.org"`, found identifier `host`
 === tests/parse/ok_closures.lu (exit 0)
 fn main @3-7
-  block @10-165
+  block @10-164
     let f @20-21
       closure @24-71
         cparam x read @27-33
@@ -1131,47 +1135,47 @@ fn main @3-7
         call print @139-144 @139-147
           arg
             int 1 @145-146
-    scope @154-163
-      block @160-163
+    scope @154-162
+      block @160-162
 === tests/parse/ok_docs.lu (exit 0)
-fn f @61-62
+fn f @128-129
   doc "one\ntwo\n\n  three"
-  block @65-67
-fn g @82-83
-  block @86-88
-struct S @110-111
+  block @132-134
+fn g @149-150
+  block @153-155
+struct S @177-178
   doc "field"
-  field a @132-138
+  field a @199-205
     doc "a"
-    type int @135-138
+    type int @202-205
 === tests/parse/ok_headers.lu (exit 0)
 fn main @3-7
-  block @10-135
-    if @16-28
+  block @10-131
+    if @16-27
       ident Ready @19-24
-      block @25-28
+      block @25-27
     for
-      each x @37-38
-        ident Items @42-47
-      block @48-51
+      each x @36-37
+        ident Items @41-46
+      block @47-49
     for
-      range i @60-61
-        int 0 @65-66
-        ident Count @68-73
-      block @74-77
-    match @82-103
-      ident Kind @88-92
+      range i @58-59
+        int 0 @63-64
+        ident Count @66-71
+      block @72-74
+    match @79-100
+      ident Kind @85-89
       arm
-        pattern _ @95-96
-        int 1 @100-101
-    if @108-133
-      binary == @112-129
-        field a @123-124 @112-124
-          struct S @112-121
-            init a @115-119
-              int 1 @118-119
-        int 1 @128-129
-      block @130-133
+        pattern _ @92-93
+        int 1 @97-98
+    if @105-129
+      binary == @109-126
+        field a @120-121 @109-121
+          struct S @109-118
+            init a @112-116
+              int 1 @115-116
+        int 1 @125-126
+      block @127-129
 === tests/parse/ok_negative.lu (exit 0)
 fn main @3-7
   block @10-152
@@ -1201,7 +1205,7 @@ fn main @3-7
         int 2 @143-144
 === tests/parse/ok_or.lu (exit 0)
 fn main @3-7
-  block @10-132
+  block @10-131
     let a @20-21
       or @24-39
         call read @24-28 @24-30
@@ -1214,17 +1218,17 @@ fn main @3-7
         binding err @62-65
         block @66-76
           return @68-74
-    if @81-106
+    if @81-105
       or @84-102
         call read @84-88 @84-90
         ident Fallback @94-102
-      block @103-106
-    let c @115-116
-      or @119-130
-        or @119-125
-          ident x @119-120
-          ident y @124-125
-        ident z @129-130
+      block @103-105
+    let c @114-115
+      or @118-129
+        or @118-124
+          ident x @118-119
+          ident y @123-124
+        ident z @128-129
 === tests/parse/ok_select.lu (exit 0)
 fn main @3-7
   block @10-165
@@ -1260,6 +1264,29 @@ fn main @3-7
       ident v @162-163
 === tests/parse/ok_speculation.lu (exit 0)
 error 147 148 expected `]` to close the index, found `,`
+=== tests/parse/ok_test_fn.lu (exit 0)
+fn adds test @43-47
+  doc "A test with nothing to return."
+  block @50-77
+    call assert_eq @56-65 @56-75
+      arg
+        binary + @66-71
+          int 1 @66-67
+          int 1 @70-71
+      arg
+        int 2 @73-74
+fn reads test @87-92
+  uses
+    cap fs.read "./data" @105-122
+  ret
+    result @98-99
+  block @123-149
+    call assert @129-135 @129-147
+      arg
+        bool true @136-140
+      arg
+        str @142-146
+          text "ok"
 === tests/parse/ok_types.lu (exit 0)
 fn f @3-4
   param a read @5-21

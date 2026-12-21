@@ -1,0 +1,97 @@
+// js: no, the fakes of effects are native only
+// The file system of a test is the fake's from the first `fake.file` or `fake.dir`: what
+// was not set up is not there, and what the code writes stays in memory.
+import "std/fake"
+import "std/fs"
+import "std/os"
+
+test fn a_fake_file_is_read_and_an_unknown_one_is_missing() -> ! {
+    fake.file("config/app.toml", "name = \"lu\"")
+    assert_eq(fs.read_file("config/app.toml")?, "name = \"lu\"")
+    assert_eq(fs.read_file("./config/app.toml")?, "name = \"lu\"")
+    let missing = fs.read_file("config/other.toml") or err { "error: {err.message()}" }
+    assert(missing.starts_with("error: cannot read"))
+    assert(fs.exists("config/app.toml"))
+    assert(fs.exists("config"))
+    assert(!fs.exists("config/other.toml"))
+}
+
+test fn writes_stay_in_memory_and_can_be_read_back() -> ! {
+    fake.dir("out")
+    fs.write_file("out/result.txt", "first")?
+    assert_eq(fs.read_file("out/result.txt")?, "first")
+    fs.write_file("out/result.txt", "second")?
+    assert_eq(fake.written("out/result.txt") ?? "none", "second")
+    assert(fake.written("out/other.txt").is_none())
+    assert(!fs.exists("/tmp/lu_fake_fs_must_not_exist"))
+}
+
+test fn a_file_set_up_by_the_test_is_not_written() -> ! {
+    fake.file("a.txt", "given")
+    assert(fake.written("a.txt").is_none())
+    fs.write_file("a.txt", "changed")?
+    assert_eq(fake.written("a.txt") ?? "none", "changed")
+}
+
+test fn a_directory_lists_what_is_inside_it_sorted() -> ! {
+    fake.file("data/b.txt", "b")
+    fake.file("data/a.txt", "a")
+    fake.file("data/sub/c.txt", "c")
+    fake.dir("data/empty")
+    fake.file("other/x.txt", "x")
+    let names = fs.list_dir("data")?
+    assert_eq(names.join(","), "a.txt,b.txt,empty,sub")
+    assert_eq(fs.list_dir("data/empty")?.len(), 0)
+    let missing = fs.list_dir("nowhere") or err { ["error"] }
+    assert_eq(missing.join(","), "error")
+}
+
+test fn the_real_file_system_is_untouched_until_a_test_fakes_it() -> ! {
+    assert(fs.exists("fake_fs.lu"))
+    fake.file("only.txt", "x")
+    assert(!fs.exists("fake_fs.lu"))
+    assert(fs.exists("/"))
+    assert(fs.exists("."))
+}
+
+test fn a_path_is_read_as_it_is_written_not_as_text() -> ! {
+    fake.file("a/b.txt", "text")
+    assert_eq(fs.read_file("a//b.txt")?, "text")
+    assert_eq(fs.read_file("a/./b.txt")?, "text")
+    assert_eq(fs.read_file("a/c/../b.txt")?, "text")
+    assert_eq(fs.read_file("./a/b.txt/")?, "text")
+    assert(fs.exists("a/../a"))
+    assert(!fs.exists("b.txt"))
+    fs.write_file("a//d.txt", "d")?
+    assert_eq(fake.written("a/d.txt") ?? "none", "d")
+    assert_eq(fs.list_dir("a/.")?.join(","), "b.txt,d.txt")
+    fake.file("/abs/x.txt", "abs")
+    assert_eq(fs.read_file("/abs//x.txt")?, "abs")
+    assert_eq(fs.read_file("/abs/../abs/x.txt")?, "abs")
+    assert_eq(fs.read_file("/../abs/x.txt")?, "abs")
+    assert(fs.exists("/abs"))
+    assert(!fs.exists("abs"))
+}
+
+test fn a_file_is_not_a_directory_and_a_directory_is_not_a_file() -> ! {
+    fake.file("f.txt", "x")
+    fake.dir("d")
+    let on_file = fs.list_dir("f.txt") or err { ["error: {err.message()}"] }
+    assert(on_file[0].starts_with("error: cannot list `f.txt`"))
+    let on_dir = fs.read_file("d") or err { "error: {err.message()}" }
+    assert(on_dir.starts_with("error: cannot read `d`"))
+    fs.write_file("f.txt/x", "y") or err {}
+    assert(fs.exists("f.txt"))
+    assert(!fs.exists("f.txt/x"))
+    fs.write_file("nowhere/x.txt", "y") or err {}
+    assert(!fs.exists("nowhere"))
+    fs.write_file("d", "y") or err {}
+    assert_eq(fs.list_dir("d")?.len(), 0)
+}
+
+test fn the_environment_is_the_fakes_once_a_variable_is_set() {
+    assert(os.env("PATH").is_some())
+    fake.env("API_KEY", "secret")
+    assert_eq(os.env("API_KEY") ?? "none", "secret")
+    assert(os.env("PATH").is_none())
+}

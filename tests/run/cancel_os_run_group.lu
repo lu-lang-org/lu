@@ -1,0 +1,23 @@
+// js: no, runs a program
+// wasm: no, runs a program
+// A cancelled `os.run` stops what the program started too: it runs in a process group of its
+// own (in a task that can be cancelled), and the group gets SIGTERM (SIGKILL after two
+// seconds). Here the program is a shell that starts a `sleep` and waits for it.
+import "std/os"
+import "std/time"
+
+fn main() {
+    let t = spawn {
+        let code = os.run("sh", ["-c", "sleep 31337 & wait"]) or err { -1 }
+        return code
+    }
+    time.sleep(300ms)
+    t.cancel()
+    let r = t.join() or err {
+        print("run: {err.message()}")
+        0
+    }
+    time.sleep(200ms)
+    let found = os.run("pgrep", ["-f", "sleep 31337"]) or err { 1 }
+    print("left over: {found == 0}")
+}

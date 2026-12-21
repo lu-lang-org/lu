@@ -1,0 +1,29 @@
+// exit: 1
+// args: -j 4
+// js: no, JavaScript runs one task at a time
+// With `-j 4` four tests run at once and the fifth starts when the first one is
+// done, and they are still reported in the order they are written, whichever
+// ends first (`parallel_tests_overlap` in `tests/golden.rs` checks that they
+// overlap: the sleeps add up to more than one second).
+import "std/time"
+
+test fn slowest() {
+    time.sleep(500ms)
+}
+
+test fn quick_and_failing() {
+    time.sleep(100ms)
+    assert(false, "quick fails")
+}
+
+test fn slow() {
+    time.sleep(400ms)
+}
+
+test fn instant() {
+    assert(true)
+}
+
+test fn fifth_waits_for_a_free_slot() {
+    time.sleep(100ms)
+}

@@ -883,7 +883,7 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
     g.line("    lu_argc = argc;")
     g.line("    lu_argv = argv;")
     // A `main` with a `uses` clause runs within its capabilities.
-    let main_fn = if g.info.fns.has("main__guard") { "lu_fn_main__guard" } else { "lu_fn_main" }
+    let main_fn = "lu_fn_{g.info.main_entry()}"
     if g.info.main_fallible {
         let result = c_type(fallible(Ty.Unit))
         g.line("    {result} r = {main_fn}();")
@@ -926,7 +926,7 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                     var scoped = " bool scoped; bool fin;"
                     if g.unwinds() {
                         // How the task ended, when it panicked (see `unwind.lu`).
-                        scoped += " lu_panic_rec *panic;"
+                        scoped += " lu_panic_rec *panic; lu_cancel *tok; bool failfast;"
                     }
                     g.line("struct {c}_s \{ {rc}bool done;{taken}{scoped} {body} body;{result} \};")
                     var run = if has { "t->result = t->body.call(t->body.env);" } else { "t->body.call(t->body.env);" }
@@ -940,9 +940,11 @@ fn (g: mut Gen) handle_definitions(composites: []Ty) {
                         // This thread's panics are recorded, not fatal. A task that panicked
                         // returned a zero result, which nobody must drop; it also leaves
                         // the capability and budget frames its body had entered.
-                        run = "lu_catchable = true; {run}"
+                        // Its token is the one its spawner made (see `spawn_task`); a task that
+                        // ends with a panic of its own, spawned as a statement, cancels its scope.
+                        run = "lu_catchable = true; lu_cancel_enter(t->tok); {run}"
                         let drop_nothing = if has { " t->taken = true;" } else { "" }
-                        run += " if (lu_pan_cur) \{ t->panic = lu_pan_take();{drop_nothing} lu_caps_leave(lu_caps_base); lu_budget_leave(lu_budget_base); \}"
+                        run += " if (lu_pan_cur) \{ t->panic = lu_pan_take();{drop_nothing} lu_caps_leave(lu_caps_base); lu_budget_leave(lu_budget_base); if (t->failfast && t->panic->kind == 0) lu_cancel_fire(t->tok->parent, LU_CANCEL_SIBLING); \}"
                     }
                     finish = "lu_task_finish_then(&t->done, t->scoped ? &t->fin : NULL, lu_taskrel_{type_key(t)}, t);"
                     g.line("static void *lu_run_{type_key(t)}(void *p) \{ {c} t = p; {run} {finish} return NULL; \}")
@@ -1906,8 +1908,9 @@ fn (g: mut Gen) discard(e: Expr) {
             g.line("\}")
         }
         _ => {
-            let c = g.expr(e)
+            var c = g.expr(e)
             let ty = g.info.final_ty(e)
+            c = g.failfast_spawn(e, c)
             if c_has_value(ty) {
                 if needs_drop(g.info, ty) && owned_rvalue(g.info, e) {
                     // The result is owned by no one: it dies at once.
@@ -2125,7 +2128,13 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 g.scopes.push({})
                 let x = g.declare(name, false)
                 g.line("    {c_type(received)} {x};")
-                g.line("    if (!lu_chan_recv({t_chan}, &{x})) break;")
+                if g.unwinds() {
+                    // A cancel while it waits ends the receive like a close, and the task leaves.
+                    let leave = g.leave_if_panicking()
+                    g.line("    if (!lu_chan_recv({t_chan}, &{x})) \{ {leave} break; \}")
+                } else {
+                    g.line("    if (!lu_chan_recv({t_chan}, &{x})) break;")
+                }
                 // What is received belongs to the loop body.
                 let mark = g.cleanups.len()
                 g.loops.push(mark)
@@ -2627,36 +2636,8 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             return g.method_call(e, receiver, method, args, line)
         }
         StructLit(name, type_args, fields) => {
-            var values: []Expr = []
-            for f in fields {
-                values.push(f.value.clone())
-            }
-            // A field left out has its default, a value that dies if a later
-            // operand leaves before the struct exists.
-            var defaults: []str = []
-            if let s = g.info.structs.get(name) {
-                for sf in s.fields {
-                    var given = false
-                    for f in fields {
-                        given = given || f.name == sf.name
-                    }
-                    let fty = sf.ty.clone()
-                    if !given && !has_vars(fty) && needs_drop(g.info, fty) {
-                        // The comment makes the name its own: an inner literal removes only its defaults.
-                        let zero = "(({c_type(fty)})\{0\}) /*{g.fresh("dflt")}*/"
-                        g.cleanups.push(Cleanup{ key: -1, c_name: zero, ty: fty.clone() })
-                        defaults.push(zero)
-                    }
-                }
-            }
-            let seq = g.sequenced_owned(values, [])
-            g.forget_temps(defaults)
-            var inits: []str = []
-            for i in 0..fields.len() {
-                inits.push(".f_{fields[i].name} = {seq.cs[i]}")
-            }
-            let body = if inits.len() == 0 { "((Lu_{name})\{0\})" } else { "((Lu_{name})\{{inits.join(", ")}\})" }
-            return wrap(seq.prelude, body)
+            let lit = struct_lit_expr
+            return lit(mut g, name, fields)
         }
         If(binding, cond, then, otherwise) => {
             return g.if_expr(e)
@@ -2673,6 +2654,36 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
 /// `base[index]`. A list made on the spot (`make()[1]`) dies with the statement,
 /// so the item is cloned out of it. (Out of `raw_expr`, whose frame is part of
 /// the compiler's recursion on nested expressions.)
+fn struct_lit_expr(g: mut Gen, name: str, fields: []FieldInit) -> str {
+    var values: []Expr = []
+    for f in fields {
+        values.push(f.value.clone())
+    }
+    var defaults: []str = []
+    if let s = g.info.structs.get(name) {
+        for sf in s.fields {
+            var given = false
+            for f in fields {
+                given = given || f.name == sf.name
+            }
+            let fty = sf.ty.clone()
+            if !given && !has_vars(fty) && needs_drop(g.info, fty) {
+                let zero = "(({c_type(fty)})\{0\}) /*{g.fresh("dflt")}*/"
+                g.cleanups.push(Cleanup{ key: -1, c_name: zero, ty: fty.clone() })
+                defaults.push(zero)
+            }
+        }
+    }
+    let seq = g.sequenced_owned(values, [])
+    g.forget_temps(defaults)
+    var inits: []str = []
+    for i in 0..fields.len() {
+        inits.push(".f_{fields[i].name} = {seq.cs[i]}")
+    }
+    let body = if inits.len() == 0 { "((Lu_{name})\{0\})" } else { "((Lu_{name})\{{inits.join(", ")}\})" }
+    return wrap(seq.prelude, body)
+}
+
 fn index_expr(g: mut Gen, e: Expr, base: Expr, index: Expr, line: int, hold_root: bool) -> str {
     let list = c_type(g.info.ty(base))
     let temp_base = owned_rvalue(g.info, base)
@@ -2692,6 +2703,8 @@ fn (g: mut Gen) scope_expr(body: Block, line: int) -> str {
     let saved = g.begin_flat()
     g.line("lu_scope {sc} = \{0\};")
     if g.unwinds() {
+        // The scope's token: the tasks spawned in it hang from it (see `lu_scope_open`).
+        g.line("lu_scope_open(&{sc});")
     }
     g.task_scopes.push(sc)
     // The locals of the body die after the tasks are done with them.
@@ -3248,7 +3261,9 @@ fn (g: mut Gen) spawn_task(e: Expr, closure: Closure) -> str {
         count = "{t}->rc = {counts}; {t}->scoped = {scoped}; {t}->fin = false; "
     }
     if g.unwinds() {
-        count += "{t}->panic = NULL; "
+        // The token of the task hangs from the innermost scope's, else the spawner's.
+        // `failfast` is set by `discard`, for a task spawned as a statement.
+        count += "{t}->panic = NULL; {t}->tok = lu_cancel_new(lu_cancel_cur); {t}->failfast = false; "
     }
     if g.task_scopes.len() > 0 {
         let scope_c = g.task_scopes[g.task_scopes.len() - 1]
@@ -3446,6 +3461,13 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
     if kind == HandleKind.Task {
         // `wait()` takes the result and gives up the handle.
         let release = "lu_drop_{type_key(recv_ty)}(&{t});"
+        if method == "cancel" {
+            // Asks the task, and what it spawned, to stop; the handle is only read.
+            if g.unwinds() {
+                return "lu_cancel_fire(({r})->tok, LU_CANCEL_ASKED)"
+            }
+            return "((void)({r}))"
+        }
         if method == "join" {
             return g.task_join(recv_ty, inner, r)
         }
@@ -4203,6 +4225,38 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         let res = g.fresh("t_res")
         return "(\{ lu_str *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_list_dir({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
     }
+    if module == "fs" {
+        // The natives of M25 (`std/fs`): the runtime function is `lu_fs_<name>`, with the
+        // arguments, then where the value goes, then the error.
+        if name == "temp_dir" {
+            return "lu_fs_temp_dir()"
+        }
+        if name == "make_temp" || name == "make_temp_dir" {
+            let r = c_type(fallible(Ty.Str))
+            return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_fs_{name}({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+        }
+        if name == "read_bytes" {
+            let bytes = Ty.List(Ty.U8)
+            let l = c_type(bytes)
+            let r = c_type(fallible(bytes.clone()))
+            let n = g.fresh("t_count")
+            let res = g.fresh("t_res")
+            return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_read_bytes({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+        }
+        if name == "write_bytes" {
+            let r = c_type(fallible(Ty.Unit))
+            let data = g.fresh("t_data")
+            return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_fs_write_bytes({cs[0]}, {data}.ptr, {data}.len, &{err}); ({r})\{{ok}, {err}\}; \})"
+        }
+        if name == "append_file" || name == "create_dir" || name == "create_dir_all" || name == "remove" || name == "remove_dir" || name == "remove_all" || name == "rename" || name == "copy_file" {
+            let r = c_type(fallible(Ty.Unit))
+            var args = cs[0]
+            if name == "append_file" || name == "rename" || name == "copy_file" {
+                args = "{cs[0]}, {cs[1]}"
+            }
+            return "(\{ lu_error {err} = \{0\}; bool {ok} = lu_fs_{name}({args}, &{err}); ({r})\{{ok}, {err}\}; \})"
+        }
+    }
     if key == "os.args" {
         return "lu_os_args()"
     }
@@ -4243,7 +4297,8 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
         return g.sys_call(name, cs, out, err, ok)
     }
     if key == "time.sleep" {
-        return "lu_sleep_ms({cs[0]})"
+        // A cancellation point: a task that is cancelled while it sleeps leaves here.
+        return g.unavailable_guard("lu_sleep_ms({cs[0]})", Ty.Unit)
     }
     if key == "time.now_ms" {
         return "lu_time_now_ms()"
@@ -4423,6 +4478,55 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let some = g.fresh("t_some")
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})", fallible(Ty.Optional(Ty.Str)))
     }
+    // The open files of `std/fs` (M25): `lu_<name>(args, where the value goes, error)`.
+    if name == "file_open_read" || name == "file_open_write" {
+        let r = c_type(fallible(Ty.Int))
+        var call = "lu_file_open_read({cs[0]}, &{out}, &{err})"
+        if name == "file_open_write" {
+            call = "lu_file_open_write({cs[0]}, {cs[1]}, &{out}, &{err})"
+        }
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "file_read_line" {
+        let r = c_type(fallible(Ty.Optional(Ty.Str)))
+        let some = g.fresh("t_some")
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_file_read_line({cs[0]}, {cs[1]}, {cs[2]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})"
+    }
+    if name == "file_read" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_file_read({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "file_read_bytes" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let r = c_type(fallible(bytes.clone()))
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_file_read_bytes({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+    }
+    if name == "file_write" || name == "file_write_bytes" || name == "file_flush" || name == "file_sync" || name == "file_close" {
+        let r = c_type(fallible(Ty.Unit))
+        var call = "lu_{name}({cs[0]}, {cs[1]}, &{err})"
+        if name == "file_close" {
+            call = "lu_file_close({cs[0]}, &{err})"
+        } else if name == "file_write" {
+            call = "lu_file_write({cs[0]}, {cs[1]}, {cs[2]}, &{err})"
+        } else if name == "file_write_bytes" {
+            let data = g.fresh("t_data")
+            call = "lu_file_write_bytes({cs[0]}, {cs[1]}, {data}.ptr, {data}.len, &{err})"
+            return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[2]}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
+        }
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
+    }
+    if name == "fs_stat" {
+        // [kind, size, modified in ms]: the list copies the numbers, the runtime's block is freed.
+        let ints = Ty.List(Ty.Int)
+        let l = c_type(ints)
+        let r = c_type(fallible(ints.clone()))
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return "(\{ int64_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_fs_stat({cs[0]}, {cs[1]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+    }
     if name == "durable_open" {
         let r = c_type(fallible(Ty.Str))
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_durable_open({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
@@ -4440,12 +4544,25 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
     return match name {
         "durable_close" => "lu_durable_close({cs[0]})"
         "durable_crash_point" => "lu_durable_crash_point({cs[0]}, {cs[1]}, {cs[2]})"
+        "task_cancelled" => "lu_task_cancelled()"
+        "task_check" => g.unavailable_guard("lu_task_check()", Ty.Unit)
         "task_key_set" => "lu_task_key_set({cs[0]})"
         "task_key" => "lu_task_key()"
+        "test_enter" => "lu_test_enter({cs[0]}, {cs[1]})"
+        "fake_add" => "lu_fake_add({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]})"
+        "fake_get" => "lu_fake_get({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"
+        "fake_len" => "lu_fake_len({cs[0]})"
+        "fake_clock" => "lu_fake_clock_op({cs[0]}, {cs[1]})"
+        "fake_model" => "lu_fake_model({cs[0]})"
+        "real_ms" => "lu_real_ms()"
+        "test_live" => "lu_test_live({cs[0]})"
+        "test_panic" => "lu_test_panic({cs[0]})"
+        "test_late_tag" => "lu_test_late_tag()"
         "nonce" => "lu_nonce()"
         "budget_new" => "lu_budget_new({cs[0]}, {cs[1]}, {cs[2]})"
         "budget_push" => "lu_budget_push({cs[0]})"
         "budget_pop" => "lu_budget_pop()"
+        "budget_deadline" => "lu_budget_scope_deadline()"
         "budget_check" => "lu_budget_check()"
         "budget_charge" => "lu_budget_charge({cs[0]}, {cs[1]})"
         "budget_time" => "lu_budget_time({cs[0]}, {cs[1]})"

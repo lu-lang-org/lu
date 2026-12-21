@@ -1,0 +1,116 @@
+// Fallible sources: `try_unfold` stops at its first error and keeps it, every adapter
+// carries it, and `finish()` or `try_collect()` give it after the loop.
+import "std/iter"
+
+struct Cursor {
+    page: int
+    fail_at: int
+}
+
+/// Three items a page; the page `fail_at` is an error, and page 4 is the last.
+fn fetch(c: mut Cursor) -> ?[]int! {
+    if c.page > 4 {
+        return none
+    }
+    if c.page == c.fail_at {
+        return error("page {c.page} failed")
+    }
+    var items: []int = []
+    for i in 0..3 {
+        items.push(c.page * 10 + i)
+    }
+    c.page += 1
+    return items
+}
+
+fn pages(fail_at: int) -> Seq[[]int] {
+    return iter.try_unfold(Cursor{ page: 1, fail_at: fail_at }, fetch)
+}
+
+fn items(fail_at: int) -> Seq[int] {
+    return pages(fail_at).flat_map(fn(p: own []int) -> Seq[int] { return iter.of(p) })
+}
+
+fn show(xs: []int) -> str {
+    var parts: []str = []
+    for x in xs {
+        parts.push("{x}")
+    }
+    return parts.join(",")
+}
+
+/// The items, or the error.
+fn gathered(s: own Seq[int]) -> str {
+    let xs = s.try_collect() or err {
+        return "error: {err.message()}"
+    }
+    return show(xs)
+}
+
+fn sum_until_error(fail_at: int) -> int! {
+    var seq = items(fail_at).filter(fn(n: int) -> bool { return n % 2 == 0 })
+    var total = 0
+    for n in seq {
+        total += n
+    }
+    seq.finish()?
+    return total
+}
+
+fn sum_text(fail_at: int) -> str {
+    let total = sum_until_error(fail_at) or err {
+        return "error: {err.message()}"
+    }
+    return "{total}"
+}
+
+fn main() {
+    // No error: the same as an infallible source.
+    print(gathered(items(0)))
+    print(sum_text(0))
+    // An error on page 3 ends the loop, and the error is kept.
+    var seen: []int = []
+    var seq = items(3)
+    for n in seq {
+        seen.push(n)
+    }
+    print(show(seen))
+    seq.finish() or err {
+        print("kept: {err.message()}")
+    }
+    print(gathered(items(3)))
+    print(sum_text(3))
+    // Carried through map, take, chain and zip.
+    print(gathered(items(2).map(fn(n: own int) -> int { return n + 1 })))
+    print(gathered(items(3).take(5)))
+    print(gathered(iter.range(0, 2).chain(items(2))))
+    let zipped = iter.range(0, 100).zip(items(2)).try_collect() or err {
+        print("zip: {err.message()}")
+        []
+    }
+    print("{zipped.len()}")
+    // A source that cannot fail has nothing to finish.
+    iter.of([1, 2, 3]).finish() or err {
+        print("never")
+    }
+    // The first error stays: later items are never asked for.
+    var asked = 0
+    var counted = iter.try_unfold(0, fn(n: mut int) -> ?int! {
+        n += 1
+        if n == 3 {
+            return error("three")
+        }
+        return n
+    })
+    for n in counted {
+        asked += 1
+    }
+    print("{asked}")
+    for n in counted {
+        asked += 100
+    }
+    print("{asked}")
+    counted.finish() or err {
+        print("then: {err.message()}")
+    }
+}

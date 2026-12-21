@@ -145,8 +145,8 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("memdup", "lu_hl_memdup", RtTy.Ptr, [RtTy.Ptr, RtTy.I64], false),
         rt_fn("list_push", "lu_hl_list_push", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.I64], false),
         rt_fn("str_free_last", "lu_hl_str_free_last", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
-        rt_fn("list_grow","lu_hl_list_grow", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
-        rt_fn("map_find","lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
+        rt_fn("list_grow", "lu_hl_list_grow", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("map_find", "lu_hl_map_find", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
         rt_fn("map_insert", "lu_hl_map_insert", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64, RtTy.I64], false),
         rt_fn("map_remove", "lu_hl_map_remove", RtTy.I64, [RtTy.Ptr, RtTy.Ptr, RtTy.I64, RtTy.I64], false),
         rt_fn("str_find", "lu_str_find", RtTy.I64, [RtTy.Str, RtTy.Str], false),
@@ -159,6 +159,32 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("fs_read_file", "lu_fs_read_file", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("fs_write_file", "lu_fs_write_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_list_dir", "lu_hl_fs_list_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        // std/fs (M25): a list of numbers goes as its items and its length.
+        rt_fn("fs_append_file", "lu_fs_append_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_read_bytes", "lu_hl_fs_read_bytes", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_write_bytes", "lu_fs_write_bytes", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("fs_create_dir", "lu_fs_create_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_create_dir_all", "lu_fs_create_dir_all", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_remove", "lu_fs_remove", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_remove_dir", "lu_fs_remove_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_remove_all", "lu_fs_remove_all", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_rename", "lu_fs_rename", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_copy_file", "lu_fs_copy_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        // The open files of std/fs (M25).
+        rt_fn("file_open_read", "lu_file_open_read", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_open_write", "lu_file_open_write", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_read_line", "lu_file_read_line", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_read", "lu_file_read", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_read_bytes", "lu_hl_file_read_bytes", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("file_write", "lu_file_write", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_write_bytes", "lu_file_write_bytes", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("file_flush", "lu_file_flush", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_sync", "lu_file_sync", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_close", "lu_file_close", RtTy.Bool, [RtTy.I64, RtTy.Ptr], false),
+        rt_fn("fs_stat", "lu_hl_fs_stat", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_temp_dir", "lu_fs_temp_dir", RtTy.Str, [], false),
+        rt_fn("fs_make_temp", "lu_fs_make_temp", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("fs_make_temp_dir", "lu_fs_make_temp_dir", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("os_env", "lu_os_env", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("os_run", "lu_os_run", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("io_read_line", "lu_io_read_line", RtTy.Bool, [RtTy.Ptr], false),
@@ -230,6 +256,7 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("budget_new", "lu_budget_new", RtTy.Ptr, [RtTy.I64, RtTy.I64, RtTy.I64], false),
         rt_fn("budget_push", "lu_budget_push", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("budget_pop", "lu_budget_pop", RtTy.Void, [], false),
+        rt_fn("budget_deadline", "lu_budget_scope_deadline", RtTy.Void, [], false),
         rt_fn("budget_check", "lu_budget_check", RtTy.Str, [], false),
         rt_fn("budget_charge", "lu_budget_charge", RtTy.Str, [RtTy.I64, RtTy.I64], false),
         rt_fn("budget_time", "lu_budget_time", RtTy.Str, [RtTy.I64, RtTy.Bool], false),
@@ -248,6 +275,16 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("durable_crash_point", "lu_durable_crash_point", RtTy.Void, [RtTy.Str, RtTy.Str, RtTy.Str], false),
         rt_fn("task_key_set", "lu_task_key_set", RtTy.Void, [RtTy.Str], false),
         rt_fn("task_key", "lu_task_key", RtTy.Str, [], false),
+        rt_fn("test_enter", "lu_test_enter", RtTy.Void, [RtTy.I64, RtTy.Str], false),
+        rt_fn("fake_add", "lu_fake_add", RtTy.Void, [RtTy.I64, RtTy.Str, RtTy.Str, RtTy.Str, RtTy.I64], false),
+        rt_fn("fake_get", "lu_fake_get", RtTy.Str, [RtTy.I64, RtTy.I64, RtTy.I64, RtTy.Str], false),
+        rt_fn("fake_len", "lu_fake_len", RtTy.I64, [RtTy.I64], false),
+        rt_fn("fake_clock", "lu_fake_clock_op", RtTy.I64, [RtTy.I64, RtTy.I64], false),
+        rt_fn("fake_model", "lu_fake_model", RtTy.Str, [RtTy.Str], false),
+        rt_fn("real_ms", "lu_real_ms", RtTy.I64, [], false),
+        rt_fn("test_live", "lu_test_live", RtTy.I64, [RtTy.I64], false),
+        rt_fn("test_panic", "lu_test_panic", RtTy.Str, [RtTy.I64], false),
+        rt_fn("test_late_tag", "lu_test_late_tag", RtTy.I64, [], false),
         rt_fn("nonce", "lu_nonce", RtTy.Str, [], false),
         // Sockets, HTTP and WebSockets (`std/sys`).
         rt_fn("http", "lu_hl_http", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
@@ -276,8 +313,20 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("pan_report", "lu_pan_report", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("pan_message", "lu_pan_message", RtTy.Str, [RtTy.Ptr], false),
         rt_fn("pan_rethrow", "lu_hl_pan_rethrow", RtTy.Void, [RtTy.Ptr, RtTy.I64, RtTy.I64], false),
-        rt_fn("task_enter", "lu_hl_task_enter", RtTy.Void, [], false),
-        rt_fn("task_leave", "lu_hl_task_leave", RtTy.Void, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("task_enter", "lu_hl_task_enter", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("task_leave", "lu_hl_task_leave", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        // Cancellation (SPEC §9): the token of a task, `t.cancel()`, the waits that can give up,
+        // the mask inside `Mutex.with`, and `std/task`.
+        rt_fn("cancel_new", "lu_hl_cancel_new", RtTy.Ptr, [], false),
+        rt_fn("cancel_fire", "lu_cancel_fire", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("cancel_release", "lu_cancel_release", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("cancel_mask_enter", "lu_cancel_mask_enter", RtTy.Void, [], false),
+        rt_fn("cancel_mask_leave", "lu_cancel_mask_leave", RtTy.Void, [], false),
+        rt_fn("scope_open", "lu_scope_open", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("scope_unwound", "lu_scope_unwound", RtTy.Void, [RtTy.Ptr], false),
+        rt_fn("task_wait_c", "lu_hl_task_wait_c", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("task_cancelled", "lu_task_cancelled", RtTy.Bool, [], false),
+        rt_fn("task_check", "lu_task_check", RtTy.Void, [], false),
         rt_fn("scope_add3", "lu_hl_scope_add3", RtTy.Void, [RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("scope_take", "lu_scope_wait_panic", RtTy.Ptr, [RtTy.Ptr], false),
         rt_fn("mutex_lock_ok", "lu_mutex_lock", RtTy.Bool, [RtTy.Ptr, RtTy.I64], false),
@@ -500,6 +549,31 @@ fn shim_helpers() -> []str {
     c.push("    lu_free(names);\n")
     c.push("    return ok;\n")
     c.push("\}\n")
+    // The numbers (and bytes) a runtime function reads (`fs.stat`, `fs.read_bytes`), into the list of the IR.
+    c.push("static bool lu_hl_fs_stat(lu_str path, int64_t follow, void *list, lu_error *err) \{\n")
+    c.push("    int64_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_fs_stat(path, follow != 0, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], (int64_t)sizeof(int64_t));\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_file_read_bytes(int64_t h, lu_str path, int64_t max, void *list, lu_error *err) \{\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_file_read_bytes(h, path, max, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_fs_read_bytes(lu_str path, void *list, lu_error *err) \{\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_fs_read_bytes(path, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
 
     // The JSON buffer is laid out as a list, and a parser is a block of 64 bytes to the IR.
     c.push("_Static_assert(sizeof(lu_buf) == 24 && _Alignof(lu_buf) == 8 && offsetof(lu_buf, ptr) == 0 && offsetof(lu_buf, len) == 8, \"lu_buf does not have the layout of %lu_list\");\n")
@@ -522,7 +596,7 @@ fn shim_helpers() -> []str {
     // result goes), a lock fits the slot of a Mutex, and a budget or an atomic is
     // a value and a count.
     // (a scope of a program that unwinds has the word of `take` too)
-    c.push("#ifdef LU_UNWIND\n#define LU_LL_SCOPE_SIZE 48\n#else\n#define LU_LL_SCOPE_SIZE 40\n#endif\n")
+    c.push("#ifdef LU_UNWIND\n#define LU_LL_SCOPE_SIZE 64\n#else\n#define LU_LL_SCOPE_SIZE 40\n#endif\n")
     c.push("_Static_assert(sizeof(lu_scope) == LU_LL_SCOPE_SIZE && _Alignof(lu_scope) == 8, \"lu_scope does not have the layout of program.ll\");\n")
     c.push("_Static_assert(sizeof(lu_case) == 32 && _Alignof(lu_case) == 8 && offsetof(lu_case, send) == 0 && offsetof(lu_case, chan) == 8 && offsetof(lu_case, data) == 16 && offsetof(lu_case, ok) == 24, \"lu_case does not have the layout of program.ll\");\n")
     c.push("_Static_assert(sizeof(lu_lock_t) <= 96 && _Alignof(lu_lock_t) <= 8, \"program.ll gives the lock of a Mutex 96 bytes\");\n")
@@ -662,19 +736,27 @@ fn unwind_helpers() -> []str {
     c.push("static bool lu_hl_pan_mine(void) \{ return lu_pan_cur != NULL; \}\n")
     // The thread of a task: its panics are recorded from here on; and the end of its
     // body (`taken`: a task that panicked has no result, and nobody must drop its zeros).
-    c.push("static void lu_hl_task_enter(void) \{ lu_catchable = true; \}\n")
-    c.push("static void lu_hl_task_leave(void *slot, void *taken) \{\n")
+    c.push("static void lu_hl_task_enter(void *tok) \{ lu_catchable = true; lu_cancel_enter((lu_cancel *)tok); \}\n")
+    c.push("static void lu_hl_task_leave(void *slot, void *taken, void *tok_slot, void *failfast) \{\n")
     c.push("    if (!lu_pan_cur) return;\n")
-    c.push("    *(lu_panic_rec **)slot = lu_pan_take();\n")
+    c.push("    lu_panic_rec *r = lu_pan_take();\n")
+    c.push("    *(lu_panic_rec **)slot = r;\n")
     c.push("    *(uint8_t *)taken = 1;\n")
     c.push("    lu_caps_leave(lu_caps_base);\n")
     c.push("    lu_budget_leave(lu_budget_base);\n")
+    // A task spawned as a statement of a `scope` that panics cancels the others of the scope.
+    c.push("    lu_cancel *tok = *(lu_cancel **)tok_slot;\n")
+    c.push("    if (*(uint8_t *)failfast && r->kind == 0) lu_cancel_fire(tok->parent, LU_CANCEL_SIBLING);\n")
     c.push("\}\n")
+    c.push("static void *lu_hl_cancel_new(void) \{ return lu_cancel_new(lu_cancel_cur); \}\n")
+    // Whether the wait gave up: this task was cancelled before the awaited one ended.
+    c.push("static bool lu_hl_task_wait_c(void *done) \{ lu_task_wait_c((bool *)done); return !*(bool *)done; \}\n")
     c.push("static void lu_hl_pan_rethrow(void *p, int64_t line, int64_t in_scope) \{ lu_pan_rethrow(p, line, in_scope != 0); \}\n")
     c.push("static void lu_hl_scope_add3(void *s, void *done, void *task, void *release, void *take) \{\n")
     c.push("    lu_scope_add3(s, done, task, (void (*)(void *))release, (lu_panic_rec *(*)(void *))take);\n")
     c.push("\}\n")
     c.push("static void lu_hl_mutex_after(void *l) \{\n")
+    c.push("    lu_cancel_mask_leave();\n")
     c.push("    if (LU_PANICKING()) lu_mutex_poison(l);\n")
     c.push("    lu_mutex_unlock(l);\n")
     c.push("\}\n")

@@ -256,6 +256,7 @@ fn (g: mut LGen) discard(e: Expr) {
             } else if is_place_expr(g.info, e) {
                 // Reading a place does nothing.
             } else {
+                g.mark_failfast(e)
                 let v = g.ev(e)
                 if ll_scalar(t) == "" {
                     g.drop_at(v, t)

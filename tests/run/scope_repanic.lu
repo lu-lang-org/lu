@@ -1,6 +1,8 @@
 // panic: first task
 // A `scope` waits for all its tasks, even after one panicked, and then panics
 // with the first panic nobody saw (in spawn order); the others are reported.
+// (The handles are kept: a task spawned as a statement that panics cancels the others,
+// SPEC §9, "Cancellation", which `scope_failfast` covers.)
 import "std/time"
 
 fn main() {
@@ -10,14 +12,14 @@ fn main() {
     }
     print(probe.join() or err { 0 })
     scope {
-        spawn {
+        let slow = spawn {
             time.sleep(30)
             print("slow task done")
         }
-        spawn {
+        let first = spawn {
             panic("first task")
         }
-        spawn {
+        let second = spawn {
             time.sleep(10)
             panic("second task")
         }

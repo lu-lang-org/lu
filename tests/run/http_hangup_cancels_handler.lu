@@ -1,0 +1,50 @@
+// js: no, serves HTTP
+// wasm: no, serves HTTP
+// A client whose connection breaks cancels the handler that is still working for it: the
+// handler, blocked on a channel, stops at the receive (its drops run), and nothing is
+// written to the dead connection. The client here is a Python script that sends a request and
+// then resets the connection (end of file alone does not count: a client may shut its
+// sending side and wait for the answer, see `http_half_close.lu`).
+import "std/http"
+import "std/os"
+import "std/time"
+
+struct Guard {
+    name: str
+}
+
+fn (g: mut Guard) drop() {
+    print("drop {g.name}")
+}
+
+fn handle(req: Request) -> Response {
+    if req.path == "/hang" {
+        let g = Guard{ name: "handler" }
+        let gate = chan[int]()
+        let v = <-gate
+        return http.text(200, "late")
+    }
+    return http.text(200, "fine")
+}
+
+fn main() {
+    let server = spawn {
+        http.serve("127.0.0.1:18941", handle) or err { print("serve failed: {err.message()}") }
+    }
+    for attempt in 0..500 {
+        let body = http.get("http://127.0.0.1:18941/ok", []) or err {
+            time.sleep(10)
+            continue
+        }
+        print(body)
+        break
+    }
+    let script = "import socket,struct,time; s=socket.create_connection((\"127.0.0.1\",18941)); s.sendall(b\"GET /hang HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n\"); time.sleep(0.3); s.setsockopt(socket.SOL_SOCKET,socket.SO_LINGER,struct.pack(\"ii\",1,0)); s.close()"
+    let code = os.run("python3", ["-I", "-c", script]) or err { -1 }
+    print("client exit {code}")
+    time.sleep(400ms)
+    // The server serves on: the cancelled handler did not take anything with it.
+    print(http.get("http://127.0.0.1:18941/again", []) or err { err.message() })
+    server.cancel()
+    server.join() or err { print("server: {err.message()}") }
+}

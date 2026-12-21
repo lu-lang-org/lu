@@ -1,0 +1,27 @@
+// exit: 1
+// js: no, the fakes of effects are native only
+// wasm: no, `http` is not available in WebAssembly
+// A test is hermetic: a request that no fake answers, and a program that no fake
+// stands for, are panics that name the test and the request, whatever the code under
+// test does with errors. The other tests run on.
+import "std/fake"
+import "std/http"
+import "std/os"
+
+fn get(url: str) -> str {
+    return http.get(url, []) or err { "error: {err.message()}" }
+}
+
+test fn a_request_nothing_answers_panics() {
+    fake.http("GET", "https://api.test/known", 200, "ok")
+    assert_eq(get("https://api.test/known"), "ok")
+    let _ = get("https://api.test/unknown")
+}
+
+test fn a_program_nothing_stands_for_panics() {
+    let _ = os.run("echo", ["hello"]) or err { 0 }
+}
+
+test fn a_test_without_effects_is_not_affected() {
+    assert_eq(1 + 1, 2)
+}

@@ -1,0 +1,20 @@
+import "std/fs"
+import "std/log"
+
+// A `Logger` has no `drop`, so holding and dropping one needs no capability:
+// `scan` is limited to reading `data` and still compiles.
+fn scan(l: own Logger, n: int) -> int uses fs.read("data") {
+    let mine = l.with([log.int("n", n)])
+    mine.info("scanning", [])
+    let spare = mine.named("spare")
+    return n + 1
+}
+
+fn finish(l: own Logger) uses fs.read("data") {}
+
+fn main() {
+    let l = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.stdout()))
+    print(scan(l, 1))
+    finish(l)
+    print("dropped")
+}

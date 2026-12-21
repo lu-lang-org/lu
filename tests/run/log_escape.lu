@@ -1,0 +1,63 @@
+import "std/log"
+
+/// Prints a line, and says if it is one clean line: no line break, no control
+/// character, no DEL, no C1 control and no U+2028 or U+2029 in it.
+fn show(line: str) {
+    var clean = !line.contains("\n") && !line.contains("\r")
+    for c in [127, 128, 133, 159, 8232, 8233] {
+        if line.contains(chr(c)) {
+            clean = false
+        }
+    }
+    for i in 0..line.len() {
+        if line.byte(i) < 32 {
+            clean = false
+        }
+    }
+    print("{if clean { "ok" } else { "BROKEN" }} {line}")
+}
+
+fn logger(f: own LogFormatter) -> Logger {
+    return log.new(log.handler(f, log.to_fn(show))).level(LOG_TRACE)
+}
+
+fn all(name: str, f: fn(Logger)) {
+    print("-- {name}")
+    let o = LogOptions{ omit_time: true, level_names: {2: "ODD" + chr(10) + "LEVEL" + chr(8232)} }
+    f(logger(log.text(o.clone())))
+    f(logger(log.json_format(o.clone())))
+    f(logger(log.pretty(o.clone())))
+}
+
+fn main() -> ! {
+    // A `Json` value with line breaks and spaces goes on one line, in every format.
+    let spread = json("\{\n  \"a\": [1,\n 2],\n  \"b\": \"x y\", \"c\": \{ \"d\": null \}\n\}")?
+    all("json value", fn(l: Logger) {
+        l.info("json", [log.json("j", spread)])
+    })
+
+    // DEL, C1 controls, U+2028 and U+2029 in messages, keys, values, logger names and level names.
+    let bad = "a" + chr(127) + "b" + chr(133) + "c" + chr(128) + "d" + chr(159) + "e" + chr(8232) + "f" + chr(8233) + "g"
+    all("controls", fn(l: Logger) {
+        l.info(bad, [log.str("v", bad), log.str(bad, "v"), log.group("g" + chr(8232), [log.str("k", bad)])])
+        l.named(bad).warn("named", [])
+        l.emit(2, "custom level", [])
+    })
+
+    // The same inside the strings of a `Json` value.
+    let strange = json("\{\"x\": \"" + chr(8232) + chr(133) + chr(127) + "\"\}")?
+    all("json strings", fn(l: Logger) {
+        l.info("json strings", [log.json("j", strange)])
+    })
+
+    // The year has four digits: earlier and later moments are written as the first and last of them.
+    let t = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.stdout()))
+    t.info("years", [log.time("first", -62_167_219_200_000), log.time("before", -62_167_219_200_001), log.time("min", -9_000_000_000_000_000), log.time("last", 253_402_300_799_999), log.time("after", 253_402_300_800_000), log.time("max", 9_000_000_000_000_000)])
+
+    // Keys the record has of its own are written with `attr.` in front, at the top level.
+    all("reserved keys", fn(l: Logger) {
+        l.info("reserved", [log.str("msg", "m"), log.str("level", "l"), log.str("time", "t"), log.str("logger", "g"), log.str("untrusted", "u"), log.str("other", "o"), log.group("msg", [log.int("x", 1)])])
+        l.group("grp").info("not at the top", [log.str("msg", "m"), log.str("level", "l")])
+        l.info("dur", [log.dur("time", 1s)])
+    })
+}

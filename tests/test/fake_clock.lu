@@ -1,0 +1,194 @@
+// js: no, the fakes of effects are native only
+// The clock of a test: from `fake.clock` on, `time.now_ms`, `time.sleep` and the time
+// limits of scopes follow it. Time is virtual: a sleep does not wait, it ends when the clock
+// gets to the time it asked for, and the clock moves to the earliest of those times when
+// every task of the test is asleep or waiting. A time limit runs out when the clock gets
+// there, so a minute of budget takes no time.
+import "std/fake"
+import "std/time"
+
+test fn the_clock_starts_where_the_test_says_and_sleep_moves_it() {
+    fake.clock(1000)
+    assert_eq(time.now_ms(), 1000)
+    time.sleep(250)
+    assert_eq(time.now_ms(), 1250)
+    time.sleep(2s)
+    assert_eq(time.now_ms(), 3250)
+    fake.advance(10s)
+    assert_eq(time.now_ms(), 13250)
+    assert_eq(fake.now_ms(), 13250)
+}
+
+test fn a_long_sleep_takes_no_time() {
+    let start = time.now_ms()
+    fake.clock(0)
+    time.sleep(1h)
+    assert_eq(time.now_ms(), 3600000)
+    assert(time.now_ms() != start)
+}
+
+test fn a_time_limit_runs_out_with_the_fake_clock() {
+    fake.clock(0)
+    var left = 1
+    scope(Limits{ time: 5s }) {
+        budget.check() or err {
+            left = 0
+        }
+        assert_eq(left, 1)
+        time.sleep(3s)
+        assert_eq(budget.left_time() ?? 0s, 2s)
+        time.sleep(3s)
+        budget.check() or err {
+            left = 0
+        }
+    }
+    assert_eq(left, 0)
+}
+
+test fn a_task_waiting_in_a_scope_is_cancelled_by_the_time_limit() {
+    fake.clock(0)
+    var message = ""
+    scope(Limits{ time: 200ms }) {
+        let slow = spawn {
+            time.sleep(60s)
+            return 1
+        }
+        let r = slow.join() or err {
+            message = err.message()
+            0
+        }
+        assert_eq(r, 0)
+    }
+    assert(message.len() > 0)
+    assert(time.now_ms() < 120000)
+}
+
+test fn a_cancelled_task_stops_at_its_sleep() {
+    fake.clock(0)
+    let t = spawn {
+        time.sleep(60s)
+        return 1
+    }
+    t.cancel()
+    let r = t.join() or err { 0 - 1 }
+    assert_eq(r, 0 - 1)
+}
+
+test fn sleeps_at_the_same_time_share_the_time() {
+    fake.clock(0)
+    let a = spawn {
+        time.sleep(1s)
+        return time.now_ms()
+    }
+    let b = spawn {
+        time.sleep(1s)
+        return time.now_ms()
+    }
+    assert_eq(a.join() or err { 0 - 1 }, 1000)
+    assert_eq(b.join() or err { 0 - 1 }, 1000)
+    assert_eq(time.now_ms(), 1000)
+}
+
+test fn the_clock_reaches_the_earliest_time_first() {
+    fake.clock(0)
+    let slow = spawn {
+        time.sleep(10s)
+        return time.now_ms()
+    }
+    let fast = spawn {
+        time.sleep(1s)
+        return time.now_ms()
+    }
+    assert_eq(slow.join() or err { 0 - 1 }, 10000)
+    assert_eq(fast.join() or err { 0 - 1 }, 1000)
+    assert_eq(time.now_ms(), 10000)
+}
+
+test fn a_task_that_sleeps_again_starts_from_the_time_it_woke_at() {
+    fake.clock(100)
+    let t = spawn {
+        time.sleep(1s)
+        let first = time.now_ms()
+        time.sleep(2s)
+        return first * 10000 + time.now_ms()
+    }
+    let other = spawn {
+        time.sleep(1500ms)
+        return time.now_ms()
+    }
+    assert_eq(other.join() or err { 0 - 1 }, 1600)
+    assert_eq(t.join() or err { 0 - 1 }, 1100 * 10000 + 3100)
+}
+
+test fn the_test_sleeping_waits_for_the_tasks_that_run() {
+    fake.clock(0)
+    let t = spawn {
+        time.sleep(3s)
+        return time.now_ms()
+    }
+    time.sleep(1s)
+    assert_eq(time.now_ms(), 1000)
+    time.sleep(5s)
+    assert_eq(time.now_ms(), 6000)
+    assert_eq(t.join() or err { 0 - 1 }, 3000)
+}
+
+test fn advance_wakes_the_sleepers_it_reaches() {
+    fake.clock(0)
+    let t = spawn {
+        time.sleep(10s)
+        return time.now_ms()
+    }
+    time.sleep(1ms)
+    fake.advance(10s)
+    assert_eq(t.join() or err { 0 - 1 }, 10001)
+}
+
+test fn a_task_left_sleeping_does_not_hold_the_test() {
+    fake.clock(0)
+    let t = spawn {
+        time.sleep(1h)
+        return 1
+    }
+}
+
+test fn a_scope_opened_before_the_clock_runs_out_on_it() {
+    var hit = 0
+    scope(Limits{ time: 5s }) {
+        fake.clock(0)
+        time.sleep(10s)
+        budget.check() or err {
+            hit = 1
+        }
+    }
+    assert_eq(hit, 1)
+}
+
+test fn a_scope_opened_before_a_clock_that_starts_far_on() {
+    var hit = 0
+    scope(Limits{ time: 5s }) {
+        fake.clock(1000000)
+        time.sleep(2s)
+        budget.check() or err {
+            hit = 2
+        }
+        assert_eq(hit, 0)
+        assert_eq(budget.left_time() ?? 0s, 3s)
+        time.sleep(4s)
+        budget.check() or err {
+            hit = 1
+        }
+    }
+    assert_eq(hit, 1)
+}
+
+test fn a_test_without_a_fake_clock_sees_the_real_one() {
+    let a = time.now_ms()
+    assert(a > 1000000000)
+    fake.clock(5)
+    assert_eq(time.now_ms(), 5)
+}
+
+test fn the_clock_of_one_test_is_not_the_clock_of_another() {
+    assert(time.now_ms() > 1000000000)
+}

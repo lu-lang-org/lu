@@ -1,0 +1,244 @@
+// js: no, the fakes of effects are native only
+// Every operation of `std/fs` works on the fake file system of a test: in memory, with the
+// errors of the real ones, and nothing of it reaches the disk.
+import "std/fake"
+import "std/fs"
+import "std/log"
+
+fn open_error(path: str) -> str {
+    let f = fs.open(path) or err {
+        return err.message()
+    }
+    return "opened {f.path()}"
+}
+
+fn metadata_error(path: str) -> str {
+    let m = fs.metadata(path) or err {
+        return err.message()
+    }
+    return "found {m.size}"
+}
+
+fn temp_error(dir: str) -> str {
+    let p = fs.make_temp(dir, "x-") or err {
+        return err.message()
+    }
+    return p
+}
+
+fn line_of(f: mut File, max: int) -> str {
+    if max == 0 {
+        let l = f.read_line() or err {
+            return err.message()
+        }
+        return l ?? "end"
+    }
+    let l = f.read_line_max(max) or err {
+        return err.message()
+    }
+    return l ?? "end"
+}
+
+fn text_of(f: mut File, n: int) -> str {
+    let t = f.read(n) or err {
+        return err.message()
+    }
+    return t
+}
+
+fn write_to(f: mut File, text: str) -> str {
+    f.write(text) or err {
+        return err.message()
+    }
+    return "written"
+}
+
+test fn append_and_bytes() -> ! {
+    fake.dir("w")
+    fs.append_file("w/log.txt", "a")?
+    fs.append_file("w/log.txt", "b")?
+    assert_eq(fs.read_file("w/log.txt")?, "ab")
+    fs.write_bytes("w/raw.bin", [104, 105])?
+    assert_eq(fs.read_bytes("w/raw.bin")?.len(), 2)
+    assert_eq(fs.read_file("w/raw.bin")?, "hi")
+    var why = ""
+    fs.append_file("nowhere/x", "a") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot write `nowhere/x`"))
+}
+
+test fn directories() -> ! {
+    fake.dir("base")
+    fs.create_dir("base/one")?
+    fs.create_dir_all("base/two/three/four")?
+    assert(fs.exists("base/two/three"))
+    assert_eq(fs.list_dir("base")?.join(","), "one,two")
+    var why = ""
+    fs.create_dir("base/one") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot create `base/one`"))
+    fs.create_dir("base/x/y") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot create `base/x/y`"))
+    fs.create_dir_all("base/two/three")?
+    fake.file("base/f", "x")
+    fs.create_dir_all("base/f/g") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot create `base/f/g`"))
+}
+
+test fn removing() -> ! {
+    fake.file("t/a.txt", "a")
+    fake.file("t/sub/b.txt", "b")
+    fs.remove("t/a.txt")?
+    assert(!fs.exists("t/a.txt"))
+    var why = ""
+    fs.remove("t/sub") or err {
+        why = err.message()
+    }
+    assert_eq(why, "cannot remove `t/sub`: it is a directory (use `fs.remove_dir` or `fs.remove_all`)")
+    fs.remove_dir("t/sub") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot remove `t/sub`: "))
+    assert(why.contains("not empty"))
+    fs.remove_dir("t/sub/b.txt") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot remove `t/sub/b.txt`"))
+    fs.remove("t/sub/b.txt")?
+    fs.remove_dir("t/sub")?
+    assert(!fs.exists("t/sub"))
+    fake.file("deep/x/y/z.txt", "z")
+    fs.remove_all("deep")?
+    assert(!fs.exists("deep"))
+    fs.remove_all("deep")?
+    fs.remove_all(".") or err {
+        why = err.message()
+    }
+    assert_eq(why, "cannot remove `.`: it is the root, `.` or `..`")
+    fs.remove("never") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot remove `never`"))
+}
+
+test fn renaming_and_copying() -> ! {
+    fake.file("src/a.txt", "a")
+    fake.file("src/sub/b.txt", "b")
+    fs.rename("src/a.txt", "src/c.txt")?
+    assert(!fs.exists("src/a.txt"))
+    assert_eq(fs.read_file("src/c.txt")?, "a")
+    fs.rename("src/sub", "moved")?
+    assert_eq(fs.read_file("moved/b.txt")?, "b")
+    assert(!fs.exists("src/sub"))
+    fs.copy_file("src/c.txt", "copy.txt")?
+    assert_eq(fs.read_file("copy.txt")?, "a")
+    assert_eq(fs.read_file("src/c.txt")?, "a")
+    var why = ""
+    fs.rename("nothing", "x") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot rename `nothing`"))
+    fs.copy_file("moved", "m2") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot copy `moved`"))
+    fs.rename("copy.txt", "missing_dir/x") or err {
+        why = err.message()
+    }
+    assert(why.starts_with("cannot rename `copy.txt`"))
+}
+
+test fn temporary_files_are_in_memory_and_numbered() -> ! {
+    fake.dir("tmp")
+    let a = fs.make_temp("tmp", "p-")?
+    let b = fs.make_temp("tmp", "p-")?
+    let d = fs.make_temp_dir("tmp", "q-")?
+    assert_eq(a, "tmp/p-000000000001")
+    assert_eq(b, "tmp/p-000000000002")
+    assert_eq(d, "tmp/q-000000000003")
+    assert(fs.exists(a))
+    assert(fs.metadata(d)?.kind == FileKind.Dir)
+    assert(temp_error("nowhere").starts_with("cannot create `nowhere`"))
+    let t = fs.make_temp(fs.temp_dir(), "lu-")?
+    assert(fs.exists(t))
+}
+
+test fn metadata_says_what_the_fake_has() -> ! {
+    fake.clock(5000)
+    fake.file("m/a.txt", "hello")
+    fake.dir("m/d")
+    let f = fs.metadata("m/a.txt")?
+    assert(f.kind == FileKind.File)
+    assert_eq(f.size, 5)
+    assert_eq(f.modified_ms, 5000)
+    assert(fs.metadata("m/d")?.kind == FileKind.Dir)
+    assert(fs.link_metadata("m/a.txt")?.kind == FileKind.File)
+    fake.advance(1s)
+    fs.append_file("m/a.txt", "!")?
+    let g = fs.metadata("m/a.txt")?
+    assert_eq(g.size, 6)
+    assert_eq(g.modified_ms, 6000)
+    assert(metadata_error("m/none").starts_with("cannot inspect `m/none`"))
+}
+
+test fn files_are_written_and_read_through_handles() -> ! {
+    fake.dir("h")
+    var out = fs.create("h/data.txt")?
+    out.write("one\r\ntwo\n")?
+    out.write_bytes([116, 104, 114, 101, 101])?
+    out.flush()?
+    out.sync()?
+    assert_eq(line_of(mut out, 0), "cannot read `h/data.txt`: the file is open for writing")
+    out.close()?
+    assert_eq(write_to(mut out, "late"), "cannot write `h/data.txt`: the file is closed")
+    assert_eq(fs.read_file("h/data.txt")?, "one\r\ntwo\nthree")
+    var f = fs.open("h/data.txt")?
+    assert_eq(line_of(mut f, 0), "one")
+    assert_eq(line_of(mut f, 0), "two")
+    assert_eq(line_of(mut f, 0), "three")
+    assert_eq(line_of(mut f, 0), "end")
+    f.close()?
+    var g = fs.open("h/data.txt")?
+    assert_eq(g.read(3)?, "one")
+    assert_eq(g.read_bytes(2)?.len(), 2)
+    assert_eq(write_to(mut g, "x"), "cannot write `h/data.txt`: the file is open for reading")
+    assert_eq(text_of(mut g, 0), "cannot read `h/data.txt`: the count must be positive")
+    var h = fs.open("h/data.txt")?
+    assert_eq(line_of(mut h, 2), "cannot read `h/data.txt`: the line is longer than 2 bytes")
+    assert_eq(line_of(mut h, 5), "two")
+    var add = fs.open_append("h/data.txt")?
+    add.write("\nfour")?
+    add.close()?
+    assert_eq(fs.read_file("h/data.txt")?.len(), 19)
+    assert(open_error("h/none.txt").starts_with("cannot open `h/none.txt`"))
+    assert(open_error("h").starts_with("cannot open `h`"))
+    var fresh = fs.create("h/data.txt")?
+    fresh.close()?
+    assert_eq(fs.read_file("h/data.txt")?, "")
+}
+
+test fn a_log_written_to_a_file_stays_in_memory() -> ! {
+    fake.dir("logs")
+    let file = Mutex(fs.open_append("logs/app.log")?)
+    let l = log.new(log.handler(log.text(LogOptions{ omit_time: true }), log.to_fn(fn(line: str) {
+        file.with(fn(f: mut File) {
+            f.write("{line}\n") or err {}
+        })
+    })))
+    l.info("started", [log.str("who", "test")])
+    l.warn("careful", [])
+    file.with(fn(f: mut File) {
+        f.flush() or err {}
+    })
+    let text = fs.read_file("logs/app.log")?
+    assert_eq(text.split("\n").len(), 3)
+    assert(text.contains("started"))
+    assert(text.contains("careful"))
+    assert_eq(fake.written("logs/app.log") ?? "none", text)
+}

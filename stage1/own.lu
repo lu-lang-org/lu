@@ -593,8 +593,15 @@ fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
                     }
                 }
             }
+            // The items of an iterator are owned too: `next` gives them away.
+            let iter_t = untrusted_inner(o.info.ty(iter))
+            let is_arr = match iter_t {
+                Array(n, it) => true
+                _ => false
+            }
+            let advanced = !is_list(iter_t) && !is_arr && !is_bad(iter_t)
             if name != "_" {
-                let access = if owned || received { Access.Owned } else if mutable { Access.MutParam } else { Access.LoopVar }
+                let access = if owned || received || advanced { Access.Owned } else if mutable { Access.MutParam } else { Access.LoopVar }
                 o.declare(name, name_span.start, o.local_ty(name_span), access)
             }
         }

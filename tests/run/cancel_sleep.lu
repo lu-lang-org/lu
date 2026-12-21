@@ -1,0 +1,32 @@
+// A task that sleeps stops when it is cancelled: the 60 seconds are not waited for, and
+// `select` with a long `after` case is a cancellation point too.
+import "std/time"
+
+fn main() {
+    let start = time.now_ms()
+    let t = spawn {
+        time.sleep(60s)
+        return 1
+    }
+    let u = spawn {
+        let ch = chan[int]()
+        select {
+            v = <-ch => print("not reached")
+            after(60000) => print("not reached either")
+        }
+        return 2
+    }
+    time.sleep(50ms)
+    t.cancel()
+    u.cancel()
+    let a = t.join() or err {
+        print("sleep: {err.message()}")
+        0
+    }
+    let b = u.join() or err {
+        print("select: {err.message()}")
+        0
+    }
+    print("results {a} {b}")
+    print("fast: {time.now_ms() - start < 10000}")
+}

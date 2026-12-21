@@ -1,0 +1,42 @@
+// std/filepath: lexical helpers for `/`-separated paths. Pure, so they run everywhere.
+import "std/filepath"
+
+fn row(name: str, a: str, result: str) {
+    print("{name}({a}) = [{result}]")
+}
+
+fn main() {
+    // join: an absolute second part wins, one slash between the parts.
+    print("[{filepath.join("a", "b")}]")
+    print("[{filepath.join("a/", "b")}]")
+    print("[{filepath.join("a//", "b")}]")
+    print("[{filepath.join("/", "b")}]")
+    print("[{filepath.join("a", "/b")}]")
+    print("[{filepath.join("", "b")}]")
+    print("[{filepath.join("a", "")}]")
+    print("[{filepath.join("", "")}]")
+    print("[{filepath.join("a/b", "../c")}]")
+
+    for p in ["a/b.txt", "/", "", "a", "a/", "/a", "a//b//", "///", "a/b/c.tar.gz", ".", "..", "x/."] {
+        row("base", p, filepath.base(p))
+    }
+    for p in ["a/b", "b", "/b", "/", "", "a/", "a//b/", "a/./b", "/a/b/c", "../x", "a/b/.."] {
+        row("dir", p, filepath.dir(p))
+    }
+    for p in ["a.tar.gz", ".bashrc", "a/b.txt", "noext", "a.", "x/.hidden", ".a.b", "dir.d/file", "..", ".", "a/b.c/", "/"] {
+        row("ext", p, filepath.ext(p))
+        row("stem", p, filepath.stem(p))
+    }
+    for p in ["/a", "a", "", ".", "./a", "../a", "/"] {
+        print("is_abs({p}) = {filepath.is_abs(p)}")
+    }
+    for p in ["", ".", "..", "/", "//", "a//b", "a/./b/.", "a/b/..", "a/..", "a/../..", "../a", "../../a/b/../c", "/..", "/../a", "/a/../../b", "a/b/../../..", "./", "a/", "/a/b/", "x/y/../z/./w"] {
+        row("normalize", p, filepath.normalize(p))
+    }
+
+    // Splitting and joining again gives the same path (for clean ones).
+    let p = "/srv/app/data/report.final.csv"
+    let rebuilt = filepath.join(filepath.dir(p), filepath.stem(p) + filepath.ext(p))
+    print(rebuilt == p)
+    print(filepath.join(filepath.dir(p), "other.txt"))
+}

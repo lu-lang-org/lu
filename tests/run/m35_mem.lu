@@ -1,0 +1,40 @@
+import "std/mem"
+
+fn main() -> ! {
+    // 1. Generational Arena[str]
+    var arena: Arena[str] = mem.arena()
+    let s1 = arena.alloc("alpha")
+    let s2 = arena.alloc("beta")
+    print(arena.get(s1) ?? "missing")
+    print(arena.len())
+    arena.set(s2, "gamma")
+    print(arena.get(s2) ?? "missing")
+    arena.reset()
+    print(arena.get(s1) ?? "stale")
+    let s3 = arena.alloc("reused")
+    print(arena.get(s3) ?? "missing")
+
+    // 2. Free-list Pool[int]
+    var pool: Pool[int] = mem.pool()
+    let p1 = pool.alloc(100)
+    let p2 = pool.alloc(200)
+    print(pool.live())
+    print(pool.free(p1))
+    print(pool.get(p1) ?? -1)
+    let p3 = pool.alloc(300)
+    print(p3.index)
+    print(pool.get(p3) ?? -1)
+    print(pool.get(p2) ?? -1)
+
+    // 3. Contiguous ByteArena
+    var ba = mem.byte_arena(32)
+    let off1 = ba.alloc(5) ?? -1
+    ba.write(off1, "hello".bytes())
+    let off2 = ba.alloc(5) ?? -1
+    ba.write(off2, "world".bytes())
+    print(off2)
+    print(ba.slice(off1, 5).to_str()?)
+    print(ba.slice(off2, 5).to_str()?)
+    ba.reset()
+    print(ba.remaining())
+}

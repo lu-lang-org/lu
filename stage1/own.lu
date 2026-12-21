@@ -889,8 +889,9 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             o.block(body)
             o.scope_borrows.pop()
         }
+        // Its value is the last expression's, taken like a branch's.
         Unsafe(body) => {
-            o.block(body)
+            o.value_block(body, consume)
         }
         Select(arms) => {
             // Every channel and value is evaluated first; a value to send may

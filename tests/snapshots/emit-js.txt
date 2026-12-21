@@ -100910,6 +100910,70 @@ error: `std/fake` is only available under `lu test`
   = help: fakes are for tests: put the test in a `*_test.lu` file, which only `lu test` builds
 
 1 error found
+=== tests/errors/ffi_extern_value.lu (exit 1)
+--- stderr
+error: `system` is an extern "C" function, so it cannot be used as a value
+  --> tests/errors/ffi_extern_value.lu:6:13
+  = help: wrap it in a closure that calls it: `fn(...) { unsafe { system(...) } }`
+
+1 error found
+=== tests/errors/ffi_in_js.lu (exit 1)
+--- stderr
+error: the program has no `main` function
+  --> tests/errors/ffi_in_js.lu:1:1
+  = help: add `fn main() { }` (or `fn browser() { }` for a program that only runs in the browser)
+
+1 error found
+=== tests/errors/ffi_mut_param.lu (exit 1)
+--- stderr
+error: an extern "C" parameter cannot be `mut`
+  --> tests/errors/ffi_mut_param.lu:3:19
+  = help: C gets a copy of the value: write `x: int`
+
+1 error found
+=== tests/errors/ffi_own_param.lu (exit 1)
+--- stderr
+error: an extern "C" parameter cannot be `own`
+  --> tests/errors/ffi_own_param.lu:3:20
+  = help: C gets a copy of the value: write `s: str`
+
+1 error found
+=== tests/errors/ffi_tool_way_out.lu (exit 1)
+--- stderr
+error: this agent has the lethal trifecta: untrusted input from `read_page`, private data from `read_key`, and a way out through `ring`
+  --> tests/errors/ffi_tool_way_out.lu:34:81
+  = help: require a person with `ai.tool(ring).needs_approval()`, or split the agent so that the one that reads has no way out
+note: `ring` can send data out: `uses ffi`
+  --> tests/errors/ffi_tool_way_out.lu:20:33
+
+1 error found
+=== tests/errors/ffi_untrusted_arg.lu (exit 1)
+--- stderr
+error: `system` is called with untrusted data, so it must be pure, but it may call C foreign functions
+  --> tests/errors/ffi_untrusted_arg.lu:7:22
+  = help: move the effect out of `system`, or check the data before the call
+note: `system` is an `extern "C"` function
+  --> tests/errors/ffi_untrusted_arg.lu:3:15
+
+1 error found
+=== tests/errors/ffi_untrusted_map.lu (exit 1)
+--- stderr
+error: the function given to `map` is called with untrusted data, so it must be pure, but it may call C foreign functions
+  --> tests/errors/ffi_untrusted_map.lu:7:19
+  = help: move the effect out of the function given to `map`, or check the data before the call
+note: `system` is called here
+  --> tests/errors/ffi_untrusted_map.lu:8:26
+
+1 error found
+=== tests/errors/ffi_untrusted_wrapper.lu (exit 1)
+--- stderr
+error: `run_it` is called with untrusted data, so it must be pure, but it may call C foreign functions
+  --> tests/errors/ffi_untrusted_wrapper.lu:12:13
+  = help: move the effect out of `run_it`, or check the data before the call
+note: `system` is called here
+  --> tests/errors/ffi_untrusted_wrapper.lu:6:22
+
+1 error found
 === tests/errors/fs_file_browser.lu (exit 1)
 --- stderr
 error: `File` has a `drop` method, which the browser cannot run
@@ -128479,6 +128543,57 @@ function f_main() {
 
 $main(function* () { return f_main(); }, false);
 })();
+=== tests/run/ffi_denied.lu (exit 1)
+--- stderr
+error: the extern "C" function `puts` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_denied.lu:13:26
+
+1 error found
+=== tests/run/ffi_names.lu (exit 1)
+--- stderr
+error: the extern "C" function `puts` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:17:9
+
+error: the extern "C" function `puts` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:18:9
+
+error: the extern "C" function `strlen` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:20:20
+
+error: the extern "C" function `labs` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:21:20
+
+error: the extern "C" function `isatty` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:22:20
+
+error: the extern "C" function `toupper` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:23:20
+
+error: the extern "C" function `getenv` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:24:20
+
+error: the extern "C" function `strstr` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_names.lu:26:20
+
+8 errors found
+=== tests/run/ffi_refusals.lu (exit 1)
+--- stderr
+error: the extern "C" function `puts` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_refusals.lu:40:26
+
+error: the extern "C" function `puts` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_refusals.lu:16:22
+
+error: the extern "C" function `atoi` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_refusals.lu:47:22
+
+error: the extern "C" function `getenv` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_refusals.lu:52:22
+
+error: the extern "C" function `atoi` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/ffi_refusals.lu:58:26
+
+5 errors found
 === tests/run/filepath.lu (exit 0)
 // Generated by lu, the Lu compiler. Do not edit.
 (function () {
@@ -148610,14 +148725,7 @@ function f_defer_order(l_early_16) {
 
 $main(function* () { return f_main(); }, false);
 })();
-=== tests/run/m22b_tuples_arrays.lu (exit 1)
---- stderr
-internal error: the expansion of generics produced invalid code (this is a lu bug)
-error: type `[3]int` has no method `next`
-  --> tests/run/m22b_tuples_arrays.lu:13:14
-
-1 error found
-=== tests/run/m24_ffi.lu (exit 0)
+=== tests/run/m22b_tuples_arrays.lu (exit 0)
 // Generated by lu, the Lu compiler. Do not edit.
 (function () {
 "use strict";
@@ -148625,47 +148733,77 @@ error: type `[3]int` has no method `next`
 
 
 function f_main() {
-    let t1;
-        t1 = f_abs(-42);
-    const l_a_2 = t1;
-    $print(String(l_a_2));
-    $print(String(f_safe_cmp__guard("abc", "abc")));
-    const l_sub_3 = $slice("prefix:12345", 7, 12, "tests/run/m24_ffi.lu:19");
-    let t4;
-        t4 = f_atoi(l_sub_3);
-    const l_parsed_5 = t4;
-    $print(String(l_parsed_5));
-    let t6;
-        t6 = f_atof("3.5");
-    const l_f_7 = t6;
-    $print($fstr(l_f_7));
-    let t8;
-        const l_x_9 = -7;
-        t8 = $iadd(f_abs(l_x_9), 3, -2147483648, 2147483647, "tests/run/m24_ffi.lu:26");
-    const l_block_val_10 = t8;
-    $print(String(l_block_val_10));
+    const l_p_1 = f_divmod(17, 5);
+    $print((String(l_p_1[0]) + " " + String(l_p_1[1])));
+    const t2 = f_divmod(23, 4);
+    const l_q_3 = t2[0];
+    const l_r_4 = t2[1];
+    $print((String(l_q_3) + " " + String(l_r_4)));
+    const t5 = f_make_pair("hi", 7);
+    const l_msg_6 = t5[0];
+    $print(l_msg_6);
+    const l_triple_7 = [42, 3.5, "ok"];
+    const t8 = l_triple_7;
+    const l_tb_9 = t8[0];
+    const l_tf_10 = t8[1];
+    const l_ts_11 = t8[2];
+    $print((String(l_tb_9) + " " + $fstr(l_tf_10) + " " + l_ts_11));
+    let l_arr_12 = [10, 20, 30];
+    $print((String(3) + " " + String(false) + " " + String($at(l_arr_12, 0, "tests/run/m22b_tuples_arrays.lu:37")) + " " + String($at(l_arr_12, 2, "tests/run/m22b_tuples_arrays.lu:37"))));
+    $set_at(l_arr_12, 1, 25, "tests/run/m22b_tuples_arrays.lu:38");
+    $print(String(f_sum3(l_arr_12)));
+    const t13 = l_arr_12;
+    for (let t14 = 0; t14 < t13.length; t14++) {
+        let l_x_15 = t13[t14];
+        try {
+            l_x_15 = $add(l_x_15, 1, "tests/run/m22b_tuples_arrays.lu:43");
+        } finally { t13[t14] = l_x_15; }
+    }
+    $print((String($at(l_arr_12, 0, "tests/run/m22b_tuples_arrays.lu:45")) + " " + String($at(l_arr_12, 1, "tests/run/m22b_tuples_arrays.lu:45")) + " " + String($at(l_arr_12, 2, "tests/run/m22b_tuples_arrays.lu:45"))));
+    const l_names_16 = ["alpha", "beta"];
+    const l_names2_17 = l_names_16;
+    $print(($at(l_names_16, 0, "tests/run/m22b_tuples_arrays.lu:50") + " " + $at(l_names2_17, 1, "tests/run/m22b_tuples_arrays.lu:50")));
 }
 
-function lu_fn_abs() { throw new Error("extern \"C\" FFI is not supported in JavaScript"); }
-function f_safe_cmp__guard(l_a_11, l_b_12) {
-    $caps_push("safe_cmp", ["ffi"]);
-    const l_r_13 = f_safe_cmp(l_a_11, l_b_12);
-    $caps_pop();
-    return l_r_13;
+function f_divmod(l_a_18, l_b_19) {
+    return [$div(l_a_18, l_b_19, "tests/run/m22b_tuples_arrays.lu:4"), $rem(l_a_18, l_b_19, "tests/run/m22b_tuples_arrays.lu:4")];
 }
 
-function lu_fn_atoi() { throw new Error("extern \"C\" FFI is not supported in JavaScript"); }
-function lu_fn_atof() { throw new Error("extern \"C\" FFI is not supported in JavaScript"); }
-function f_safe_cmp(l_a_14, l_b_15) {
-    let t16;
-        t16 = f_strcmp(l_a_14, l_b_15);
-    return t16;
+function f_make_pair(l_s_20, l_n_21) {
+    return [(l_s_20 + "!"), $mul(l_n_21, 2, "tests/run/m22b_tuples_arrays.lu:8")];
 }
 
-function lu_fn_strcmp() { throw new Error("extern \"C\" FFI is not supported in JavaScript"); }
+function f_sum3(l_xs_22) {
+    let l_total_23 = 0;
+    const t24 = l_xs_22;
+    for (let t25 = 0; t25 < t24.length; t25++) {
+        const l_x_26 = t24[t25];
+        l_total_23 = $add(l_total_23, l_x_26, "tests/run/m22b_tuples_arrays.lu:14");
+    }
+    return l_total_23;
+}
+
 
 $main(function* () { return f_main(); }, false);
 })();
+=== tests/run/m24_ffi.lu (exit 1)
+--- stderr
+error: the extern "C" function `abs` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/m24_ffi.lu:16:22
+
+error: the extern "C" function `atoi` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/m24_ffi.lu:20:27
+
+error: the extern "C" function `atof` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/m24_ffi.lu:22:22
+
+error: the extern "C" function `abs` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/m24_ffi.lu:26:9
+
+error: the extern "C" function `strcmp` is not available in JavaScript (FFI needs a native or WebAssembly build)
+  --> tests/run/m24_ffi.lu:11:9
+
+5 errors found
 === tests/run/m27_pool_and_http.lu (exit 1)
 --- stderr
 error: `http.serve_n` is not available in the browser
@@ -151454,6 +151592,64 @@ function f_Ui__void(l_tag_73) {
         }
     }
     return false;
+}
+
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/unsafe_values.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_x_1 = f_mk(1);
+    let t2;
+        t2 = l_x_1;
+    const l_y_3 = t2;
+    $print(l_x_1);
+    $print(l_y_3);
+    const l_p_4 = ({ name: f_mk(2) });
+    let t5;
+        t5 = l_p_4.name;
+    const l_q_6 = t5;
+    $print(l_q_6);
+    $print(l_p_4.name);
+    const l_a_7 = f_mk(3);
+    let t8;
+        t8 = l_a_7;
+    $print(t8);
+    $print(l_a_7);
+    const l_b_9 = [f_mk(4)];
+    let t10;
+        t10 = l_b_9;
+    const l_c_11 = t10;
+    $print($at(l_c_11, 0, "tests/run/unsafe_values.lu:29"));
+    let t12;
+        t12 = f_mk(5);
+    $print(f_keep(t12));
+    let t13;
+        t13 = f_mk(6);
+    let t14;
+        t14 = l_x_1;
+    $print((t13 + t14));
+    let t15;
+        t15 = f_mk(7);
+    for (let l_i_16 = 0; l_i_16 < 3; l_i_16++) {
+        let t17;
+            t17 = f_mk(l_i_16);
+        $print(String($len(t17)));
+    }
+}
+
+function f_mk(l_n_18) {
+    return ("n" + String(l_n_18));
+}
+
+function f_keep(l_s_19) {
+    return l_s_19;
 }
 
 

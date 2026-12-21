@@ -1,6 +1,6 @@
 // Untrusted data and agents (SPEC §10, "Untrusted data"). A **source** is a tool
 // whose result has `Untrusted` in it, a **way out** is a tool whose `uses`
-// clause can send data out or act on the world (`net`, `fs.write`, `process`),
+// clause can send data out or act on the world (`net`, `fs.write`, `process`, `ffi`),
 // and **private data** comes in through `fs.read`, `fs.write` and `env`. An
 // agent that has a source and a way out without `.needs_approval()` can be made
 // to act on what it reads, so it does not compile; with private data too, the
@@ -15,7 +15,7 @@
 
 /// Capabilities that can send data out of the program or act on the world.
 fn is_way_out_cap(c: Capability) -> bool {
-    return c.kind == "net" || c.kind == "fs.write" || c.kind == "process"
+    return c.kind == "net" || c.kind == "fs.write" || c.kind == "process" || c.kind == "ffi"
 }
 
 /// Capabilities that bring private data in (`fs.write` also reads).

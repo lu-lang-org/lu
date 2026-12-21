@@ -721,6 +721,7 @@ fn owned_rvalue(info: Info, e: Expr) -> bool {
         If(binding, cond, then, otherwise) => block_owned(info, then) && else_owned(info, otherwise)
         Match(scrutinee, arms) => arms_owned(info, arms)
         TryCatch(body, binding, handler) => block_owned(info, body) && block_owned(info, handler)
+        Unsafe(body) => block_owned(info, body)
         _ => false
     }
 }

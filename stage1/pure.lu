@@ -804,6 +804,10 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
                     }
                     w.fail("may {effect_doing(effect)}", note, at)
                 }
+                // C can do anything: a call leaves the program.
+                if f.is_extern {
+                    w.fail("may {effect_doing(FFI)}", "`{f.name}` is an `extern \"C\"` function", f.name_span.start)
+                }
                 w.block(f.body)
                 var params: []ParamSig = []
                 var recv_mode = Mode.Read

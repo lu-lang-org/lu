@@ -1,0 +1,8 @@
+// error: the extern "C" function `abs` is not available in JavaScript
+// mode: test-js
+
+extern "C" fn abs(x: i32) -> i32
+
+test fn c_is_called() {
+    assert(unsafe { abs(-3) } == 3)
+}

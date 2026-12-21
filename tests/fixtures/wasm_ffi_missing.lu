@@ -1,0 +1,6 @@
+// WASI libc has no `system`: the module does not link.
+extern "C" fn system(cmd: str) -> i32
+
+fn main() {
+    let r = unsafe { system("true") }
+}

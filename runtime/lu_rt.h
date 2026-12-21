@@ -2169,7 +2169,7 @@ static lu_caps *lu_caps_deny_res(lu_caps *top, const char *kind, lu_str value, c
             bool is = (int64_t)strlen(kind) == klen && memcmp(item.ptr, kind, (size_t)klen) == 0;
             if (strcmp(kind, "net") == 0) allowed = is && lu_host_matches(arg, lu_url_host(value));
             else if (strcmp(kind, "env") == 0) allowed = is && lu_name_matches(arg, value);
-            else if (strcmp(kind, "exit") == 0) allowed = is;
+            else if (strcmp(kind, "exit") == 0 || strcmp(kind, "ffi") == 0) allowed = is;
             else if (strcmp(kind, "process") == 0)
                 allowed = is && ((arg.len == 1 && arg.ptr[0] == '*') || (arg.len == value.len && memcmp(arg.ptr, value.ptr, (size_t)arg.len) == 0));
             else if (strcmp(kind, "fs.read") == 0) {
@@ -2191,6 +2191,55 @@ static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const 
     m.len = snprintf((char *)m.ptr, (size_t)n, "`%.*s` is not allowed to %s `%.*s`: its `uses` clause needs %s", (int)c->fn.len,
                      (const char *)c->fn.ptr, what, (int)value.len, (const char *)value.ptr, cap);
     return (lu_error){m};
+}
+
+/* ------------------------------------------------------------------- FFI */
+/*
+ * An `extern "C"` function is declared under a private C name bound to the real
+ * symbol, so it never clashes with the system headers, the C keywords or the
+ * runtime. A call has no error channel: what it cannot do panics. The generated
+ * code asks, in this order, `lu_ffi_allowed`, `lu_ffi_arg` for each `str`, and
+ * `lu_ffi_result` for a `str` result, and does not call C after a refusal.
+ */
+#define LU_STRINGIFY_(x) #x
+#define LU_STRINGIFY(x) LU_STRINGIFY_(x)
+#define LU_SYMBOL(name) LU_STRINGIFY(__USER_LABEL_PREFIX__) name
+
+/* Panics with `msg`, which dies here. False, for the caller to return. */
+static bool lu_ffi_refuse(lu_str msg, int64_t line) {
+    lu_panic_str(msg, line);
+    return (lu_str_release(msg), false);
+}
+
+/* Whether the capability frames of this task allow calling the C function `name`. */
+static bool lu_ffi_allowed(lu_str name, int64_t line) {
+    lu_caps *c = lu_caps_deny("ffi", name);
+    if (!c) return true;
+    return lu_ffi_refuse(lu_caps_error(c, "call the C function", name, "`ffi`").message, line);
+}
+
+/* A C string ends at its first NUL: one inside `arg` would silently cut it. */
+static bool lu_ffi_arg(lu_str arg, lu_str name, int64_t line) {
+    if (arg.len <= 0 || !memchr(arg.ptr, 0, (size_t)arg.len)) return true;
+    lu_str m = lu_str_new(name.len + 80);
+    m.len = snprintf((char *)m.ptr, (size_t)(name.len + 80), "cannot call the C function `%.*s`: a `str` argument contains a NUL byte",
+                     (int)name.len, (const char *)name.ptr);
+    return lu_ffi_refuse(m, line);
+}
+
+/* A copy of the C string that `name` returned: `str` has no value for NULL. */
+static lu_str lu_ffi_result(const char *s, lu_str name, int64_t line) {
+    if (!s) {
+        lu_str m = lu_str_new(name.len + 80);
+        m.len = snprintf((char *)m.ptr, (size_t)(name.len + 80), "the C function `%.*s` returned NULL, and its return type is `str`",
+                         (int)name.len, (const char *)name.ptr);
+        lu_ffi_refuse(m, line);
+        return (lu_str){0};
+    }
+    int64_t n = (int64_t)strlen(s);
+    lu_str r = lu_str_new(n);
+    if (n > 0) memcpy((char *)r.ptr, s, (size_t)n);
+    return r;
 }
 
 /* A path with a NUL byte is refused before anything else looks at it: the checks resolve `..`

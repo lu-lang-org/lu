@@ -79,6 +79,22 @@ fn wasm_task_panics_stay_in_the_task() {
     }
 }
 
+/// An `extern "C"` function that WASI libc does not have, or has with another
+/// signature, fails the build with a hint: not a module that traps.
+#[test]
+fn wasm_refuses_a_c_function_it_cannot_link() {
+    if let Some(why) = wasm_unavailable() {
+        common::wasm_skip(&why, "the WebAssembly FFI link cases");
+        return;
+    }
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    for file in ["wasm_ffi_missing.lu", "wasm_ffi_signature.lu"] {
+        let out = Command::new(common::lu()).args(["run", "--wasm"]).arg(fixtures.join(file)).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("must exist in WASI libc with the same signature"), "{file}:\n{stderr}");
+    }
+}
+
 /// Every program that does not say `// llvm: no, <reason>` also runs through
 /// the LLVM backend (`lu run --llvm`) with the same results. Each slice of
 /// M14b removes some of those headers.

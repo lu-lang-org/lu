@@ -851,6 +851,7 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
             }
         }
         Defer(body, span) => Stmt.Defer(m.block(body, env), span)
+        Yield(value, span) => Stmt.Yield(m.expr(value, env), span)
     }
 }
 

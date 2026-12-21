@@ -96,6 +96,7 @@ struct FnDecl {
     doc: ?str
     is_pub: bool
     is_extern: bool
+    is_gen: bool
     /// The `uses` clause, if any.
     caps: ?[]Capability
     type_params: []TypeParam
@@ -215,6 +216,7 @@ enum Stmt {
     Continue(span: Span)
     For(kind: ForKind, body: Block)
     Defer(body: Block, span: Span)
+    Yield(value: Expr, span: Span)
 }
 
 enum ForKind {

@@ -181,6 +181,7 @@ fn (r: mut ModRewriter) stmt(s: Stmt) -> Stmt {
         Break(span) => Stmt.Break(span)
         Continue(span) => Stmt.Continue(span)
         Defer(body, span) => Stmt.Defer(r.block(body), span)
+        Yield(value, span) => Stmt.Yield(r.expr(value), span)
         For(kind, body) => {
             r.locals.push({})
             let k = match kind {

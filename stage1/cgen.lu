@@ -1763,6 +1763,7 @@ fn (g: mut Gen) stmt(s: Stmt) {
             let captured = g.end_flat(saved)
             g.cleanups.push(Cleanup{ key: -1, c_name: "", ty: Ty.Unit, after: "{captured};" })
         }
+        Yield(value, span) => {}
     }
     if g.temp_frames.len() == depth {
         g.end_temps(!flows)

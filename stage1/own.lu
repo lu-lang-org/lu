@@ -558,6 +558,9 @@ fn (o: mut Owner) stmt(s: Stmt) {
         Defer(body, span) => {
             o.block(body)
         }
+        Yield(value, span) => {
+            o.expr(value, false)
+        }
     }
 }
 

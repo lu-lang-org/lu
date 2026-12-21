@@ -548,6 +548,9 @@ fn (w: mut Walker) block(b: Block) {
             Defer(body, span) => {
                 w.block(body)
             }
+            Yield(value, span) => {
+                w.expr(value)
+            }
         }
     }
 }

@@ -352,6 +352,11 @@ fn front(path: str, wasm: bool) -> Front! {
         report(map, [d], false)
         os.exit(1)
     }
+    let gen_diags = lower_generators(mut map, mut program)
+    if gen_diags.len() > 0 {
+        report(map, gen_diags, true)
+        os.exit(1)
+    }
     if !testing {
         program = without_tests(program)
     }

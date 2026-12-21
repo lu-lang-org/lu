@@ -101,6 +101,11 @@ fn check_json_command(path: str, wasm: bool) -> ! {
         print(format_diags_json(map, [md]))
         os.exit(1)
     }
+    let gen_diags = lower_generators(mut map, mut program)
+    if gen_diags.len() > 0 {
+        print(format_diags_json(map, gen_diags))
+        os.exit(1)
+    }
     let generated = map.next_base()
     let tools = expand_tools(program, generated, [], 9223372036854775807, map.files)
     if tools.diags.len() > 0 {

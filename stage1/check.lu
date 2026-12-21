@@ -1957,6 +1957,9 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.in_defer -= 1
             c.loop_depth = saved_loop
         }
+        Yield(value, span) => {
+            c.error("`yield` can only be used inside a `gen fn`", span)
+        }
     }
 }
 

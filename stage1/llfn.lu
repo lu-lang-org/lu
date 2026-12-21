@@ -167,6 +167,7 @@ fn (g: mut LGen) stmt(s: Stmt) {
             g.end_temps()
             g.cleanups.push(LCleanup{ addr: "", ty: Ty.Unit, defer_body: body.clone() })
         }
+        Yield(value, span) => {}
     }
     if g.temp_frames.len() == depth {
         g.end_temps()

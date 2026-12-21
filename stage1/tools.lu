@@ -388,6 +388,7 @@ fn (g: mut ToolGen) stmt(s: Stmt) -> Stmt {
             Stmt.For(k, g.scoped(declared, body))
         }
         Defer(body, span) => Stmt.Defer(g.scoped([], body), span)
+        Yield(value, span) => Stmt.Yield(g.expr_of(value), span)
     }
 }
 
@@ -857,6 +858,7 @@ fn id_stmt(s: Stmt, m: int) -> int {
             id_block(body, out)
         }
         Defer(body, span) => id_block(body, m)
+        Yield(value, span) => id_expr(value, m)
     }
 }
 

@@ -344,6 +344,14 @@ fn (p: mut Parser) item() -> Item! {
         doc = p.doc()
     }
     let k = p.peek()
+    if k == Kind.Ident && p.tokens[p.pos].text == "gen" && p.peek_at(1) == Kind.Fn {
+        p.bump()
+        var f = p.fn_decl()?
+        f.doc = doc
+        f.is_pub = is_pub
+        f.is_gen = true
+        return Item.Fn(f)
+    }
     if k == Kind.Ident && p.tokens[p.pos].text == "extern" {
         p.bump()
         let abi = p.plain_string() ?? ""
@@ -862,6 +870,11 @@ fn (p: mut Parser) stmt() -> Stmt! {
         return Stmt.Expr(p.scope_expr()?)
     } else if k == Kind.Select {
         return Stmt.Expr(p.select_expr()?)
+    } else if k == Kind.Ident && p.tokens[p.pos].text == "yield" && !p.at(Kind.Eof) && p.peek_at(1) != Kind.Assign && p.peek_at(1) != Kind.LParen && p.peek_at(1) != Kind.Dot {
+        let start = p.bump()
+        let val = p.expr()?
+        let end_span = val.span
+        s = Stmt.Yield(val, join(start, end_span))
     } else if k == Kind.Unsafe {
         return Stmt.Expr(p.unsafe_expr()?)
     } else {

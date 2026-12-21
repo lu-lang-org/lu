@@ -321,6 +321,11 @@ fn (d: mut Dump) stmt(s: Stmt) {
             d.block(body)
             d.close()
         }
+        Yield(value, span) => {
+            d.open("yield {at(span)}")
+            d.expr(value)
+            d.close()
+        }
     }
 }
 

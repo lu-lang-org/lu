@@ -171,24 +171,54 @@ function $fstr(v) {
     if (v === Infinity) return "Inf";
     if (v === -Infinity) return "-Inf";
     if (v === 0) return "0";
-    return String(Number(v.toPrecision(15)));
+    return $fmt_g(v, 15);
 }
 function $f32str(v) {
     if (Number.isNaN(v)) return "NaN";
     if (v === Infinity) return "Inf";
     if (v === -Infinity) return "-Inf";
     if (v === 0) return "0";
-    return String(Number(Math.fround(v).toPrecision(7)));
+    return $fmt_g(Math.fround(v), 7);
+}
+// `%.<precision>g` of C, for a finite nonzero number: JavaScript's own
+// formats switch to an exponent elsewhere and round halves away from zero.
+function $fmt_g(v, precision) {
+    const parts = Math.abs(v).toExponential(100).split("e");
+    const all = parts[0].replace(".", "");
+    let exp = Number(parts[1]);
+    let head = BigInt(all.slice(0, precision));
+    const rest = all.slice(precision);
+    // Round half to even, on the exact digits of the binary value.
+    if (rest[0] > "5" || (rest[0] === "5" && (/[1-9]/.test(rest.slice(1)) || head % 2n === 1n))) head += 1n;
+    let digits = head.toString();
+    if (digits.length > precision) {
+        exp += 1;
+        digits = digits.slice(0, precision);
+    }
+    const sign = v < 0 ? "-" : "";
+    const dot = (int, frac) => {
+        const kept = frac.replace(/0+$/, "");
+        return kept ? int + "." + kept : int;
+    };
+    if (exp < -4 || exp >= precision) {
+        const e = String(Math.abs(exp)).padStart(2, "0");
+        return sign + dot(digits[0], digits.slice(1)) + "e" + (exp < 0 ? "-" : "+") + e;
+    }
+    if (exp >= 0) return sign + dot(digits.slice(0, exp + 1), digits.slice(exp + 1));
+    return sign + dot("0", "0".repeat(-exp - 1) + digits);
 }
 function $jenc_f(v, f32) {
     if (!Number.isFinite(v)) return "null";
     return f32 ? $f32str(v) : $fstr(v);
 }
 
+// A decimal number only, as `lu_str_parse_float`: none for spaces, hexadecimal,
+// `inf`, `nan`, an overflow, or a nonzero number that is zero as a float.
 function $parse_float(s) {
-    if (s.length === 0 || s.length > 128 || /\s/.test(s[0]) || /\s/.test(s[s.length - 1])) return null;
+    if (s.length > 128 || !/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(s)) return null;
     const v = Number(s);
-    return Number.isFinite(v) ? v : null;
+    if (!Number.isFinite(v) || (v === 0 && /^[^eE]*[1-9]/.test(s))) return null;
+    return v;
 }
 function $str_bytes(s) {
     return Array.from($enc.encode(s));

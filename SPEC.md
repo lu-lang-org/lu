@@ -168,6 +168,11 @@ A list cannot be modified while a `for` loop iterates over it.
 | `trim()` | `str` | Removes ASCII whitespace at both ends. |
 | `repeat(n)` | `str` | |
 | `parse_int()` | `?int` | Decimal, with an optional `-`. |
+| `parse_float()` | `?f64` | Decimal: `[+-]`, digits with an optional `.` (`1.`, `.5`), an optional exponent. |
+
+`parse_float` accepts the same texts on every backend, at most 128 bytes long: no spaces, no hexadecimal (`0x1p3`), no `inf` or `nan`. It gives `none` for a number too large for an `f64`, and for a nonzero one too small to be told from zero (`1e-400`).
+
+A float is printed (interpolation, `print`, JSON) as the `%.15g` of C writes it (`%.7g` for an `f32`), on every backend: at most that many significant digits and no trailing zeros, with an exponent below `0.0001` and from 10^15 up (`1e-05`, `1e+15`), `NaN`, `Inf`, `-Inf`, and `-0` as `0`.
 
 `chr(code)` returns the one-character string for a Unicode code point.
 

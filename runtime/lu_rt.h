@@ -1187,16 +1187,36 @@ static bool lu_str_parse_int(lu_str s, int64_t *out) {
     return true;
 }
 
+/*
+ * A decimal number only: `[+-]? (digits [. digits] | . digits) [(e|E) [+-] digits]`,
+ * with no spaces, hexadecimal, `inf` or `nan` (which `strtod` would take, and
+ * differently on each platform). None too when it overflows, or when a nonzero
+ * number is so small that it is zero.
+ */
 static bool lu_str_parse_float(lu_str s, double *out) {
     if (s.len == 0 || s.len > 128) return false;
-    if (s.ptr[0] == ' ' || s.ptr[0] == '\t' || s.ptr[0] == '\n' || s.ptr[0] == '\r') return false;
     char tmp[130];
     memcpy(tmp, s.ptr, (size_t)s.len);
     tmp[s.len] = '\0';
-    char *end = NULL;
-    errno = 0;
-    double v = strtod(tmp, &end);
-    if (end != tmp + s.len || errno == ERANGE || __builtin_isnan(v) || __builtin_isinf(v)) return false;
+    int64_t i = 0;
+    int64_t digits = 0;
+    bool nonzero = false;
+    if (tmp[i] == '+' || tmp[i] == '-') i++;
+    for (; tmp[i] >= '0' && tmp[i] <= '9'; i++, digits++) nonzero = nonzero || tmp[i] != '0';
+    if (tmp[i] == '.') {
+        i++;
+        for (; tmp[i] >= '0' && tmp[i] <= '9'; i++, digits++) nonzero = nonzero || tmp[i] != '0';
+    }
+    if (digits == 0) return false;
+    if (tmp[i] == 'e' || tmp[i] == 'E') {
+        i++;
+        if (tmp[i] == '+' || tmp[i] == '-') i++;
+        if (!(tmp[i] >= '0' && tmp[i] <= '9')) return false;
+        while (tmp[i] >= '0' && tmp[i] <= '9') i++;
+    }
+    if (i != s.len) return false;
+    double v = strtod(tmp, NULL);
+    if (__builtin_isinf(v) || (v == 0.0 && nonzero)) return false;
     *out = v;
     return true;
 }

@@ -89,6 +89,10 @@ struct Checker {
     /// User-imported module aliases and their private functions.
     user_modules: map[str]bool
     private_fns: map[str]bool
+    /// The values of the integer (and rune) and float constants, for the
+    /// checks on constant operands.
+    const_ints: map[str]int
+    const_floats: map[str]f64
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -1432,6 +1436,122 @@ fn int_fits(value: int, t: Ty) -> bool {
     }
 }
 
+/// The casts that would panic, when the checker can see the value.
+fn (c: mut Checker) check_const_cast(value: Expr, src: Ty, target: Ty, span: Span) {
+    if is_float(src) && is_any_int(target) {
+        if let v = c.const_float(value) {
+            if !float_in_range(v, target) {
+                c.error("this value is out of the range of `{show(target)}`, so the cast would panic", span)
+            }
+        }
+    }
+    if is_any_int(src) && is_rune(target) {
+        if let v = c.const_int(value) {
+            if v < 0 || v > 1114111 || (v >= 55296 && v <= 57343) {
+                c.error("`{v}` is not a Unicode code point, so the cast would panic", span)
+            }
+        }
+    }
+}
+
+/// The value of a float constant: a literal, a constant, or one of them negated.
+fn (c: Checker) const_float(e: Expr) -> ?f64 {
+    return match e.kind {
+        Float(text) => text.parse_float()
+        Unary(op, inner) => if op == "-" { negated(c.const_float(inner)) } else { none }
+        Ident(name) => if c.lookup(name).is_none() { c.const_floats.get(name) } else { none }
+        _ => none
+    }
+}
+
+fn negated(v: ?f64) -> ?f64 {
+    if let x = v {
+        let y = -x
+        return y
+    }
+    return none
+}
+
+/// The value of a constant integer expression, or none when it is not one or
+/// computing it would overflow or divide by zero.
+fn (c: Checker) const_int(e: Expr) -> ?int {
+    return match e.kind {
+        Int(v) => v
+        Ident(name) => if c.lookup(name).is_none() { c.const_ints.get(name) } else { none }
+        Unary(op, inner) => if op == "-" { c.const_negation(inner) } else { none }
+        Binary(op, left, right) => c.const_binary(op, left, right)
+        _ => none
+    }
+}
+
+fn (c: Checker) const_negation(e: Expr) -> ?int {
+    if let v = c.const_int(e) {
+        return fold_int("-", 0, v)
+    }
+    return none
+}
+
+fn (c: Checker) const_binary(op: str, left: Expr, right: Expr) -> ?int {
+    if let a = c.const_int(left) {
+        if let b = c.const_int(right) {
+            return fold_int(op, a, b)
+        }
+    }
+    return none
+}
+
+/// `a op b`, without overflowing the compiler's own arithmetic.
+fn fold_int(op: str, a: int, b: int) -> ?int {
+    let max = 9223372036854775807
+    let min = -9223372036854775808
+    if op == "+" {
+        if (b > 0 && a > max - b) || (b < 0 && a < min - b) {
+            return none
+        }
+        return a + b
+    }
+    if op == "-" {
+        if (b < 0 && a > max + b) || (b > 0 && a < min + b) {
+            return none
+        }
+        return a - b
+    }
+    if op == "*" {
+        if a == 0 || b == 0 {
+            return 0
+        }
+        if (a == -1 && b == min) || (b == -1 && a == min) {
+            return none
+        }
+        let product = a.wrapping_mul(b)
+        if product / b != a {
+            return none
+        }
+        return product
+    }
+    if op == "/" || op == "%" {
+        if b == 0 || (a == min && b == -1) {
+            return none
+        }
+        return if op == "/" { a / b } else { a % b }
+    }
+    return none
+}
+
+/// Whether `float as t` does not panic for this value.
+fn float_in_range(v: f64, t: Ty) -> bool {
+    return match t {
+        I8 => v > -129.0 && v < 128.0
+        I16 => v > -32769.0 && v < 32768.0
+        I32 => v > -2147483649.0 && v < 2147483648.0
+        Int => v >= -9223372036854775808.0 && v < 9223372036854775808.0
+        U8 => v > -1.0 && v < 256.0
+        U16 => v > -1.0 && v < 65536.0
+        U32 => v > -1.0 && v < 4294967296.0
+        _ => v > -1.0 && v < 18446744073709551616.0
+    }
+}
+
 fn is_num_lit(e: Expr) -> bool {
     return match e.kind {
         Int(v) => true
@@ -1670,6 +1790,19 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
         c.error_help("a constant must be a literal in Lu0", decl.value.span, "use a number, rune, `true`/`false`, or a string without interpolation")
         c.info.consts.set(decl.name, Ty.Bad)
         return
+    }
+    match decl.value.kind {
+        Int(value) => {
+            c.const_ints.set(decl.name, value)
+        }
+        Rune(cp) => {
+            c.const_ints.set(decl.name, cp)
+        }
+        _ => {
+            if let value = c.const_float(decl.value) {
+                c.const_floats.set(decl.name, value)
+            }
+        }
     }
     if let declared_expr = decl.ty {
         let declared = c.resolve_type(declared_expr)
@@ -3217,6 +3350,8 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                 (is_bool(src) && is_any_int(target))
             if !ok {
                 c.error("cannot cast `{show(src)}` to `{show(target)}`", e.span)
+            } else {
+                c.check_const_cast(value, src, target, e.span)
             }
             ty = if is_untrusted(src_full) && !is_bad(target) { lift(target) } else { target }
         }

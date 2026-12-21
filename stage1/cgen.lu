@@ -2466,6 +2466,14 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         Cast(value, ty) => {
             let target = untrusted_inner(g.info.ty(e))
+            let source = untrusted_inner(g.info.ty(value))
+            if is_float(source) && is_any_int(target) {
+                return "lu_ftoi_{show(target)}({g.expr(value)}, {line})"
+            }
+            if is_any_int(source) && is_rune(target) {
+                // A negative value becomes a huge unsigned one: out of range too.
+                return "lu_to_rune((uint64_t)({g.expr(value)}), {line})"
+            }
             return "(({c_type(target)})({g.expr(value)}))"
         }
         Duration(ms) => {

@@ -138,22 +138,32 @@ function $irem(a, b, site) {
 }
 function $ineg(a, min, max, site) { return $ichk(-a, min, max, site); }
 
-function $wrap_bits(v, bits, signed) {
-    const bv = BigInt(Math.trunc(v));
-    const w = signed ? BigInt.asIntN(bits, bv) : BigInt.asUintN(bits, bv);
-    return Number(w);
+// The exact result `bv` (a BigInt) wrapped to the width of the type; past
+// 2^53 a number would lose digits, so that is an overflow (SPEC §11).
+function $wrapped(bv, bits, signed, site) {
+    const r = Number(signed ? BigInt.asIntN(bits, bv) : BigInt.asUintN(bits, bv));
+    return Number.isSafeInteger(r) ? r : $overflow(site);
 }
-function $wadd(a, b, bits, signed) {
-    const w = signed ? BigInt.asIntN(bits, BigInt(a) + BigInt(b)) : BigInt.asUintN(bits, BigInt(a) + BigInt(b));
-    return Number(w);
+function $wrap_bits(v, bits, signed, site) {
+    return $wrapped(BigInt(v), bits, signed, site);
 }
-function $wsub(a, b, bits, signed) {
-    const w = signed ? BigInt.asIntN(bits, BigInt(a) - BigInt(b)) : BigInt.asUintN(bits, BigInt(a) - BigInt(b));
-    return Number(w);
+function $wadd(a, b, bits, signed, site) { return $wrapped(BigInt(a) + BigInt(b), bits, signed, site); }
+function $wsub(a, b, bits, signed, site) { return $wrapped(BigInt(a) - BigInt(b), bits, signed, site); }
+function $wmul(a, b, bits, signed, site) { return $wrapped(BigInt(a) * BigInt(b), bits, signed, site); }
+
+// `float as <int>`: truncates toward zero; NaN, infinity and a result outside
+// the type panic, as in native code.
+function $ftoi(v, bits, signed, name, site) {
+    const t = Math.trunc(v);
+    const low = signed ? -(2 ** (bits - 1)) : 0;
+    const high = 2 ** (signed ? bits - 1 : bits);
+    if (!(t >= low && t < high)) $panic("cast of NaN, infinity or an out-of-range value to `" + name + "`", site);
+    if (!Number.isSafeInteger(t)) $overflow(site);
+    return t === 0 ? 0 : t;
 }
-function $wmul(a, b, bits, signed) {
-    const w = signed ? BigInt.asIntN(bits, BigInt(a) * BigInt(b)) : BigInt.asUintN(bits, BigInt(a) * BigInt(b));
-    return Number(w);
+function $to_rune(code, site) {
+    if (code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) $panic("as rune: not a Unicode code point", site);
+    return code;
 }
 
 function $fstr(v) {

@@ -1,0 +1,33 @@
+// `float as <int>` truncates toward zero at the edges of every width, and
+// integer casts wrap. The 64-bit edges are in cast_bounds64.lu.
+fn f(x: f64) -> f64 {
+    return x
+}
+
+fn g(x: f32) -> f32 {
+    return x
+}
+
+fn n(x: int) -> int {
+    return x
+}
+
+fn main() {
+    print("i8 {f(127.9) as i8} {f(-128.9) as i8} {f(-0.9) as i8}")
+    print("u8 {f(255.9) as u8} {f(-0.9) as u8} {f(-0.0) as u8}")
+    print("i16 {f(32767.9) as i16} {f(-32768.9) as i16}")
+    print("u16 {f(65535.9) as u16} {f(-0.5) as u16}")
+    print("i32 {f(2147483647.9) as i32} {f(-2147483648.9) as i32}")
+    print("u32 {f(4294967295.9) as u32} {f(-0.5) as u32}")
+    print("int {f(9007199254740991.0) as int} {f(-9007199254740991.0) as int} {f(-2.9) as int}")
+    print("uint {f(9007199254740991.0) as uint} {f(-0.9) as uint} {f(2.9) as u64}")
+    print("f32 {g(127.5) as i8} {g(255.5) as u8} {g(2147483520.0) as i32} {g(4294967040.0) as u32}")
+    print("wrap {n(300) as u8} {n(300) as i8} {n(-1) as u8} {n(-1) as u16} {n(-1) as u32}")
+    print("wrap {n(2147483648) as i32} {n(2147483648) as u32} {n(65536) as u16} {n(128) as i8}")
+    print("rune {n(0) as rune as int} {n(55295) as rune as int} {n(57344) as rune as int} {n(1114111) as rune as int}")
+    let small = n(65) as u8
+    print("{small as rune} {(small as rune) as u8}")
+    let a: i8 = 127
+    let b: u8 = 200
+    print("{a.wrapping_add(a)} {b.wrapping_mul(b)} {b.wrapping_sub(201 as u8)}")
+}

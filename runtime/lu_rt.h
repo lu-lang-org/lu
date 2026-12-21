@@ -555,6 +555,33 @@ static inline T lu_wmul_##sfx(T a, T b) { return (T)(a * b); }
 LU_DEF_SINT_OPS(i8, int8_t, uint8_t, INT8_MIN)
 LU_DEF_SINT_OPS(i16, int16_t, uint16_t, INT16_MIN)
 LU_DEF_SINT_OPS(i32, int32_t, uint32_t, INT32_MIN)
+/*
+ * `float as <int>`: truncates toward zero; NaN, infinity and a result outside
+ * the type panic (the C conversion would be undefined). The limits are tested
+ * on the double: `LO` and `HI` are exact, and `ABOVE` says whether `v == LO`
+ * is already too low (`MIN - 1`) or is the minimum itself (the 64-bit signed
+ * types, where `MIN - 1` is not representable).
+ */
+#define LU_DEF_FTOI(sfx, T, LO, ABOVE, HI, NAME) \
+static inline T lu_ftoi_##sfx(double v, int64_t line) { if (!((ABOVE ? v > (LO) : v >= (LO)) && v < (HI))) { lu_panic("cast of NaN, infinity or an out-of-range value to `" NAME "`", line); return 0; } return (T)v; }
+LU_DEF_FTOI(i8, int8_t, -129.0, 1, 128.0, "i8")
+LU_DEF_FTOI(i16, int16_t, -32769.0, 1, 32768.0, "i16")
+LU_DEF_FTOI(i32, int32_t, -2147483649.0, 1, 2147483648.0, "i32")
+LU_DEF_FTOI(int, int64_t, -9223372036854775808.0, 0, 9223372036854775808.0, "int")
+LU_DEF_FTOI(u8, uint8_t, -1.0, 1, 256.0, "u8")
+LU_DEF_FTOI(u16, uint16_t, -1.0, 1, 65536.0, "u16")
+LU_DEF_FTOI(u32, uint32_t, -1.0, 1, 4294967296.0, "u32")
+LU_DEF_FTOI(u64, uint64_t, -1.0, 1, 18446744073709551616.0, "u64")
+
+/* `int as rune`: a Unicode scalar value, as `chr`. */
+static inline uint32_t lu_to_rune(uint64_t code, int64_t line) {
+    if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+        lu_panic("as rune: not a Unicode code point", line);
+        return 0;
+    }
+    return (uint32_t)code;
+}
+
 static inline int64_t lu_wadd_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t lu_wsub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline int64_t lu_wmul_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }

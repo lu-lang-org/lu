@@ -1359,17 +1359,17 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
                 return "Number({v})"
             }
             if is_rune(dst) {
-                return "$wrap_bits({v}, 32, false)"
+                if is_rune(src) {
+                    return v
+                }
+                return "$to_rune({v}, {g.site(e.span.start)})"
             }
             if is_any_int(dst) {
                 let bits = int_bits(dst)
-                if bits == 64 && is_signed_int(dst) && is_float(src) {
-                    return "Math.trunc({v})"
+                if is_float(src) {
+                    return "$ftoi({v}, {bits}, {is_signed_int(dst)}, \"{show(dst)}\", {g.site(e.span.start)})"
                 }
-                if bits == 64 && is_signed_int(dst) {
-                    return "$wrap_bits({v}, 64, true)"
-                }
-                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)})"
+                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)}, {g.site(e.span.start)})"
             }
             return v
         }
@@ -2144,9 +2144,9 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
         let bits = int_bits(recv_ty)
         let signed = if is_signed_int(recv_ty) { "true" } else { "false" }
         return match method {
-            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed})"
-            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed})"
-            _ => "$wmul({r}, {v[1]}, {bits}, {signed})"
+            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed}, {site})"
+            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed}, {site})"
+            _ => "$wmul({r}, {v[1]}, {bits}, {signed}, {site})"
         }
     }
     match recv_ty {

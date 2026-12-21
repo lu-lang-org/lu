@@ -2395,6 +2395,7 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
 | | `write(text)` | writes to stdout without a newline |
 | | `eprint(text)` | writes a line to stderr |
+| | `flush()` | sends what was written to whoever reads stdout: through a pipe it is otherwise buffered |
 | `std/time` | `sleep(ms)` | pauses the task (a cancellation point, §9) |
 | | `now_ms()` | `int`, milliseconds since 1970 |
 | `std/task` | `cancelled()` | `bool`: whether this task was asked to stop (§9, "Cancellation"); `false` in `main` |
@@ -2503,6 +2504,13 @@ fn main() -> ! {
 - A handler that panics answers `500` (`internal server error`, and the panic on stderr); the socket is closed, the connection is given back, and the server goes on. The handler of each request runs in a task of its own.
 - Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
 - A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
+
+`http.fetch(method, url, body, headers) -> Response!` is the client over sockets (native only, no TLS):
+
+- The URL is `http://host[:port][/path][?query]`; an IPv6 address goes in brackets, and a `#fragment` is not sent. The method must be an HTTP token, and a URL with a space, a control character, a backslash or a user name is refused (`http.events` and `http.connect_ws` read URLs the same way), so a URL cannot add a header or a second request.
+- Any status is a `Response`. A reply that is not HTTP, or whose body is cut short or badly framed (`content-length`, chunk sizes), is an error. Interim `1xx` replies are skipped; `HEAD`, `204` and `304` have no body; the trailers of a chunked body are read and left out.
+- Limits: a head of 64 KB, a body of 16 MB, and 30 seconds for the whole exchange (less if a time budget has less left). Resolving the host name is not counted.
+- Like `http.get`, it returns plain text, not `Untrusted`; it needs `net("<host>")` inside a limited function, and untrusted data cannot go into it.
 
 ### The browser
 
@@ -2697,7 +2705,7 @@ A method that returns a value and has nothing scripted panics with `fake Store.g
 
 | Call | What it does |
 |---|---|
-| `fake.http(method, url, status, body)`, `fake.http_fail(method, url, message)` | A rule for `http.get`, `http.post` and the other requests: `method` and `url` may have `*` for any text. A status from 200 to 299 is the reply; any other is the error a server's answer gives (`HTTP 404 from <url>: <body>`); `http_fail` is a network failure (`request failed: <message>`). The newest rule that matches wins, and rules are not used up. |
+| `fake.http(method, url, status, body)`, `fake.http_fail(method, url, message)` | A rule for `http.get`, `http.post` and the other requests: `method` and `url` may have `*` for any text. A status from 200 to 299 is the reply; any other is the error a server's answer gives (`HTTP 404 from <url>: <body>`); `http_fail` is a network failure (`request failed: <message>`). `http.fetch` takes any status as its `Response`, with no headers. The newest rule that matches wins, and rules are not used up. |
 | `fake.requests()` | The requests the code made, in order, with `method`, `url` and `body`, answered or not. |
 | `fake.file(path, content)`, `fake.dir(path)`, `fake.written(path)` | Files. From the first one on, the file system of the test is only the fake's, for every operation of `std/fs`: `read_file`, `read_bytes`, `write_file`, `write_bytes`, `append_file`, `exists`, `list_dir` (sorted), `create_dir`, `create_dir_all`, `remove`, `remove_dir`, `remove_all`, `rename`, `copy_file`, `make_temp`, `make_temp_dir`, `metadata` and `link_metadata` (the fake has no links), and the `File` handles (`open`, `create`, `open_append` with `read_line`, `read_line_max`, `read`, `read_bytes`, `write`, `write_bytes`, `flush`, `sync`, `close`). What was not set up is missing, and writes stay in memory, where `fake.written` reads what the code wrote (`none` if it did not): so does anything that writes through `fs`, such as a `std/log` sink that appends to a file. Paths are read as `filepath.clean` reads them: `a//b`, `a/./b` and `a/c/../b` are `a/b`, a trailing `/` does not matter, `..` never goes above `/`, and `/` and `.` always exist. A directory is there if it was declared or has something inside it, and it stays when what was inside is removed. The errors are the real ones: a missing path, a file where a directory is needed (`list_dir` of a file, a write under a file), a directory where a file is needed (`read_file` of a directory, `remove` of one, with its note), `create_dir` of what exists, `remove_dir` of one that is not empty, `rename` to a missing directory. `make_temp` and `make_temp_dir` number their names in the test (`<dir>/<prefix>000000000001`, then `...02`), in a directory that the fake has (or the system's `fs.temp_dir()`, where nothing is created on the disk), and `metadata` gives the size and, as `modified_ms`, the time on the clock of the test when the file was set up or last written. The journals of `durable` runs are not covered: they stay real. |
 | `fake.run(program, exit_code, stdout)`, `fake.runs()` | A rule for `os.run` (`*` in the name matches any text), whose `stdout` goes to the output of the test; `runs()` has the program and the arguments of each run. |

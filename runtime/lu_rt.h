@@ -1562,6 +1562,10 @@ static void lu_fake_enter(lu_str name) {
  * it on every switch. "" is no key. The slot owns one count of the string. */
 static __thread lu_str lu_task_key_cur = {0};
 
+/* When (on `lu_now_ms`) the socket operations of this thread have to be done; 0: no limit.
+ * `sys.deadline` sets it, around one exchange (`http.fetch`). */
+static __thread int64_t lu_sock_until = 0;
+
 static void lu_task_key_set(lu_str key) {
     lu_str old = lu_task_key_cur;
     lu_task_key_cur = lu_str_retain(key);
@@ -2390,7 +2394,9 @@ static void lu_fake_push_locked(lu_fake *f, int64_t kind, lu_str a, lu_str b, lu
 
 /* The network: 0 nothing is faked (the real request runs), 1 answered (`out`), 2 failed (`err`, or a panic
  * that is recorded and `err` empty). The newest rule that matches wins. */
-static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_body, lu_str *out, lu_error *err) {
+/* The rule for a request, logging it: 0 nothing is faked, 1 a rule (`status`, and its `reply`,
+ * owned), 2 no rule may answer it (`err`, or a panic that is recorded and `err` empty). */
+static int lu_fake_http_rule(lu_str m, lu_str url, lu_str body, bool has_body, int64_t *status_out, lu_str *reply_out, lu_error *err) {
     lu_fake *f = lu_fake_cur();
     if (!f) return 0;
     if (lu_cancel_io()) {
@@ -2402,7 +2408,6 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
         *err = (lu_error){spent};
         return 2;
     }
-    lu_str m = {(const uint8_t *)method, (int64_t)strlen(method), NULL};
     bool found = false;
     int64_t status = 0;
     lu_str reply = {0};
@@ -2420,7 +2425,7 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
     if (!found) {
         if (lu_fake_real_ok(f, "net")) return 0;
         lu_buf d = {0};
-        lu_buf_cstr(&d, method);
+        lu_buf_raw(&d, m);
         lu_buf_cstr(&d, " ");
         lu_buf_raw(&d, url);
         lu_str detail = lu_buf_str(&d);
@@ -2429,6 +2434,19 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
         *err = (lu_error){0};
         return 2;
     }
+    *status_out = status;
+    *reply_out = reply;
+    return 1;
+}
+
+/* `http.get` and `http.post` under a fake: 0 nothing is faked (the real request runs),
+ * 1 answered (`out`), 2 failed (`err`). */
+static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_body, lu_str *out, lu_error *err) {
+    lu_str m = {(const uint8_t *)method, (int64_t)strlen(method), NULL};
+    int64_t status = 0;
+    lu_str reply = {0};
+    int rule = lu_fake_http_rule(m, url, body, has_body, &status, &reply, err);
+    if (rule != 1) return rule;
     lu_buf e = {0};
     if (status < 0) {
         lu_buf_cstr(&e, "request failed: ");
@@ -2449,6 +2467,36 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
     lu_str_release(reply);
     *err = (lu_error){lu_buf_str(&e)};
     return 2;
+}
+
+/* `http.fetch` asks before it opens a socket: "" when nothing is faked, or "<status> <body>"
+ * (any status is an answer there). Capabilities are checked before a fake answers. */
+static bool lu_http_fake(lu_str method, lu_str url, lu_str body, lu_str *out, lu_error *err) {
+    lu_caps *denied = lu_caps_deny("net", url);
+    if (denied) {
+        *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
+        return false;
+    }
+    int64_t status = 0;
+    lu_str reply = {0};
+    *out = (lu_str){0};
+    int rule = lu_fake_http_rule(method, url, body, body.len > 0, &status, &reply, err);
+    if (rule == 0) return true;
+    if (rule == 2) return false;
+    lu_buf b = {0};
+    if (status < 0) {
+        lu_buf_cstr(&b, "request failed: ");
+        lu_buf_raw(&b, reply);
+        *err = (lu_error){lu_buf_str(&b)};
+    } else {
+        char code[24];
+        snprintf(code, sizeof code, "%lld ", (long long)status);
+        lu_buf_cstr(&b, code);
+        lu_buf_raw(&b, reply);
+        *out = lu_buf_str(&b);
+    }
+    lu_str_release(reply);
+    return status >= 0;
 }
 
 /* The files of a test that has fake ones are in memory, and only theirs: the operations are
@@ -5013,6 +5061,9 @@ static bool lu_io_read_line(lu_str *out) {
     return true;
 }
 
+/* `io.flush`: what was written reaches the reader now, also through a pipe. */
+static void lu_io_flush(void) { fflush(stdout); }
+
 static void lu_io_write(lu_str s) {
     if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
 }
@@ -6018,6 +6069,7 @@ static void *lu_pool_worker(void *first_arg) {
             lu_cancel_cur = NULL;
             lu_cancel_mask = 0;
 #endif
+            lu_sock_until = 0;
             lu_task_boot_run(boot);
             boot = NULL;
         }
@@ -7565,6 +7617,36 @@ static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
     return true;
 }
 
+/* From now on, the socket operations of this thread end within `ms` (0: no limit). The
+ * limit is on all of them together, so a peer that sends a byte now and then cannot
+ * outlast it. */
+static void lu_sock_deadline(int64_t ms) { lu_sock_until = ms > 0 ? lu_now_ms() + ms : 0; }
+
+#ifndef LU_WASM
+static int lu_sock_ready(int fd, short events);
+
+/* `connect`, ended by the deadline or a cancel when there is one. */
+static int lu_sock_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!lu_sock_until && !lu_cancel_armed()) return connect(fd, addr, len);
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, addr, len);
+    if (rc != 0 && errno == EINPROGRESS) {
+        int why = ETIMEDOUT;
+        if (lu_sock_ready(fd, POLLOUT) == 1) {
+            socklen_t wl = sizeof why;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &why, &wl) != 0) why = errno;
+        }
+        rc = why == 0 ? 0 : -1;
+        errno = why;
+    }
+    int saved = errno;
+    fcntl(fd, F_SETFL, flags);
+    errno = saved;
+    return rc;
+}
+#endif
+
 static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err) {
     lu_no_sigpipe();
     if (lu_sock_denied(addr, listening ? "listen on" : "connect to", err)) return false;
@@ -7614,7 +7696,7 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
             if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 128) == 0) break;
         } else {
-            if (connect(s, a->ai_addr, a->ai_addrlen) == 0) {
+            if (lu_sock_connect(s, a->ai_addr, a->ai_addrlen) == 0) {
                 setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                 break;
             }
@@ -7635,11 +7717,12 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 }
 
 #ifndef LU_WASM
-/* A task under a token waits for a socket in slices of 100 ms, so a cancel ends the wait.
- * 1: ready (or something the call itself reports), 0: cancelled (the cancel is recorded),
- * 2: the read timeout of the socket (`sys.timeout`) went by. */
+/* A task under a token or a deadline waits for a socket in slices of 100 ms or less, so a
+ * cancel or the deadline ends the wait. 1: ready (or something the call itself reports),
+ * 0: cancelled (the cancel is recorded), 2: the read timeout of the socket (`sys.timeout`)
+ * or the deadline (`sys.deadline`) went by. */
 static int lu_sock_ready(int fd, short events) {
-    if (!lu_cancel_armed()) return 1;
+    if (!lu_cancel_armed() && !lu_sock_until) return 1;
     struct timeval tv = {0, 0};
     socklen_t tl = sizeof tv;
     int64_t limit = 0;
@@ -7647,8 +7730,14 @@ static int lu_sock_ready(int fd, short events) {
     int64_t start = lu_now_ms();
     for (;;) {
         if (lu_cancel_io()) return 0;
+        int slice = 100;
+        if (lu_sock_until) {
+            int64_t left = lu_sock_until - lu_now_ms();
+            if (left <= 0) return 2;
+            if (left < slice) slice = (int)left;
+        }
         struct pollfd p = {fd, events, 0};
-        int r = poll(&p, 1, 100);
+        int r = poll(&p, 1, slice);
         if (r > 0 || (r < 0 && errno != EINTR)) return 1;
         if (limit > 0 && lu_now_ms() - start >= limit) return 2;
     }
@@ -7657,8 +7746,13 @@ static int lu_sock_ready(int fd, short events) {
 /* `recv` that a cancel ends (-2, the cancel is recorded). The data that is there is read at
  * once, as without a token: the sliced wait only starts when there is nothing yet. */
 static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
-    if (!lu_cancel_armed()) return recv(fd, buf, n, flags);
+    if (!lu_cancel_armed() && !lu_sock_until) return recv(fd, buf, n, flags);
     for (;;) {
+        /* A peer that never stops sending is held to the deadline too. */
+        if (lu_sock_until && lu_now_ms() >= lu_sock_until) {
+            errno = EAGAIN;
+            return -1;
+        }
         ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
         if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
         int ready = lu_sock_ready(fd, POLLIN);
@@ -7713,16 +7807,18 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
 #else
     int64_t done = 0;
     while (done < data.len) {
-        bool armed = lu_cancel_armed();
+        bool armed = lu_cancel_armed() || lu_sock_until != 0;
         ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), armed ? MSG_DONTWAIT : 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (armed && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (lu_sock_ready((int)fd, POLLOUT) == 0) {
+                int ready = lu_sock_ready((int)fd, POLLOUT);
+                if (ready == 0) {
                     *err = (lu_error){0};
                     return false;
                 }
-                continue;
+                if (ready == 1) continue;
+                errno = ETIMEDOUT;
             }
             *err = lu_sock_error("cannot write to the connection", (lu_str){0});
             return false;
@@ -7760,6 +7856,41 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
         *got += r;
     }
     return true;
+#endif
+}
+
+/* What one receive gives, at most `max` bytes (and at most 64 KiB); "" once the peer has
+ * closed. */
+static bool lu_sock_read_some(int64_t fd, int64_t max, lu_str *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)fd;
+    (void)max;
+    (void)out;
+    (void)err;
+    lu_unavailable("sockets (http.serve, http.listen, connecting)");
+    return false;
+#else
+    uint8_t tmp[65536];
+    if (max < 1 || max > (int64_t)sizeof tmp) max = sizeof tmp;
+    for (;;) {
+        ssize_t r = lu_sock_recv((int)fd, tmp, (size_t)max, 0);
+        if (r == -2) {
+            *err = (lu_error){0};
+            return false;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+            return false;
+        }
+        *out = (lu_str){0};
+        if (r > 0) {
+            lu_str s = lu_str_new(r);
+            memcpy((uint8_t *)s.ptr, tmp, (size_t)r);
+            *out = s;
+        }
+        return true;
+    }
 #endif
 }
 

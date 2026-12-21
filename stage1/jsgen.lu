@@ -2345,6 +2345,10 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "io.eprint" {
         return "$eprint({v[0]})"
     }
+    // What JavaScript writes is not buffered by the program.
+    if key == "io.flush" {
+        return "undefined"
+    }
     if key == "sys.lower" {
         return "$lower({v[0]})"
     }

@@ -539,6 +539,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // Showing is not an effect: untrusted text can be written.
         "io.write" => FnSig{ params: [param("text", make_untrusted(Ty.Str))], ret: Ty.Unit }
         "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        "io.flush" => FnSig{ params: [], ret: Ty.Unit }
         "time.sleep" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
         "time.now_ms" => FnSig{ params: [], ret: Ty.Int }
         "http.get" => FnSig{ params: [param("url", Ty.Str), param("headers", Ty.List(Ty.Str))], ret: fallible(Ty.Str) }
@@ -562,6 +563,12 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.write" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.read_until" => FnSig{ params: [param("socket", Ty.Int), param("end", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
+        // What one receive gives ("" at the end), and the time all the socket operations of
+        // this thread have from now on (0: no limit): for `http.fetch`, which also asks
+        // `http_fake` what a test's fake answers ("" if nothing is faked).
+        "sys.read_some" => FnSig{ params: [param("socket", Ty.Int), param("max", Ty.Int)], ret: fallible(Ty.Str) }
+        "sys.deadline" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
+        "sys.http_fake" => FnSig{ params: [param("method", Ty.Str), param("url", Ty.Str), param("body", Ty.Str)], ret: fallible(Ty.Str) }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }

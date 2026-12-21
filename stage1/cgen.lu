@@ -4280,6 +4280,9 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "io.write" {
         return "lu_io_write({cs[0]})"
     }
+    if key == "io.flush" {
+        return "lu_io_flush()"
+    }
     if key == "http.get" || key == "http.post" {
         let r = c_type(fallible(Ty.Str))
         let h = g.fresh("t_headers")
@@ -4465,11 +4468,18 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         }
         return g.unavailable_guard("(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
     }
-    if name == "read_until" || name == "read_n" {
+    if name == "deadline" {
+        return "lu_sock_deadline({cs[0]})"
+    }
+    if name == "read_until" || name == "read_n" || name == "read_some" || name == "http_fake" {
         let r = c_type(fallible(Ty.Str))
         var call = "lu_sock_read_until({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err})"
         if name == "read_n" {
             call = "lu_sock_read_n({cs[0]}, {cs[1]}, &{out}, &{err})"
+        } else if name == "read_some" {
+            call = "lu_sock_read_some({cs[0]}, {cs[1]}, &{out}, &{err})"
+        } else if name == "http_fake" {
+            call = "lu_http_fake({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err})"
         }
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Str))
     }

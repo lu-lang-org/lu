@@ -384,9 +384,7 @@ fn http__script() -> Response {
 /// `sse` sent them (a named event as `event` makes it), until the server
 /// ends the stream.
 fn http__events(url: str) -> chan[str]! {
-    if !url.starts_with("http://") {
-        return error("only http:// addresses are supported: `{url}`")
-    }
+    let target = Http__url(url, "http://")?
     // A budget that has run out stops the request before it starts, and the time it
     // has left ends the wait for the server (SPEC §10, "Budgets").
     let spent = sys.budget_check()
@@ -394,16 +392,11 @@ fn http__events(url: str) -> chan[str]! {
         return error(spent)
     }
     let left = sys.budget_left(2)
-    let rest = url.slice(7, url.len())
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
-    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
-    let socket = sys.connect(addr)?
+    let socket = sys.connect(target.addr)?
     if left >= 0 {
         sys.timeout(socket, if left < 1 { 1 } else { left })
     }
-    let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
+    let request = "GET {target.path} HTTP/1.1\r\nhost: {target.host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
     sys.write(socket, request) or err {
         sys.close(socket)
         return err
@@ -559,17 +552,10 @@ fn Http__hex(text: str) -> ?int {
 /// Connects to a WebSocket server: "ws://host:port/path" (`wss://` needs TLS,
 /// which it does not have).
 fn http__connect_ws(url: str) -> WebSocket! {
-    if !url.starts_with("ws://") {
-        return error("only ws:// addresses are supported: `{url}`")
-    }
-    let rest = url.slice(5, url.len())
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
-    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
-    let socket = sys.connect(addr)?
+    let target = Http__url(url, "ws://")?
+    let socket = sys.connect(target.addr)?
     let key = sys.ws_new_key()
-    let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
+    let request = "GET {target.path} HTTP/1.1\r\nhost: {target.host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
     sys.write(socket, request) or err {
         sys.close(socket)
         return err
@@ -587,27 +573,168 @@ fn http__connect_ws(url: str) -> WebSocket! {
 }
 
 /// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports
-/// `http://host[:port]/path`, custom headers, Content-Length and chunked bodies.
+/// `http://host[:port][/path][?query]`, custom headers, Content-Length and chunked
+/// bodies. Any status is a `Response`; a reply that is cut short or not HTTP is an
+/// error. The whole exchange has 30 seconds (less under a time budget).
 fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Response! {
-    if !url.starts_with("http://") {
-        return error("http.fetch supports http:// URLs: `{url}`")
+    if !Http__token(method) {
+        return error("http.fetch: the method is not an HTTP token")
     }
+    let target = Http__url(url, "http://")?
     let spent = sys.budget_check()
     if !spent.is_empty() {
         return error(spent)
     }
-    let left = sys.budget_left(2)
-    let rest = url.slice(7, url.len())
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
-    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
-    let socket = sys.connect(addr)?
-    defer sys.close(socket)
-    if left >= 0 {
-        sys.timeout(socket, if left < 1 { 1 } else { left })
+    // Under `lu test`, a fake answers before there is a connection.
+    let faked = sys.http_fake(method, url, body)?
+    if faked != "" {
+        let space = faked.find(" ") ?? faked.len() - 1
+        let status = faked.slice(0, space).parse_int() ?? 0
+        let reply = faked.slice(space + 1, faked.len())
+        return Response{ status: status, headers: {}, body: reply, events: none, websocket: none }
     }
-    var req = "{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n"
+    var limit = 30000
+    let left = sys.budget_left(2)
+    if left >= 0 && left < limit {
+        limit = if left < 1 { 1 } else { left }
+    }
+    let until = sys.real_ms() + limit
+    sys.deadline(limit)
+    defer sys.deadline(0)
+    let response = Http__exchange(method, target, body, headers) or err {
+        let now_spent = sys.budget_check()
+        if !now_spent.is_empty() {
+            return error(now_spent)
+        }
+        if sys.real_ms() >= until {
+            return error("http.fetch: timed out after {limit} ms: {url}")
+        }
+        return err
+    }
+    return response
+}
+
+/// The parts of a URL, such as "http://host:port/path?query".
+struct Http__Url {
+    /// The host and port as written, for the `host` header.
+    host: str
+    /// "host:port", for the socket.
+    addr: str
+    /// The path and query, which start with `/`.
+    path: str
+}
+
+/// Splits a URL of `scheme` ("http://" or "ws://"). Nothing that could end the
+/// request line or a header gets through.
+fn Http__url(url: str, scheme: str) -> Http__Url! {
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c == 127 || c == 92 {
+            return error("the URL has a space, a control character or a backslash (percent-encode it)")
+        }
+    }
+    if !sys.lower(url).starts_with(scheme) {
+        return error("only {scheme} addresses are supported: `{url}`")
+    }
+    var rest = url.slice(scheme.len(), url.len())
+    if let hash = rest.find("#") {
+        rest = rest.slice(0, hash)
+    }
+    var end = rest.find("/") ?? rest.len()
+    if let question = rest.find("?") {
+        if question < end {
+            end = question
+        }
+    }
+    let host = rest.slice(0, end)
+    var path = rest.slice(end, rest.len())
+    if !path.starts_with("/") {
+        path = "/{path}"
+    }
+    let bracketed = host.starts_with("[")
+    var name_end = host.find(":") ?? host.len()
+    if bracketed {
+        name_end = (host.find("]") ?? -1) + 1
+    }
+    let name = if bracketed && name_end > 1 { host.slice(1, name_end - 1) } else { host.slice(0, name_end) }
+    var valid = Http__host_name(name, bracketed)
+    var port = 80
+    if name_end < host.len() {
+        valid = valid && host.byte(name_end) == 58
+        if valid {
+            port = Http__decimal(host.slice(name_end + 1, host.len())) ?? 0
+        }
+    }
+    if !valid || port < 1 || port > 65535 {
+        return error("the URL has no valid host and port: `{url}`")
+    }
+    let addr = if name_end < host.len() { host } else { "{host}:80" }
+    return Http__Url{ host: host, addr: addr, path: path }
+}
+
+/// A host name or IPv4 address; in brackets, an IPv6 address.
+fn Http__host_name(name: str, bracketed: bool) -> bool {
+    if name == "" {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        let word = hex || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 95
+        let allowed = if bracketed { hex || c == 58 || c == 46 } else { word || c == 46 }
+        if !allowed {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `text` is an HTTP token, as a method has to be.
+fn Http__token(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let alnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        if !alnum && !"!#$%&'*+-.^_`|~".contains(chr(c)) {
+            return false
+        }
+    }
+    return text != ""
+}
+
+/// A number written with digits only.
+fn Http__decimal(text: str) -> ?int {
+    if text == "" || text.len() > 15 {
+        return none
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            return none
+        }
+    }
+    return text.parse_int()
+}
+
+/// The status line and headers of a reply.
+struct Http__Head {
+    status: int
+    headers: map[str]str
+}
+
+fn Http__max_head() -> int {
+    return 65536
+}
+
+/// The largest body `fetch` takes, as large as the server takes in a request.
+fn Http__max_body() -> int {
+    return 16777216
+}
+
+/// Sends the request and reads the reply.
+fn Http__exchange(method: str, target: Http__Url, body: str, headers: map[str]str) -> Response! {
+    let socket = sys.connect(target.addr)?
+    defer sys.close(socket)
+    var req = "{method} {target.path} HTTP/1.1\r\nhost: {target.host}\r\nconnection: close\r\n"
     if body.len() > 0 {
         req += "content-length: {body.len()}\r\n"
     }
@@ -618,46 +745,155 @@ fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Respon
     }
     req += "\r\n" + body
     sys.write(socket, req)?
-    let head = sys.read_until(socket, "\r\n\r\n", 65536)?
-    let lines = head.split("\r\n")
-    let status_parts = lines[0].split(" ")
-    let status = if status_parts.len() > 1 { status_parts[1].parse_int() ?? 0 } else { 0 }
-    var resp_headers: map[str]str = {}
+    var head = Http__head(socket)?
+    // Interim replies (100 Continue, 103 Early Hints) come before the real one.
+    var interim = 0
+    for head.status < 200 && head.status != 101 {
+        interim += 1
+        if interim > 8 {
+            return error("bad HTTP reply: too many interim replies")
+        }
+        head = Http__head(socket)?
+    }
+    let status = head.status
+    var reply = ""
+    // These replies have no body, whatever their headers say.
+    if method != "HEAD" && status != 101 && status != 204 && status != 304 {
+        reply = Http__body(socket, head.headers)?
+    }
+    return Response{ status: status, headers: head.headers.clone(), body: reply, events: none, websocket: none }
+}
+
+fn Http__head(socket: int) -> Http__Head! {
+    let text = sys.read_until(socket, "\r\n\r\n", Http__max_head())?
+    if text == "" {
+        return error("bad HTTP reply: the connection closed without one")
+    }
+    if !sys.utf8_valid(text) {
+        return error("bad HTTP reply: the headers are not valid UTF-8")
+    }
+    let lines = text.split("\r\n")
+    let parts = lines[0].split(" ")
+    var status = 0
+    if parts.len() > 1 && parts[0].len() == 8 && parts[0].starts_with("HTTP/1.") && parts[1].len() == 3 {
+        status = Http__decimal(parts[1]) ?? 0
+    }
+    if status < 100 {
+        return error("bad HTTP reply: no valid status line")
+    }
+    var headers: map[str]str = {}
     for i in 1..lines.len() {
         let line = lines[i]
         if let colon = line.find(":") {
-            let hk = sys.lower(line.slice(0, colon).trim())
-            let hv = line.slice(colon + 1, line.len()).trim()
-            if hk != "" {
-                resp_headers.set(hk, hv)
+            let name = sys.lower(line.slice(0, colon).trim())
+            var value = line.slice(colon + 1, line.len()).trim()
+            if let before = headers.get(name) {
+                if name == "content-length" && before != value {
+                    return error("bad HTTP reply: two different content-length headers")
+                }
+                if name == "transfer-encoding" {
+                    value = "{before}, {value}"
+                }
+            }
+            if name != "" {
+                headers.set(name, value)
             }
         }
     }
-    var resp_body = ""
-    let te = sys.lower(resp_headers.get("transfer-encoding") ?? "")
-    if te.contains("chunked") {
-        for {
-            let size_line = sys.read_until(socket, "\r\n", 4096)?
-            let size = Http__hex(size_line.split(";")[0].trim()) ?? 0
-            if size == 0 {
-                break
-            }
-            resp_body += sys.read_n(socket, size)?
-            sys.read_n(socket, 2)?
+    return Http__Head{ status: status, headers: headers }
+}
+
+/// The body, framed as the headers say.
+fn Http__body(socket: int, headers: map[str]str) -> str! {
+    let coding = sys.lower(headers.get("transfer-encoding") ?? "")
+    if coding != "" {
+        let codings = coding.split(",")
+        if codings[codings.len() - 1].trim() == "chunked" {
+            return Http__chunked(socket)
         }
-    } else if let cl_str = resp_headers.get("content-length") {
-        let cl = cl_str.parse_int() ?? 0
-        if cl > 0 {
-            resp_body = sys.read_n(socket, cl)?
+        return Http__rest(socket)
+    }
+    if let text = headers.get("content-length") {
+        let length = Http__decimal(text) ?? -1
+        if length < 0 {
+            return error("bad HTTP reply: the content-length is not a number")
         }
-    } else {
-        for {
-            let chunk = sys.read_n(socket, 4096) or err { break }
-            if chunk.len() == 0 {
-                break
-            }
-            resp_body += chunk
+        if length > Http__max_body() {
+            return error("bad HTTP reply: the body is too large")
+        }
+        return Http__exactly(socket, length)
+    }
+    return Http__rest(socket)
+}
+
+/// `n` bytes of a body: a connection that ends before them cut it short.
+fn Http__exactly(socket: int, n: int) -> str! {
+    var pieces: []str = []
+    var left = n
+    for left > 0 {
+        let piece = sys.read_some(socket, left)?
+        if piece == "" {
+            return error("bad HTTP reply: the connection closed in the middle of the body")
+        }
+        left -= piece.len()
+        pieces.push(piece)
+    }
+    return pieces.join("")
+}
+
+/// A body that ends with the connection.
+fn Http__rest(socket: int) -> str! {
+    var pieces: []str = []
+    var total = 0
+    for {
+        let piece = sys.read_some(socket, 65536)?
+        if piece == "" {
+            break
+        }
+        total += piece.len()
+        if total > Http__max_body() {
+            return error("bad HTTP reply: the body is too large")
+        }
+        pieces.push(piece)
+    }
+    return pieces.join("")
+}
+
+/// A chunked body, and the trailers after it, which are read and left out.
+fn Http__chunked(socket: int) -> str! {
+    var pieces: []str = []
+    var total = 0
+    for {
+        let line = sys.read_until(socket, "\r\n", 4096)?
+        if line == "" {
+            return error("bad HTTP reply: the connection closed in the middle of the body")
+        }
+        let size = Http__hex(line.split(";")[0].trim()) ?? -1
+        if size < 0 {
+            return error("bad HTTP reply: a chunk size is missing or not valid")
+        }
+        if size == 0 {
+            break
+        }
+        total += size
+        if total > Http__max_body() {
+            return error("bad HTTP reply: the body is too large")
+        }
+        pieces.push(Http__exactly(socket, size)?)
+        if Http__exactly(socket, 2)? != "\r\n" {
+            return error("bad HTTP reply: a chunk is longer than its size")
         }
     }
-    return Response{ status: status, headers: resp_headers, body: resp_body, events: none, websocket: none }
+    var trailers = 0
+    for {
+        let line = sys.read_until(socket, "\r\n", Http__max_head())?
+        if line == "\r\n" {
+            break
+        }
+        trailers += line.len()
+        if line == "" || trailers > Http__max_head() {
+            return error("bad HTTP reply: the trailers do not end")
+        }
+    }
+    return pieces.join("")
 }

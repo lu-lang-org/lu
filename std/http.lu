@@ -29,6 +29,8 @@ struct Response {
     status: int
     headers: map[str]str
     body: str
+    /// Optional content-type fast path (avoids allocating `headers` map for text/json/html).
+    content_type: str
     /// Server-sent events: each value received becomes an event, until the
     /// channel is closed.
     events: ?chan[str]
@@ -92,7 +94,7 @@ fn (ws: WebSocket) close() {
 // ------------------------------------------------------------------ responses
 
 fn Http__response(status: int, content_type: str, body: str) -> Response {
-    return Response{ status: status, headers: {"content-type": content_type}, body: body, events: none, websocket: none }
+    return Response{ status: status, headers: {}, body: body, content_type: content_type, events: none, websocket: none }
 }
 
 /// A plain text response. Untrusted text is fine: a browser shows it, and does not run it.
@@ -142,23 +144,167 @@ fn http__upgrade(req: Request, handler: own fn(WebSocket)) -> Response {
 // --------------------------------------------------------------------- server
 
 /// Serves HTTP on `addr` ("127.0.0.1:8080", or ":8080" for every interface).
-/// Each connection runs in its own task. It only returns if it cannot listen.
+/// Uses a native kqueue/epoll N-worker reactor when available, falling back to
+/// a task per connection on platforms without one.
 fn http__serve(addr: str, handler: own fn(Request) -> Response) -> ! {
     let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
     let active = Atomic(0)
-    for {
-        let socket = sys.accept(listener) or err { continue }
-        // Each connection takes a thread: past the limit, new ones are turned away.
-        if active.add(1) > Http__max_connections() {
+    let reactor = sys.reactor_new()
+    if reactor < 0 {
+        for {
+            let socket = sys.accept(listener) or err {
+                if sys.task_cancelled() {
+                    break
+                }
+                continue
+            }
+            if active.add(1) > Http__max_connections() {
+                active.add(-1)
+                sys.timeout(socket, 1000)
+                Http__respond(socket, http__text(503, "too many connections"), false)
+                sys.close(socket)
+                continue
+            }
+            spawn {
+                Http__connection(socket, handler)
+                active.add(-1)
+            }
+        }
+        return
+    }
+    let workers = sys.reactor_workers()
+    var reactors: []int = [reactor]
+    for i in 1..workers {
+        let r = sys.reactor_new()
+        if r >= 0 {
+            reactors.push(r)
+        }
+    }
+    let nworkers = reactors.len()
+    let shutting_down = Atomic(0)
+    scope {
+        for i in 0..nworkers {
+            let wr = reactors[i]
+            let h = handler.clone()
+            let act = active.clone()
+            let sd = shutting_down.clone()
+            spawn {
+                for sd.get() == 0 {
+                    let wh = h.clone()
+                    let wact = act.clone()
+                    let w = spawn {
+                        Http__reactor_worker(wr, wact, wh)
+                        return 0
+                    }
+                    let _ = w.join() or err {
+                        if !err.message().starts_with("task cancelled") {
+                            io.eprint("http: the handler panicked: {err.message()}")
+                        }
+                        0
+                    }
+                    if sys.task_cancelled() {
+                        break
+                    }
+                }
+            }
+        }
+        defer {
+            shutting_down.set(1)
+            for r in reactors {
+                sys.close(r)
+            }
+        }
+        var rr = 0
+        for {
+            let socket = sys.accept(listener) or err {
+                if sys.task_cancelled() {
+                    break
+                }
+                continue
+            }
+            if active.add(1) > Http__max_connections() {
+                active.add(-1)
+                sys.timeout(socket, 1000)
+                Http__respond(socket, http__text(503, "too many connections"), false)
+                sys.close(socket)
+                continue
+            }
+            sys.timeout(socket, 30000)
+            let target = reactors[rr % nworkers]
+            rr += 1
+            if !sys.reactor_add(target, socket) {
+                sys.close(socket)
+                active.add(-1)
+            }
+        }
+    }
+}
+
+fn Http__reactor_worker(reactor: int, active: Atomic[int], handler: own fn(Request) -> Response) {
+    var cur_sock = -1
+    var in_handler = false
+    var rearm_fd = -1
+    defer {
+        if cur_sock >= 0 {
+            if in_handler && !sys.hung_up(cur_sock) {
+                Http__respond(cur_sock, http__text(500, "internal server error"), false)
+            }
+            sys.close(cur_sock)
             active.add(-1)
-            sys.timeout(socket, 1000)
-            Http__respond(socket, http__text(503, "too many connections"))
+        }
+    }
+    for {
+        let socket = sys.reactor_next(reactor, rearm_fd)
+        rearm_fd = -1
+        if socket < 0 {
+            return
+        }
+        cur_sock = socket
+        let read = Http__read(socket) or err {
+            Http__respond(socket, http__text(400, "bad request: {err.message()}"), false)
             sys.close(socket)
+            active.add(-1)
+            cur_sock = -1
             continue
         }
-        spawn {
-            Http__connection(socket, handler)
+        if read.is_none() {
+            sys.close(socket)
             active.add(-1)
+            cur_sock = -1
+            continue
+        }
+        if let req = read {
+            var keep_alive = true
+            if let conn_hdr = req.headers.get("connection") {
+                if conn_hdr == "close" || conn_hdr == "Close" || sys.lower(conn_hdr) == "close" {
+                    keep_alive = false
+                }
+            }
+            in_handler = true
+            let response = handler(req)
+            in_handler = false
+            if response.websocket.is_some() || response.events.is_some() {
+                sys.reactor_del(reactor, socket)
+                let s = socket
+                let act = active.clone()
+                cur_sock = -1
+                spawn {
+                    let _ = Http__respond(s, response, false)
+                    sys.close(s)
+                    act.add(-1)
+                }
+                continue
+            }
+            let ok = Http__respond(socket, response, keep_alive)
+            if ok && keep_alive {
+                cur_sock = -1
+                rearm_fd = socket
+            } else {
+                sys.close(socket)
+                active.add(-1)
+                cur_sock = -1
+            }
         }
     }
 }
@@ -183,49 +329,51 @@ fn Http__max_connections() -> int {
 }
 
 fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
-    // A client that sends nothing for 30 seconds is let go.
-    sys.timeout(socket, 30000)
-    let read = Http__read(socket) or err {
-        Http__respond(socket, http__text(400, "bad request: {err.message()}"))
-        sys.close(socket)
-        return
-    }
-    if let req = read {
-        // The handler runs in a task of its own: if it panics the client gets a 500
-        // and the connection ends as any other (the socket is closed, and the caller
-        // gives the connection back), instead of the panic ending this task halfway.
-        //
-        // While it runs, the connection watches the client: one that hangs up cancels the
-        // handler (it stops at its next wait, and its drops run), and gets no answer.
-        let done = chan[int](1)
-        let request = spawn {
-            let call = spawn { return handler(req) }
-            let response = call.join() or err { Http__failed(err.message()) }
-            done <- 1
-            return response
+    // One worker task serves the entire HTTP/1.1 Keep-Alive connection with
+    // zero per-request spawns, channels, or select timers. Client hang-up
+    // cancellation while a handler is running is handled by the runtime's
+    // single shared socket watchdog.
+    let in_handler = Atomic(0)
+    let worker = spawn {
+        defer {
+            if in_handler.get() == 1 && !sys.hung_up(socket) {
+                Http__respond(socket, http__text(500, "internal server error"), false)
+            }
+            sys.close(socket)
         }
-        var waiting = true
-        var hung = false
-        for waiting {
-            select {
-                v = <-done => {
-                    waiting = false
-                }
-                after(100) => {
-                    if sys.hung_up(socket) {
-                        request.cancel()
-                        hung = true
-                        waiting = false
+        sys.timeout(socket, 30000)
+        for {
+            let read = Http__read(socket) or err {
+                Http__respond(socket, http__text(400, "bad request: {err.message()}"), false)
+                return 0
+            }
+            if read.is_none() {
+                return 0
+            }
+            if let req = read {
+                var keep_alive = true
+                if let conn_hdr = req.headers.get("connection") {
+                    if conn_hdr == "close" || conn_hdr == "Close" || sys.lower(conn_hdr) == "close" {
+                        keep_alive = false
                     }
+                }
+                in_handler.set(1)
+                let response = handler(req)
+                in_handler.set(0)
+                let can_keep = keep_alive && response.websocket.is_none() && response.events.is_none()
+                if !Http__respond(socket, response, can_keep) || !can_keep {
+                    return 0
                 }
             }
         }
-        let response = request.join() or err { Http__failed(err.message()) }
-        if !hung {
-            Http__respond(socket, response)
-        }
+        return 0
     }
-    sys.close(socket)
+    let _ = worker.join() or err {
+        if !err.message().starts_with("task cancelled") {
+            io.eprint("http: the handler panicked: {err.message()}")
+        }
+        0
+    }
 }
 
 /// The answer to a request whose handler panicked (`why` is what `join()` said).
@@ -238,6 +386,26 @@ fn Http__failed(why: str) -> Response {
     return http__text(500, "internal server error")
 }
 
+/// Fast header name normalization without allocating for common HTTP/1.1 headers.
+/// Dispatches by length first to avoid sequential memcmp chains.
+fn Http__norm_header(raw: str) -> str {
+    return match raw.len() {
+        4 => if raw == "Host" || raw == "host" { "host" } else { sys.lower(raw) }
+        6 => if raw == "Accept" || raw == "accept" { "accept" } else { sys.lower(raw) }
+        10 => match raw {
+            "User-Agent" => "user-agent"
+            "user-agent" => "user-agent"
+            "Connection" => "connection"
+            "connection" => "connection"
+            _ => sys.lower(raw)
+        }
+        12 => if raw == "Content-Type" || raw == "content-type" { "content-type" } else { sys.lower(raw) }
+        14 => if raw == "Content-Length" || raw == "content-length" { "content-length" } else { sys.lower(raw) }
+        15 => if raw == "Accept-Encoding" || raw == "accept-encoding" { "accept-encoding" } else { sys.lower(raw) }
+        _ => sys.lower(raw)
+    }
+}
+
 /// The next request; `none` when the client closed the connection first.
 fn Http__read(socket: int) -> ?Request! {
     let head = sys.read_until(socket, "\r\n\r\n", 65536)?
@@ -247,12 +415,19 @@ fn Http__read(socket: int) -> ?Request! {
     if !sys.utf8_valid(head) {
         return error("the request is not valid UTF-8")
     }
-    let lines = head.split("\r\n")
-    let first = lines[0].split(" ")
-    if first.len() != 3 {
-        return error("the request line is `{lines[0]}`")
+    let line_end = head.find("\r\n") ?? head.len()
+    let req_line = head.slice(0, line_end)
+    let sp1 = req_line.find(" ") ?? -1
+    if sp1 <= 0 {
+        return error("the request line is `{req_line}`")
     }
-    let target = first[1]
+    let method = req_line.slice(0, sp1)
+    let rest1 = req_line.slice(sp1 + 1, req_line.len())
+    let sp2 = rest1.find(" ") ?? -1
+    if sp2 <= 0 || rest1.slice(sp2 + 1, rest1.len()).contains(" ") {
+        return error("the request line is `{req_line}`")
+    }
+    let target = rest1.slice(0, sp2)
     var path = target
     var query: map[str]str = {}
     if let q = target.find("?") {
@@ -271,16 +446,29 @@ fn Http__read(socket: int) -> ?Request! {
         }
     }
     var headers: map[str]str = {}
-    for i in 1..lines.len() {
-        let line = lines[i]
-        if let colon = line.find(":") {
-            headers.set(sys.lower(line.slice(0, colon)), line.slice(colon + 1, line.len()).trim())
+    var pos = line_end + 2
+    let hlen = head.len()
+    for pos < hlen {
+        let rem = head.slice(pos, hlen)
+        let nl = rem.find("\r\n") ?? rem.len()
+        if nl == 0 {
+            break
         }
+        let line = rem.slice(0, nl)
+        if let colon = line.find(":") {
+            let hk = Http__norm_header(line.slice(0, colon))
+            let hv = line.slice(colon + 1, line.len()).trim()
+            headers.set(hk, hv)
+        }
+        pos += nl + 2
     }
     if headers.has("transfer-encoding") {
         return error("chunked requests are not supported: send a content-length")
     }
-    let length = (headers.get("content-length") ?? "0").parse_int() ?? -1
+    var length = 0
+    if let cl = headers.get("content-length") {
+        length = cl.parse_int() ?? -1
+    }
     if length < 0 || length > 16777216 {
         return error("the content-length is not valid")
     }
@@ -291,11 +479,27 @@ fn Http__read(socket: int) -> ?Request! {
             return error("the body is not valid UTF-8")
         }
     }
-    return Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
+    return Request{ method: method, path: path, query: query, headers: headers, body: body, socket: socket }
 }
 
-fn Http__respond(socket: int, response: own Response) {
+fn Http__respond(socket: int, response: own Response, keep_alive: bool) -> bool {
+    // Zero-map, zero-allocation fast path for standard text/json/html responses.
+    if response.websocket.is_none() && response.events.is_none() && response.headers.len() == 0 && response.content_type != "" {
+        return sys.http_write_fast(socket, response.status, Http__reason(response.status), response.content_type, response.body, keep_alive)
+    }
+    // Fast path for standard text/json/html responses with a single content-type header.
+    if response.websocket.is_none() && response.events.is_none() && response.headers.len() == 1 {
+        if let ct = response.headers.get("content-type") {
+            if !ct.contains("\r") && !ct.contains("\n") {
+                return sys.http_write_fast(socket, response.status, Http__reason(response.status), ct, response.body, keep_alive)
+            }
+        }
+    }
+    let conn_val = if keep_alive { "keep-alive" } else { "close" }
     var head = "HTTP/1.1 {response.status} {Http__reason(response.status)}\r\n"
+    if response.content_type != "" && !response.headers.has("content-type") {
+        head += "content-type: {response.content_type}\r\n"
+    }
     for key in response.headers.keys() {
         let name = sys.lower(key)
         let value = response.headers.get(key) ?? ""
@@ -309,14 +513,14 @@ fn Http__respond(socket: int, response: own Response) {
     }
     if let websocket = response.websocket {
         head += "connection: Upgrade\r\n\r\n"
-        sys.write(socket, head) or err { return }
+        sys.write(socket, head) or err { return false }
         sys.timeout(socket, 0)
         let ws = WebSocket{ socket: socket, client: false, open: Mutex(true) }
         websocket(ws.clone())
         // The client hears that the connection ends, and copies of the
         // WebSocket kept elsewhere can no longer use it.
         ws.close()
-        return
+        return false
     }
     if let events = response.events {
         head += "cache-control: no-cache\r\nconnection: close\r\n\r\n"
@@ -328,10 +532,11 @@ fn Http__respond(socket: int, response: own Response) {
                 sys.write(socket, Http__event_text(event)) or err { open = false }
             }
         }
-        return
+        return false
     }
-    head += "content-length: {response.body.len()}\r\nconnection: close\r\n\r\n"
-    sys.write(socket, head + response.body) or err { return }
+    head += "content-length: {response.body.len()}\r\nconnection: {conn_val}\r\n\r\n"
+    sys.write(socket, head + response.body) or err { return false }
+    return true
 }
 
 /// `data: ` before every line (`\r\n`, `\r` or `\n`), and an `event: `

@@ -2409,6 +2409,18 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.hung_up" {
         return "false"
     }
+    if key == "sys.reactor_new" || key == "sys.reactor_next" {
+        return "-1n"
+    }
+    if key == "sys.reactor_workers" {
+        return "1n"
+    }
+    if key == "sys.reactor_add" || key == "sys.http_write_fast" {
+        return "false"
+    }
+    if key == "sys.reactor_del" {
+        return "undefined"
+    }
     if key == "sys.task_cancelled" {
         return "$cancelled()"
     }

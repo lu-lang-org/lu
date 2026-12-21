@@ -104035,7 +104035,7 @@ function* m_9WebSocket_send(l_ws_43, l_text_44) {
         }
         return "";
     });
-    (yield* $lock(t50, "<std>/http.lu:52"));
+    (yield* $lock(t50, "<std>/http.lu:54"));
     $mask(1);
     let t52;
     try { t52 = (yield* t51(t50)); } catch (e) { $poison(t50, e); throw e; }
@@ -104050,7 +104050,7 @@ function* m_9WebSocket_send(l_ws_43, l_text_44) {
 
 function* m_9WebSocket_receive(l_ws_54) {
     const t55 = l_ws_54.open;
-    (yield* $lock(t55, "<std>/http.lu:66"));
+    (yield* $lock(t55, "<std>/http.lu:68"));
     const t56 = t55.v;
     $unlock(t55);
     if ((!t56)) {
@@ -104074,7 +104074,7 @@ function* m_9WebSocket_close(l_ws_57) {
             l_open_60.v = false;
         }
     });
-    (yield* $lock(t61, "<std>/http.lu:77"));
+    (yield* $lock(t61, "<std>/http.lu:79"));
     $mask(1);
     try { (yield* t62(t61)); } catch (e) { $poison(t61, e); throw e; }
     $mask(-1);
@@ -166467,7 +166467,7 @@ function f_Ui__void(l_tag_45) {
 }
 
 function f_Http__response(l_status_49, l_content_type_50, l_body_51) {
-    return ({ status: l_status_49, headers: new Map([["content-type", l_content_type_50]]), body: l_body_51, events: null, websocket: null });
+    return ({ status: l_status_49, headers: new Map(), body: l_body_51, content_type: l_content_type_50, events: null, websocket: null });
 }
 
 function c_T5Email(v) { return { from: v.from, subject: v.subject, score: v.score, tags: c_Ls(v.tags) }; }

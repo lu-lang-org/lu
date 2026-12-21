@@ -48,6 +48,14 @@
 #ifndef LU_WASM
 #include <spawn.h>
 #include <poll.h>
+#include <sys/uio.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/event.h>
+#define LU_HAVE_KQUEUE 1
+#elif defined(__linux__)
+#include <sys/epoll.h>
+#define LU_HAVE_EPOLL 1
+#endif
 #endif
 #include <sys/stat.h>
 #ifndef LU_WASM
@@ -327,10 +335,31 @@ typedef struct {
     int64_t size;
 } lu_block;
 
-static int64_t lu_live = 0;
+typedef struct {
+    int64_t v;
+    char pad[56];
+} lu_live_shard_t;
+static lu_live_shard_t lu_live_shards[64];
+static uint32_t lu_live_next_shard = 0;
+static __thread int lu_live_my_shard = -1;
 static int lu_poison = 0; /* LU_POISON=1: see above; set before main */
 
-static int64_t lu_live_count(void) { return __atomic_load_n(&lu_live, __ATOMIC_SEQ_CST); }
+static inline int lu_get_shard(void) {
+    int s = lu_live_my_shard;
+    if (__builtin_expect(s < 0, 0)) {
+        s = (int)(__atomic_fetch_add(&lu_live_next_shard, 1, __ATOMIC_RELAXED) & 63U);
+        lu_live_my_shard = s;
+    }
+    return s;
+}
+
+static int64_t lu_live_count(void) {
+    int64_t sum = 0;
+    for (int i = 0; i < 64; i++) {
+        sum += __atomic_load_n(&lu_live_shards[i].v, __ATOMIC_SEQ_CST);
+    }
+    return sum;
+}
 
 /* LU_LEAKS=2: besides the count, remember the call stack of every live block
  * (a side table, plain malloc) and print the leaked ones grouped by stack at
@@ -407,7 +436,7 @@ static void *lu_alloc(int64_t size) {
     }
     b->magic = LU_BLOCK_MAGIC;
     b->size = (int64_t)n;
-    __atomic_add_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&lu_live_shards[lu_get_shard()].v, 1, __ATOMIC_RELAXED);
     if (lu_track) lu_site_put(b + 1, (int64_t)n);
     return b + 1;
 }
@@ -428,7 +457,7 @@ static void lu_free(void *p) {
     lu_block *b = lu_block_of(p);
     if (lu_track) lu_site_del(p);
     b->magic = LU_BLOCK_FREED;
-    __atomic_sub_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&lu_live_shards[lu_get_shard()].v, 1, __ATOMIC_RELAXED);
     if (lu_poison) {
         memset(b + 1, 0xDD, (size_t)b->size);
         return;
@@ -1293,6 +1322,12 @@ static char *lu_cstr(lu_str s) {
 /* Whether bytes are well-formed UTF-8 (no overlongs, surrogates or values above U+10FFFF). */
 static bool lu_utf8_valid(const uint8_t *s, int64_t len) {
     int64_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, s + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0) break;
+        i += 8;
+    }
     while (i < len) {
         uint8_t c = s[i];
         int64_t n;
@@ -5987,7 +6022,7 @@ static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #if !defined(LU_WASM) && !defined(LU_WASM_TASKS)
 /* Elastic worker thread pool with compact task stacks (default 2 MiB instead of 64 MiB). */
 #define LU_POOL_CAP 1024
-#define LU_POOL_MAX_IDLE 64
+#define LU_POOL_MAX_IDLE 256
 
 static pthread_mutex_t lu_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t lu_pool_cv = PTHREAD_COND_INITIALIZER;
@@ -7612,7 +7647,7 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 #endif
         if (listening) {
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-            if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 128) == 0) break;
+            if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 1024) == 0) break;
         } else {
             if (connect(s, a->ai_addr, a->ai_addrlen) == 0) {
                 setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -7638,34 +7673,143 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 /* A task under a token waits for a socket in slices of 100 ms, so a cancel ends the wait.
  * 1: ready (or something the call itself reports), 0: cancelled (the cancel is recorded),
  * 2: the read timeout of the socket (`sys.timeout`) went by. */
+#define LU_FD_BUFS_CAP 2048
+typedef struct {
+    uint8_t *ptr;
+    int64_t pos;
+    int64_t len;
+    int64_t timeout_ms;
+    bool slice_timeo;
+    bool is_server_conn;
+#ifdef LU_UNWIND
+    int64_t watch_state;     /* atomic: 1 while HTTP handler is running */
+    lu_cancel *watch_cancel; /* protected by lu_hangup_mu */
+#endif
+} lu_fd_buf_t;
+static lu_fd_buf_t lu_fd_bufs[LU_FD_BUFS_CAP];
+#ifdef LU_UNWIND
+static pthread_mutex_t lu_hangup_mu = PTHREAD_MUTEX_INITIALIZER;
+static int lu_hangup_max_fd = 0;
+static bool lu_hangup_started = false;
+
+static bool lu_sock_hung_up(int64_t fd);
+
+static void *lu_hangup_watchdog(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&lu_hangup_mu);
+        int max_fd = __atomic_load_n(&lu_hangup_max_fd, __ATOMIC_ACQUIRE);
+        for (int fd = 0; fd <= max_fd && fd < LU_FD_BUFS_CAP; fd++) {
+            lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+            if (__atomic_load_n(&fb->watch_state, __ATOMIC_ACQUIRE) == 1) {
+                lu_cancel *c = __atomic_load_n(&fb->watch_cancel, __ATOMIC_ACQUIRE);
+                if (c && lu_sock_hung_up(fd)) {
+                    __atomic_store_n(&fb->watch_state, 0, __ATOMIC_RELEASE);
+                    lu_cancel_fire(c, LU_CANCEL_ASKED);
+                }
+            }
+        }
+        pthread_mutex_unlock(&lu_hangup_mu);
+    }
+    return NULL;
+}
+
+static void lu_hangup_arm(int fd) {
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP) return;
+    lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+    if (!fb->is_server_conn || !lu_cancel_self) return;
+    __atomic_store_n(&fb->watch_cancel, lu_cancel_self, __ATOMIC_RELEASE);
+    int cur_max = __atomic_load_n(&lu_hangup_max_fd, __ATOMIC_RELAXED);
+    if (fd > cur_max) {
+        pthread_mutex_lock(&lu_hangup_mu);
+        if (fd > lu_hangup_max_fd) __atomic_store_n(&lu_hangup_max_fd, fd, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&lu_hangup_mu);
+    }
+    if (!__atomic_load_n(&lu_hangup_started, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&lu_hangup_mu);
+        if (!lu_hangup_started) {
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_create(&th, &attr, lu_hangup_watchdog, NULL);
+            pthread_attr_destroy(&attr);
+            __atomic_store_n(&lu_hangup_started, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&lu_hangup_mu);
+    }
+    __atomic_store_n(&fb->watch_state, 1, __ATOMIC_RELEASE);
+}
+#else
+static void lu_hangup_arm(int fd) { (void)fd; }
+#endif
+
+static void lu_sock_arm_slice_timeo(int fd, int64_t limit) {
+    int64_t slice = (limit > 0 && limit < 100) ? limit : 100;
+    struct timeval tv = {(time_t)(slice / 1000), (suseconds_t)((slice % 1000) * 1000)};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) lu_fd_bufs[fd].slice_timeo = true;
+}
+
 static int lu_sock_ready(int fd, short events) {
     if (!lu_cancel_armed()) return 1;
-    struct timeval tv = {0, 0};
-    socklen_t tl = sizeof tv;
     int64_t limit = 0;
-    if (events == POLLIN && getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0) limit = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    int64_t start = lu_now_ms();
+    if (events == POLLIN) {
+        if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+            limit = lu_fd_bufs[fd].timeout_ms;
+        } else {
+            struct timeval tv = {0, 0};
+            socklen_t tl = sizeof tv;
+            if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0) limit = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+        }
+    }
+    int64_t start = 0;
     for (;;) {
         if (lu_cancel_io()) return 0;
         struct pollfd p = {fd, events, 0};
         int r = poll(&p, 1, 100);
         if (r > 0 || (r < 0 && errno != EINTR)) return 1;
-        if (limit > 0 && lu_now_ms() - start >= limit) return 2;
+        if (limit > 0) {
+            if (start == 0) start = lu_now_ms();
+            else if (lu_now_ms() - start >= limit) return 2;
+        }
     }
 }
 
-/* `recv` that a cancel ends (-2, the cancel is recorded). The data that is there is read at
- * once, as without a token: the sliced wait only starts when there is nothing yet. */
+/* `recv` that a cancel ends (-2, the cancel is recorded). Uses blocking recv() with a
+ * 100ms kernel SO_RCVTIMEO slice so the hot path executes a single syscall (no EAGAIN+poll). */
 static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
     if (!lu_cancel_armed()) return recv(fd, buf, n, flags);
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP) {
+        for (;;) {
+            ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
+            if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
+            int ready = lu_sock_ready(fd, POLLIN);
+            if (ready == 0) return -2;
+            if (ready == 2) {
+                errno = EAGAIN;
+                return -1;
+            }
+        }
+    }
+    int64_t limit = lu_fd_bufs[fd].timeout_ms;
+    if (!lu_fd_bufs[fd].slice_timeo) {
+        lu_sock_arm_slice_timeo(fd, limit);
+    }
+    int64_t start = 0;
     for (;;) {
-        ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
+        if (lu_cancel_io()) return -2;
+        ssize_t r = recv(fd, buf, n, flags);
         if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
-        int ready = lu_sock_ready(fd, POLLIN);
-        if (ready == 0) return -2;
-        if (ready == 2) {
-            errno = EAGAIN; /* as the receive itself ends at the timeout */
-            return -1;
+        if (lu_cancel_io()) return -2;
+        if (limit > 0) {
+            if (start == 0) start = lu_now_ms();
+            else if (lu_now_ms() - start >= limit) {
+                errno = EAGAIN;
+                return -1;
+            }
         }
     }
 }
@@ -7692,6 +7836,9 @@ static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
             setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            if (c >= 0 && c < LU_FD_BUFS_CAP) {
+                lu_fd_bufs[c].is_server_conn = true;
+            }
             *conn = c;
             return true;
         }
@@ -7711,6 +7858,11 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
     lu_unavailable("sockets (http.serve, http.listen, connecting)");
     return false;
 #else
+#ifdef LU_UNWIND
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].is_server_conn) {
+        __atomic_store_n(&lu_fd_bufs[fd].watch_state, 0, __ATOMIC_RELEASE);
+    }
+#endif
     int64_t done = 0;
     while (done < data.len) {
         bool armed = lu_cancel_armed();
@@ -7745,6 +7897,17 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
     return false;
 #else
     *got = 0;
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+        int64_t avail = fb->len - fb->pos;
+        if (avail > 0) {
+            int64_t take = avail < n ? avail : n;
+            memcpy(buf, fb->ptr + fb->pos, (size_t)take);
+            fb->pos += take;
+            if (fb->pos == fb->len) fb->pos = fb->len = 0;
+            *got = take;
+        }
+    }
     while (*got < n) {
         ssize_t r = lu_sock_recv((int)fd, buf + *got, (size_t)(n - *got), 0);
         if (r == -2) {
@@ -7768,6 +7931,93 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
 static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out, lu_error *err) {
     lu_buf b = {0};
 #ifndef LU_WASM
+    /* Single-syscall buffered read for fds < LU_FD_BUFS_CAP (no MSG_PEEK). */
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && end.len > 0) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+        if (!fb->ptr) fb->ptr = malloc(4096);
+        if (fb->ptr) {
+            for (;;) {
+                if (fb->pos == fb->len) {
+                    ssize_t n = lu_sock_recv((int)fd, fb->ptr, 4096, 0);
+                    if (n == -2) {
+                        *err = (lu_error){0};
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                    if (n == 0) {
+                        if (b.len == 0) {
+                            *out = (lu_str){0};
+                            return true;
+                        }
+                        *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                    fb->pos = 0;
+                    fb->len = n;
+                }
+                const uint8_t *cur = fb->ptr + fb->pos;
+                int64_t avail = fb->len - fb->pos;
+                if (b.len == 0 && avail >= end.len) {
+                    uint8_t first = end.ptr[0];
+                    int64_t limit = avail - end.len + 1;
+                    const uint8_t *p = cur;
+                    const uint8_t *found_at = NULL;
+                    while (p < cur + limit) {
+                        const uint8_t *hit = memchr(p, first, (size_t)((cur + limit) - p));
+                        if (!hit) break;
+                        if (end.len == 1 || memcmp(hit, end.ptr, (size_t)end.len) == 0) {
+                            found_at = hit;
+                            break;
+                        }
+                        p = hit + 1;
+                    }
+                    if (found_at) {
+                        int64_t take = (found_at - cur) + end.len;
+                        if (take > max) {
+                            *err = lu_error_msg("the message is too long", (lu_str){0});
+                            return false;
+                        }
+                        lu_str s = lu_str_new(take);
+                        memcpy((char *)s.ptr, cur, (size_t)take);
+                        fb->pos += take;
+                        if (fb->pos == fb->len) fb->pos = fb->len = 0;
+                        *out = s;
+                        lu_hangup_arm((int)fd);
+                        return true;
+                    }
+                }
+                bool found = false;
+                int64_t take = avail;
+                for (int64_t i = 0; i < avail; i++) {
+                    lu_buf_put(&b, &cur[i], 1);
+                    if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
+                        take = i + 1;
+                        found = true;
+                        break;
+                    }
+                    if (b.len > max) {
+                        *err = lu_error_msg("the message is too long", (lu_str){0});
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                }
+                fb->pos += take;
+                if (fb->pos == fb->len) fb->pos = fb->len = 0;
+                if (found) {
+                    *out = lu_buf_str(&b);
+                    lu_hangup_arm((int)fd);
+                    return true;
+                }
+            }
+        }
+    }
     /* Looks at what is there (MSG_PEEK) and takes the bytes up to `end` and no more: a
      * system call or two for a message, not one for each byte. */
     for (;;) {
@@ -7795,17 +8045,54 @@ static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out,
         }
         ssize_t take = n;
         bool found = false;
-        for (ssize_t i = 0; i < n; i++) {
-            lu_buf_put(&b, &tmp[i], 1);
-            if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
-                take = i + 1;
-                found = true;
-                break;
+        if (b.len == 0 && end.len > 0 && n >= end.len) {
+            uint8_t first = end.ptr[0];
+            ssize_t limit = n - end.len + 1;
+            const uint8_t *p = tmp;
+            while (p < tmp + limit) {
+                const uint8_t *hit = memchr(p, first, (size_t)((tmp + limit) - p));
+                if (!hit) break;
+                if (end.len == 1 || memcmp(hit, end.ptr, (size_t)end.len) == 0) {
+                    take = (hit - tmp) + end.len;
+                    found = true;
+                    break;
+                }
+                p = hit + 1;
             }
-            if (b.len > max) {
+            if (take > max) {
                 *err = lu_error_msg("the message is too long", (lu_str){0});
-                lu_buf_free(&b);
                 return false;
+            }
+            if (found) {
+                lu_str s = lu_str_new(take);
+                memcpy((char *)s.ptr, tmp, (size_t)take);
+                for (ssize_t got = 0; got < take;) {
+                    ssize_t r = recv((int)fd, tmp + got, (size_t)(take - got), 0);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        lu_str_release(s);
+                        *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+                        return false;
+                    }
+                    got += r;
+                }
+                *out = s;
+                return true;
+            }
+            lu_buf_put(&b, tmp, n);
+        } else {
+            for (ssize_t i = 0; i < n; i++) {
+                lu_buf_put(&b, &tmp[i], 1);
+                if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
+                    take = i + 1;
+                    found = true;
+                    break;
+                }
+                if (b.len > max) {
+                    *err = lu_error_msg("the message is too long", (lu_str){0});
+                    lu_buf_free(&b);
+                    return false;
+                }
             }
         }
         for (ssize_t got = 0; got < take;) {
@@ -7871,7 +8158,31 @@ static bool lu_sock_read_n(int64_t fd, int64_t n, lu_str *out, lu_error *err) {
     return true;
 }
 
-static void lu_sock_close(int64_t fd) { close((int)fd); }
+static void lu_sock_close(int64_t fd) {
+#ifndef LU_WASM
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+#ifdef LU_UNWIND
+        __atomic_store_n(&fb->watch_state, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&fb->watch_cancel, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&lu_hangup_mu);
+            __atomic_store_n(&fb->watch_cancel, NULL, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&lu_hangup_mu);
+        }
+#endif
+        if (fb->ptr) {
+            free(fb->ptr);
+            fb->ptr = NULL;
+        }
+        fb->pos = 0;
+        fb->len = 0;
+        fb->timeout_ms = 0;
+        fb->slice_timeo = false;
+        fb->is_server_conn = false;
+    }
+#endif
+    close((int)fd);
+}
 
 /* Stops reading and writing, but keeps the descriptor: only its owner
  * closes it, so its number cannot go to another connection meanwhile. */
@@ -7889,8 +8200,16 @@ static void lu_sock_timeout(int64_t fd, int64_t ms) {
     (void)fd;
     (void)ms;
 #else
-    struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_bufs[fd].timeout_ms = ms > 0 ? ms : 0;
+        lu_fd_bufs[fd].slice_timeo = false;
+    }
+    int64_t eff = (lu_cancel_armed() && (ms == 0 || ms > 100)) ? 100 : ms;
+    struct timeval tv = {(time_t)(eff / 1000), (suseconds_t)((eff % 1000) * 1000)};
     setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_cancel_armed()) {
+        lu_fd_bufs[fd].slice_timeo = true;
+    }
 #endif
 }
 
@@ -7908,6 +8227,211 @@ static bool lu_sock_hung_up(int64_t fd) {
     char c;
     ssize_t n = recv((int)fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
     return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+#endif
+}
+
+/* Native kqueue (macOS/BSD) / epoll (Linux) reactor for high-concurrency HTTP serving. */
+static int64_t lu_reactor_new(void) {
+#if defined(LU_HAVE_KQUEUE)
+    int kq = kqueue();
+    if (kq >= 0) fcntl(kq, F_SETFD, FD_CLOEXEC);
+    return (int64_t)kq;
+#elif defined(LU_HAVE_EPOLL)
+    return (int64_t)epoll_create1(EPOLL_CLOEXEC);
+#else
+    return -1;
+#endif
+}
+
+static bool lu_reactor_add(int64_t reactor, int64_t fd) {
+#if defined(LU_HAVE_KQUEUE)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
+    return kevent((int)reactor, &ev, 1, NULL, 0, NULL) == 0;
+#elif defined(LU_HAVE_EPOLL)
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.fd = (int)fd;
+    return epoll_ctl((int)reactor, EPOLL_CTL_ADD, (int)fd, &ev) == 0;
+#else
+    (void)reactor;
+    (void)fd;
+    return false;
+#endif
+}
+
+/* Removes `fd` from `reactor` (used before handing off to a WebSocket/SSE task). */
+static void lu_reactor_del(int64_t reactor, int64_t fd) {
+#if defined(LU_HAVE_KQUEUE)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    kevent((int)reactor, &ev, 1, NULL, 0, NULL);
+#elif defined(LU_HAVE_EPOLL)
+    epoll_ctl((int)reactor, EPOLL_CTL_DEL, (int)fd, NULL);
+#else
+    (void)reactor;
+    (void)fd;
+#endif
+}
+
+#if defined(LU_HAVE_KQUEUE) || defined(LU_HAVE_EPOLL)
+static __thread int64_t lu_ev_fds[64];
+static __thread int lu_ev_pos = 0;
+static __thread int lu_ev_len = 0;
+static __thread int64_t lu_ev_reactor = -1;
+#endif
+
+/* Waits for the next readable socket fd on this worker's private reactor, batching up to
+ * 64 ready events per kevent/epoll_wait syscall. If `rearm_fd == -2`, detaches `fd` is not
+ * needed; if `rearm_fd >= 0` and has buffered bytes, returns it immediately.
+ * Returns fd >= 0 when ready, -2 if cancelled, -1 on error/close. */
+static int64_t lu_reactor_next(int64_t reactor, int64_t rearm_fd) {
+#if defined(LU_HAVE_KQUEUE)
+    if (rearm_fd >= 0 && rearm_fd < LU_FD_BUFS_CAP && lu_fd_bufs[rearm_fd].pos < lu_fd_bufs[rearm_fd].len) {
+        return rearm_fd;
+    }
+    if (lu_ev_reactor != reactor) {
+        lu_ev_reactor = reactor;
+        lu_ev_pos = 0;
+        lu_ev_len = 0;
+    }
+    if (lu_ev_pos < lu_ev_len) {
+        return lu_ev_fds[lu_ev_pos++];
+    }
+    for (;;) {
+        if (lu_cancel_io()) return -2;
+        struct kevent evs[64];
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        int n = kevent((int)reactor, NULL, 0, evs, 64, &ts);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) lu_ev_fds[i] = (int64_t)evs[i].ident;
+            lu_ev_len = n;
+            lu_ev_pos = 1;
+            return lu_ev_fds[0];
+        }
+        if (n < 0 && errno != EINTR) return -1;
+    }
+#elif defined(LU_HAVE_EPOLL)
+    if (rearm_fd >= 0 && rearm_fd < LU_FD_BUFS_CAP && lu_fd_bufs[rearm_fd].pos < lu_fd_bufs[rearm_fd].len) {
+        return rearm_fd;
+    }
+    if (lu_ev_reactor != reactor) {
+        lu_ev_reactor = reactor;
+        lu_ev_pos = 0;
+        lu_ev_len = 0;
+    }
+    if (lu_ev_pos < lu_ev_len) {
+        return lu_ev_fds[lu_ev_pos++];
+    }
+    for (;;) {
+        if (lu_cancel_io()) return -2;
+        struct epoll_event evs[64];
+        int n = epoll_wait((int)reactor, evs, 64, 100);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) lu_ev_fds[i] = (int64_t)evs[i].data.fd;
+            lu_ev_len = n;
+            lu_ev_pos = 1;
+            return lu_ev_fds[0];
+        }
+        if (n < 0 && errno != EINTR) return -1;
+    }
+#else
+    (void)reactor;
+    (void)rearm_fd;
+    return -1;
+#endif
+}
+
+static int64_t lu_reactor_workers(void) {
+#ifdef LU_WASM
+    return 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 4) n = 4;
+    if (n > 32) n = 32;
+    return (int64_t)n;
+#endif
+}
+
+/* Zero-allocation, zero-snprintf HTTP/1.1 response writer (single send() for <= 1KB, writev() otherwise). */
+static inline char *lu_put_u64(char *p, int64_t v) {
+    char tmp[24];
+    int n = 0;
+    uint64_t u = (uint64_t)v;
+    do {
+        tmp[n++] = (char)('0' + (u % 10));
+        u /= 10;
+    } while (u > 0);
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static bool lu_sock_write_http(int64_t fd, int64_t status, lu_str reason, lu_str ct, lu_str body, bool keep_alive) {
+#ifdef LU_WASM
+    (void)fd; (void)status; (void)reason; (void)ct; (void)body; (void)keep_alive;
+    return false;
+#else
+#ifdef LU_UNWIND
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].is_server_conn) {
+        __atomic_store_n(&lu_fd_bufs[fd].watch_state, 0, __ATOMIC_RELEASE);
+    }
+#endif
+    char hdr[1024];
+    if (reason.len + ct.len > 800 || status < 0) return false;
+    char *p = hdr;
+    memcpy(p, "HTTP/1.1 ", 9); p += 9;
+    p = lu_put_u64(p, status);
+    *p++ = ' ';
+    if (reason.len > 0) { memcpy(p, reason.ptr, (size_t)reason.len); p += reason.len; }
+    memcpy(p, "\r\ncontent-type: ", 16); p += 16;
+    if (ct.len > 0) { memcpy(p, ct.ptr, (size_t)ct.len); p += ct.len; }
+    memcpy(p, "\r\ncontent-length: ", 18); p += 18;
+    p = lu_put_u64(p, body.len);
+    if (keep_alive) {
+        memcpy(p, "\r\nconnection: keep-alive\r\n\r\n", 28); p += 28;
+    } else {
+        memcpy(p, "\r\nconnection: close\r\n\r\n", 23); p += 23;
+    }
+    int64_t hlen = p - hdr;
+    if (hlen + body.len <= (int64_t)sizeof hdr) {
+        if (body.len > 0) memcpy(p, body.ptr, (size_t)body.len);
+        int64_t total = hlen + body.len;
+        int64_t done = 0;
+        while (done < total) {
+            ssize_t n = send((int)fd, hdr + done, (size_t)(total - done), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
+    struct iovec iov[2] = {
+        { hdr, (size_t)hlen },
+        { (void *)body.ptr, (size_t)body.len }
+    };
+    int64_t total = hlen + body.len;
+    int64_t done = 0;
+    while (done < total) {
+        ssize_t n;
+        if (done < hlen) {
+            iov[0].iov_base = hdr + done;
+            iov[0].iov_len = (size_t)(hlen - done);
+            iov[1].iov_base = (void *)body.ptr;
+            iov[1].iov_len = (size_t)body.len;
+            n = writev((int)fd, iov, body.len > 0 ? 2 : 1);
+        } else {
+            int64_t off = done - hlen;
+            n = send((int)fd, body.ptr + off, (size_t)(body.len - off), 0);
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        done += n;
+    }
+    return true;
 #endif
 }
 

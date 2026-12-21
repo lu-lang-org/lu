@@ -689,15 +689,16 @@ fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
         return true
     }
     return match t {
+        // `Hash` is "may be a map key": only `int` and `str` are.
         Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U64 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        Rune => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        I8 => bound == "Eq" || bound == "Ordered"
+        I16 => bound == "Eq" || bound == "Ordered"
+        I32 => bound == "Eq" || bound == "Ordered"
+        U8 => bound == "Eq" || bound == "Ordered"
+        U16 => bound == "Eq" || bound == "Ordered"
+        U32 => bound == "Eq" || bound == "Ordered"
+        U64 => bound == "Eq" || bound == "Ordered"
+        Rune => bound == "Eq" || bound == "Ordered"
         F32 => bound == "Eq" || bound == "Ordered"
         F64 => bound == "Eq" || bound == "Ordered"
         Duration => bound == "Eq" || bound == "Ordered"

@@ -171,7 +171,7 @@ A list cannot be modified while a `for` loop iterates over it.
 
 ### Maps
 
-`map[K]V` is a hash map with `int` or `str` keys. It remembers insertion order, so iterating over its keys is deterministic.
+`map[K]V` is a hash map with `int` or `str` keys (no other type, the sized integers and `rune` included: write `id as int`). It remembers insertion order, so iterating over its keys is deterministic.
 
 ```lu
 var ages: map[str]int = {"ana": 31, "bo": 25}
@@ -763,7 +763,7 @@ enum Tree[T] {
 | (none) | Moving, passing, storing and `clone()`. |
 | `Eq` | `==` and `!=`. |
 | `Ordered` | `Eq`, plus `<`, `<=`, `>`, `>=`. |
-| `Hash` | `Eq`, plus being a map key. |
+| `Hash` | `Eq`, plus being a map key: only `int` and `str` meet it. |
 | `Clone` | `clone()` (every type has it; the bound only documents intent). |
 
 Identifiers containing `__` are reserved for the compiler.

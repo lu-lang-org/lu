@@ -2652,6 +2652,8 @@ A single `lu` binary, Go-style:
 | `lu run --wasm`, `lu build --wasm [-o out.wasm]` | Compile to WebAssembly (wasm32-wasip1) and run it with wasmtime (or Node's WASI), or write the `.wasm` |
 | `lu run --llvm`, `lu build --llvm [-o out]` | Compile through LLVM IR (with line tables and variables for debuggers) and run it, or write the binary |
 | `lu check [--wasm] module` | Check for errors only (`--wasm`: as a WebAssembly program, which cannot start processes or use sockets) |
+| `lu check --json [--wasm] module` | The same checks and exit code, with the errors as a JSON list (also when the module cannot be read) |
+| `lu lsp` | Language server over stdio: diagnostics of the open buffer (with its imports, read from disk), hover, definition and formatting. Positions are in UTF-16 code units; a file that does not parse is not formatted |
 | `lu caps module` | List what each function with `uses` and each tool may touch |
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu emit-ll [--shim] module` | Print the generated LLVM IR (`--shim`: the C file it is linked with) |

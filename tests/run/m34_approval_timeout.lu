@@ -1,0 +1,28 @@
+import "std/ai"
+import "std/ai/mock"
+
+/// Deploys to an environment.
+fn deploy(
+    /// Target environment name.
+    env: str,
+) -> str {
+    return "deployed {env}"
+}
+
+fn main() -> ! {
+    let model = mock.model([
+        mock.tool_call("deploy", "\{\"env\": \"prod\"\}"),
+        mock.text("handled timeout"),
+    ])
+    let hub = ai.approvals()
+    let agent = Agent[str]{
+        model: model,
+        instructions: "deploy when asked",
+        tools: [ai.tool(deploy).needs_approval()],
+        approvals: hub,
+        approval_timeout: 30ms,
+    }
+    let answer = agent.ask("deploy to prod")?
+    print(answer)
+    print(hub.pending().len())
+}

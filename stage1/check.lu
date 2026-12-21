@@ -1553,11 +1553,91 @@ fn float_in_range(v: f64, t: Ty) -> bool {
     }
 }
 
+/// Whether `e` is a number that its context types: a literal, or arithmetic
+/// of literals.
 fn is_num_lit(e: Expr) -> bool {
+    return is_int_constant(e) || is_float_constant(e)
+}
+
+fn is_arithmetic(op: str) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+}
+
+fn is_int_constant(e: Expr) -> bool {
     return match e.kind {
         Int(v) => true
-        Float(t) => true
+        Unary(op, inner) => op == "-" && is_int_constant(inner)
+        Binary(op, left, right) => is_arithmetic(op) && is_int_constant(left) && is_int_constant(right)
         _ => false
+    }
+}
+
+fn is_float_constant(e: Expr) -> bool {
+    return match e.kind {
+        Float(t) => true
+        Unary(op, inner) => op == "-" && is_float_constant(inner)
+        Binary(op, left, right) => is_arithmetic(op) && is_float_constant(left) && is_float_constant(right)
+        _ => false
+    }
+}
+
+/// The type a literal is given by a context that wants `t`: the number under
+/// `?T` and `Untrusted`.
+fn literal_target(t: Ty) -> Ty {
+    return match untrusted_inner(t) {
+        Optional(inner) => untrusted_inner(inner)
+        _ => untrusted_inner(t)
+    }
+}
+
+/// `expected` for the operand of a negation: through `?T` when `T` is a number.
+fn literal_hint(expected: ?Ty) -> ?Ty {
+    if let t = expected {
+        let target = literal_target(t)
+        if is_numeric(target) {
+            return target.clone()
+        }
+    }
+    return expected.clone()
+}
+
+/// The numeric type that `e`, when it is arithmetic of literals, takes from
+/// its context.
+fn constant_target(e: Expr, expected: ?Ty) -> ?Ty {
+    if let t = expected {
+        let target = literal_target(t)
+        if (is_any_int(target) && is_int_constant(e)) || (is_float(target) && is_float_constant(e)) {
+            return target
+        }
+    }
+    return none
+}
+
+/// `1 + 2` where a `u8` (or another number) is wanted: the operands take the
+/// type, and an integer result must fit it too.
+fn (c: mut Checker) check_constant_arithmetic(e: Expr, left: Expr, right: Expr, target: Ty) -> Ty {
+    c.check_against(left, target.clone())
+    c.check_against(right, target.clone())
+    if is_any_int(target) {
+        if let v = c.const_int(e) {
+            if !int_fits(v, target) {
+                c.error("this constant is `{v}`, which does not fit in `{show(target)}`", e.span)
+            }
+        }
+    }
+    return target.clone()
+}
+
+/// A float literal that its type cannot hold is an error: it would become an
+/// infinity (or, far below the smallest number, a zero).
+fn (c: mut Checker) check_float_literal(text: str, ty: Ty, span: Span) {
+    var fits_type = false
+    if let v = text.parse_float() {
+        // From half a step above the largest `f32` on, a value rounds to infinity.
+        fits_type = !is_f32(ty) || (v < 340282356779733661637539395458142568448.0 && v > -340282356779733661637539395458142568448.0)
+    }
+    if !fits_type {
+        c.error("float literal `{text}` is out of the range of `{show(ty)}`", span)
     }
 }
 
@@ -3319,7 +3399,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Int(value) => {
             ty = Ty.Int
             if let exp = lit_expected {
-                let target = untrusted_inner(exp)
+                let target = literal_target(exp)
                 if is_any_int(target) {
                     if !int_fits(value, target) {
                         c.error("integer literal `{value}` does not fit in `{show(target)}`", e.span)
@@ -3331,11 +3411,12 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Float(text) => {
             ty = Ty.F64
             if let exp = lit_expected {
-                let target = untrusted_inner(exp)
+                let target = literal_target(exp)
                 if is_float(target) {
                     ty = target.clone()
                 }
             }
+            c.check_float_literal(text, ty, e.span)
         }
         Rune(cp) => {
             ty = Ty.Rune
@@ -3437,7 +3518,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         }
         Unary(op, operand) => {
             if op == "-" {
-                let op_ty = c.check_value(operand, lit_expected.clone())
+                let op_ty = c.check_value(operand, literal_hint(lit_expected))
                 let inner = untrusted_inner(op_ty)
                 if !is_signed_int(inner) && !is_float(inner) && !is_bad(inner) {
                     c.error("cannot negate a value of type `{show(op_ty)}`", e.span)
@@ -3451,7 +3532,11 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             }
         }
         Binary(op, left, right) => {
-            ty = c.check_binary(op, left, right)
+            if let target = constant_target(e, lit_expected) {
+                ty = c.check_constant_arithmetic(e, left, right, target)
+            } else {
+                ty = c.check_binary(op, left, right)
+            }
         }
         Call(callee, callee_span, type_args, args) => {
             ty = c.check_call(e, callee, callee_span, type_args, args, expected)

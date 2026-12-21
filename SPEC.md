@@ -97,6 +97,8 @@ test    try     catch
 
 Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrapping arithmetic is explicit: `a.wrapping_add(b)`.
 
+A number literal, and arithmetic of literals, takes the number type its context wants, also through `?T` and `T!`: `let m: ?u8 = 5`, `let z: u8 = 1 + 2`, `z * (1 + 2)`. Each literal and each intermediate result of the arithmetic must fit the type, as if it ran at that width, and a float literal too large (or too small) for its type is an error. An integer literal is never a float.
+
 Conversions are explicit too, with `as`, and mean the same on every backend:
 
 - **Integer to integer** (also from `rune` and `bool`) never fails: it keeps the low bits of the value, so `300 as u8` is `44`, `200 as i8` is `-56` and `-1 as u32` is `4294967295`.

@@ -908,7 +908,9 @@ A panic in a spawned task ends **that task only**. Nothing inside the task can c
 - Every runtime panic counts (an index out of bounds, an integer overflow, a send on a closed channel, a poisoned Mutex), and so does `panic(msg)`.
 - A task that was cancelled (§9, "Cancellation") unwinds the same way; `join()` and `wait()` say "task cancelled" instead of "task panicked", and nobody reports it.
 
-What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (the C and LLVM backends crash, as any native program does; give a deep recursion a thread of its own and a bigger stack with care); and the panics of the WebAssembly scheduler.
+What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (on macOS and Linux the C and LLVM backends print `panic: stack overflow` and end the program with 101, from `main` or from a task); and the panics of the WebAssembly scheduler.
+
+A native task has 64 MiB of stack (reserved address space: only the pages it uses take memory). `LU_TASK_STACK_KB` changes it, from 256 to 65536; any other value ends the program with a message when it starts a task.
 
 The backends differ in these ways:
 
@@ -2949,5 +2951,5 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M28 | Multi-module system, `pub` visibility, and `lu.mod` manifests (`stage1/modules.lu`): relative `./...` imports, `lu.mod` `require` dependencies, `lu init [name]`, compile-time `pub` visibility enforcement on module functions, and capability propagation across imported modules | Done |
 | M29 | Scoped `unsafe { ... }` blocks, `extern "C" fn` FFI declarations, and the `uses ffi` capability: compile-time FFI-safe type checking, mandatory `unsafe` blocks for `extern "C"` calls, zero-leak `str` <-> `const char *` marshaling in C11 and LLVM IR backends, and capability enforcement via `uses ffi` | Done |
 | M30 | Diagnostics and Language Server (`stage1/lsp.lu`): stable `E0xxx` diagnostic codes (`E0100` lex, `E0200` parse, `E0300` type, `E0400` ownership, `E0500` capabilities/taint/FFI), `lu check --json [--wasm] <path>` structured diagnostics, and `lu lsp` JSON-RPC 2.0 server over stdio supporting live diagnostics, hover, go-to-definition, and document formatting | Done |
-| M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and compact configurable task stacks (8 MiB default, configurable down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
+| M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and configurable task stacks (64 MiB reserved by default, down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
 | M32 | Competitive benchmark suite (`benchmarks/`): `fib(38)`, `sieve(1M)`, and `fanout(2000)` comparing Lu (C11 `-O2` and LLVM `-O2`) against C (`cc -O2`) via `benchmarks/run.sh` | Done |

@@ -6035,8 +6035,85 @@ static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #endif
 
+/* ---------------------------------------------------------- stack overflow */
+/* A native stack that runs out faults on the guard below it. The handler runs on a
+ * stack of its own, says so and ends the program as a panic does; any other fault
+ * crashes as it always did. */
+#if !defined(LU_WASM) && (defined(__APPLE__) || defined(__linux__))
+#include <sys/resource.h>
+#define LU_HAVE_STACK_GUARD 1
+#define LU_SIGNAL_STACK (64 * 1024)
+#define LU_GUARD_BELOW ((uintptr_t)1 << 20)
+#define LU_GUARD_ABOVE ((uintptr_t)64 << 10)
+#ifdef __linux__
+extern int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr);
+#endif
+
+/* The lowest address of this thread's stack. */
+static __thread uintptr_t lu_guard_low = 0;
+
+static void lu_overflow_handler(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    uintptr_t at = (uintptr_t)info->si_addr;
+    if (lu_guard_low && at >= lu_guard_low - LU_GUARD_BELOW && at < lu_guard_low + LU_GUARD_ABOVE) {
+        /* What was printed before must not be lost with the buffer. */
+        if (ftrylockfile(stdout) == 0) {
+            fflush(stdout);
+            funlockfile(stdout);
+        }
+        static const char message[] = "panic: stack overflow\n";
+        ssize_t written = write(2, message, sizeof message - 1);
+        (void)written;
+        _exit(LU_PANIC_EXIT);
+    }
+    signal(sig, SIG_DFL); /* the fault happens again, and is not ours */
+}
+
+/* Called on each thread that runs Lu code, with memory for its handler's stack. */
+static void lu_guard_thread(void *signal_stack, bool main_thread) {
+#ifdef __APPLE__
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    if (main_thread) {
+        struct rlimit limit;
+        if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) size = (size_t)limit.rlim_cur;
+    }
+    lu_guard_low = top - size;
+#else
+    (void)main_thread;
+    pthread_attr_t attr;
+    void *low = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+    if (pthread_attr_getstack(&attr, &low, &size) == 0) lu_guard_low = (uintptr_t)low;
+    pthread_attr_destroy(&attr);
+#endif
+    stack_t alternate;
+    memset(&alternate, 0, sizeof alternate);
+    alternate.ss_sp = signal_stack;
+    alternate.ss_size = LU_SIGNAL_STACK;
+    sigaltstack(&alternate, NULL);
+}
+
+__attribute__((constructor)) static void lu_guard_init(void) {
+    static char signal_stack[LU_SIGNAL_STACK];
+    int faults[2] = {SIGSEGV, SIGBUS};
+    for (int i = 0; i < 2; i++) {
+        struct sigaction old, ours;
+        /* A sanitizer, or the program that embeds this one, has its own handler. */
+        if (sigaction(faults[i], NULL, &old) != 0 || old.sa_handler != SIG_DFL) continue;
+        memset(&ours, 0, sizeof ours);
+        ours.sa_sigaction = lu_overflow_handler;
+        ours.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigaction(faults[i], &ours, NULL);
+    }
+    lu_guard_thread(signal_stack, true);
+}
+#endif
+
 #if !defined(LU_WASM) && !defined(LU_WASM_TASKS)
-/* Elastic worker thread pool with compact task stacks (default 2 MiB instead of 64 MiB). */
+/* Elastic worker thread pool. A task's stack is reserved address space: only the
+ * pages it touches take memory. */
 #define LU_POOL_CAP 1024
 #define LU_POOL_MAX_IDLE 64
 
@@ -6051,14 +6128,25 @@ static int lu_pool_idle = 0;
 static size_t lu_task_stack_size(void) {
     const char *env = getenv("LU_TASK_STACK_KB");
     if (env && env[0] != '\0') {
-        long kb = atol(env);
-        if (kb >= 256 && kb <= 65536) return (size_t)kb << 10;
+        char *end = NULL;
+        long kb = strtol(env, &end, 10);
+        if (*end != '\0' || kb < 256 || kb > 65536) {
+            lu_abnormal_exit = 1;
+            fprintf(stderr, "fatal: LU_TASK_STACK_KB must be a number from 256 to 65536, not `%s`\n", env);
+            exit(LU_PANIC_EXIT);
+        }
+        return (size_t)kb << 10;
     }
-    return (size_t)8 << 20; /* 8 MiB default (8x smaller than 64 MiB; configurable via LU_TASK_STACK_KB) */
+    return (size_t)64 << 20;
 }
 
 static void *lu_pool_worker(void *first_arg) {
     lu_task_boot *boot = first_arg;
+#ifdef LU_HAVE_STACK_GUARD
+    /* At the top of this thread's stack, far from the end that overflows. */
+    char signal_stack[LU_SIGNAL_STACK];
+    lu_guard_thread(signal_stack, false);
+#endif
     for (;;) {
         if (boot) {
 #ifdef LU_UNWIND

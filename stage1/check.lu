@@ -1553,6 +1553,8 @@ fn float_in_range(v: f64, t: Ty) -> bool {
     }
 }
 
+const JSON_TYPES_HELP = "JSON types are `int` and the sized integers, `f32`, `f64`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those"
+
 /// Whether `e` is a number that its context types: a literal, or arithmetic
 /// of literals.
 fn is_num_lit(e: Expr) -> bool {
@@ -3598,7 +3600,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                     if s == "Agent" && c.info.interfaces.has("Model") && targs.len() > 0 {
                         var visiting: []Ty = []
                         if let problem = c.schema_problem(targs[0], mut visiting) {
-                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, JSON_TYPES_HELP)
                         }
                     }
                 }
@@ -4486,7 +4488,7 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             message = "the output type of an agent must have a JSON form, but `{show(ty)}` does not: {problem}"
         }
         if tool == "" || op == JsonOp.Decode {
-            c.error_help(message, span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+            c.error_help(message, span, JSON_TYPES_HELP)
         }
     }
     c.info.json_calls.set(e.id, JsonCall{ op: op, ty: erase_untrusted(ty) })

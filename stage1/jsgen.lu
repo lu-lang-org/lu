@@ -2988,7 +2988,7 @@ fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
         return "{p}.int()"
     }
     if is_any_int(t) {
-        return "{p}.intRange({js_min(t)}, {js_max(t)})"
+        return "{p}.intRange({js_min(t)}, {js_max(t)}, \"{show(t)}\")"
     }
     if is_f32(t) {
         return "{p}.float(true)"

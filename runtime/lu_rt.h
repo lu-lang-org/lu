@@ -7078,6 +7078,26 @@ static bool lu_jdec_s(lu_jp *p, lu_str *out) {
     return true;
 }
 
+/* After the digits of an integer: `3.0` is accepted as 3; other fractions, and
+ * exponents, are not integers, and the error says which it found. */
+static bool lu_jp_whole(lu_jp *p) {
+    if (p->pos >= p->len) return true;
+    int64_t save = p->pos;
+    if (p->s[p->pos] == '.') {
+        p->pos++;
+        while (p->pos < p->len && p->s[p->pos] == '0') p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] >= '1' && p->s[p->pos] <= '9')) {
+            p->pos = save;
+            return lu_jp_fail(p, "expected an integer, found a fraction");
+        }
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos = save;
+        return lu_jp_fail(p, "expected an integer, found an exponent");
+    }
+    return true;
+}
+
 static bool lu_jdec_i(lu_jp *p, int64_t *out) {
     lu_jp_ws(p);
     int64_t start = p->pos;
@@ -7091,22 +7111,7 @@ static bool lu_jdec_i(lu_jp *p, int64_t *out) {
         v = v * 10 + (p->s[p->pos++] - '0');
         if (v > ((__int128)INT64_MAX + 1)) return lu_jp_fail(p, "integer too large");
     }
-    if (p->pos < p->len && (p->s[p->pos] == '.' || p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-        /* `3.0` is accepted as 3; other fractions are not integers. */
-        int64_t save = p->pos;
-        if (p->s[p->pos] == '.') {
-            p->pos++;
-            while (p->pos < p->len && p->s[p->pos] == '0') p->pos++;
-            if (p->pos < p->len && (p->s[p->pos] >= '1' && p->s[p->pos] <= '9')) {
-                p->pos = save;
-                return lu_jp_fail(p, "expected an integer, found a fraction");
-            }
-        }
-        if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-            p->pos = save;
-            return lu_jp_fail(p, "expected an integer, found an exponent");
-        }
-    }
+    if (!lu_jp_whole(p)) return false;
     if (p->s[start] == '-') v = -v;
     if (v > INT64_MAX || v < INT64_MIN) return lu_jp_fail(p, "integer too large");
     *out = (int64_t)v;
@@ -7143,6 +7148,7 @@ static bool lu_jdec_u8(lu_jp *p, uint64_t *out) {
         v = v * 10 + (unsigned)(p->s[p->pos++] - '0');
         if (v > UINT64_MAX) { p->pos = start; return lu_jp_fail(p, "integer too large"); }
     }
+    if (!lu_jp_whole(p)) return false;
     *out = (uint64_t)v; return true;
 }
 static bool lu_jdec_u1(lu_jp *p, uint8_t *out) {

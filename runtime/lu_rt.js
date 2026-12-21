@@ -1967,7 +1967,7 @@ class $JP {
         return out.join("");
     }
     // An integer, or undefined.
-    int() {
+    int(unsigned) {
         this.ws();
         const s = this.s;
         const start = this.pos;
@@ -1994,13 +1994,23 @@ class $JP {
             }
         }
         const v = Number((s[start] === 45 ? "-" : "") + digits);
-        if (!Number.isSafeInteger(v)) return this.fail("integer too large") || undefined;
+        if (!Number.isSafeInteger(v)) {
+            if (unsigned) this.pos = start;
+            return this.fail("integer too large") || undefined;
+        }
         return v === 0 ? 0 : v;
     }
-    intRange(min, max) {
-        const v = this.int();
+    // A sized integer; `name` is the type, for the message.
+    intRange(min, max, name) {
+        this.ws();
+        const unsigned = min === 0;
+        if (unsigned && !(this.s[this.pos] >= 48 && this.s[this.pos] <= 57)) {
+            return this.fail("expected an unsigned integer") || undefined;
+        }
+        const v = this.int(unsigned);
         if (v === undefined) return undefined;
-        if (v < min || v > max) return this.fail("integer out of range") || undefined;
+        // A `u64` has no range of its own to report: past 2^53 is too large.
+        if (v < min || v > max) return this.fail("integer out of range for " + name) || undefined;
         return v;
     }
     float(f32) {

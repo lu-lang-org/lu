@@ -107,7 +107,7 @@ fn instantiate_method(m: own MethodSig, recv_ty: Ty) -> MethodSig {
     for p in m.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
     }
-    return MethodSig{ recv_mode: m.recv_mode, params: params, ret: subst(m.ret, env) }
+    return MethodSig{ recv_mode: m.recv_mode, type_params: m.type_params.clone(), params: params, ret: subst(m.ret, env) }
 }
 
 /// A method signature with type parameters replaced.
@@ -116,7 +116,7 @@ fn instantiate_sig(m: MethodSig, env: map[str]Ty) -> MethodSig {
     for p in m.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
     }
-    return MethodSig{ recv_mode: m.recv_mode, params: params, ret: subst(m.ret, env) }
+    return MethodSig{ recv_mode: m.recv_mode, type_params: m.type_params.clone(), params: params, ret: subst(m.ret, env) }
 }
 
 /// Whether two method signatures match, as an interface requires: same

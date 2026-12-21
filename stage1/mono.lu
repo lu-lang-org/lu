@@ -774,7 +774,7 @@ fn (m: mut Mono) interface_decl(i: InterfaceDecl, env: map[str]Ty, name: str) ->
         if let t = im.ret {
             ret = m.type_expr(t, env)
         }
-        methods.push(InterfaceMethod{ name: im.name, span: im.span, mode: im.mode, params: params, ret: ret })
+        methods.push(InterfaceMethod{ name: im.name, span: im.span, mode: im.mode, type_params: im.type_params.clone(), params: params, ret: ret })
     }
     return InterfaceDecl{ name: name, name_span: i.name_span, methods: methods }
 }
@@ -927,13 +927,24 @@ fn (m: mut Mono) own_method_call(e: Expr, receiver: Expr, method: str, args: []A
     if !m.own_methods.has("{tn}.{method}") {
         return none
     }
-    let targs = m.args_of(e.id, env)
-    let name = m.request_own_method(tn, method, targs)
-    m.note_origin(name, instance_label("{show(t)}.{method}", targs), e.span)
+    var targs = m.args_of(e.id, env)
     var mut_recv = false
     if let sig = m.info.method(tn, method) {
         mut_recv = sig.recv_mode == Mode.Mut
+        let recv_args = type_args(t)
+        if targs.len() < sig.type_params.len() && recv_args.len() + targs.len() == sig.type_params.len() {
+            var full: []Ty = []
+            for a in recv_args {
+                full.push(a.clone())
+            }
+            for a in targs {
+                full.push(a.clone())
+            }
+            targs = full
+        }
     }
+    let name = m.request_own_method(tn, method, targs)
+    m.note_origin(name, instance_label("{show(t)}.{method}", targs), e.span)
     var call_args: []Arg = [Arg{ mut_mark: mut_recv, e: m.expr(receiver, env) }]
     for a in m.args(args, env) {
         call_args.push(a.clone())

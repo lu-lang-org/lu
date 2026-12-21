@@ -1084,6 +1084,9 @@ fn (g: mut Gen) interface_definition(name: str) {
     g.line("struct lu_vt_{name} \{")
     if let iface = g.info.interfaces.get(name) {
         for im in iface.methods {
+            if im.sig.type_params.len() > 0 {
+                continue
+            }
             var params = ["void *self"]
             for i in 0..im.sig.params.len() {
                 let star = if im.sig.params[i].mode == Mode.Mut { " *" } else { " " }

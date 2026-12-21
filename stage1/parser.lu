@@ -676,6 +676,7 @@ fn (p: mut Parser) interface_decl() -> InterfaceDecl! {
             return p.unsupported("`own` receivers in interfaces", p.span())
         }
         let method = p.ident("method name")?
+        let m_type_params = p.type_params()?
         p.expect(Kind.LParen, "after the method name")?
         var params: []Param = []
         for !p.at(Kind.RParen) {
@@ -686,7 +687,7 @@ fn (p: mut Parser) interface_decl() -> InterfaceDecl! {
         }
         p.expect(Kind.RParen, "to close the parameter list")?
         let ret = p.ret_type()?
-        methods.push(InterfaceMethod{ name: method.name, span: join(start, method.span), mode: mode, params: params, ret: ret })
+        methods.push(InterfaceMethod{ name: method.name, span: join(start, method.span), mode: mode, type_params: m_type_params, params: params, ret: ret })
         if !p.at(Kind.Semi) && !p.at(Kind.RBrace) {
             return p.expected("a new line after the interface method")
         }

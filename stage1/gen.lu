@@ -670,6 +670,8 @@ fn (g: mut GenScan) misplaced(span: Span, where: str) {
         help = "a task is not part of the generator: send its values through a channel, and `yield` what arrives"
     } else if where == "a `scope`" {
         help = "a `scope` waits for its tasks before it ends, so the generator cannot stop inside it: collect the results, and `yield` them after the scope"
+    } else if where == "an `unsafe` block" {
+        help = "keep the `unsafe` block to the calls that need it, and `yield` after it"
     } else if where == "a `defer`" {
         help = "a `defer` runs when its block ends, also when the generator is dropped: `yield` before the block ends"
     } else if where == "a `select`" {
@@ -765,9 +767,6 @@ fn (g: mut GenScan) expr(e: Expr, where: str, statement: bool, returns: bool) {
             g.block(body, inside, returns)
             g.block(handler, if where == "" { "the handler of an error" } else { where }, returns)
         }
-        Unsafe(body) => {
-            g.block(body, inside, returns)
-        }
         Closure(c) => {
             g.block(c.body, "a closure", false)
         }
@@ -777,6 +776,7 @@ fn (g: mut GenScan) expr(e: Expr, where: str, statement: bool, returns: bool) {
         _ => {
             let deeper = match e.kind {
                 Scope(body) => "a `scope`"
+                Unsafe(body) => "an `unsafe` block"
                 Select(arms) => "a `select`"
                 Or(value, binding, handler) => "the handler of an error"
                 _ => inside
@@ -1901,7 +1901,7 @@ fn (m: mut Mono) gen_yield(value: Expr, span: Span, env: map[str]Ty, out: mut []
     out.push(m.if_(run, stop, Else.If(go_on), span))
 }
 
-/// A statement `if`, `match`, `try` or `unsafe` with a `yield` in it.
+/// A statement `if`, `match` or `try` with a `yield` in it.
 fn (m: mut Mono) gen_expr(e: Expr, env: map[str]Ty, out: mut []Stmt) {
     match e.kind {
         If(binding, cond, then, otherwise) => {
@@ -1928,10 +1928,6 @@ fn (m: mut Mono) gen_expr(e: Expr, env: map[str]Ty, out: mut []Stmt) {
             let caught = m.block(handler, env)
             m.gen_reset(mark)
             out.push(Stmt.Expr(m.finish(e, ExprKind.TryCatch(Block{ stmts: stmts, span: body.span }, binding, caught), env)))
-        }
-        Unsafe(body) => {
-            let stmts = m.gen_stmts(body, env)
-            out.push(Stmt.Expr(m.finish(e, ExprKind.Unsafe(Block{ stmts: stmts, span: body.span }), env)))
         }
         _ => {
             m.gen_refuse("`yield` cannot be used here", e.span, "use it as a statement of the `gen fn`")

@@ -867,7 +867,7 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
             for j in 0..want_own {
                 for bound in decl.type_params[recv_n + j].bounds {
                     let asked = subst(bound, bound_env)
-                    if !bound_given(asked, im.sig.type_params[j].bounds, env) {
+                    if !c.bound_given(asked, wanted.type_params[j].bounds, 0) {
                         return "its method `{im.name}` requires `{im.sig.type_params[j].name}: {show(asked)}`, which `{iface_name}` does not"
                     }
                 }
@@ -879,35 +879,90 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
     return none
 }
 
-/// Whether a type parameter with the bounds `given` (of an interface whose
-/// parameters `env` fills) also meets the bound `asked`.
-fn bound_given(asked: Ty, given: []Ty, env: map[str]Ty) -> bool {
-    var builtin = ""
+/// Whether a type parameter with the bounds `given` also meets the bound `asked`.
+/// Interfaces are structural: what counts is that the methods of `asked` are
+/// among those of `given`, under whatever names the interfaces have.
+fn (c: Checker) bound_given(asked: Ty, given: []Ty, depth: int) -> bool {
+    var name = ""
+    var args: []Ty = []
     match asked {
-        Iface(name, args) => {
-            builtin = name
+        Iface(n, a) => {
+            name = n
+            args = a.clone()
         }
-        _ => {}
+        // Not a bound: that is already reported.
+        _ => {
+            return true
+        }
     }
     // Every type can be cloned, and `Ordered` and `Hash` include `Eq`.
-    if builtin == "Clone" {
+    if name == "Clone" {
         return true
     }
     for bound in given {
-        let known = subst(bound, env)
-        if same(known, asked) {
+        if same(bound, asked) {
             return true
         }
-        match known {
-            Iface(name, args) => {
-                if builtin == "Eq" && (name == "Ordered" || name == "Hash") {
+        match bound {
+            Iface(other, other_args) => {
+                if name == "Eq" && (other == "Ordered" || other == "Hash") {
                     return true
                 }
             }
             _ => {}
         }
     }
-    return false
+    if is_builtin_bound(name) {
+        return false
+    }
+    let asked_info = c.info.interfaces.get(name) ?? InterfaceInfo{}
+    for im in asked_info.methods {
+        let wanted = c.iface_method(name, args, im.name) ?? im.sig.clone()
+        var found = false
+        for bound in given {
+            match bound {
+                Iface(other, other_args) => {
+                    if let have = c.iface_method(other, other_args, im.name) {
+                        found = found || c.method_given(wanted, have, depth)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the method `have` of one bound does for the method `wanted` of
+/// another: the same signature, asking no more of its own type parameters.
+fn (c: Checker) method_given(wanted: MethodSig, have: MethodSig, depth: int) -> bool {
+    // Interfaces can name each other in the bounds of their methods: deep down,
+    // what is being proved is taken as given.
+    if depth > 8 {
+        return true
+    }
+    if wanted.type_params.len() != have.type_params.len() {
+        return false
+    }
+    var rename: map[str]Ty = {}
+    for i in 0..have.type_params.len() {
+        rename.set(have.type_params[i].name, Ty.Param(wanted.type_params[i].name))
+    }
+    let renamed = instantiate_sig(have, rename)
+    if !same_sig(renamed, wanted) {
+        return false
+    }
+    for i in 0..renamed.type_params.len() {
+        for bound in renamed.type_params[i].bounds {
+            if !c.bound_given(bound, wanted.type_params[i].bounds, depth + 1) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 /// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or an
@@ -927,7 +982,7 @@ fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
         if is_builtin_bound(name) {
             return Ty.Iface(name, [])
         }
-        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) {
+        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) && !c.alias_exprs.has(name) {
             c.error_help("unknown bound `{name}`", bound.span, "a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`")
             return Ty.Bad
         }

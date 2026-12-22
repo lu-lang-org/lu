@@ -1,0 +1,87 @@
+// A generic method may ask less of its type parameters than the interface's does
+// (SPEC §7, "Methods"), and interfaces are structural: a bound with the same
+// methods, or some of them, under another name asks no more. The bounds of a
+// generic interface's method are read with its type arguments.
+interface Show {
+    fn show() -> str
+}
+
+interface Display {
+    fn show() -> str
+}
+
+interface Loud {
+    fn show() -> str
+    fn shout() -> str
+}
+
+type Alias = Show
+
+struct P {}
+
+fn (p: P) show() -> str {
+    return "p"
+}
+
+fn (p: P) shout() -> str {
+    return "P"
+}
+
+fn (p: P) conv(x: int) -> str {
+    return "c{x}"
+}
+
+interface Said {
+    fn say[U: Loud](u: U) -> str
+}
+
+struct Fewer {}
+
+fn (s: Fewer) say[U: Show](u: U) -> str {
+    return u.show()
+}
+
+struct OtherName {}
+
+fn (s: OtherName) say[V: Display](u: V) -> str {
+    return u.show()
+}
+
+interface Aliased {
+    fn say[U: Alias](u: U) -> str
+}
+
+fn run[T: Said](t: T) -> str {
+    return t.say(P{})
+}
+
+fn run_aliased[T: Aliased](t: T) -> str {
+    return t.say(P{})
+}
+
+interface Conv[X] {
+    fn conv(x: X) -> str
+}
+
+interface M[X] {
+    fn both[U: Conv[X] + Show](u: U, x: X) -> str
+}
+
+struct Box[Y] {
+    y: Y
+}
+
+fn (s: Box[Y]) both[V: Show + Conv[Y]](u: V, x: Y) -> str {
+    return u.show() + u.conv(x)
+}
+
+fn run_box[T: M[int]](t: T) -> str {
+    return t.both(P{}, 3)
+}
+
+fn main() {
+    print(run(Fewer{}))
+    print(run(OtherName{}))
+    print(run_aliased(Fewer{}))
+    print(run_box(Box[int]{ y: 1 }))
+}

@@ -2632,6 +2632,10 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
             if let taken = g.field_of_temp(e) {
                 return taken
             }
+            if field_of_item(g.info, e) {
+                let read = "({g.borrowed(base)}).f_{field}"
+                return g.clone_c(g.info.ty(e), read)
+            }
             return "({g.expr(base)}).f_{field}"
         }
         Index(base, index) => {

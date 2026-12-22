@@ -23,6 +23,10 @@ fn peek(d: D) {
     print("peek " + d.name)
 }
 
+fn use_d(d: D) {
+    print("use " + d.name)
+}
+
 fn sum(xs: []int) -> int {
     var n = 0
     for x in xs {
@@ -127,6 +131,22 @@ fn main() {
             m.set("a", 1)
             m
         }))
+        // Either side of `??`.
+        print(sum(if c {
+            let o: ?[]int = none
+            let v = [i, 4]
+            o ?? v
+        } else { [] }))
+        print(sum(if c {
+            let v: ?[]int = if i > 0 { [i] } else { none }
+            let w = [5]
+            v ?? w
+        } else { [] }))
+        use_d(if c {
+            let o: ?D = none
+            let v = D{ name: "q{i}" }
+            o ?? v
+        } else { D{ name: "r{i}" } })
         let n = 5 + i
         print(call(unsafe {
             let f = fn() -> int { return n }

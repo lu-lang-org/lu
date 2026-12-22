@@ -160,8 +160,17 @@ struct FieldPath {
     path: []str
 }
 
+/// A last expression of a branch that is taken although what reads the value
+/// only borrows it, because a branch gives a variable of its own block.
+copy struct GivenTail {
+    tail: Span
+    /// The `if`, `match`, `try`, `unsafe` or `or` whose branch it is.
+    whole: Span
+}
+
 struct Owner {
     info: Info
+    given: []GivenTail
     diags: []Diagnostic
     /// (use offset, variable) pairs already reported.
     reported: map[str]bool
@@ -373,6 +382,9 @@ fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span,
     var message = "use of moved value `{what}`"
     var note = "`{what}` moved here{earlier}"
     var help = "use `{what}.clone()` where it is moved, if both places need it"
+    if o.given_at(moved_at).is_some() {
+        help = "a branch gives a local of its own block, so the value is moved out of every branch: use `{what}.clone()` there, if both places need it"
+    }
     if marker == PART {
         message = "use of `{what}` after a part of it was moved"
         note = "a part of `{what}` moved here{earlier}"
@@ -387,6 +399,78 @@ fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span,
         }
     }
     o.error(span.start, key, Diagnostic{ message: message, help: help, start: span.start, end: span.end, note: note, note_at: moved_at.start })
+}
+
+/// Notes the last expressions of `e` when they are taken only because a branch
+/// gives a local (`gives_local`), for the messages about moves.
+fn (o: mut Owner) note_given(e: Expr, consume: bool) {
+    if consume || !gives_local(o.info, e) {
+        return
+    }
+    var tails: []Span = []
+    tail_spans(e, mut tails)
+    for tail in tails {
+        o.given.push(GivenTail{ tail: tail, whole: e.span })
+    }
+}
+
+/// The note about the last expression that starts where `at` does.
+fn (o: Owner) given_at(at: Span) -> ?GivenTail {
+    for g in o.given {
+        if g.tail.start == at.start {
+            return g
+        }
+    }
+    return none
+}
+
+/// Where the values a branch expression can give are written.
+fn tail_spans(e: Expr, out: mut []Span) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            block_tail_spans(then, mut out)
+            if let o = otherwise {
+                match o {
+                    Block(b) => block_tail_spans(b, mut out)
+                    If(x) => tail_spans(x, mut out)
+                }
+            }
+        }
+        Match(scrutinee, arms) => {
+            for arm in arms {
+                match arm.body {
+                    Expr(x) => tail_spans(x, mut out)
+                    Block(b) => block_tail_spans(b, mut out)
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            block_tail_spans(body, mut out)
+            block_tail_spans(handler, mut out)
+        }
+        Unsafe(body) => block_tail_spans(body, mut out)
+        Or(value, binding, handler) => match handler {
+            Value(x) => tail_spans(x, mut out)
+            Block(b) => block_tail_spans(b, mut out)
+        }
+        Binary(op, left, right) => {
+            if op == "??" {
+                tail_spans(left, mut out)
+                tail_spans(right, mut out)
+            }
+        }
+        _ => out.push(e.span)
+    }
+}
+
+fn block_tail_spans(b: Block, out: mut []Span) {
+    if b.stmts.len() == 0 {
+        return
+    }
+    match b.stmts[b.stmts.len() - 1] {
+        Expr(x) => tail_spans(x, mut out)
+        _ => {}
+    }
 }
 
 // ------------------------------------------------------------- functions
@@ -747,6 +831,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         Or(value, binding, handler) => {
             o.expr(value, true)
             let before = o.state.clone()
+            o.note_given(e, consume)
             let taken = consume || gives_local(o.info, e)
             match handler {
                 Value(fallback) => {
@@ -766,6 +851,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             o.state = join_states(before, o.take_state())
         }
         TryCatch(body, binding, handler) => {
+            o.note_given(e, consume)
             let taken = consume || takes_tails(o.info, e)
             o.tries.push(dead_state())
             o.value_block(body, taken)
@@ -819,6 +905,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                 o.check_destructure(cond, scrutinee, b.name, b.span)
                 o.declare_binding(b.name, b.span, scrutinee)
             }
+            o.note_given(e, consume)
             let taken = consume || takes_tails(o.info, e)
             o.value_block(then, taken)
             o.scopes.pop()
@@ -859,6 +946,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                     }
                     _ => {}
                 }
+                o.note_given(e, consume)
                 let taken = consume || takes_tails(o.info, e)
                 match arm.body {
                     Expr(x) => {
@@ -898,6 +986,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         }
         // Its value is the last expression's, taken like a branch's.
         Unsafe(body) => {
+            o.note_given(e, consume)
             o.value_block(body, consume || takes_tails(o.info, e))
         }
         Select(arms) => {
@@ -1227,7 +1316,14 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     // Which item would move is only known at run time.
     for p in path {
         if p == "[]" {
-            o.error(e.span.start, key, Diagnostic{ message: "cannot move an item out of `{root}`: `{text}`", help: "clone it: `{text}.clone()`, or pass it where a borrow is enough", start: e.span.start, end: e.span.end })
+            var help = "clone it: `{text}.clone()`, or pass it where a borrow is enough"
+            if let g = o.given_at(e.span) {
+                // The list is a variable of the branch itself.
+                if key >= g.whole.start && key < g.whole.end {
+                    help = "`{root}` dies with its block, so clone the item: `{text}.clone()`"
+                }
+            }
+            o.error(e.span.start, key, Diagnostic{ message: "cannot move an item out of `{root}`: `{text}`", help: help, start: e.span.start, end: e.span.end })
             return
         }
     }

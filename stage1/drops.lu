@@ -745,6 +745,8 @@ fn local_tail(info: Info, e: Expr, names: []str) -> bool {
         Ident(name) => has_name(names, name)
         Field(base, field, field_span) => !info.variant_refs.has(e.id) && local_tail(info, base, names)
         Index(base, index) => local_tail(info, base, names)
+        // Either side of `??` may be what comes out.
+        Binary(op, left, right) => op == "??" && (local_tail(info, left, names) || local_tail(info, right, names))
         If(binding, cond, then, otherwise) => {
             var inner = names.clone()
             if let b = binding {
@@ -930,11 +932,24 @@ fn taken_field(info: Info, e: Expr) -> bool {
                 cur = base.clone()
             }
             _ => {
-                return cur.id != e.id && owned_rvalue(info, cur)
+                // An item of a temporary list (`make()[0]`) is taken or copied
+                // the same way.
+                return (cur.id != e.id && owned_rvalue(info, cur)) || temp_root(info, cur)
             }
         }
     }
     return false
+}
+
+/// Whether the field chain `e` reads an item of a temporary list
+/// (`make()[0].name`): only the field is copied, and the list dies with the
+/// statement.
+fn field_of_item(info: Info, e: Expr) -> bool {
+    return match e.kind {
+        Field(base, field, field_span) => !info.variant_refs.has(e.id) && field_of_item(info, base)
+        Index(base, index) => temp_root(info, e)
+        _ => false
+    }
 }
 
 fn handler_owned(info: Info, handler: OrHandler) -> bool {

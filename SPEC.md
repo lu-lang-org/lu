@@ -375,7 +375,9 @@ let n = user.name         // ok: `str` is a copy type
 
 Slicing a list, `nums[1..3]`, makes a **new list** that owns clones of the items in that range; it can be kept, moved and changed like any other list. So the items must be cloneable without saying so: a list whose items hold a `Task` cannot be sliced, and neither can one whose items have a `drop` method (it would run again for each copy). Slicing a `str` shares its buffer (§4).
 
-A `Task` is waited for once, so nothing may duplicate it: `clone()`, a slice, and the methods that give copies (`get`, `values`, `filter`, `find`) are errors on any type that holds one, also inside a generic instance, and such a value cannot be an interface value (which `clone()` copies).
+A `Task` is waited for once, so nothing may duplicate it: `clone()`, a slice, and the methods that give copies (`get`, `values`, `filter`, `find`) are errors on any type that holds one, also inside a generic instance; such a value cannot be an interface value (which `clone()` copies), and a closure that escapes cannot capture it (it keeps a copy).
+
+A value with a `drop` method is different: `clone()`, and a closure that escapes and captures it, make copies, and `drop` runs once for each of them.
 
 ### Loops
 

@@ -1,0 +1,25 @@
+// error: `J` cannot be an interface value: it holds a `Task`
+interface Named {
+    fn name() -> str
+}
+
+struct J {
+    t: ?Task[int]
+}
+
+fn (j: J) name() -> str {
+    return "j"
+}
+
+fn wrap[T: Named](x: own T) -> Named {
+    return x
+}
+
+fn job() -> int {
+    return 7
+}
+
+fn main() {
+    let a = wrap(J{ t: spawn job() })
+    print(a.clone().name())
+}

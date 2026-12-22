@@ -3106,6 +3106,10 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
             // interface itself: that value is already boxed, so the ordinary
             // rules below decide.
             if !is_bad(ty) && !already_boxed(kind, target, ty) {
+                // The type parameter is a type now.
+                if kind.starts_with("Dyn") {
+                    c.check_boxed(ty, e.span)
+                }
                 c.set_coercion(e.id, make_coercion(kind, target))
                 return target.clone()
             }
@@ -4128,6 +4132,11 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty, task
             }
         }
         by_ref.push(borrows)
+        // A closure that escapes keeps its own copy, and a `Task` has none.
+        let held = c.resolve_vars(cap.ty)
+        if !task && ctx.escaping && c.holds_task(held) {
+            c.error_help("`{cap.name}` cannot be cloned into a closure that escapes: it holds a `Task`, which is waited for once", e.span, "use `{cap.name}` outside the closure and capture what it gives, or pass the closure directly to a function-typed parameter, which only borrows it")
+        }
     }
     // A task of a `scope`: what it borrows, for the scope's checks.
     if task_frame >= 0 {

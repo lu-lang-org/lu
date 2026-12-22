@@ -80,6 +80,8 @@ struct GenCtx {
     item: ?Ty
     /// Names that a `defer` pending at a `yield` uses, or that such a name is part of.
     deferred: map[str]bool
+    /// Names that a block with a `yield` takes apart: a binding of its pattern moves.
+    parted: map[str]bool
     /// Names that are assigned as a whole somewhere.
     assigned: map[str]bool
     /// How many `defer`s are pending here.
@@ -594,11 +596,83 @@ fn block_reads(b: Block, name: str) -> bool {
             }
             _ => {}
         }
-        if parts_read(stmt_parts(s), name) {
+        if parts_read(scoped_stmt_parts(s, name), name) {
             return true
+        }
+        if declares(s, name) {
+            return false
         }
     }
     return false
+}
+
+/// Whether the rest of the block has another variable `name`.
+fn declares(s: Stmt, name: str) -> bool {
+    return match s {
+        Let(n, name_span, mutable, ty, value) => n == name
+        LetTuple(names, mutable, value) => binds(names, name)
+        _ => false
+    }
+}
+
+fn binds(bindings: []Binding, name: str) -> bool {
+    return bindings.any(fn(b: Binding) -> bool { return b.name == name })
+}
+
+/// `stmt_parts`, without the blocks where `name` is another variable.
+fn scoped_stmt_parts(s: Stmt, name: str) -> Parts {
+    var p = stmt_parts(s)
+    match s {
+        For(kind, body) => {
+            let other = match kind {
+                Range(n, name_span, start, end) => n == name
+                Each(n, name_span, owned, mutable, iter) => n == name
+                _ => false
+            }
+            if other {
+                p.blocks = []
+            }
+        }
+        _ => {}
+    }
+    return p
+}
+
+/// `parts_of`, without the blocks where `name` is another variable.
+fn scoped_parts(e: Expr, name: str) -> Parts {
+    var p = parts_of(e)
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if let b = binding {
+                if b.name == name {
+                    p.blocks = []
+                    if let o = otherwise {
+                        match o {
+                            Block(other) => {
+                                p.blocks = [other.clone()]
+                            }
+                            If(x) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Match(scrutinee, arms) => {
+            p = Parts{ exprs: [scrutinee.clone()], blocks: [] }
+            for arm in arms {
+                if !binds(pattern_bindings(arm.pattern), name) {
+                    p.arm(arm.body)
+                }
+            }
+        }
+        Closure(c) => {
+            if c.params.any(fn(x: ClosureParam) -> bool { return x.name == name }) {
+                p.blocks = []
+            }
+        }
+        _ => {}
+    }
+    return p
 }
 
 fn parts_read(p: Parts, name: str) -> bool {
@@ -621,7 +695,7 @@ fn expr_reads(e: Expr, name: str) -> bool {
         Call(callee, callee_span, type_args, args) => callee == name
         _ => false
     }
-    return here || parts_read(parts_of(e), name)
+    return here || parts_read(scoped_parts(e, name), name)
 }
 
 /// The names a pattern binds, without `_`.
@@ -1131,6 +1205,56 @@ fn (m: Mono) gen_moves(id: int) -> bool {
 
 // ------------------------------------------------------------------ locals
 
+/// Fills `parted`: the block would stop with the variable whole and one of its
+/// parts in a binding, so the variable gives its whole value to the block.
+fn (m: mut Mono) parted_names(b: Block) {
+    for s in b.stmts {
+        let p = stmt_parts(s)
+        for e in p.exprs {
+            m.parted_in(e)
+        }
+        for inner in p.blocks {
+            m.parted_names(inner)
+        }
+    }
+}
+
+fn (m: mut Mono) parted_in(e: Expr) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if let b = binding {
+                if m.moved.has(b.span.start) && block_yields(then) {
+                    m.gen.parted.set(root_of(cond), true)
+                }
+            }
+        }
+        Match(scrutinee, arms) => {
+            for arm in arms {
+                for b in pattern_bindings(arm.pattern) {
+                    if m.moved.has(b.span.start) && arm_yields(arm) {
+                        m.gen.parted.set(root_of(scrutinee), true)
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let p = parts_of(e)
+    for x in p.exprs {
+        m.parted_in(x)
+    }
+    for b in p.blocks {
+        m.parted_names(b)
+    }
+}
+
+fn arm_yields(arm: Arm) -> bool {
+    return match arm.body {
+        Expr(x) => expr_yields(x)
+        Block(b) => block_yields(b)
+    }
+}
+
 /// A local declared at `key` (-1: one the lowering adds), with its slot.
 fn (m: mut Mono) gen_local(name: str, key: int, ty: Ty, mutable: bool, span: Span) -> GenLocal {
     var cell = false
@@ -1138,7 +1262,7 @@ fn (m: mut Mono) gen_local(name: str, key: int, ty: Ty, mutable: bool, span: Spa
     if !m.info.is_copy(ty) {
         let again = m.moved.has(key) && m.gen.assigned.has(name)
         popped = m.gen.deferred.has(name)
-        cell = popped || again || m.moved_at_yield.has(key)
+        cell = popped || again || m.moved_at_yield.has(key) || m.gen.parted.has(name)
     }
     return m.gen_add(GenLocal{ name: name, var_name: "", ty: ty.clone(), mutable: mutable, cell: cell, popped: popped }, span)
 }
@@ -1576,7 +1700,12 @@ fn (m: Mono) block_changes(b: Block, name: str) -> bool {
             For(kind, body) => {
                 match kind {
                     Each(n, name_span, owned, mutable, iter) => {
-                        let advances = !is_list(m.info.ty(iter)) && place_path(iter).len() > 0
+                        let advances = match untrusted_inner(m.info.ty(iter)) {
+                            List(item) => false
+                            Array(len, item) => false
+                            Handle(handle, item) => false
+                            _ => true
+                        }
                         if (mutable || advances) && root_of(iter) == name {
                             return true
                         }
@@ -1586,8 +1715,11 @@ fn (m: Mono) block_changes(b: Block, name: str) -> bool {
             }
             _ => {}
         }
-        if m.parts_change(stmt_parts(s), name) {
+        if m.parts_change(scoped_stmt_parts(s, name), name) {
             return true
+        }
+        if declares(s, name) {
+            return false
         }
     }
     return false
@@ -1616,7 +1748,7 @@ fn (m: Mono) expr_changes(e: Expr, name: str) -> bool {
         Spawn(c) => block_reads(c.body, name)
         _ => false
     }
-    return here || m.args_change(e, name) || m.parts_change(parts_of(e), name)
+    return here || m.args_change(e, name) || m.parts_change(scoped_parts(e, name), name)
 }
 
 fn (m: Mono) args_change(e: Expr, name: str) -> bool {
@@ -1984,7 +2116,7 @@ fn (m: mut Mono) gen_if_let(b: Binding, cond: Expr, then: Block, otherwise: ?Els
     let copied = m.info.is_copy(ty)
     let place = m.gen_is_place(cond)
     let root = m.gen.refs.get(root_of(cond)) ?? GenRef{ var_name: "" }
-    let takes = !copied && place && (m.moved_at_yield.has(b.span.start) || (m.moved.has(b.span.start) && root.cell))
+    let takes = !copied && place && m.moved.has(b.span.start) && (root.cell || block_yields(then))
     let go = m.gen_name("gen")
     if copied || !place || takes {
         var value = m.make(ExprKind.None, span)
@@ -2110,7 +2242,7 @@ fn (m: mut Mono) gen_match(e: Expr, scrutinee: Expr, arms: []Arm, env: map[str]T
     for arm in arms {
         for b in pattern_bindings(arm.pattern) {
             if !m.info.is_copy(m.gen_local_ty(b.span, env)) {
-                takes = takes || m.moved_at_yield.has(b.span.start)
+                takes = takes || (m.moved.has(b.span.start) && arm_yields(arm))
                 deferred = deferred || m.gen.deferred.has(b.name)
             }
         }
@@ -2191,19 +2323,17 @@ fn (m: mut Mono) gen_arm(scrutinee: Expr, place: bool, held: GenRef, arms: []Arm
         return m.gen_stmts(body, env)
     }
     var copied = true
-    var at_yield = false
     var moved = false
     var shadows = false
     for b in named {
         shadows = shadows || b.name == root_of(scrutinee)
         if !m.info.is_copy(m.gen_local_ty(b.span, env)) {
             copied = false
-            at_yield = at_yield || m.moved_at_yield.has(b.span.start)
             moved = moved || m.moved.has(b.span.start)
         }
     }
-    let takes = at_yield || (moved && held.cell)
     let stops = block_yields(body)
+    let takes = moved && (stops || held.cell)
     if !takes && !(copied && stops) {
         if stops && place && !shadows {
             m.gen_check_steady(scrutinee, body)
@@ -2554,6 +2684,7 @@ fn (m: mut Mono) gen_write(f: FnDecl, sig: FnSig, type_name: str, name: str, arg
     for add_roots(f.body, mut m.gen.deferred) {
     }
     assigned_names(f.body, mut m.gen.assigned)
+    m.parted_names(f.body)
 
     // The parameters: always in their slots.
     var made = [FieldInit{ name: "gen__at", value: m.int_(0, span), span: span }]

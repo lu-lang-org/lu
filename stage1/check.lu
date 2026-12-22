@@ -853,11 +853,61 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
             if !same_sig(found, wanted) {
                 return "its method `{show_sig(im.name, found)}` does not match `{show_sig(im.name, wanted)}`"
             }
+            // Callers only know the bounds the interface declares, so the method
+            // cannot ask for more (it may ask for less).
+            var bound_env: map[str]Ty = {}
+            for j in 0..recv_n {
+                if j < decl.type_params.len() {
+                    bound_env.set(decl.type_params[j].name, type_args(t)[j].clone())
+                }
+            }
+            for j in 0..want_own {
+                bound_env.set(decl.type_params[recv_n + j].name, Ty.Param(im.sig.type_params[j].name))
+            }
+            for j in 0..want_own {
+                for bound in decl.type_params[recv_n + j].bounds {
+                    let asked = subst(bound, bound_env)
+                    if !bound_given(asked, im.sig.type_params[j].bounds, env) {
+                        return "its method `{im.name}` requires `{im.sig.type_params[j].name}: {show(asked)}`, which `{iface_name}` does not"
+                    }
+                }
+            }
         } else {
             return "it has no method `{im.name}`"
         }
     }
     return none
+}
+
+/// Whether a type parameter with the bounds `given` (of an interface whose
+/// parameters `env` fills) also meets the bound `asked`.
+fn bound_given(asked: Ty, given: []Ty, env: map[str]Ty) -> bool {
+    var builtin = ""
+    match asked {
+        Iface(name, args) => {
+            builtin = name
+        }
+        _ => {}
+    }
+    // Every type can be cloned, and `Ordered` and `Hash` include `Eq`.
+    if builtin == "Clone" {
+        return true
+    }
+    for bound in given {
+        let known = subst(bound, env)
+        if same(known, asked) {
+            return true
+        }
+        match known {
+            Iface(name, args) => {
+                if builtin == "Eq" && (name == "Ordered" || name == "Hash") {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
 /// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or an
@@ -5347,6 +5397,29 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     // generic method on a bounded type parameter `T: Iface`): they are solved
     // from the arguments, as for a generic function.
     if c.own_methods && !untrusted_recv {
+        // A generic method of an interface value: there is no such value. Where
+        // one was converted, that is already reported, and nothing else is said.
+        if let gm = c.iface_generic_method(recv_ty.clone()) {
+            var calls_generic = false
+            if let raw = c.method_sig(recv_ty, method) {
+                calls_generic = raw.type_params.len() > 0
+            }
+            if calls_generic {
+                var reported = false
+                for d in c.diags {
+                    if d.message.contains("has generic method `{gm}` and cannot be used as a value") {
+                        reported = true
+                    }
+                }
+                if !reported {
+                    c.error_help("interface `{show(recv_ty.clone())}` has generic method `{gm}` and cannot be used as a value", span, "use it as a generic bound instead: `fn f[T: {show(recv_ty.clone())}](x: T)`")
+                }
+                for a in args {
+                    c.check_value(a.e, none)
+                }
+                return Ty.Bad
+            }
+        }
         if let tn = type_name(recv_ty) {
             if let raw = c.info.method(tn, method) {
                 if raw.type_params.len() > type_args(recv_ty).len() {

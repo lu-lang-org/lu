@@ -629,7 +629,7 @@ fn (u: own User) into_name() -> str {  // consuming receiver
 
 Receivers are not marked at the call site (`user.birthday()`); the compiler requires `user` to be a `var`.
 
-A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. Interface methods cannot be generic, and a type whose method has type parameters of its own does not meet an interface that declares a method of that name.
+A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. An interface method may declare them too (`fn m[U](...)`). A type meets it with a method of as many type parameters and the same signature (their names may differ), whose bounds ask for no more than the interface's do: `f[U]` meets `f[U: Show]`, and `f[U: Show]` does not meet `f[U]`. Such a method can be called through a bound (`fn run[T: M](t: T)`), not through an interface value, so an interface that has one cannot be used as a value.
 
 ### Enums and match
 

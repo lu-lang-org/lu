@@ -1,0 +1,19 @@
+// error: interface `M` has generic method `id` and cannot be used as a value
+
+interface M {
+    fn id[U](x: U) -> U
+}
+
+struct A {
+    n: int
+}
+
+fn (a: A) id[U](x: U) -> U {
+    return x.clone()
+}
+
+fn main() {
+    let xs: []M = [A{ n: 1 }]
+    print(xs.len())
+    print(xs[0].id(3))
+}

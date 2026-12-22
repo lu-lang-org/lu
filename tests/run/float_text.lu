@@ -36,4 +36,9 @@ fn main() {
     print("{z} {-z} {z / z} {1.0 / z} {-1.0 / z}")
     print(to_json([1e15, 1e-5, 0.5, -z]))
     print("{("{0.1 + 0.2}").parse_float() ?? 0.0}")
+    // Rounding to the printed digits leaves a trailing zero, which is dropped.
+    for x in [14732705.0, 13238005.0, 1000000000000005.0, 1234567890123405.0] {
+        show(x)
+        print(to_json([x]))
+    }
 }

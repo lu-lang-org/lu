@@ -1014,12 +1014,28 @@ static lu_str lu_uint_to_str(uint64_t v) {
     return r;
 }
 
+/* `%.*g` of a finite number, without the trailing zero that the macOS libc
+ * keeps when rounding leaves one (`1.473270e+07`). Returns the length. */
+static int lu_fmt_g(char *out, size_t size, int digits, double v) {
+    int n = snprintf(out, size, "%.*g", digits, v);
+    char *point = memchr(out, '.', (size_t)n);
+    if (!point) return n;
+    char *exponent = memchr(out, 'e', (size_t)n);
+    char *end = exponent ? exponent : out + n;
+    char *kept = end;
+    while (kept > point + 1 && kept[-1] == '0') kept--;
+    if (kept == point + 1) kept = point;
+    if (kept == end) return n;
+    memmove(kept, end, (size_t)(out + n - end) + 1);
+    return n - (int)(end - kept);
+}
+
 static lu_str lu_f64_to_str(double v) {
     if (__builtin_isnan(v)) return LU_STR("NaN", 3);
     if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
     if (v == 0.0) v = 0.0;
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "%.15g", v);
+    int n = lu_fmt_g(tmp, sizeof tmp, 15, v);
     lu_str r = lu_str_new(n);
     memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
     return r;
@@ -1030,7 +1046,7 @@ static lu_str lu_f32_to_str(float v) {
     if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
     if (v == 0.0f) v = 0.0f;
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "%.7g", (double)v);
+    int n = lu_fmt_g(tmp, sizeof tmp, 7, (double)v);
     lu_str r = lu_str_new(n);
     memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
     return r;
@@ -6903,7 +6919,7 @@ static void lu_jenc_f64(lu_buf *b, double v) {
     if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
     if (v == 0.0) v = 0.0;
     char num[64];
-    snprintf(num, sizeof num, "%.15g", v);
+    lu_fmt_g(num, sizeof num, 15, v);
     lu_buf_cstr(b, num);
 }
 
@@ -6911,7 +6927,7 @@ static void lu_jenc_f32(lu_buf *b, float v) {
     if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
     if (v == 0.0f) v = 0.0f;
     char num[64];
-    snprintf(num, sizeof num, "%.7g", (double)v);
+    lu_fmt_g(num, sizeof num, 7, (double)v);
     lu_buf_cstr(b, num);
 }
 

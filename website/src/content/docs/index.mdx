@@ -1,0 +1,46 @@
+---
+title: Lu Programming Language
+description: A self-hosted, memory-safe systems, networking, and AI-agent programming language.
+template: splash
+hero:
+  tagline: Ownership & RAII, capability & taint security, structured concurrency, and C11 / LLVM / WebAssembly / JavaScript backends — in a single self-hosted compiler.
+  image:
+    file: ../../assets/logo.svg
+  actions:
+    - text: Install Lu
+      link: /lu/guides/installation/
+      icon: right-arrow
+      variant: primary
+    - text: Quick Start
+      link: /lu/guides/quickstart/
+      variant: secondary
+    - text: GitHub
+      link: https://github.com/lu-lang-org/lu
+      icon: external
+      variant: minimal
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## Why Lu?
+
+<CardGrid stagger>
+  <Card title="Memory-Safe Without GC Pauses" icon="rocket">
+    Move semantics, deterministic RAII <code>drop</code>, block-scoped <code>defer</code>, <code>Weak[T]</code>, and custom <code>std/mem</code> allocators (<code>Arena</code>, <code>Pool</code>, <code>ByteArena</code>).
+  </Card>
+  <Card title="Security by Construction" icon="approve-check">
+    Compile-time capability clauses (<code>uses net</code>, <code>uses fs.read</code>, <code>uses ffi</code>), <code>Untrusted[T]</code> taint tracking, and capability-gated <code>lu.pkg</code> dependencies.
+  </Card>
+  <Card title="High-Performance Networking" icon="seti:network">
+    Thread-per-Core sharded <code>kqueue</code>/<code>epoll</code> HTTP/1.1, native TLS 1.2/1.3, HTTP/2 (<code>h2</code> ALPN &amp; <code>h2c</code>), chunked streaming, SSE, and binary WebSockets.
+  </Card>
+  <Card title="Four Compilation Targets" icon="laptop">
+    Compile one codebase to native <strong>C11</strong>, <strong>LLVM IR</strong> (with DWARF), <strong>WebAssembly</strong> (<code>wasm32-wasip1</code>), and <strong>JavaScript</strong>.
+  </Card>
+  <Card title="AI Agents & Durable Execution" icon="star">
+    First-class <code>std/ai</code> agents, typed tool schemas, human-in-the-loop approvals with timeouts, cost/token budgets, and crash-resilient <code>std/durable</code> runs.
+  </Card>
+  <Card title="Complete Built-in Toolchain" icon="setting">
+    <code>lu run</code>, <code>lu build</code>, <code>lu test</code>, <code>lu fmt</code>, <code>lu doc</code>, <code>lu lint</code>, <code>lu bench</code>, <code>lu caps</code>, <code>lu pkg</code>, and <code>lu lsp</code>.
+  </Card>
+</CardGrid>

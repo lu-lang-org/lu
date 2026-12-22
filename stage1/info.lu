@@ -563,8 +563,12 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.connect" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
         "sys.accept" => FnSig{ params: [param("socket", Ty.Int)], ret: fallible(Ty.Int) }
         "sys.write" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.write_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.read_until" => FnSig{ params: [param("socket", Ty.Int), param("end", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
+        "sys.read_bytes" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.List(Ty.U8)) }
+        "sys.md5_hex" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.scram_sha256_proof" => FnSig{ params: [param("password", Ty.Str), param("salt_b64", Ty.Str), param("iterations", Ty.Int), param("auth_msg", Ty.Str)], ret: Ty.Str }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }

@@ -4481,6 +4481,19 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         }
         return g.unavailable_guard("(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
     }
+    if name == "write_bytes" {
+        let r = c_type(fallible(Ty.Unit))
+        let data = g.fresh("t_data")
+        return g.unavailable_guard("(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_sock_write_bytes({cs[0]}, {data}.ptr, {data}.len, &{err}); ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
+    }
+    if name == "read_bytes" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let r = c_type(fallible(bytes.clone()))
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return g.unavailable_guard("(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_sock_read_bytes({cs[0]}, {cs[1]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})", fallible(bytes))
+    }
     if name == "read_until" || name == "read_n" {
         let r = c_type(fallible(Ty.Str))
         var call = "lu_sock_read_until({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err})"
@@ -4618,6 +4631,8 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "tls_ctx_free" => "lu_tls_ctx_free({cs[0]})"
         "tls_alpn" => "lu_tls_alpn({cs[0]})"
         "lower" => "lu_lower_ascii({cs[0]})"
+        "md5_hex" => "lu_md5_hex({cs[0]})"
+        "scram_sha256_proof" => "lu_scram_sha256_proof({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
         "percent_decode" => "lu_percent_decode({cs[0]})"

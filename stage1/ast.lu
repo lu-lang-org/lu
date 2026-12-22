@@ -59,6 +59,10 @@ struct Program {
     user_modules: map[str]bool
     /// Non-`pub` functions in user-imported modules (prefixed `mod__fn`).
     private_fns: map[str]bool
+    /// Allowed capability kinds per dependency from `lu.pkg` (`allow [...]`).
+    dep_allows: map[str][]str
+    /// Maps a function/method caps key to the `lu.pkg` dependency that defined it.
+    fn_dep: map[str]str
     /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
     method_type_args: map[int][]TypeExpr
 }

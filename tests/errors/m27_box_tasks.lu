@@ -1,0 +1,21 @@
+// error: cannot be cloned
+struct Job {
+    t: Task[int]
+}
+
+interface Named {
+    fn name() -> str
+}
+
+fn (j: Job) name() -> str {
+    return "job"
+}
+
+fn give() -> int {
+    return 1
+}
+
+fn main() {
+    let n: Named = Job{ t: spawn give() }
+    print(n.name())
+}

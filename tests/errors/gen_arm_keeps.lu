@@ -1,0 +1,20 @@
+// error: this arm keeps a part of `e` that another arm moves
+struct D { n: int }
+fn (d: mut D) drop() { print("drop") }
+enum E {
+    One(a: D)
+    Two(a: D)
+}
+fn eat(d: own D) {}
+gen fn g(e: own E) -> int {
+    match e {
+        One(a) => {
+            yield a.n
+        }
+        Two(a) => {
+            yield 2
+            eat(a)
+        }
+    }
+}
+fn main() {}

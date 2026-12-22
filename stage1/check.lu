@@ -23,6 +23,10 @@ struct Local {
     kind: LocalKind
     /// For a parameter: how it is passed.
     mode: Mode
+    /// For a `match` or `if let` binding: the place it points into (empty for
+    /// a temporary), and the scope that declares its root.
+    source: []str
+    source_scope: int
 }
 
 /// A place borrowed by an enclosing `for x in place` loop, with the index of
@@ -30,13 +34,29 @@ struct Local {
 struct IterBorrow {
     path: []str
     scope_index: int
+    /// For a place a `defer` reads through a binding: that binding's name.
+    deferred: str
+}
+
+/// A value made into an interface value, in the expansion of generics.
+struct Boxing {
+    /// The interface type, as it is shown.
+    iface: str
+    ty: Ty
+    span: Span
+    owner: str
 }
 
 struct Checker {
+    /// What the program duplicates (`clone` and what clones for it).
+    cloned: []Ty
+    boxings: []Boxing
     info: Info
     diags: []Diagnostic
     scopes: []map[str]Local
     ret: Ty
+    /// In the body of a `gen fn`: the type of what it yields.
+    gen_item: ?Ty
     loop_depth: int
     in_loop_header: bool
     iter_borrows: []IterBorrow
@@ -91,6 +111,13 @@ struct Checker {
     private_fns: map[str]bool
     /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
     method_type_args: map[int][]TypeExpr
+    /// The values of the integer (and rune) and float constants, for the
+    /// checks on constant operands.
+    const_ints: map[str]int
+    const_floats: map[str]f64
+    /// The values of the constant arithmetic already folded, by expression id,
+    /// so that a long chain of literals is computed once.
+    folded: map[int]int
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -171,7 +198,10 @@ fn check(program: Program) -> CheckResult {
     let result = check_with(program, false, Hints{})
     // Ownership is checked once the program is well typed (SPEC §6).
     if result.diags.len() == 0 {
-        let moves = check_ownership(program, result.info.clone())
+        var moves = check_ownership(program, result.info.clone())
+        if moves.len() == 0 && has_generators(program) {
+            moves = generator_problems(program, result.info.clone())
+        }
         return CheckResult{ info: result.info, diags: moves }
     }
     return result
@@ -204,6 +234,7 @@ fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> Check
             _ => {}
         }
     }
+    c.check_cloned_boxes()
     return CheckResult{ info: c.info, diags: sort_diags(c.diags) }
 }
 
@@ -345,7 +376,7 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/ffi" || path == "std/crypto"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/ffi" || path == "std/crypto" || path == "std/math" || path == "std/regex" || path == "std/url" || path == "std/cli" || path == "std/collections" || path == "std/csv" || path == "std/compress" || path == "std/sqlite" || path == "std/sync" || path == "std/metrics"
                 let alias = module_alias(path)
                 let user_mod = c.user_modules.has(alias)
                 if known || std_only || user_mod {
@@ -706,15 +737,16 @@ fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
         return true
     }
     return match t {
+        // `Hash` is "may be a map key": only `int` and `str` are.
         Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U64 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        Rune => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        I8 => bound == "Eq" || bound == "Ordered"
+        I16 => bound == "Eq" || bound == "Ordered"
+        I32 => bound == "Eq" || bound == "Ordered"
+        U8 => bound == "Eq" || bound == "Ordered"
+        U16 => bound == "Eq" || bound == "Ordered"
+        U32 => bound == "Eq" || bound == "Ordered"
+        U64 => bound == "Eq" || bound == "Ordered"
+        Rune => bound == "Eq" || bound == "Ordered"
         F32 => bound == "Eq" || bound == "Ordered"
         F64 => bound == "Eq" || bound == "Ordered"
         Duration => bound == "Eq" || bound == "Ordered"
@@ -874,11 +906,116 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
             if !same_sig(found, wanted) {
                 return "its method `{show_sig(im.name, found)}` does not match `{show_sig(im.name, wanted)}`"
             }
+            // Callers only know the bounds the interface declares, so the method
+            // cannot ask for more (it may ask for less).
+            var bound_env: map[str]Ty = {}
+            for j in 0..recv_n {
+                if j < decl.type_params.len() {
+                    bound_env.set(decl.type_params[j].name, type_args(t)[j].clone())
+                }
+            }
+            for j in 0..want_own {
+                bound_env.set(decl.type_params[recv_n + j].name, Ty.Param(im.sig.type_params[j].name))
+            }
+            for j in 0..want_own {
+                for bound in decl.type_params[recv_n + j].bounds {
+                    let asked = subst(bound, bound_env)
+                    if !c.bound_given(asked, wanted.type_params[j].bounds, 0) {
+                        return "its method `{im.name}` requires `{im.sig.type_params[j].name}: {show(asked)}`, which `{iface_name}` does not"
+                    }
+                }
+            }
         } else {
             return "it has no method `{im.name}`"
         }
     }
     return none
+}
+
+/// Whether a type parameter with the bounds `given` also meets the bound `asked`.
+/// Interfaces are structural: what counts is that the methods of `asked` are
+/// among those of `given`, under whatever names the interfaces have.
+fn (c: Checker) bound_given(asked: Ty, given: []Ty, depth: int) -> bool {
+    var name = ""
+    var args: []Ty = []
+    match asked {
+        Iface(n, a) => {
+            name = n
+            args = a.clone()
+        }
+        // Not a bound: that is already reported.
+        _ => {
+            return true
+        }
+    }
+    // Every type can be cloned, and `Ordered` and `Hash` include `Eq`.
+    if name == "Clone" {
+        return true
+    }
+    for bound in given {
+        if same(bound, asked) {
+            return true
+        }
+        match bound {
+            Iface(other, other_args) => {
+                if name == "Eq" && (other == "Ordered" || other == "Hash") {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_builtin_bound(name) {
+        return false
+    }
+    let asked_info = c.info.interfaces.get(name) ?? InterfaceInfo{}
+    for im in asked_info.methods {
+        let wanted = c.iface_method(name, args, im.name) ?? im.sig.clone()
+        var found = false
+        for bound in given {
+            match bound {
+                Iface(other, other_args) => {
+                    if let have = c.iface_method(other, other_args, im.name) {
+                        found = found || c.method_given(wanted, have, depth)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the method `have` of one bound does for the method `wanted` of
+/// another: the same signature, asking no more of its own type parameters.
+fn (c: Checker) method_given(wanted: MethodSig, have: MethodSig, depth: int) -> bool {
+    // Interfaces can name each other in the bounds of their methods: deep down,
+    // what is being proved is taken as given.
+    if depth > 8 {
+        return true
+    }
+    if wanted.type_params.len() != have.type_params.len() {
+        return false
+    }
+    var rename: map[str]Ty = {}
+    for i in 0..have.type_params.len() {
+        rename.set(have.type_params[i].name, Ty.Param(wanted.type_params[i].name))
+    }
+    let renamed = instantiate_sig(have, rename)
+    if !same_sig(renamed, wanted) {
+        return false
+    }
+    for i in 0..renamed.type_params.len() {
+        for bound in renamed.type_params[i].bounds {
+            if !c.bound_given(bound, wanted.type_params[i].bounds, depth + 1) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 /// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or an
@@ -898,7 +1035,7 @@ fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
         if is_builtin_bound(name) {
             return Ty.Iface(name, [])
         }
-        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) {
+        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) && !c.alias_exprs.has(name) {
             c.error_help("unknown bound `{name}`", bound.span, "a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`")
             return Ty.Bad
         }
@@ -1363,6 +1500,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 }
                 return Ty.Handle(kind, arg_types[0].clone())
             }
+            if c.hidden_type(name, t.span) {
+                return Ty.Bad
+            }
             if let params = c.decl_params(name) {
                 if params.len() == 0 {
                     c.error_help("`{name}` is not generic", t.span, "write `{name}` without type arguments")
@@ -1452,6 +1592,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if c.alias_exprs.has(name) {
                 return c.resolve_alias(name, t.span)
             }
+            if c.hidden_type(name, t.span) {
+                return Ty.Bad
+            }
             if let params = c.decl_params(name) {
                 if params.len() > 0 {
                     var blanks: []str = []
@@ -1483,11 +1626,251 @@ fn int_fits(value: int, t: Ty) -> bool {
     }
 }
 
+/// `const LU_MAIN_STACK_MB` sizes the stack of `main`: a value the program
+/// could not use is refused, not ignored.
+fn (c: mut Checker) check_main_stack(value: Expr) {
+    var usable = false
+    match value.kind {
+        Int(mb) => {
+            usable = mb >= 16 && mb <= 65536
+        }
+        _ => {}
+    }
+    if !usable {
+        c.error("`LU_MAIN_STACK_MB` must be a number from 16 to 65536", value.span)
+    }
+}
+
+/// The casts that would panic, when the checker can see the value.
+fn (c: mut Checker) check_const_cast(value: Expr, src: Ty, target: Ty, span: Span) {
+    if is_float(src) && is_any_int(target) {
+        if let v = c.const_float(value, is_f32(src)) {
+            if !float_in_range(v, target) {
+                c.error("this value is out of the range of `{show(target)}`, so the cast would panic", span)
+            }
+        }
+    }
+    if is_any_int(src) && is_rune(target) {
+        if let v = c.const_int(value) {
+            if v < 0 || v > 1114111 || (v >= 55296 && v <= 57343) {
+                c.error("`{v}` is not a Unicode code point, so the cast would panic", span)
+            }
+        }
+    }
+}
+
+/// The value of a float constant: a literal, a constant, or `+ - * /` of
+/// them. With `single` it is computed in `f32`, rounding at every step.
+fn (c: Checker) const_float(e: Expr, single: bool) -> ?f64 {
+    let value = match e.kind {
+        Float(text) => text.parse_float()
+        Unary(op, inner) => if op == "-" { negated(c.const_float(inner, single)) } else { none }
+        Ident(name) => if c.lookup(name).is_none() { c.const_floats.get(name) } else { none }
+        Binary(op, left, right) => fold_float(op, c.const_float(left, single), c.const_float(right, single))
+        _ => none
+    }
+    if let v = value {
+        let rounded = if single { (v as f32) as f64 } else { v }
+        return rounded
+    }
+    return none
+}
+
+fn fold_float(op: str, left: ?f64, right: ?f64) -> ?f64 {
+    if let a = left {
+        if let b = right {
+            if op == "+" || op == "-" {
+                let sum = if op == "+" { a + b } else { a - b }
+                return sum
+            }
+            if op == "*" || op == "/" {
+                let product = if op == "*" { a * b } else { a / b }
+                return product
+            }
+        }
+    }
+    return none
+}
+
+fn negated(v: ?f64) -> ?f64 {
+    if let x = v {
+        let y = -x
+        return y
+    }
+    return none
+}
+
+/// The value of a constant integer expression, or none when it is not one or
+/// computing it would overflow or divide by zero.
+fn (c: Checker) const_int(e: Expr) -> ?int {
+    if let known = c.folded.get(e.id) {
+        return known
+    }
+    return match e.kind {
+        Int(v) => v
+        Ident(name) => if c.lookup(name).is_none() { c.const_ints.get(name) } else { none }
+        Unary(op, inner) => if op == "-" { c.const_negation(inner) } else { none }
+        Binary(op, left, right) => c.const_binary(op, left, right)
+        _ => none
+    }
+}
+
+fn (c: Checker) const_negation(e: Expr) -> ?int {
+    if let v = c.const_int(e) {
+        return fold_int("-", 0, v)
+    }
+    return none
+}
+
+fn (c: Checker) const_binary(op: str, left: Expr, right: Expr) -> ?int {
+    if let a = c.const_int(left) {
+        if let b = c.const_int(right) {
+            return fold_int(op, a, b)
+        }
+    }
+    return none
+}
+
+/// `a op b`, without overflowing the compiler's own arithmetic.
+fn fold_int(op: str, a: int, b: int) -> ?int {
+    let max = 9223372036854775807
+    let min = -9223372036854775808
+    if op == "+" {
+        if (b > 0 && a > max - b) || (b < 0 && a < min - b) {
+            return none
+        }
+        return a + b
+    }
+    if op == "-" {
+        if (b < 0 && a > max + b) || (b > 0 && a < min + b) {
+            return none
+        }
+        return a - b
+    }
+    if op == "*" {
+        if a == 0 || b == 0 {
+            return 0
+        }
+        if (a == -1 && b == min) || (b == -1 && a == min) {
+            return none
+        }
+        let product = a.wrapping_mul(b)
+        if product / b != a {
+            return none
+        }
+        return product
+    }
+    if op == "/" || op == "%" {
+        if b == 0 || (a == min && b == -1) {
+            return none
+        }
+        return if op == "/" { a / b } else { a % b }
+    }
+    return none
+}
+
+/// Whether `float as t` does not panic for this value.
+fn float_in_range(v: f64, t: Ty) -> bool {
+    return match t {
+        I8 => v > -129.0 && v < 128.0
+        I16 => v > -32769.0 && v < 32768.0
+        I32 => v > -2147483649.0 && v < 2147483648.0
+        Int => v >= -9223372036854775808.0 && v < 9223372036854775808.0
+        U8 => v > -1.0 && v < 256.0
+        U16 => v > -1.0 && v < 65536.0
+        U32 => v > -1.0 && v < 4294967296.0
+        _ => v > -1.0 && v < 18446744073709551616.0
+    }
+}
+
+const JSON_TYPES_HELP = "JSON types are `int` and the sized integers, `f32`, `f64`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those"
+
+/// Whether `e` is a number that its context types: a literal, or arithmetic
+/// of literals.
 fn is_num_lit(e: Expr) -> bool {
+    return is_int_constant(e) || is_float_constant(e)
+}
+
+fn is_arithmetic(op: str) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+}
+
+fn is_int_constant(e: Expr) -> bool {
     return match e.kind {
         Int(v) => true
-        Float(t) => true
+        Unary(op, inner) => op == "-" && is_int_constant(inner)
+        Binary(op, left, right) => is_arithmetic(op) && is_int_constant(left) && is_int_constant(right)
         _ => false
+    }
+}
+
+fn is_float_constant(e: Expr) -> bool {
+    return match e.kind {
+        Float(t) => true
+        Unary(op, inner) => op == "-" && is_float_constant(inner)
+        Binary(op, left, right) => is_arithmetic(op) && is_float_constant(left) && is_float_constant(right)
+        _ => false
+    }
+}
+
+/// The type a literal is given by a context that wants `t`: the number under
+/// `?T` and `Untrusted`.
+fn literal_target(t: Ty) -> Ty {
+    return match untrusted_inner(t) {
+        Optional(inner) => untrusted_inner(inner)
+        _ => untrusted_inner(t)
+    }
+}
+
+/// `expected` for the operand of a negation: through `?T` when `T` is a number.
+fn literal_hint(expected: ?Ty) -> ?Ty {
+    if let t = expected {
+        let target = literal_target(t)
+        if is_numeric(target) {
+            return target.clone()
+        }
+    }
+    return expected.clone()
+}
+
+/// The numeric type that `e`, when it is arithmetic of literals, takes from
+/// its context.
+fn constant_target(e: Expr, expected: ?Ty) -> ?Ty {
+    if let t = expected {
+        let target = literal_target(t)
+        if (is_any_int(target) && is_int_constant(e)) || (is_float(target) && is_float_constant(e)) {
+            return target
+        }
+    }
+    return none
+}
+
+/// `1 + 2` where a `u8` (or another number) is wanted: the operands take the
+/// type, and an integer result must fit it too.
+fn (c: mut Checker) check_constant_arithmetic(e: Expr, left: Expr, right: Expr, target: Ty) -> Ty {
+    c.check_against(left, target.clone())
+    c.check_against(right, target.clone())
+    if is_any_int(target) {
+        if let v = c.const_int(e) {
+            c.folded.set(e.id, v)
+            if !int_fits(v, target) {
+                c.error("this constant is `{v}`, which does not fit in `{show(target)}`", e.span)
+            }
+        }
+    }
+    return target.clone()
+}
+
+/// A float literal that its type cannot hold is an error: it would become an
+/// infinity (or, far below the smallest number, a zero).
+fn (c: mut Checker) check_float_literal(text: str, ty: Ty, span: Span) {
+    var fits_type = false
+    if let v = text.parse_float() {
+        // From half a step above the largest `f32` on, a value rounds to infinity.
+        fits_type = !is_f32(ty) || (v < 340282356779733661637539395458142568448.0 && v > -340282356779733661637539395458142568448.0)
+    }
+    if !fits_type {
+        c.error("float literal `{text}` is out of the range of `{show(ty)}`", span)
     }
 }
 
@@ -1692,6 +2075,9 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
 }
 
 fn (c: mut Checker) check_const(decl: ConstDecl) {
+    if decl.name == "LU_MAIN_STACK_MB" {
+        c.check_main_stack(decl.value)
+    }
     let is_literal = match decl.value.kind {
         Int(value) => true
         Float(text) => true
@@ -1722,6 +2108,19 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
         c.info.consts.set(decl.name, Ty.Bad)
         return
     }
+    match decl.value.kind {
+        Int(value) => {
+            c.const_ints.set(decl.name, value)
+        }
+        Rune(cp) => {
+            c.const_ints.set(decl.name, cp)
+        }
+        _ => {
+            if let value = c.const_float(decl.value, false) {
+                c.const_floats.set(decl.name, value)
+            }
+        }
+    }
     if let declared_expr = decl.ty {
         let declared = c.resolve_type(declared_expr)
         if !is_numeric(declared) && !is_rune(declared) && !is_duration(declared) && !is_bool(declared) && !is_str(declared) && !is_bad(declared) {
@@ -1739,6 +2138,10 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
 // ------------------------------------------------------------- functions
 
 fn (c: mut Checker) check_fn(f: FnDecl) {
+    if f.is_gen {
+        c.check_generator(f)
+        return
+    }
     var params: []ParamSig = []
     var ret = Ty.Unit
     var what = "function"
@@ -1774,7 +2177,12 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
         c.scopes.push({})
     }
     if f.is_extern {
-        for p in params {
+        for i in 0..params.len() {
+            let p = params[i].clone()
+            if p.mode != Mode.Read {
+                let mode = if p.mode == Mode.Mut { "mut" } else { "own" }
+                c.error_help("an extern \"C\" parameter cannot be `{mode}`", f.params[i].span, "C gets a copy of the value: write `{p.name}: {show(p.ty)}`")
+            }
             if !is_ffi_safe_param(p.ty) {
                 c.error("type `{show(p.ty)}` cannot be used in an extern \"C\" function", f.name_span)
             }
@@ -1827,6 +2235,10 @@ fn (c: Checker) lookup(name: str) -> ?Local {
 
 fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
     c.info.local_types.set(span.start, erase_untrusted(local.ty))
+    // A local of a generator may become a field, declared with its whole type (see `gen.lu`).
+    if c.gen_item.is_some() && has_untrusted(local.ty) {
+        c.info.local_types.set(-1 - span.start, local.ty.clone())
+    }
     c.reserved(name, span)
     let last = c.scopes.len() - 1
     if c.scopes[last].has(name) {
@@ -1836,11 +2248,80 @@ fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
     c.scopes[last].set(name, local)
 }
 
+/// The place behind `path`: a part of a binding is a part of what that binding
+/// points into. It is asked before the new bindings exist, as one of them may
+/// reuse the name of the root.
+fn (c: Checker) place_behind(path: []str) -> IterBorrow {
+    var place = IterBorrow{ path: path.clone(), scope_index: -1 }
+    if path.len() == 0 {
+        return place
+    }
+    place.scope_index = c.binding_scope(path[0])
+    if let root = c.lookup(path[0]) {
+        if root.source.len() > 0 {
+            var source = root.source.clone()
+            for i in 1..path.len() {
+                source.push(path[i])
+            }
+            place = IterBorrow{ path: source, scope_index: root.source_scope }
+        }
+    }
+    return place
+}
+
+/// The bindings just declared in the innermost scope point into `place`. A
+/// value without heap data is a copy, which points nowhere.
+fn (c: mut Checker) point_bindings(place: IterBorrow) {
+    if place.path.len() == 0 {
+        return
+    }
+    let last = c.scopes.len() - 1
+    for name in c.scopes[last].keys() {
+        if let local = c.scopes[last].get(name) {
+            if c.info.is_copy(local.ty) && !needs_drop(c.info, local.ty) {
+                continue
+            }
+            var pointing = local
+            pointing.source = place.path.clone()
+            pointing.source_scope = place.scope_index
+            c.scopes[last].set(name, pointing)
+        }
+    }
+}
+
+/// A `defer` borrows what it reads through a binding until its block ends.
+fn (c: mut Checker) defer_borrows(body: Block) {
+    var seen: map[str]bool = {}
+    var i = c.scopes.len() - 1
+    for i >= 0 {
+        for name in c.scopes[i].keys() {
+            if !seen.has(name) {
+                seen.set(name, true)
+                if let local = c.scopes[i].get(name) {
+                    if local.source.len() > 0 && block_mentions(body, name) {
+                        c.iter_borrows.push(IterBorrow{ path: local.source.clone(), scope_index: local.source_scope, deferred: name })
+                    }
+                }
+            }
+        }
+        i -= 1
+    }
+}
+
+/// The borrows of the `defer`s of a block end with it.
+fn (c: mut Checker) end_borrows(mark: int) {
+    for c.iter_borrows.len() > mark {
+        c.iter_borrows.pop()
+    }
+}
+
 fn (c: mut Checker) check_block(block: Block) {
     c.scopes.push({})
+    let borrows = c.iter_borrows.len()
     for s in block.stmts {
         c.check_stmt(s)
     }
+    c.end_borrows(borrows)
     c.scopes.pop()
 }
 
@@ -1851,6 +2332,7 @@ fn (c: mut Checker) check_value_block(block: Block, expected: ?Ty) -> Ty {
         return Ty.Bad
     }
     c.scopes.push({})
+    let borrows = c.iter_borrows.len()
     let last = block.stmts.len() - 1
     for i in 0..last {
         c.check_stmt(block.stmts[i])
@@ -1877,6 +2359,7 @@ fn (c: mut Checker) check_value_block(block: Block, expected: ?Ty) -> Ty {
             c.error("this block must end with a value", block.span)
         }
     }
+    c.end_borrows(borrows)
     c.scopes.pop()
     return ty
 }
@@ -2007,9 +2490,15 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.check_block(body)
             c.in_defer -= 1
             c.loop_depth = saved_loop
+            c.defer_borrows(body)
         }
         Yield(value, span) => {
-            c.error("`yield` can only be used inside a `gen fn`", span)
+            if let item = c.gen_item {
+                c.check_against(value, item)
+            } else {
+                c.check_value(value, none)
+                c.error("`yield` can only be used inside a `gen fn`", span)
+            }
         }
     }
 }
@@ -2060,8 +2549,12 @@ fn (c: mut Checker) check_stmt_expr(e: Expr, strict: bool) {
         Scope(body) => {
             c.check_value(e, none)
         }
+        // As a statement it is a block: it needs no value at its end.
         Unsafe(body) => {
-            c.check_value(e, none)
+            c.in_unsafe += 1
+            c.check_block(body)
+            c.in_unsafe -= 1
+            let none_ty = c.record(e, Ty.Unit)
         }
         Call(callee, callee_span, type_args, args) => {
             c.check_call_stmt(e, strict)
@@ -2308,10 +2801,16 @@ fn (c: mut Checker) check_place_help(e: Expr, help: str) -> bool {
     let path = place_path(e)
     if path.len() > 0 {
         var borrowed = ""
+        var deferred = ""
         for b in c.iter_borrows {
             if borrowed == "" && overlaps(path, b.path) && c.binding_scope(path[0]) == b.scope_index {
                 borrowed = show_path(b.path)
+                deferred = b.deferred
             }
+        }
+        if deferred != "" {
+            c.error_help("cannot modify `{borrowed}`, because a `defer` uses `{deferred}`, which points into it", e.span, "copy what the `defer` needs first, and use the copy there")
+            return false
         }
         if borrowed != "" {
             c.error_help("cannot modify `{borrowed}` while iterating over it", e.span, "collect the changes in another list and apply them after the loop")
@@ -2453,6 +2952,8 @@ fn (c: Checker) resolve_vars(t: Ty) -> Ty {
             }
         }
         List(item) => Ty.List(c.resolve_vars(item))
+        Array(len, item) => Ty.Array(len, c.resolve_vars(item))
+        Tuple(items) => Ty.Tuple(c.resolve_list(items))
         Optional(inner) => Ty.Optional(c.resolve_vars(inner))
         Untrusted(inner) => make_untrusted(c.resolve_vars(inner))
         Result(value, err) => Ty.Result(c.resolve_vars(value), c.resolve_vars(err))
@@ -2654,6 +3155,22 @@ fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
                 _ => {}
             }
         }
+        Array(n1, p) => {
+            match y {
+                Array(n2, q) => {
+                    return n1 == n2 && c.unify_types(p, q)
+                }
+                _ => {}
+            }
+        }
+        Tuple(a1) => {
+            match y {
+                Tuple(a2) => {
+                    return c.unify_lists(a1, a2)
+                }
+                _ => {}
+            }
+        }
         Optional(p) => {
             match y {
                 Optional(q) => {
@@ -2828,7 +3345,7 @@ fn (c: mut Checker) place_error(span: Span, help: str) {
 /// Whether `base` (of `base.Variant`) names an enum type rather than a value.
 fn (c: Checker) is_variant_ref(base: Expr) -> bool {
     return match base.kind {
-        Ident(name) => c.lookup(name).is_none() && c.info.enums.has(name)
+        Ident(name) => c.lookup(name).is_none() && c.info.enums.has(c.info.aliased(name))
         TypePath(name, args) => c.info.enums.has(name)
         _ => false
     }
@@ -3030,6 +3547,9 @@ fn (c: Checker) named_method_impurity(method: str) -> ?Impurity {
 
 fn (c: mut Checker) record(e: Expr, ty: own Ty) -> Ty {
     c.info.expr_types.set(e.id, erase_untrusted(ty))
+    if c.gen_item.is_some() && has_untrusted(ty) {
+        c.info.expr_types.set(-1 - e.id, ty.clone())
+    }
     return ty
 }
 
@@ -3070,7 +3590,12 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
             // interface itself: that value is already boxed, so the ordinary
             // rules below decide.
             if !is_bad(ty) && !already_boxed(kind, target, ty) {
-                c.set_coercion(e.id, make_coercion(kind, target))
+                // The type parameter is a type now.
+                let coercion = make_coercion(kind, target)
+                if let iface = coercion_iface(coercion) {
+                    c.check_boxed(ty, iface, e.span)
+                }
+                c.set_coercion(e.id, coercion)
                 return target.clone()
             }
         }
@@ -3116,6 +3641,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                 c.error_help("interface `{show(wrapped)}` has generic method `{gm}` and cannot be used as a value", e.span, "use it as a generic bound instead: `fn f[T: {show(wrapped)}](x: T)`")
                 return target.clone()
             }
+            c.check_boxed(ty, wrapped, e.span)
             c.set_coercion(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
             return target.clone()
         }
@@ -3125,6 +3651,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     if let reason = c.meets(ty, err) {
                         c.error("`{show(ty)}` cannot be used as `{show(err)}`: {reason}", e.span)
                     } else {
+                        c.check_boxed(ty, err, e.span)
                         c.set_coercion(e.id, Coercion.DynErr(target.clone()))
                     }
                     return target.clone()
@@ -3243,7 +3770,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Int(value) => {
             ty = Ty.Int
             if let exp = lit_expected {
-                let target = untrusted_inner(exp)
+                let target = literal_target(exp)
                 if is_any_int(target) {
                     if !int_fits(value, target) {
                         c.error("integer literal `{value}` does not fit in `{show(target)}`", e.span)
@@ -3255,11 +3782,12 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Float(text) => {
             ty = Ty.F64
             if let exp = lit_expected {
-                let target = untrusted_inner(exp)
+                let target = literal_target(exp)
                 if is_float(target) {
                     ty = target.clone()
                 }
             }
+            c.check_float_literal(text, ty, e.span)
         }
         Rune(cp) => {
             ty = Ty.Rune
@@ -3275,6 +3803,8 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                 (is_bool(src) && is_any_int(target))
             if !ok {
                 c.error("cannot cast `{show(src)}` to `{show(target)}`", e.span)
+            } else {
+                c.check_const_cast(value, src, target, e.span)
             }
             ty = if is_untrusted(src_full) && !is_bad(target) { lift(target) } else { target }
         }
@@ -3311,7 +3841,14 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Tuple(items) => {
             var exp_items: []Ty = []
             if let exp = lit_expected {
-                match untrusted_inner(exp) {
+                var want = untrusted_inner(exp)
+                match want {
+                    Optional(inner) => {
+                        want = inner.clone()
+                    }
+                    _ => {}
+                }
+                match want {
                     Tuple(xs) => {
                         if xs.len() == items.len() {
                             exp_items = xs.clone()
@@ -3351,6 +3888,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             if is_str(base_ty) {
                 ty = if tainted { lift(Ty.Str) } else { Ty.Str }
             } else if is_list(base_ty) {
+                c.check_sliced(base_ty, e.span)
                 ty = if tainted { lift(base_ty.clone()) } else { base_ty.clone() }
             } else if !is_bad(base_ty) {
                 c.error("cannot slice a value of type `{show(base_full)}`", e.span)
@@ -3359,7 +3897,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         }
         Unary(op, operand) => {
             if op == "-" {
-                let op_ty = c.check_value(operand, lit_expected.clone())
+                let op_ty = c.check_value(operand, literal_hint(lit_expected))
                 let inner = untrusted_inner(op_ty)
                 if !is_signed_int(inner) && !is_float(inner) && !is_bad(inner) {
                     c.error("cannot negate a value of type `{show(op_ty)}`", e.span)
@@ -3373,7 +3911,11 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             }
         }
         Binary(op, left, right) => {
-            ty = c.check_binary(op, left, right)
+            if let target = constant_target(e, lit_expected) {
+                ty = c.check_constant_arithmetic(e, left, right, target)
+            } else {
+                ty = c.check_binary(op, left, right)
+            }
         }
         Call(callee, callee_span, type_args, args) => {
             ty = c.check_call(e, callee, callee_span, type_args, args, expected)
@@ -3435,7 +3977,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                     if s == "Agent" && c.info.interfaces.has("Model") && targs.len() > 0 {
                         var visiting: []Ty = []
                         if let problem = c.schema_problem(targs[0], mut visiting) {
-                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, JSON_TYPES_HELP)
                         }
                     }
                 }
@@ -3540,13 +4082,21 @@ fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
         if arr_len >= 0 && items.len() != arr_len {
             c.error("expected {arr_len} elements for `[{arr_len}]{show(known)}`, found {items.len()}", span)
         }
-        for item in items {
-            c.check_against(item, known)
+        var want = known.clone()
+        var rest = 0
+        // A type parameter still unsolved: the first item solves it, keeping
+        // the shape of the context (an array inside stays an array).
+        if has_vars(known) && items.len() > 0 {
+            want = c.check_value(items[0], known.clone())
+            rest = 1
+        }
+        for i in rest..items.len() {
+            c.check_against(items[i], want)
         }
         if arr_len >= 0 {
-            return Ty.Array(arr_len, known)
+            return Ty.Array(arr_len, want)
         }
-        return Ty.List(known)
+        return Ty.List(want)
     }
     if items.len() == 0 {
         c.error_help("cannot infer the type of `[]`", span, "give it a type: `let xs: []int = []`")
@@ -3620,6 +4170,10 @@ fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
                 // The `catch` decides how errors arrive (see `check_try`).
                 let top = c.try_errors.len() - 1
                 c.try_errors[top].push(TryError{ ty: err.clone(), span: span })
+                return value.clone()
+            }
+            if c.gen_item.is_some() && c.closures.len() == 0 {
+                c.error_help("`?` cannot leave a `gen fn`: `next()` gives a `?T`, which has no place for the error", span, "handle the error with `or`, or with a `try` inside the `gen fn`")
                 return value.clone()
             }
             match c.ret {
@@ -3936,6 +4490,10 @@ fn (c: mut Checker) check_ident(e: Expr, name: str) -> Ty {
     }
     // A named function used as a value.
     if let sig = c.info.fns.get(name) {
+        if sig.is_extern {
+            c.error_help("`{name}` is an extern \"C\" function, so it cannot be used as a value", span, "wrap it in a closure that calls it: `fn(...) \{ unsafe \{ {name}(...) \} \}`")
+            return Ty.Bad
+        }
         if sig.type_params.len() == 0 {
             c.info.fn_refs.set(e.id, true)
             return sig_type(sig.params, sig.ret)
@@ -4078,6 +4636,14 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty, task
             }
         }
         by_ref.push(borrows)
+        // A closure that escapes keeps its own copy, and a `Task` has none.
+        let held = c.resolve_vars(cap.ty)
+        if !task && ctx.escaping {
+            c.cloned.push(held.clone())
+        }
+        if !task && ctx.escaping && c.holds_task(held) {
+            c.error_help("`{cap.name}` cannot be cloned into a closure that escapes: it holds a `Task`, which is waited for once", e.span, "use `{cap.name}` outside the closure and capture what it gives, or pass the closure directly to a function-typed parameter, which only borrows it")
+        }
     }
     // A task of a `scope`: what it borrows, for the scope's checks.
     if task_frame >= 0 {
@@ -4323,7 +4889,7 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             message = "the output type of an agent must have a JSON form, but `{show(ty)}` does not: {problem}"
         }
         if tool == "" || op == JsonOp.Decode {
-            c.error_help(message, span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+            c.error_help(message, span, JSON_TYPES_HELP)
         }
     }
     c.info.json_calls.set(e.id, JsonCall{ op: op, ty: erase_untrusted(ty) })
@@ -4385,6 +4951,20 @@ fn (c: Checker) deep_untrusted(t: Ty, visiting: mut []str) -> bool {
     }
 }
 
+/// Whether the struct is an opaque handle of the standard library, which only
+/// the library makes and looks into: it has a field named `opaque__...`, a name
+/// that user code cannot declare. No literal, no field access, no JSON form.
+fn (c: Checker) is_opaque(name: str) -> bool {
+    if let info = c.info.structs.get(name) {
+        for f in info.fields {
+            if f.name.starts_with("opaque__") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// Why a type has no JSON form, if it has none.
 fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
     return match t {
@@ -4418,6 +4998,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
             }
         }
         Struct(name, args) => {
+            if c.is_opaque(name) {
+                return "`{name}` is an opaque handle of the standard library, which cannot be written or read as JSON"
+            }
             var seen = false
             for v in visiting {
                 if same(v, t) {
@@ -4425,7 +5008,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
                 }
             }
             var problem: ?str = none
-            if !seen {
+            if name.starts_with("gen__") {
+                problem = "a generator has no JSON form"
+            } else if !seen {
                 visiting.push(t.clone())
                 if let info = c.info.structs.get(name) {
                     let env = param_map(info.params, args)
@@ -4567,6 +5152,10 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
     }
     match base_ty {
         Struct(name, args) => {
+            if field.starts_with("opaque__") && field_span.start < c.std_from {
+                c.error_help("the fields of the handle `{name}` are private to the standard library", field_span, "keep the handle as it was given, and use its methods")
+                return Ty.Bad
+            }
             if let t = c.info.field_of(base_ty, field) {
                 return if is_untrusted(given_ty) { make_untrusted(t.clone()) } else { t }
             }
@@ -4619,8 +5208,15 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
         }
         _ => {}
     }
+    // Through an alias, with the alias's type arguments.
+    let written = enum_name
+    enum_name = c.info.aliased(written)
+    var given: []Ty = []
+    if enum_name != written {
+        given = alias_args(c.info.aliases.get(written) ?? Ty.Bad)
+    }
     var info = c.info.enums.get(enum_name) ?? EnumInfo{}
-    if info.params.len() == 0 && explicit.len() > 0 {
+    if (info.params.len() == 0 || enum_name != written) && explicit.len() > 0 {
         c.error_help("`{enum_name}` is not generic", base.span, "write `{enum_name}.{variant}`")
     }
     // A generic enum: the variant's field types use fresh variables (or the
@@ -4633,6 +5229,9 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
             return Ty.Bad
         }
         env = started ?? {}
+        for i in 0..given.len() {
+            c.unify_types(env.get(info.params[i]) ?? Ty.Bad, given[i])
+        }
         for layer in layers(expected) {
             var matched = false
             match layer {
@@ -5276,6 +5875,201 @@ fn (c: mut Checker) check_run_method(e: Expr, receiver: Expr, method: str, span:
     return ty
 }
 
+/// Whether a value of type `t` holds a `Task` (with `task`) or else a value
+/// with a `drop` method. A task is waited for once, so it is never
+/// duplicated; what a handle holds is shared, not duplicated. A type parameter
+/// says nothing: the expansion of generics is checked again.
+fn (c: Checker) duplicate_holds(t: Ty, task: bool, seen: mut map[str]bool) -> bool {
+    match t {
+        Handle(kind, inner) => {
+            return task && kind == HandleKind.Task
+        }
+        Struct(name, args) => {
+            if !task && c.info.method(name, "drop").is_some() {
+                return true
+            }
+        }
+        Enum(name, args) => {
+            if !task && c.info.method(name, "drop").is_some() {
+                return true
+            }
+        }
+        _ => {}
+    }
+    let key = show(t)
+    if seen.has(key) {
+        return false
+    }
+    seen.set(key, true)
+    for p in c.held_types(t) {
+        if c.duplicate_holds(p, task, mut seen) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The types of the values a value of `t` owns itself.
+fn (c: Checker) held_types(t: Ty) -> []Ty {
+    var parts: []Ty = []
+    match t {
+        List(item) => {
+            parts = [item.clone()]
+        }
+        Array(len, item) => {
+            parts = [item.clone()]
+        }
+        Optional(inner) => {
+            parts = [inner.clone()]
+        }
+        Untrusted(inner) => {
+            parts = [inner.clone()]
+        }
+        Map(key, value) => {
+            parts = [key.clone(), value.clone()]
+        }
+        Result(value, err) => {
+            parts = [value.clone(), err.clone()]
+        }
+        Tuple(items) => {
+            parts = items.clone()
+        }
+        Struct(name, args) => {
+            if let s = c.info.structs.get(name) {
+                for f in s.fields {
+                    // A generator's stand-in for its state, not a task (see gen.lu).
+                    if f.name != "#task" {
+                        parts.push(subst(f.ty, param_map(s.params, args)))
+                    }
+                }
+            }
+        }
+        Enum(name, args) => {
+            if let en = c.info.enums.get(name) {
+                for v in en.variants {
+                    for f in v.fields {
+                        parts.push(subst(f.ty, param_map(en.params, args)))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return parts
+}
+
+fn (c: Checker) holds_task(t: Ty) -> bool {
+    var seen: map[str]bool = {}
+    return c.duplicate_holds(t, true, mut seen)
+}
+
+/// Rejects a built-in method that would duplicate a `Task`.
+fn (c: mut Checker) check_duplicated(recv: Ty, method: str, span: Span) {
+    var copied: ?Ty = none
+    if method == "clone" {
+        // A `Task` itself has no `clone` method, which is reported as such.
+        if !is_handle(recv, HandleKind.Task) {
+            copied = recv.clone()
+        }
+    } else {
+        match recv {
+            List(item) => {
+                if method == "filter" || method == "find" {
+                    copied = item.clone()
+                }
+            }
+            Map(key, value) => {
+                if method == "get" || method == "values" {
+                    copied = value.clone()
+                }
+            }
+            Handle(kind, inner) => {
+                if method == "get" && (kind == HandleKind.Shared || kind == HandleKind.Mutex) {
+                    copied = inner.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    if let t = copied {
+        c.cloned.push(c.resolve_vars(t))
+        if c.holds_task(t) {
+            c.error_help("`{show(t)}` cannot be cloned: it holds a `Task`, which is waited for once", span, "move the value instead, or keep what `wait()` gives and copy that")
+        }
+    }
+}
+
+/// Rejects a slice of a list whose items cannot be duplicated on the spot: the
+/// slice is a new list of clones of them.
+fn (c: mut Checker) check_sliced(list: Ty, span: Span) {
+    var item = Ty.Bad
+    match c.resolve_vars(list) {
+        List(x) => {
+            item = x.clone()
+        }
+        _ => {}
+    }
+    var seen: map[str]bool = {}
+    c.cloned.push(item.clone())
+    if c.holds_task(item) {
+        c.error_help("`{show(item)}` cannot be cloned: it holds a `Task`, which is waited for once, and a slice clones the items", span, "move the items with `for x in own xs`")
+    } else if c.duplicate_holds(item, false, mut seen) {
+        c.error_help("`{show(item)}` cannot be cloned by a slice: it has a `drop` method, which would run again for the copy", span, "borrow the items with a loop over indices, or move them with `for x in own xs`")
+    }
+}
+
+/// Rejects a value that holds a `Task` as an interface value, which `clone`
+/// duplicates without knowing what is inside. In the expansion of generics
+/// the whole program is known, so only the values of an interface type that
+/// is cloned somewhere are refused, once it is all checked.
+fn (c: mut Checker) check_boxed(t: Ty, iface: Ty, span: Span) {
+    if c.allow_reserved {
+        let solved = c.resolve_vars(iface)
+        c.boxings.push(Boxing{ iface: show(peel_wrapper(solved)), ty: c.resolve_vars(t), span: span, owner: c.owner })
+    } else if c.holds_task(t) {
+        c.task_boxed(t, span)
+    }
+}
+
+fn (c: mut Checker) task_boxed(t: Ty, span: Span) {
+    c.error_help("`{show(t)}` cannot be an interface value: it holds a `Task`, which cannot be cloned, and an interface value can be", span, "keep the task outside the value, and give it what `wait()` returns")
+}
+
+/// Refuses the boxings whose value a `clone` of the program can reach: what
+/// is cloned, what it holds, and what the values behind its interfaces hold.
+fn (c: mut Checker) check_cloned_boxes() {
+    var seen: map[str]bool = {}
+    var work = c.cloned.clone()
+    for work.len() > 0 {
+        let t = work.pop() ?? Ty.Bad
+        let key = show(t)
+        if seen.has(key) {
+            continue
+        }
+        seen.set(key, true)
+        match t {
+            Iface(name, args) => {
+                for i in 0..c.boxings.len() {
+                    let boxing = c.boxings[i].clone()
+                    if boxing.iface != key {
+                        continue
+                    }
+                    if c.holds_task(boxing.ty) {
+                        c.owner = boxing.owner
+                        c.task_boxed(boxing.ty, boxing.span)
+                    }
+                    work.push(boxing.ty.clone())
+                }
+            }
+            _ => {
+                for part in c.held_types(t) {
+                    work.push(part.clone())
+                }
+            }
+        }
+    }
+}
+
 fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
     let given_ty = c.check_value(receiver, none)
     if is_bad(given_ty) {
@@ -5340,6 +6134,7 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     let resolved_ty = c.resolve_vars(given_ty)
     let untrusted_recv = is_untrusted(resolved_ty)
     let recv_ty = if untrusted_recv { untrusted_inner(resolved_ty) } else { given_ty.clone() }
+    c.check_duplicated(c.resolve_vars(recv_ty), method, span)
     if untrusted_recv && (method == "one_of" || method == "validate") {
         return c.check_vouch(receiver, recv_ty, method, span, args)
     }
@@ -5364,6 +6159,29 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     // generic method on a bounded type parameter `T: Iface`): they are solved
     // from the arguments, as for a generic function.
     if c.own_methods && !untrusted_recv {
+        // A generic method of an interface value: there is no such value. Where
+        // one was converted, that is already reported, and nothing else is said.
+        if let gm = c.iface_generic_method(recv_ty.clone()) {
+            var calls_generic = false
+            if let raw = c.method_sig(recv_ty, method) {
+                calls_generic = raw.type_params.len() > 0
+            }
+            if calls_generic {
+                var reported = false
+                for d in c.diags {
+                    if d.message.contains("has generic method `{gm}` and cannot be used as a value") {
+                        reported = true
+                    }
+                }
+                if !reported {
+                    c.error_help("interface `{show(recv_ty.clone())}` has generic method `{gm}` and cannot be used as a value", span, "use it as a generic bound instead: `fn f[T: {show(recv_ty.clone())}](x: T)`")
+                }
+                for a in args {
+                    c.check_value(a.e, none)
+                }
+                return Ty.Bad
+            }
+        }
         if let tn = type_name(recv_ty) {
             if let raw = c.info.method(tn, method) {
                 if raw.type_params.len() > type_args(recv_ty).len() {
@@ -5977,8 +6795,14 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
         }
         if has_vars(pty) {
             // A parameter still unsolved: the argument's type solves it. A
-            // closure takes what is already known (its parameter types).
-            let hint: ?Ty = if is_closure { pty.clone() } else { none }
+            // closure takes what is already known (its parameter types), and
+            // a tuple or array literal what shape it has.
+            let shaped = match args[i].e.kind {
+                List(items) => holds_array(pty)
+                Tuple(items) => holds_array(pty)
+                _ => false
+            }
+            let hint: ?Ty = if is_closure || shaped { pty.clone() } else { none }
             let t = c.check_value(args[i].e, hint)
             // A value for an interface with arguments to solve (`Iter[T]`): its methods solve them.
             var boxed = false
@@ -5986,6 +6810,7 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
                 c.infer_iface_args(t, pty)
                 let solved = c.resolve_vars(pty)
                 if !has_vars(solved) && c.meets(t, solved).is_none() {
+                    c.check_boxed(t, solved, args[i].e.span)
                     c.set_coercion(args[i].e.id, Coercion.Dyn(solved.clone()))
                     boxed = true
                 }
@@ -6092,15 +6917,25 @@ fn (c: mut Checker) check_limits_literal(fields: []FieldInit) {
     }
 }
 
-fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, fields: []FieldInit, expected: ?Ty) -> Ty {
+fn (c: mut Checker) check_struct_lit(e: Expr, written: str, type_args: []TypeExpr, fields: []FieldInit, expected: ?Ty) -> Ty {
     let span = e.span
+    // Through an alias, the value is built as what it stands for, with the
+    // alias's type arguments.
+    let name = c.info.aliased(written)
+    var given: []Ty = []
+    if name != written {
+        given = alias_args(c.info.aliases.get(written) ?? Ty.Bad)
+        if type_args.len() > 0 {
+            c.error_help("`{written}` is not generic", span, "write `{written}\{ ... \}`")
+        }
+    }
     if name == "Limits" {
         c.check_limits_literal(fields)
     }
     if name == "Budget" && span.start < c.std_from {
         c.error_help("a `Budget` cannot be written as a literal", span, "make one with `Budget(Limits\{ ... \})`")
     }
-    if !c.info.structs.has(name) {
+    if !c.info.structs.has(name) || c.hidden_type(name, span) {
         for f in fields {
             c.check_value(f.value, none)
         }
@@ -6114,6 +6949,14 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
         return Ty.Bad
     }
     var info = c.info.structs.get(name) ?? StructInfo{}
+    // An opaque handle means something only as the standard library made it.
+    if c.is_opaque(name) && span.start < c.std_from {
+        c.error_help("a `{name}` cannot be written as a literal", span, "it is an opaque handle: the standard library function that owns it makes one (`alloc`, for a `Slot`)")
+        for given in fields {
+            c.check_value(given.value, none)
+        }
+        return Ty.Bad
+    }
     if info.params.len() == 0 && type_args.len() > 0 {
         c.error_help("`{name}` is not generic", span, "write `{name}\{ ... \}`")
     }
@@ -6128,6 +6971,9 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
             return Ty.Bad
         }
         env = started ?? {}
+        for i in 0..given.len() {
+            c.unify_types(env.get(info.params[i]) ?? Ty.Bad, given[i])
+        }
         for layer in layers(expected) {
             var matched = false
             match layer {
@@ -6245,12 +7091,38 @@ fn (c: mut Checker) check_condition(binding: ?Binding, cond: Expr) -> Ty {
     }
 }
 
+/// Whether a value of `t` is, or has as a tuple field, a fixed-size array.
+fn holds_array(t: Ty) -> bool {
+    return match t {
+        Array(n, item) => true
+        Tuple(items) => {
+            var found = false
+            for item in items {
+                found = found || holds_array(item)
+            }
+            found
+        }
+        _ => false
+    }
+}
+
+/// The type arguments of the struct or enum an alias stands for.
+fn alias_args(t: Ty) -> []Ty {
+    return match t {
+        Struct(name, args) => args.clone()
+        Enum(name, args) => args.clone()
+        _ => []
+    }
+}
+
 /// Checks the `then` block of an `if`, with the `if let` binding in scope.
-fn (c: mut Checker) check_then(binding: ?Binding, bound: Ty, then: Block, want_value: bool, expected: ?Ty) -> Ty {
+fn (c: mut Checker) check_then(binding: ?Binding, cond: Expr, bound: Ty, then: Block, want_value: bool, expected: ?Ty) -> Ty {
+    let place = c.place_behind(place_path(cond))
     c.scopes.push({})
     if let b = binding {
         if b.name != "_" {
             c.declare_local(b.name, b.span, Local{ ty: bound.clone(), kind: LocalKind.MatchBinding, mode: Mode.Read })
+            c.point_bindings(place)
         }
     }
     var ty = Ty.Unit
@@ -6270,7 +7142,7 @@ fn (c: mut Checker) check_if(e: Expr, want_value: bool, expected: ?Ty) -> Ty {
         If(binding, cond, then, otherwise) => {
             let bound = c.check_condition(binding, cond)
             if !want_value {
-                c.check_then(binding, bound, then, false, none)
+                c.check_then(binding, cond, bound, then, false, none)
                 if let o = otherwise {
                     match o {
                         Block(b) => {
@@ -6282,7 +7154,7 @@ fn (c: mut Checker) check_if(e: Expr, want_value: bool, expected: ?Ty) -> Ty {
                     }
                 }
             } else {
-                let then_ty = c.check_then(binding, bound, then, true, expected.clone())
+                let then_ty = c.check_then(binding, cond, bound, then, true, expected.clone())
                 // Without a type from the context, the `then` branch types the `else`.
                 var hint = expected.clone()
                 if hint.is_none() && has_value(then_ty) && !is_bad(then_ty) {
@@ -6362,8 +7234,10 @@ fn (c: mut Checker) check_match(e: Expr, want_value: bool, expected: ?Ty) -> Ty 
                 if exhausted {
                     c.error_help("this arm is unreachable", arm.pattern.span, "the arms above already cover every case")
                 }
+                let place = c.place_behind(place_path(scrutinee))
                 c.scopes.push({})
                 c.check_pattern(arm.pattern, scrut_ty, enum_name, variants, matchable, mut cover)
+                c.point_bindings(place)
                 // Without a type from the context, earlier arms type later ones.
                 var arm_expected = expected.clone()
                 if arm_expected.is_none() {

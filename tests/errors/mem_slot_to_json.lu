@@ -1,0 +1,12 @@
+// error: `Slot` is an opaque handle of the standard library
+import "std/mem"
+
+fn encoded[T](value: T) -> str {
+    return to_json(value)
+}
+
+fn main() {
+    var p: Pool[str] = mem.pool()
+    let s = p.alloc("x")
+    print(encoded(s))
+}

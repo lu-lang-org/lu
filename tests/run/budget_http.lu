@@ -1,10 +1,16 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
+// env: PORT=$PORT
 // A request under a budget (SPEC §10, "Budgets"): the time the budget has left is
 // the request's timeout, and a budget that has run out stops the request before it
 // starts. The server answers `/slow` after 400ms, so a limit of 60ms always wins.
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18937"}"
+}
 
 fn handle(req: Request) -> Response {
     if req.path == "/slow" {
@@ -26,19 +32,19 @@ fn first(url: str) -> str {
 
 fn main() -> ! {
     let server = spawn {
-        http.serve_n("127.0.0.1:18937", 3, handle) or err { print("serve failed: {err.message()}") }
+        http.serve_n(host(), 3, handle) or err { print("serve failed: {err.message()}") }
     }
-    print(first("http://127.0.0.1:18937/fast"))
+    print(first("http://{host()}/fast"))
 
     // Within the time, the request works as usual.
     scope(Limits{ time: 30s }) {
-        print(http.get("http://127.0.0.1:18937/fast", []) or err { err.message() })
+        print(http.get("http://{host()}/fast", []) or err { err.message() })
     }
 
     // The server takes longer than the budget has: the request ends with its time.
     let b = Budget(Limits{ time: 60ms })
     scope(b) {
-        print(http.get("http://127.0.0.1:18937/slow", []) or err { err.message() })
+        print(http.get("http://{host()}/slow", []) or err { err.message() })
     }
     print("ran out of time: {b.exceeded().is_some()}")
 
@@ -46,8 +52,8 @@ fn main() -> ! {
     // have to answer a fourth connection, and it stops after three).
     scope(Limits{ time: 1ms }) {
         time.sleep(10)
-        print(http.get("http://127.0.0.1:18937/fast", []) or err { err.message() })
-        print(http.post("http://127.0.0.1:18937/fast", [], "x") or err { err.message() })
+        print(http.get("http://{host()}/fast", []) or err { err.message() })
+        print(http.post("http://{host()}/fast", [], "x") or err { err.message() })
     }
     server.wait()
     print("server ended")

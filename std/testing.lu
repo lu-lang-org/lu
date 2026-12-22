@@ -269,6 +269,9 @@ fn (r: mut Testing__Runner) done() {
             }
         }
         print("")
+        if r.names.len() == 0 {
+            print("no tests: the module has no `test fn`")
+        }
         let verdict = if bad { "FAILED" } else { "ok" }
         var late = ""
         if r.late > 0 {

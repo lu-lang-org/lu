@@ -1,0 +1,12 @@
+// error: `ts` cannot be cloned into a closure that escapes
+fn job() -> int {
+    return 7
+}
+
+fn main() {
+    let ts = [spawn job()]
+    let f = fn() -> int {
+        return ts.len()
+    }
+    print("{f()}")
+}

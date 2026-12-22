@@ -621,7 +621,7 @@ fn plan_moves(info: Info) -> MovePlan {
         }
         for t in site.captures {
             if t.moved {
-                plan.leaky.set(t.outer, true)
+                plan.flagged.set(t.outer, true)
             }
         }
     }
@@ -701,6 +701,9 @@ fn owned_rvalue(info: Info, e: Expr) -> bool {
         Propagate(inner) => true
         StructLit(name, type_args, fields) => true
         List(items) => true
+        Tuple(items) => true
+        // A slice is a new list, or one more count of a string.
+        Slice(base, start, end) => true
         Map(entries) => true
         Str(segments) => has_code(segments)
         Recv(channel) => true
@@ -718,11 +721,129 @@ fn owned_rvalue(info: Info, e: Expr) -> bool {
         Binary(op, left, right) => (op == "+" && is_str(info.ty(left))) || (op == "??" && qq_owned(info, left, right))
         // A value that comes out of a branch is new when every branch gives
         // a new value.
-        If(binding, cond, then, otherwise) => block_owned(info, then) && else_owned(info, otherwise)
-        Match(scrutinee, arms) => arms_owned(info, arms)
-        TryCatch(body, binding, handler) => block_owned(info, body) && block_owned(info, handler)
+        If(binding, cond, then, otherwise) => takes_tails(info, e) || (block_owned(info, then) && else_owned(info, otherwise))
+        Match(scrutinee, arms) => takes_tails(info, e) || arms_owned(info, arms)
+        TryCatch(body, binding, handler) => takes_tails(info, e) || (block_owned(info, body) && block_owned(info, handler))
+        Unsafe(body) => takes_tails(info, e) || block_owned(info, body)
         _ => false
     }
+}
+
+/// Whether the last expression of every branch of `e` is taken, whoever reads
+/// the result, so the result is always a new value: a copy is only counted, or a
+/// branch gives a variable that dies with its block.
+fn takes_tails(info: Info, e: Expr) -> bool {
+    return counted_branch(info, e) || gives_local(info, e)
+}
+
+/// Whether a branch of `e` gives a variable of its own block, or a part of one,
+/// which the block would drop before the result is read.
+fn gives_local(info: Info, e: Expr) -> bool {
+    return needs_drop(info, info.ty(e)) && local_tail(info, e, [])
+}
+
+/// `gives_local` for `e` where the variables `names` die before its result is read.
+fn local_tail(info: Info, e: Expr, names: []str) -> bool {
+    return match e.kind {
+        Ident(name) => has_name(names, name)
+        Field(base, field, field_span) => !info.variant_refs.has(e.id) && local_tail(info, base, names)
+        Index(base, index) => local_tail(info, base, names)
+        // Either side of `??` may be what comes out.
+        Binary(op, left, right) => op == "??" && (local_tail(info, left, names) || local_tail(info, right, names))
+        If(binding, cond, then, otherwise) => {
+            var inner = names.clone()
+            if let b = binding {
+                // The binding of a temporary or of a local dies with the branch.
+                if owned_rvalue(info, cond) || local_tail(info, cond, names) {
+                    inner.push(b.name)
+                }
+            }
+            var found = local_block(info, then, inner)
+            if let o = otherwise {
+                found = found || match o {
+                    Block(b) => local_block(info, b, names)
+                    If(x) => local_tail(info, x, names)
+                }
+            }
+            found
+        }
+        Match(scrutinee, arms) => {
+            let dies = owned_rvalue(info, scrutinee) || local_tail(info, scrutinee, names)
+            var found = false
+            for arm in arms {
+                var inner = names.clone()
+                if dies {
+                    match arm.pattern.kind {
+                        Variant(name, has_bindings, bindings) => {
+                            for b in bindings {
+                                inner.push(b.name)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                found = found || match arm.body {
+                    Expr(x) => local_tail(info, x, inner)
+                    Block(b) => local_block(info, b, inner)
+                }
+            }
+            found
+        }
+        TryCatch(body, binding, handler) => local_block(info, body, names) || local_block(info, handler, names)
+        Unsafe(body) => local_block(info, body, names)
+        Or(value, binding, handler) => match handler {
+            Value(x) => local_tail(info, x, names)
+            Block(b) => local_block(info, b, names)
+        }
+        _ => false
+    }
+}
+
+/// `local_tail` for the last expression of a block, whose own variables die too.
+fn local_block(info: Info, b: Block, names: []str) -> bool {
+    if b.stmts.len() == 0 {
+        return false
+    }
+    var inner = names.clone()
+    for s in b.stmts {
+        match s {
+            Let(name, name_span, mutable, ty, value) => {
+                inner.push(name)
+            }
+            LetTuple(bindings, mutable, value) => {
+                for x in bindings {
+                    inner.push(x.name)
+                }
+            }
+            _ => {}
+        }
+    }
+    return match b.stmts[b.stmts.len() - 1] {
+        Expr(x) => local_tail(info, x, inner)
+        _ => false
+    }
+}
+
+fn has_name(names: []str, name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether a branch (`if`, `match`, `try`, `unsafe`) gives a value of which a
+/// copy is only counted (a `str`, not a list): the last expression of every
+/// branch is then taken, whoever reads the result, so the result is always a
+/// new value. (A function value is left out: a borrowed one cannot be copied.)
+fn counted_branch(info: Info, e: Expr) -> bool {
+    let t = info.ty(e)
+    let is_fn = match t {
+        Fn(params, ret) => true
+        _ => false
+    }
+    return !is_fn && info.is_copy(t) && needs_drop(info, t)
 }
 
 /// Whether a block yields a new owned value: its last expression is one, or it
@@ -735,7 +856,7 @@ fn block_owned(info: Info, b: Block) -> bool {
         return true
     }
     return match b.stmts[b.stmts.len() - 1] {
-        Expr(x) => owned_or_inert(info, x)
+        Expr(x) => owned_or_inert(info, x) || taken_field(info, x)
         _ => false
     }
 }
@@ -759,7 +880,7 @@ fn owned_or_inert(info: Info, e: Expr) -> bool {
 
 fn body_owned(info: Info, body: ArmBody) -> bool {
     return match body {
-        Expr(x) => owned_or_inert(info, x)
+        Expr(x) => owned_or_inert(info, x) || taken_field(info, x)
         Block(b) => block_owned(info, b)
     }
 }
@@ -814,17 +935,31 @@ fn taken_field(info: Info, e: Expr) -> bool {
                 cur = base.clone()
             }
             _ => {
-                return cur.id != e.id && owned_rvalue(info, cur)
+                // An item of a temporary list (`make()[0]`) is taken or copied
+                // the same way.
+                return (cur.id != e.id && owned_rvalue(info, cur)) || temp_root(info, cur)
             }
         }
     }
     return false
 }
 
+/// Whether the field chain `e` reads an item of a temporary list
+/// (`make()[0].name`): only the field is copied, and the list dies with the
+/// statement.
+fn field_of_item(info: Info, e: Expr) -> bool {
+    return match e.kind {
+        Field(base, field, field_span) => !info.variant_refs.has(e.id) && field_of_item(info, base)
+        Index(base, index) => temp_root(info, e)
+        _ => false
+    }
+}
+
 fn handler_owned(info: Info, handler: OrHandler) -> bool {
     return match handler {
         Value(x) => owned_or_inert(info, x) || taken_field(info, x)
-        Block(b) => block_owned(info, b)
+        // A variable of the handler is taken out of it (see `gives_local`).
+        Block(b) => block_owned(info, b) || local_block(info, b, [])
     }
 }
 
@@ -903,6 +1038,12 @@ fn (g: Gen) drop_fields(t: Ty, place: str, prefix: str, parts: []PartFlag) -> st
                 fields = s.fields.clone()
             }
         }
+        // The items of a tuple are fields named by their position.
+        Tuple(items) => {
+            for i in 0..items.len() {
+                fields.push(Field{ name: "{i}", ty: items[i].clone() })
+            }
+        }
         _ => {}
     }
     for f in fields {
@@ -962,16 +1103,27 @@ fn (g: Gen) drop_lines(mark: int) -> []str {
         }
         var d = g.drop_value(c)
         if c.rest != "" {
-            // The unreached items of a list a loop owns, then the buffer.
+            // The unreached items of a list or array a loop owns, then the
+            // buffer of a list.
             var item = Ty.Bad
+            var arr_len = -1
             match c.ty {
                 List(x) => {
                     item = x.clone()
                 }
+                Array(n, x) => {
+                    arr_len = n
+                    item = x.clone()
+                }
                 _ => {}
             }
-            let each = drop_stmt(g.info, item, "{c.c_name}.ptr[t_j]")
-            d = "for (int64_t t_j = {c.rest}; t_j < {c.c_name}.len; t_j++) \{ {each} \} lu_free({c.c_name}.ptr);"
+            if arr_len >= 0 {
+                let each = drop_stmt(g.info, item, "{c.c_name}.items[t_j]")
+                d = "for (int64_t t_j = {c.rest}; t_j < {arr_len}; t_j++) \{ {each} \}"
+            } else {
+                let each = drop_stmt(g.info, item, "{c.c_name}.ptr[t_j]")
+                d = "for (int64_t t_j = {c.rest}; t_j < {c.c_name}.len; t_j++) \{ {each} \} lu_free({c.c_name}.ptr);"
+            }
         } else if d != "" {
             d = d + c.after
         } else if c.after != "" {

@@ -1,0 +1,18 @@
+// error: cannot modify `s.x.y`, because a `defer` uses `a`, which points into it
+struct I {
+    y: ?str
+}
+
+struct O {
+    x: ?I
+}
+
+fn main() {
+    var s = O{ x: I{ y: "a{1}" } }
+    if let a = s.x {
+        if let a = a.y {
+            defer print(a)
+            s.x = none
+        }
+    }
+}

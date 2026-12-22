@@ -307,7 +307,9 @@ fn run_js(module: str, program_args: []str) -> int! {
         remove_dir(work)
         return error("cannot write JavaScript file: {err.message()}")
     }
-    var node_args: []str = [script]
+    // Node parses and runs long expressions recursively, and its own stack
+    // limit (under 1 MiB) is far below the main thread's 8 MiB.
+    var node_args: []str = ["--stack-size=6000", script]
     for a in program_args {
         node_args.push(a)
     }
@@ -562,6 +564,12 @@ fn build_wasm(c: str, work: str, out: str) -> bool! {
             flags.push(flag)
         }
     }
+    // An `extern "C"` function whose signature is not that of WASI libc would
+    // only get a warning, and a module that traps when it calls it.
+    let ffi = c.contains("__asm__(" + "LU_SYMBOL(")
+    if ffi {
+        flags.push("-Wl,--fatal-warnings")
+    }
     let linked = if tasks { "{work}/linked.wasm" } else { out }
     flags.push("-o")
     flags.push(linked)
@@ -571,6 +579,9 @@ fn build_wasm(c: str, work: str, out: str) -> bool! {
     }
     if code != 0 {
         io.eprint("error: the C compiler could not build the WebAssembly module (see its messages above; check `wasm-ld`, the WASI sysroot and `LU_CFLAGS`)")
+        if ffi {
+            io.eprint("help: an `extern \"C\"` function must exist in WASI libc with the same signature (`long` and `size_t` are 32 bits there: `u32` or `i32`, not `int`)")
+        }
         return false
     }
     if tasks {
@@ -675,6 +686,35 @@ fn is_clang(cc: str) -> bool {
         return false
     }
     return code == 0
+}
+
+/// `git`, for `lu pkg`: its exit code.
+fn run_git(args: []str) -> int! {
+    return os.run("git", args)
+}
+
+/// Builds the program of `lu bench` in a private directory, runs it and gives
+/// its exit code.
+fn run_bench(runner: str) -> int! {
+    let work = make_work_dir()?
+    let code = bench_in(work, runner) or err {
+        remove_dir(work)
+        return error(err.message())
+    }
+    remove_dir(work)
+    return code
+}
+
+fn bench_in(work: str, runner: str) -> int! {
+    let source = "{work}/bench.lu"
+    fs.write_file(source, runner)?
+    let c = compile_to_c(source, false)?
+    let exe = "{work}/bench"
+    if !build_binary(c, work, exe)? {
+        remove_dir(work)
+        os.exit(1)
+    }
+    return os.run(exe, [])
 }
 
 /// A new private directory in the temporary directory (`TMPDIR`, or `/tmp`).

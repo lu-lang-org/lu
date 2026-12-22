@@ -165,7 +165,8 @@ fn (g: mut LGen) stmt(s: Stmt) {
         }
         Defer(body, span) => {
             g.end_temps()
-            g.cleanups.push(LCleanup{ addr: "", ty: Ty.Unit, defer_body: body.clone() })
+            // `addr` tells one `defer` from another (see `unwind_exit`).
+            g.cleanups.push(LCleanup{ addr: "defer{span.start}", ty: Ty.Unit, defer_body: body.clone(), seen: g.scopes.clone() })
         }
         Yield(value, span) => {}
     }
@@ -463,10 +464,16 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         return
     }
     if arr_len >= 0 {
-        let arr = g.place_of(iter)
+        // An array the loop owns moves into it, like a list below.
+        let takes = owned && g.owns(item)
+        let arr = if takes { g.ev(iter) } else { g.place_of(iter) }
         let idx = g.alloca("i64", 8)
         g.at = name_span.start
         g.store(idx, "i64", "0")
+        let arr_mark = g.cleanups.len()
+        if takes {
+            g.cleanups.push(LCleanup{ addr: arr, ty: Ty.Array(arr_len, item.clone()), rest: idx })
+        }
         let head = g.label("each")
         let inside = g.label("do")
         let step = g.label("step")
@@ -481,6 +488,9 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         g.declare(name, LLocal{ addr: cell, ty: item.clone() })
         let mark = g.cleanups.len()
         g.loops.push(LoopCtx{ brk: done, cont: step, mark: mark })
+        if takes {
+            g.own_local(cell, item)
+        }
         g.block(body)
         g.end_scope(mark)
         g.loops.pop()
@@ -491,6 +501,9 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         g.store(idx, "i64", next)
         g.term("br label %{head}")
         g.open(done)
+        if takes {
+            g.end_scope(arr_mark)
+        }
         return
     }
     let list_ty = Ty.List(item.clone())
@@ -917,7 +930,10 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         Cast(value, ty) => {
             let v = g.ev(value)
             g.at = e.span.start
-            return g.ll_cast(v, untrusted_inner(g.ety(value)), untrusted_inner(g.ety(e)))
+            let src = untrusted_inner(g.ety(value))
+            let dst = untrusted_inner(g.ety(e))
+            g.check_cast(v, src, dst, e.span.start)
+            return g.ll_cast(v, src, dst)
         }
         Duration(ms) => {
             return "{ms}"
@@ -1009,6 +1025,9 @@ fn (g: mut LGen) raw(e: Expr) -> str {
             let bad = g.val("or i1 {bad1}, {big}")
             g.guard(bad, "slice out of bounds", site)
             let out = g.new_slot(bt)
+            // The list is built by pushing: in a loop, the slot still has the
+            // header of the last pass, whose items are gone.
+            g.clear(out, bt)
             let idx = g.alloca("i64", 8)
             g.store(idx, "i64", s)
             let head = g.label("slh")
@@ -1415,6 +1434,67 @@ fn ll_float_lit(text: str) -> str {
     return "{text}.0"
 }
 
+/// The checks of the casts that can fail, with the messages of the C runtime
+/// (`lu_ftoi_*` and `lu_to_rune`).
+fn (g: mut LGen) check_cast(v: str, src: Ty, dst: Ty, offset: int) {
+    let site = site_of(position(g.lt, offset))
+    if is_float(src) && is_any_int(dst) {
+        var x = v
+        if is_f32(src) {
+            x = g.val("fpext float {v} to double")
+        }
+        let above = g.val("fcmp {ftoi_above(dst)} double {x}, {ftoi_low(dst)}")
+        let below = g.val("fcmp olt double {x}, {ftoi_high(dst)}")
+        let fits_in = g.val("and i1 {above}, {below}")
+        let bad = g.val("xor i1 {fits_in}, true")
+        g.guard(bad, "cast of NaN, infinity or an out-of-range value to `{show(dst)}`", site)
+    }
+    if is_any_int(src) && is_rune(dst) {
+        // Widened to 64 bits: a negative value becomes a huge unsigned one.
+        var x = v
+        if int_bits(src) < 64 {
+            let widen = if is_signed_int(src) { "sext" } else { "zext" }
+            x = g.val("{widen} {ll_scalar(src)} {v} to i64")
+        }
+        let large = g.val("icmp ugt i64 {x}, 1114111")
+        let offset = g.val("sub i64 {x}, 55296")
+        let surrogate = g.val("icmp ult i64 {offset}, 2048")
+        let bad = g.val("or i1 {large}, {surrogate}")
+        g.guard(bad, "as rune: not a Unicode code point", site)
+    }
+}
+
+/// The comparison with `ftoi_low` that a float in range passes: the 64-bit
+/// signed types compare with their minimum, since the number below it is not
+/// a double.
+fn ftoi_above(t: Ty) -> str {
+    return if is_signed_int(t) && int_bits(t) == 64 { "oge" } else { "ogt" }
+}
+
+fn ftoi_low(t: Ty) -> str {
+    return match t {
+        I8 => "-129.0"
+        I16 => "-32769.0"
+        I32 => "-2147483649.0"
+        Int => "-9223372036854775808.0"
+        _ => "-1.0"
+    }
+}
+
+/// The first number above the range of the integer type `t`.
+fn ftoi_high(t: Ty) -> str {
+    return match t {
+        I8 => "128.0"
+        I16 => "32768.0"
+        I32 => "2147483648.0"
+        Int => "9223372036854775808.0"
+        U8 => "256.0"
+        U16 => "65536.0"
+        U32 => "4294967296.0"
+        _ => "18446744073709551616.0"
+    }
+}
+
 fn (g: mut LGen) ll_cast(v: str, src: Ty, dst: Ty) -> str {
     let sc = ll_scalar(src)
     let dc = ll_scalar(dst)
@@ -1555,6 +1635,12 @@ fn ops_text(ops: []Op) -> str {
 fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
     var out: []Op = []
     var held: []str = []
+    // Whether the call can change a place another operand reads: a `mut` one,
+    // or a function that may capture it.
+    var writes = false
+    for i in 0..exprs.len() {
+        writes = writes || modes[i] == Mode.Mut || is_fn(tys[i])
+    }
     for i in 0..exprs.len() {
         let e = exprs[i].clone()
         let t = erase_untrusted(tys[i])
@@ -1575,7 +1661,8 @@ fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
         } else {
             v = g.borrow(e)
             // A later operand may change the place: keep what it held now.
-            if later && ll_scalar(t) == "" && is_place_expr(g.info, e) {
+            // The callee may too, and a copy type is passed by value.
+            if (later || (writes && g.info.is_copy(t))) && ll_scalar(t) == "" && is_place_expr(g.info, e) {
                 v = g.snapshot(v, t)
             }
         }
@@ -1724,7 +1811,28 @@ fn (g: mut LGen) unsafe_expr(e: Expr, body: Block) -> str {
     return g.load_v(slot, t)
 }
 
+/// Like the C backend's `extern_call`. A refusal panics: `pan_check` leaves
+/// right after it in a task that unwinds, so C is not called.
 fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> str {
+    var values: []str = []
+    for i in 0..sig.params.len() {
+        if is_str(sig.params[i].ty) {
+            values.push(g.borrow(args[i].e))
+        } else {
+            values.push(g.ev(args[i].e))
+        }
+    }
+    g.at = e.span.start
+    let name = g.lit(callee)
+    let site = site_of(position(g.lt, e.span.start))
+    g.call_rt_val("ffi_allowed", "i64", "ptr {name}, i64 {site}")
+    g.pan_check()
+    for i in 0..sig.params.len() {
+        if is_str(sig.params[i].ty) {
+            g.call_rt_val("ffi_arg", "i64", "ptr {values[i]}, ptr {name}, i64 {site}")
+            g.pan_check()
+        }
+    }
     var arg_parts: []str = []
     var cstrs: []str = []
     for i in 0..sig.params.len() {
@@ -1737,9 +1845,7 @@ fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> s
             _ => {}
         }
         if is_str(pt) {
-            let s = g.borrow(args[i].e)
-            g.at = e.span.start
-            let cs = g.call_rt_val("cstr", "ptr", "ptr {s}")
+            let cs = g.call_rt_val("cstr", "ptr", "ptr {values[i]}")
             arg_parts.push("ptr {cs}")
             cstrs.push(cs)
         } else if is_list {
@@ -1749,28 +1855,30 @@ fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> s
             let data = g.val("load ptr, ptr {dp}")
             arg_parts.push("ptr {data}")
         } else {
-            let v = g.ev(args[i].e)
-            arg_parts.push("{ll_ext_ty(pt)} {v}")
+            arg_parts.push("{ll_ext_param(pt)} {values[i]}")
         }
     }
-    g.at = e.span.start
     let rty = ll_ext_ty(sig.ret)
     var res = ""
     if rty == "void" {
         g.ins("call void @{callee}({arg_parts.join(", ")})")
     } else {
         res = g.fresh()
-        g.ins("{res} = call {rty} @{callee}({arg_parts.join(", ")})")
+        g.ins("{res} = call {ll_ext_ret(sig.ret)} @{callee}({arg_parts.join(", ")})")
+    }
+    // Copied before the arguments die: C may return a pointer into one.
+    var out = res
+    if is_str(sig.ret) {
+        out = g.new_slot(Ty.Str)
+        g.call_rt("ffi_result", "ptr {out}, ptr {res}, ptr {name}, i64 {site}")
     }
     for cs in cstrs {
         g.call_rt("free", "ptr {cs}")
     }
     if is_str(sig.ret) {
-        let out = g.new_slot(Ty.Str)
-        g.call_rt("from_cstr", "ptr {out}, ptr {res}")
-        return out
+        g.pan_check()
     }
-    return res
+    return out
 }
 
 fn (g: mut LGen) method_call(e: Expr, receiver: Expr, method: str, args: []Arg) -> str {

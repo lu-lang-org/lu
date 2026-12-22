@@ -1,0 +1,21 @@
+// Explicit type arguments on a method call inside an interpolated string.
+struct Bag[T] {
+    item: T
+}
+
+fn (b: Bag[T]) pair_with[U](other: ?U) -> str {
+    if let o = other {
+        return "some"
+    }
+    return "none"
+}
+
+fn (b: Bag[T]) nothing[U]() -> []U {
+    return []
+}
+
+fn main() {
+    let b = Bag{ item: 7 }
+    print("{b.pair_with[int](none)} {b.nothing[str]().len()}")
+    print("outer {"inner {b.nothing[int]().len()}"}")
+}

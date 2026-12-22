@@ -1,0 +1,13 @@
+// error: `gen g.next` is called here
+import "std/os"
+gen fn g() -> str {
+    yield os.env("HOME") ?? ""
+}
+fn tag(x: str) -> str {
+    var it = g()
+    return x + (it.next() ?? "")
+}
+fn from_outside() -> Untrusted[str] { return "a" }
+fn main() {
+    let t = tag(from_outside())
+}

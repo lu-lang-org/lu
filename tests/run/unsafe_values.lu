@@ -1,0 +1,38 @@
+// The value of an `unsafe` block is owned like that of a branch: a temporary
+// dies once, and what a place lends is not freed with it.
+struct P {
+    name: str
+}
+
+fn keep(s: own str) -> str {
+    return s
+}
+
+fn mk(n: int) -> str {
+    return "n{n}"
+}
+
+fn main() {
+    let x = mk(1)
+    let y = unsafe { x }
+    print(x)
+    print(y)
+    let p = P{ name: mk(2) }
+    let q = unsafe { p.name }
+    print(q)
+    print(p.name)
+    let a = mk(3)
+    print(unsafe { a })
+    print(a)
+    let b = [mk(4)]
+    let c = unsafe { b }
+    print(c[0])
+    print(keep(unsafe { mk(5) }))
+    print(unsafe { mk(6) } + unsafe { x })
+    unsafe {
+        mk(7)
+    }
+    for i in 0..3 {
+        print(unsafe { mk(i) }.len())
+    }
+}

@@ -1,9 +1,15 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
+// env: PORT=$PORT
 // An HTTP server: queries, JSON, POST bodies, server-sent events and
 // WebSockets, with the client side in the same program.
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18931"}"
+}
 
 struct Hello {
     greeting: str
@@ -49,15 +55,15 @@ fn handle(req: Request) -> Response {
 
 fn main() -> ! {
     spawn {
-        http.serve("127.0.0.1:18931", handle) or err { print("serve failed: {err.message()}") }
+        http.serve(host(), handle) or err { print("serve failed: {err.message()}") }
     }
     time.sleep(100)
-    print(http.get("http://127.0.0.1:18931/hello?name=Ana%20Mar%C3%ADa", [])?)
-    print(http.get("http://127.0.0.1:18931/json", [])?)
-    print(http.post("http://127.0.0.1:18931/echo", ["content-type: text/plain"], "lu")?)
-    print(http.get("http://127.0.0.1:18931/missing", []) or err { err.message() })
-    print(http.get("http://127.0.0.1:18931/events", [])?)
-    let ws = http.connect_ws("ws://127.0.0.1:18931/ws")?
+    print(http.get("http://{host()}/hello?name=Ana%20Mar%C3%ADa", [])?)
+    print(http.get("http://{host()}/json", [])?)
+    print(http.post("http://{host()}/echo", ["content-type: text/plain"], "lu")?)
+    print(http.get("http://{host()}/missing", []) or err { err.message().split(host()).join("HOST") })
+    print(http.get("http://{host()}/events", [])?)
+    let ws = http.connect_ws("ws://{host()}/ws")?
     ws.send("hola")?
     print(ws.receive()? ?? "closed")
     ws.send("x".repeat(70000))?

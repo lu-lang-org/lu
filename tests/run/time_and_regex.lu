@@ -1,0 +1,14 @@
+// `time.parse_iso` and `std/regex` give results every backend can read.
+// wasm: no, `std/regex` is not available there
+import "std/regex"
+import "std/time"
+
+fn main() -> ! {
+    let at = time.parse_iso("2026-12-22T07:30:15.250Z")?
+    print(time.format_iso(at))
+    print(time.parse_iso("2026-12-22T09:30:15.250+02:00")? == at)
+    print(time.parse_iso("yesterday") or 0)
+    print(regex.is_match("a+b", "xaab")?)
+    print(regex.find("[0-9]+", "ab12cd")? ?? "-")
+    print(regex.replace_all("[0-9]+", "a1b22", "#")?)
+}

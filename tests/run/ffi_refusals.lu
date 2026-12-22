@@ -1,0 +1,74 @@
+// js: no, extern "C" FFI is native-only
+
+// What a call of a C function cannot do panics, and C is not called. Each try
+// runs in a task, so `join` gives the panic back.
+extern "C" fn puts(s: str) -> i32
+extern "C" fn atoi(s: str) -> i32
+extern "C" fn getenv(name: str) -> str
+
+interface Action {
+    fn run() -> int
+}
+
+struct Shout {}
+
+fn (s: Shout) run() -> int {
+    let r = unsafe { puts("unreachable: through an interface") }
+    return 1
+}
+
+fn limited_closure(f: fn() -> int) -> int uses exit {
+    return f()
+}
+
+fn limited_interface(a: Action) -> int uses exit {
+    return a.run()
+}
+
+fn allowed(f: fn() -> int) -> int uses ffi {
+    return f()
+}
+
+/// The message of a refusal, without where it happened.
+fn refused(err: Error) -> int {
+    print(err.message().split(" (at ")[0])
+    return -1
+}
+
+fn closure_try() -> int {
+    return limited_closure(fn() -> int {
+        let r = unsafe { puts("unreachable: through a closure") }
+        return 1
+    })
+}
+
+fn nul_try() -> int {
+    let s = "12" + "\0" + "34"
+    let n = unsafe { atoi(s) }
+    return n as int
+}
+
+fn null_try() -> int {
+    let v = unsafe { getenv("LU_FFI_SURELY_UNSET") }
+    return v.len()
+}
+
+fn allowed_try() -> int {
+    return allowed(fn() -> int {
+        let n = unsafe { atoi("7") }
+        return n as int
+    })
+}
+
+fn main() {
+    let a = spawn closure_try()
+    print(a.join() or err { refused(err) })
+    let b = spawn limited_interface(Shout{})
+    print(b.join() or err { refused(err) })
+    let c = spawn nul_try()
+    print(c.join() or err { refused(err) })
+    let d = spawn null_try()
+    print(d.join() or err { refused(err) })
+    let e = spawn allowed_try()
+    print(e.join() or err { refused(err) })
+}

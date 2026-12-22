@@ -1,0 +1,8 @@
+// error: `system` is called with untrusted data, so it must be pure, but it may call C foreign functions
+
+extern "C" fn system(cmd: str) -> i32
+
+fn main() {
+    let u: Untrusted[str] = "echo from-a-stranger"
+    let r = unsafe { system(u) }
+}

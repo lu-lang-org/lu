@@ -1,0 +1,23 @@
+// A copy type is passed by value, also when the call changes where it was.
+
+struct S {
+    a: [2]int
+    t: (int, int)
+    n: int
+}
+
+fn (s: mut S) m(a: [2]int, t: (int, int), n: int) {
+    s.a[0] = 50
+    s.t.0 = 50
+    s.n = 50
+    print("{a[0]} {t.0} {n}")
+}
+
+fn main() {
+    var s = S{ a: [1, 2], t: (1, 2), n: 1 }
+    s.m(s.a, s.t, s.n)
+    print("{s.a[0]} {s.t.0} {s.n}")
+
+    var all: []S = [s.clone()]
+    all[0].m(all[0].a, all[0].t, all[0].n)
+}

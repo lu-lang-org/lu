@@ -57,3 +57,37 @@ fn net__md5_hex(data: str) -> str {
 fn net__scram_sha256_proof(password: str, salt_b64: str, iterations: int, auth_msg: str) -> str {
     return sys.scram_sha256_proof(password, salt_b64, iterations, auth_msg)
 }
+
+/// Resolves a hostname via DNS to a list of IPv4/IPv6 address strings. Needs `net`.
+fn net__resolve_host(host: str) -> []str! {
+    let raw = sys.net_resolve_host(host)?
+    if raw == "" {
+        return []
+    }
+    return raw.split("\n")
+}
+
+/// A received UDP datagram and its sender `"ip:port"`.
+struct Datagram {
+    from: str
+    data: str
+}
+
+/// Binds a UDP socket on `"host:port"` (use `"127.0.0.1:0"` for an ephemeral port). Needs `net`.
+fn net__udp_bind(addr: str) -> int! {
+    return sys.udp_bind(addr)
+}
+
+/// Sends a UDP datagram to `"host:port"`. Needs `net`.
+fn net__udp_send_to(socket: int, addr: str, data: str) -> ! {
+    return sys.udp_send_to(socket, addr, data)
+}
+
+/// Receives a UDP datagram (up to `max` bytes) and returns `Datagram{ from, data }`. Needs `net`.
+fn net__udp_recv_from(socket: int, max: int) -> Datagram! {
+    let raw = sys.udp_recv_from(socket, max)?
+    let nl = raw.find("\n") ?? 0
+    let from = raw.slice(0, nl)
+    let data = if nl + 1 <= raw.len() { raw.slice(nl + 1, raw.len()) } else { "" }
+    return Datagram{ from: from, data: data }
+}

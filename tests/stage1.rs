@@ -581,6 +581,75 @@ fn driver_builds_and_runs() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Long chains compile and run on every backend this machine has, and nesting
+/// past the limit is a compile error, not a crash of the compiler.
+#[test]
+fn deep_nesting_is_compiled_or_refused() {
+    let dir = scratch("deep");
+    let chain = |item: &str, op: &str, n: usize| vec![item; n].join(op);
+    let else_ifs: String = (0..1180).map(|i| format!(" else if n == {i} {{\n        print({i})\n    }}")).collect();
+    let long = format!(
+        "fn main() {{\n    let n = 1\n    let t = true\n    let s = \"a\"\n    print({plus})\n    print({and})\n    print(({cat}).len())\n    if n == -1 {{\n        print(0)\n    }}{else_ifs}\n{open}    print(n)\n{close}}}\n",
+        plus = chain("n", " + ", 1500),
+        and = chain("t", " && ", 1500),
+        cat = chain("s", " + ", 1500),
+        open = "    if n == 1 {\n".repeat(820),
+        close = "    }\n".repeat(820),
+    );
+    let program = dir.join("long.lu");
+    std::fs::write(&program, long).unwrap();
+    let mut targets: Vec<&[&str]> = vec![&[], &["--js"]];
+    if common::llvm_unavailable().is_none() {
+        targets.push(&["--llvm"]);
+    }
+    let mut failures = Vec::new();
+    for target in targets {
+        let out = Command::new(lu()).arg("run").args(target).arg(&program).output().unwrap();
+        if !out.status.success() || out.stdout != b"1500\ntrue\n1500\n1\n1\n" {
+            failures.push(format!("lu run {target:?}: {:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    for (name, expr) in [("plus", chain("1", " + ", 100_000)), ("parens", format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000))), ("not", format!("{}true", "!".repeat(100_000)))] {
+        let program = dir.join(format!("{name}.lu"));
+        std::fs::write(&program, format!("fn main() {{\n    let x = {expr}\n}}\n")).unwrap();
+        let out = Command::new(lu()).arg("check").arg(&program).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1) || !stderr.contains("levels deep") {
+            failures.push(format!("lu check {name}: {:?}\n{stderr}", out.status.code()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The C of a long chain of strings built by calls takes time in proportion to
+/// its length. Four times the terms may take twelve times as long, which leaves
+/// room for a busy machine; a quadratic emitter takes sixteen, and the cubic one
+/// this guards against took sixty-four.
+#[test]
+fn long_chains_are_emitted_in_linear_time() {
+    let dir = scratch("chain-time");
+    let time = |terms: usize| {
+        let program = dir.join(format!("chain{terms}.lu"));
+        let chain = vec!["f()"; terms].join(" + ");
+        std::fs::write(&program, format!("fn f() -> str {{\n    return \"a\"\n}}\n\nfn main() {{\n    let s = {chain}\n    print(s.len())\n}}\n")).unwrap();
+        // The best of three, so that a pause in one run does not count.
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let out = Command::new(lu()).arg("emit-c").arg(&program).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let short = time(300).max(std::time::Duration::from_millis(100));
+    let long = time(1200);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(long < short * 12, "300 terms: {short:?}, 1200 terms: {long:?}");
+}
+
 /// `lu test`: which modules a path names, the options, exit codes, errors as
 /// JSON, and what the other commands do with tests (leave them out).
 #[test]
@@ -741,7 +810,7 @@ fn render_stdlib() -> String {
     let mut out = String::from(
         "// Generated from `std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
     );
-    let modules = ["http", "ai", "ui", "durable", "budget", "task", "assert", "testing", "log", "filepath", "iter", "fs", "fake", "mem", "net", "crypto", "ffi"];
+    let modules = ["http", "ai", "ui", "durable", "budget", "task", "assert", "testing", "log", "filepath", "iter", "fs", "fake", "mem", "net", "crypto", "ffi", "math", "regex", "url", "cli", "collections", "csv", "compress", "sqlite", "sync", "metrics"];
     for m in modules {
         let src = std::fs::read_to_string(repo().join("std").join(format!("{m}.lu"))).unwrap();
         out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));
@@ -1208,6 +1277,25 @@ fn wasm_target_files_are_checked() {
     let _ = std::fs::remove_dir_all(&native_only);
 }
 
+/// `lu bench` builds in a private directory of `TMPDIR` and removes it, so two
+/// runs never share a file.
+#[test]
+fn bench_uses_a_private_directory() {
+    let dir = scratch("lu-bench");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(dir.join("b.lu"), "fn bench_add() {\n    let x = 1 + 1\n}\n").unwrap();
+    let start = || {
+        Command::new(lu()).args(["bench", "b.lu"]).current_dir(&dir).env("TMPDIR", &tmp).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    for run in [start(), start()] {
+        let out = run.wait_with_output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("bench_add "), "{:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "`lu bench` left files in TMPDIR");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The compiler as WebAssembly (M14): `lu build --wasm stage1` makes `lu.wasm`,
 /// and under wasmtime (and under Node's WASI, when both are installed) its
 /// `emit-c stage1` prints the seed byte for byte. That is the fixed point
@@ -1252,6 +1340,10 @@ fn wasm_compiler_reproduces_the_seed() {
         let refused = common::wasm_command(runner, &wasm).args(["build", "stage1"]).current_dir(repo()).output().unwrap();
         if refused.status.success() || !String::from_utf8_lossy(&refused.stderr).contains("`lu build` is not available in WebAssembly") {
             failures.push(format!("{runner}: `build` in lu.wasm: {:?}\n{}", refused.status.code(), String::from_utf8_lossy(&refused.stderr)));
+        }
+        let bench = common::wasm_command(runner, &wasm).args(["bench", "tests/fixtures/bench_one.lu"]).current_dir(repo()).output().unwrap();
+        if bench.status.success() || !String::from_utf8_lossy(&bench.stderr).contains("`lu bench` is not available in WebAssembly") {
+            failures.push(format!("{runner}: `bench` in lu.wasm: {:?}\n{}", bench.status.code(), String::from_utf8_lossy(&bench.stderr)));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

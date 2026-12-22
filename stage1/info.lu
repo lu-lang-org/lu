@@ -116,7 +116,16 @@ fn instantiate_sig(m: MethodSig, env: map[str]Ty) -> MethodSig {
     for p in m.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
     }
-    return MethodSig{ recv_mode: m.recv_mode, type_params: m.type_params.clone(), params: params, ret: subst(m.ret, env) }
+    // The bounds of the method's own type parameters can name the interface's.
+    var type_params: []TypeParamInfo = []
+    for p in m.type_params {
+        var bounds: []Ty = []
+        for bound in p.bounds {
+            bounds.push(subst(bound, env))
+        }
+        type_params.push(TypeParamInfo{ name: p.name.clone(), bounds: bounds })
+    }
+    return MethodSig{ recv_mode: m.recv_mode, type_params: type_params, params: params, ret: subst(m.ret, env) }
 }
 
 /// Whether two method signatures match, as an interface requires: same
@@ -260,6 +269,9 @@ struct MoveSite {
     dups: []Place
     /// For a `spawn`: what the task takes.
     captures: []TaskCapture
+    /// A copy-type place with a tuple or a fixed-size array in it used where a
+    /// value is owned: JavaScript, where those are references, copies it.
+    copied: bool
 }
 
 /// The built-ins that convert values to and from JSON.
@@ -425,6 +437,22 @@ fn (i: Info) is_plain(name: str) -> bool {
     return true
 }
 
+/// The struct or enum that `name` is an alias of, for building a value through
+/// the alias; `name` itself otherwise. The types the compiler reads by name in
+/// a literal are built by their own name only.
+fn (i: Info) aliased(name: str) -> str {
+    if let t = i.aliases.get(name) {
+        if let real = type_name(t) {
+            if real != "Tool" && real != "Agent" && real != "Budget" && real != "Limits" {
+                if i.structs.has(real) || i.enums.has(real) {
+                    return real
+                }
+            }
+        }
+    }
+    return name
+}
+
 /// Copy types are duplicated instead of moved: `int`, `bool`, `str`,
 /// `Error`, plain enums, copy structs, and optionals and results of those.
 fn (i: Info) is_copy(t: Ty) -> bool {
@@ -534,6 +562,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "fs.make_temp" => FnSig{ params: [param("dir", Ty.Str), param("prefix", Ty.Str)], ret: fallible(Ty.Str) }
         "fs.make_temp_dir" => FnSig{ params: [param("dir", Ty.Str), param("prefix", Ty.Str)], ret: fallible(Ty.Str) }
         "os.args" => FnSig{ params: [], ret: Ty.List(Ty.Str) }
+        "os.wait_signal" => FnSig{ params: [], ret: Ty.Str }
+        "os.signal_received" => FnSig{ params: [], ret: Ty.Str }
         "os.env" => FnSig{ params: [param("name", Ty.Str)], ret: Ty.Optional(Ty.Str) }
         "os.exit" => FnSig{ params: [param("code", Ty.Int)], ret: Ty.Never }
         "os.run" => FnSig{ params: [param("program", Ty.Str), param("args", Ty.List(Ty.Str))], ret: fallible(Ty.Int) }
@@ -541,6 +571,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // Showing is not an effect: untrusted text can be written.
         "io.write" => FnSig{ params: [param("text", make_untrusted(Ty.Str))], ret: Ty.Unit }
         "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        "io.flush" => FnSig{ params: [], ret: Ty.Unit }
         "time.sleep" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
         "time.now_ms" => FnSig{ params: [], ret: Ty.Int }
         "time.unix_ms" => FnSig{ params: [], ret: Ty.Int }
@@ -570,6 +601,12 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.write_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.read_until" => FnSig{ params: [param("socket", Ty.Int), param("end", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
+        // What one receive gives ("" at the end), and the time all the socket operations of
+        // this thread have from now on (0: no limit): for `http.fetch`, which also asks
+        // `http_fake` what a test's fake answers ("" if nothing is faked).
+        "sys.read_some" => FnSig{ params: [param("socket", Ty.Int), param("max", Ty.Int)], ret: fallible(Ty.Str) }
+        "sys.deadline" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
+        "sys.http_fake" => FnSig{ params: [param("method", Ty.Str), param("url", Ty.Str), param("body", Ty.Str)], ret: fallible(Ty.Str) }
         "sys.read_bytes" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.List(Ty.U8)) }
         "sys.md5_hex" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
         "sys.scram_sha256_proof" => FnSig{ params: [param("password", Ty.Str), param("salt_b64", Ty.Str), param("iterations", Ty.Int), param("auth_msg", Ty.Str)], ret: Ty.Str }
@@ -581,6 +618,37 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.b64url_encode" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
         "sys.b64_decode" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
         "sys.ct_eq" => FnSig{ params: [param("a", Ty.Str), param("b", Ty.Str)], ret: Ty.Bool }
+        "sys.math_sqrt" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_pow" => FnSig{ params: [param("x", Ty.F64), param("y", Ty.F64)], ret: Ty.F64 }
+        "sys.math_sin" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_cos" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_tan" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_atan2" => FnSig{ params: [param("y", Ty.F64), param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_exp" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_log" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_log10" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_floor" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_ceil" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_round" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.regex_is_match" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Bool) }
+        "sys.regex_find" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Optional(Ty.Str)) }
+        "sys.regex_replace_all" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str), param("repl", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aws_sigv4_sign" => FnSig{ params: [param("secret", Ty.Str), param("date8", Ty.Str), param("region", Ty.Str), param("service", Ty.Str), param("sts", Ty.Str)], ret: Ty.Str }
+        "sys.gzip_compress" => FnSig{ params: [param("data", Ty.Str)], ret: fallible(Ty.List(Ty.U8)) }
+        "sys.gzip_decompress" => FnSig{ params: [param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Str) }
+        "sys.sqlite_open" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.sqlite_close" => FnSig{ params: [param("db", Ty.Int)], ret: Ty.Unit }
+        "sys.sqlite_exec" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.sqlite_query_tsv" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aes_gcm_encrypt" => FnSig{ params: [param("key_hex", Ty.Str), param("plaintext", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aes_gcm_decrypt" => FnSig{ params: [param("key_hex", Ty.Str), param("ct_b64", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.ed25519_keypair" => FnSig{ params: [], ret: fallible(Ty.Str) }
+        "sys.ed25519_sign" => FnSig{ params: [param("priv_hex", Ty.Str), param("msg", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.ed25519_verify" => FnSig{ params: [param("pub_hex", Ty.Str), param("msg", Ty.Str), param("sig_hex", Ty.Str)], ret: fallible(Ty.Bool) }
+        "sys.net_resolve_host" => FnSig{ params: [param("host", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.udp_bind" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.udp_send_to" => FnSig{ params: [param("sock", Ty.Int), param("addr", Ty.Str), param("data", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.udp_recv_from" => FnSig{ params: [param("sock", Ty.Int), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }

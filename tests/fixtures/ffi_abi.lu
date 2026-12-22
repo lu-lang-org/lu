@@ -1,0 +1,32 @@
+// Arguments that wrap around in registers, so a missing extension shows.
+extern "C" fn sx8(x: i8) -> i32
+extern "C" fn zx8(x: u8) -> i32
+extern "C" fn sx16(x: i16) -> i32
+extern "C" fn zx16(x: u16) -> i32
+extern "C" fn zxb(x: bool) -> i32
+extern "C" fn r8(x: i32) -> i8
+extern "C" fn ru8(x: i32) -> u8
+extern "C" fn r16(x: i32) -> i16
+extern "C" fn rb(x: i32) -> bool
+
+fn main() {
+    var a: []i8 = [100, 100, -1]
+    var u: []u8 = [200, 100]
+    var s: []i16 = [-2, 30000]
+    var w: []u16 = [60000, 10000]
+    var n: []int = [2, 3, 255]
+    unsafe {
+        print(sx8(a[2]))
+        print(sx8(a[0].wrapping_add(a[1])))
+        print(zx8(u[0].wrapping_add(u[1])))
+        print(sx16(s[1].wrapping_add(s[1])))
+        print(zx16(w[0].wrapping_add(w[1])))
+        print(zxb(n[0] == 2))
+        print(zxb(!(n[1] == 2)))
+        print(r8(n[2] as i32))
+        print(ru8(-1))
+        print(r16(65535))
+        print(rb(3))
+        print(rb(n[0] as i32))
+    }
+}

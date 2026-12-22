@@ -1,0 +1,27 @@
+// js: no, extern "C" FFI is native-only
+// wasm: no, `strlen` and `labs` use `long` and `size_t`, which are 32 bits there
+// env: LU_FFI_TEST=from-env
+
+// C functions whose prototypes in the system headers differ from these.
+extern "C" fn puts(s: str) -> i32
+extern "C" fn strlen(s: str) -> int
+extern "C" fn getenv(name: str) -> str
+extern "C" fn labs(register: int) -> int
+extern "C" fn isatty(fd: i32) -> bool
+extern "C" fn toupper(int: i32) -> i32
+extern "C" fn strstr(text: str, part: str) -> str
+
+fn main() {
+    let s = "a"
+    unsafe {
+        puts(s + "b")
+        puts(s)
+    }
+    print(unsafe { strlen("abc") })
+    print(unsafe { labs(-3) })
+    print(unsafe { isatty(99) })
+    print(unsafe { toupper(97) })
+    print(unsafe { getenv("LU_FFI_TEST") })
+    // The result points into the first argument: it is copied before that dies.
+    print(unsafe { strstr("key=" + "value", "=") })
+}

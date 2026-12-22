@@ -615,6 +615,7 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
                                 name_span: f.name_span,
                                 doc: f.doc,
                                 is_pub: f.is_pub,
+                                is_gen: f.is_gen,
                                 caps: f.caps.clone(),
                                 type_params: f.type_params.clone(),
                                 receiver: none,
@@ -637,6 +638,7 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
                                 name_span: f.name_span,
                                 doc: f.doc,
                                 is_pub: f.is_pub,
+                                is_gen: f.is_gen,
                                 caps: f.caps.clone(),
                                 type_params: f.type_params.clone(),
                                 receiver: f.receiver.clone(),
@@ -918,10 +920,10 @@ fn pkg_command(args: []str) -> ! {
                     }
                     git_args.push(url)
                     git_args.push(dest)
-                    let code = os.run("git", git_args)?
+                    let code = run_git(git_args)?
                     if code != 0 {
                         // Retry default branch if tag/branch name differed from semver.
-                        let code2 = os.run("git", ["clone", "--depth", "1", url, dest])?
+                        let code2 = run_git(["clone", "--depth", "1", url, dest])?
                         if code2 != 0 {
                             return error("failed to clone `{dep.name}` from {url} (exit {code2})")
                         }

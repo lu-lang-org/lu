@@ -108,7 +108,7 @@ fn main() -> ! {
 
     // 2. POST /v1/chat/completions (non-streaming)
     let chat_req = "\{\"model\":\"lu-qwen2-mini\",\"messages\":[\{\"role\":\"user\",\"content\":\"Hola Lu!\"\}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":false\}"
-    let r_chat = http.fetch("POST", "http://{addr}/v1/chat/completions", chat_req, { "Content-Type": "application/json" })?
+    let r_chat = http.fetch("POST", "http://{addr}/v1/chat/completions", chat_req, {"Content-Type": "application/json"})?
     let chat = from_json[OaiChatResponse](r_chat.body)?
     if r_chat.status != 200 || chat.object != "chat.completion" || chat.choices.len() != 1 || chat.usage.completion_tokens == 0 {
         return error("/v1/chat/completions mismatch: {r_chat.body}")
@@ -117,7 +117,7 @@ fn main() -> ! {
 
     // 3. POST /v1/chat/completions (SSE token-by-token streaming)
     let stream_req = "\{\"model\":\"lu-qwen2-mini\",\"messages\":[\{\"role\":\"user\",\"content\":\"Hola Lu!\"\}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":true\}"
-    let r_stream = http.fetch("POST", "http://{addr}/v1/chat/completions", stream_req, { "Content-Type": "application/json" })?
+    let r_stream = http.fetch("POST", "http://{addr}/v1/chat/completions", stream_req, {"Content-Type": "application/json"})?
     let has_chunk = r_stream.body.contains("chat.completion.chunk")
     let has_done = r_stream.body.contains("data: [DONE]")
     if r_stream.status != 200 || !has_chunk || !has_done {
@@ -127,7 +127,7 @@ fn main() -> ! {
 
     // 4. POST /v1/embeddings
     let emb_req = "\{\"model\":\"lu-qwen2-mini\",\"input\":[\"Hola Lu!\",\"Hola\"]\}"
-    let r_emb = http.fetch("POST", "http://{addr}/v1/embeddings", emb_req, { "Content-Type": "application/json" })?
+    let r_emb = http.fetch("POST", "http://{addr}/v1/embeddings", emb_req, {"Content-Type": "application/json"})?
     let emb = from_json[OaiEmbedResponse](r_emb.body)?
     if r_emb.status != 200 || emb.data.len() != 2 || emb.data[0].embedding.len() != 16 {
         return error("/v1/embeddings mismatch: {r_emb.body}")

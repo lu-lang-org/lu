@@ -1,0 +1,16 @@
+// error: the parameters of the tool `release` must have a JSON form
+import "std/ai"
+import "std/mem"
+
+/// Releases a value.
+fn release(
+    /// Which one.
+    slot: Slot,
+) -> str {
+    return "released {slot.index()}"
+}
+
+fn main() {
+    let t = ai.tool(release)
+    print(t.spec.name)
+}

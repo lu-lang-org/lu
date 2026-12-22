@@ -1,0 +1,45 @@
+// packages/toml: pure-Lu TOML configuration parser (`[section]` tables, strings, ints, bools, comments).
+
+fn strip_comment(line: str) -> str {
+    var in_quote = false
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == 34 {
+            in_quote = !in_quote
+        } else if b == 35 && !in_quote {
+            return line.slice(0, i)
+        }
+    }
+    return line
+}
+
+fn unquote_val(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t.slice(1, t.len() - 1)
+    }
+    return t
+}
+
+/// Parses TOML text into a flat dotted-key map (e.g. `[server]\nport = 8080` -> `{"server.port": "8080"}`).
+pub fn parse(text: str) -> map[str]str {
+    var out: map[str]str = {}
+    var section = ""
+    for raw in text.split("\n") {
+        let line = strip_comment(raw).trim()
+        if line == "" {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            section = line.slice(1, line.len() - 1).trim()
+            continue
+        }
+        if let eq = line.find("=") {
+            let k = line.slice(0, eq).trim()
+            let v = unquote_val(line.slice(eq + 1, line.len()))
+            let full_k = if section == "" { k } else { "{section}.{k}" }
+            out.set(full_k, v)
+        }
+    }
+    return out
+}

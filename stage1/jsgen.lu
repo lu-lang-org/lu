@@ -727,8 +727,8 @@ fn js_overrides() -> []str {
 }
 
 fn (g: mut JsGen) function(f: FnDecl) {
+    // Each call of one is refused (see `call`).
     if f.is_extern {
-        g.line("function lu_fn_{f.name}() \{ throw new Error(\"extern \\\"C\\\" FFI is not supported in JavaScript\"); \}")
         return
     }
     let key = reach_fn_key(f)
@@ -1731,6 +1731,11 @@ fn (g: mut JsGen) call(e: Expr, callee: str, args: []Arg, site: str) -> str {
     }
     if callee == "chr" {
         return "$chr({g.expr(args[0].e)}, {site})"
+    }
+    if let sig = g.info.fns.get(callee) {
+        if sig.is_extern {
+            g.errors.push(JsUnsupported{ key: g.key, start: e.span.start, end: e.span.end, message: "the extern \"C\" function `{callee}` is not available in JavaScript (FFI needs a native or WebAssembly build)" })
+        }
     }
     let ops = g.call_operands(js_arg_operands(args))
     let call = g.direct_call(callee, "f_{callee}", ops.values)

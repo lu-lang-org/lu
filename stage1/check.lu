@@ -1755,7 +1755,12 @@ fn (c: mut Checker) check_fn(f: FnDecl) {
         c.scopes.push({})
     }
     if f.is_extern {
-        for p in params {
+        for i in 0..params.len() {
+            let p = params[i].clone()
+            if p.mode != Mode.Read {
+                let mode = if p.mode == Mode.Mut { "mut" } else { "own" }
+                c.error_help("an extern \"C\" parameter cannot be `{mode}`", f.params[i].span, "C gets a copy of the value: write `{p.name}: {show(p.ty)}`")
+            }
             if !is_ffi_safe(p.ty) {
                 c.error("type `{show(p.ty)}` cannot be used in an extern \"C\" function", f.name_span)
             }
@@ -2041,8 +2046,12 @@ fn (c: mut Checker) check_stmt_expr(e: Expr, strict: bool) {
         Scope(body) => {
             c.check_value(e, none)
         }
+        // As a statement it is a block: it needs no value at its end.
         Unsafe(body) => {
-            c.check_value(e, none)
+            c.in_unsafe += 1
+            c.check_block(body)
+            c.in_unsafe -= 1
+            let none_ty = c.record(e, Ty.Unit)
         }
         Call(callee, callee_span, type_args, args) => {
             c.check_call_stmt(e, strict)
@@ -3917,6 +3926,10 @@ fn (c: mut Checker) check_ident(e: Expr, name: str) -> Ty {
     }
     // A named function used as a value.
     if let sig = c.info.fns.get(name) {
+        if sig.is_extern {
+            c.error_help("`{name}` is an extern \"C\" function, so it cannot be used as a value", span, "wrap it in a closure that calls it: `fn(...) \{ unsafe \{ {name}(...) \} \}`")
+            return Ty.Bad
+        }
         if sig.type_params.len() == 0 {
             c.info.fn_refs.set(e.id, true)
             return sig_type(sig.params, sig.ret)

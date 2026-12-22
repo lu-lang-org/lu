@@ -1303,6 +1303,7 @@ fn delete_file(path: str) -> ! uses fs.write("./workspace") {
 | `env("NAME")` | reading the environment variable `NAME`; `"PREFIX_*"` allows every name with the prefix |
 | `process("name")` | running the program `name` with `os.run`; `"*"` allows any program. `name` is compared with the program exactly as the call gives it, with no search of `PATH` and no path normalization: `process("cc")` allows `os.run("cc", ...)`, not `os.run("/usr/bin/cc", ...)` |
 | `exit` | ending the program with `os.exit` |
+| `ffi` | calling an `extern "C"` function (§12); C can do anything, so it is as wide as the program itself |
 
 Printing, the clock, `sleep` and spawning tasks need no capability. `fs.temp_dir` needs none either (it only reads `$TMPDIR`). Closing a `File` (`close`, or its `drop`) is a release, like `sys.close`.
 
@@ -1399,6 +1400,7 @@ A **way out** is a tool whose capabilities can send data out of the program or a
 | `net(...)` | yes | Any request carries data, even a `GET` in its URL. |
 | `fs.write(...)` | yes | Files are shared, synced and read by other programs. |
 | `process(...)` | yes | A program can do anything. |
+| `ffi` | yes | C can do anything. |
 | `fs.read(...)`, `env(...)` | no | They bring **private data** in. |
 | `exit`, none (pure) | no | |
 
@@ -1406,7 +1408,7 @@ The agent's own model is not a way out: the agent already sends its context ther
 
 **A source is a way out when it can reach anywhere, or when the model can write text in it.** A source whose `uses` clause names the hosts it asks (`read_inbox` with `net("mail.example.org")`) and whose parameters cannot carry text is how the agent reads: the program chose where it goes, and nothing the model writes goes with it. It is not counted as a way out, and `lu caps` does not say "a way out" for it. Without this exception, the agent of the example below would need a person to approve every `read_inbox(limit: int)`. Two things make a source a way out as well:
 
-- Its `uses` clause has `net("*")`, `fs.write` or `process`: a page can say which address to fetch next, so an agent that has only that tool needs approval for it too.
+- Its `uses` clause has `net("*")`, `fs.write`, `process` or `ffi`: a page can say which address to fetch next, so an agent that has only that tool needs approval for it too.
 - One of its parameters can carry text the model chose: `str`, `Json`, any list or map (whatever its items: a `[]int` can spell out text), an optional or `Untrusted` of one of these, or a struct or enum that holds one at any depth (`fetch_doc(path: str)` with `net("docs.example.org")`: an injection can put private data in the path). A lone `int`, `bool`, `float` or an enum without payloads cannot. `lu caps` says why: `a way out (sends model-chosen text to docs.example.org)`.
 
 The field `contained` below still follows the capabilities alone.
@@ -1421,7 +1423,7 @@ struct Tool {
     approval: bool
     /// Its results are trusted data: its function's result has no `Untrusted`.
     trusted: bool
-    /// It cannot send data out: its `uses` clause has no `net`, `fs.write` or `process`.
+    /// It cannot send data out: its `uses` clause has no `net`, `fs.write`, `process` or `ffi`.
     contained: bool
     /// A source that only reads: its `uses` clause names the hosts it asks, and no
     /// parameter can carry text the model chose. It is not a way out although it
@@ -2621,14 +2623,21 @@ fn main() -> ! {
 ## 12. Unsafe and FFI
 
 ```lu
-extern "C" fn strlen(s: *u8) -> uint
+extern "C" fn abs(x: i32) -> i32
+extern "C" fn getenv(name: str) -> str
 
-unsafe {
-    let n = strlen(ptr)
+fn home() -> str uses ffi {
+    return unsafe { getenv("HOME") }
 }
 ```
 
-Raw pointers (`*T`, `*mut T`) can only be dereferenced inside `unsafe`. The standard library uses `unsafe` internally to implement `[]T`, `map`, channels and the scheduler.
+`extern "C" fn` declares a C function; the name is its symbol, and it may be one the system headers declare differently, or a C keyword. A call needs an `unsafe` block. There are no raw pointers.
+
+- **Types.** Parameters and results are `int`, the sized integers, `f32`, `f64`, `bool` and `str`, or no result. They are passed by value: no `mut` or `own`. The compiler cannot check them against the C function: `int` is 64 bits, and C `int` is `i32`. Variadic functions (`printf`) are not supported.
+- **Strings.** A `str` argument is copied to a NUL-terminated string that lives for the call; one with a NUL byte inside panics. A `str` result is copied, and is not freed on the C side (do not declare functions that return memory the caller must free). NULL panics: there is no `?str` here.
+- **Only calls.** An extern function is not a value. Write a closure that calls it.
+- **Effects.** A call is an effect, `ffi`: a function with a `uses` clause needs `uses ffi`, checked at compile time and, for closures and interface values, at run time, where it panics before C is called. It is never pure, so it takes no untrusted data, and a tool that `uses ffi` is a way out.
+- **Backends.** Native (C and LLVM) and WebAssembly, where the symbol must be in WASI libc with the same signature (`long` and `size_t` are 32 bits there). JavaScript has no FFI: it is a compile error.
 
 ---
 

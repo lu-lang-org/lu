@@ -1535,12 +1535,12 @@ fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
         var ret = Ty.Unit
         if let sig = g.info.fns.get(f.name) {
             for p in sig.params {
-                params.push("{c_extern_type(p.ty)} l_{p.name}")
+                params.push(c_extern_type(p.ty))
             }
             ret = sig.ret
         }
         let shown = if params.len() == 0 { "void" } else { params.join(", ") }
-        return "extern {c_extern_type(ret)} {f.name}({shown})"
+        return "extern {c_extern_type(ret)} lu_ext_{f.name}({shown}) __asm__(LU_SYMBOL(\"{f.name}\"))"
     }
     var names: []str = []
     var modes: []Mode = []
@@ -1943,7 +1943,10 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.begin_temps()
             }
             let base = g.cleanups.len()
-            let cond_c = g.expr(cond)
+            // Like a `match` scrutinee: a counted field of a temporary (`make().v`)
+            // is read where it is.
+            let read = binding.is_some() && !owned_rvalue(g.info, cond) && g.info.is_copy(g.info.ty(cond))
+            let cond_c = if read { g.borrowed(cond) } else { g.expr(cond) }
             if let b = binding {
                 let opt_ty = g.info.ty(cond)
                 var inner = Ty.Bad
@@ -2690,7 +2693,9 @@ fn struct_lit_expr(g: mut Gen, name: str, fields: []FieldInit) -> str {
 
 fn index_expr(g: mut Gen, e: Expr, base: Expr, index: Expr, line: int, hold_root: bool) -> str {
     let list = c_type(g.info.ty(base))
-    let temp_base = owned_rvalue(g.info, base)
+    // A list made on the spot, or one that is a field or item of such a value
+    // (`make().list[0]`): it dies with the statement.
+    let temp_base = owned_rvalue(g.info, base) || (!hold_root && temp_root(g.info, base))
     let seq = g.sequenced([base.clone(), index.clone()], [hold_root || temp_base, hold_root])
     let item_c = "{list}_get({seq.cs[0]}, {seq.cs[1]}, {line})"
     if temp_base && !hold_root {
@@ -3691,64 +3696,52 @@ fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
     let seq = g.call_operands(operands)
     if let sig = g.info.fns.get(callee) {
         if sig.is_extern {
-            return g.extern_call(callee, sig, seq)
+            return g.extern_call(callee, sig, seq, line)
         }
     }
     return wrap(seq.prelude, "lu_fn_{callee}({seq.cs.join(", ")})")
 }
 
-fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq) -> str {
-    var has_str_arg = false
-    for p in sig.params {
-        if is_str(p.ty) {
-            has_str_arg = true
-        }
-    }
-    let ret_str = is_str(sig.ret)
-    if !has_str_arg && !ret_str {
-        return wrap(seq.prelude, "{callee}({seq.cs.join(", ")})")
-    }
+/// A call of an `extern "C"` function: the capability check, the C strings of
+/// the `str` arguments, the call, and a `str` result copied before those die
+/// (C may return a pointer into an argument). See "FFI" in `lu_rt.h`.
+fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq, line: int) -> str {
+    let name = str_literal(callee)
     var stmts: []str = []
     if seq.prelude != "" {
         stmts.push(seq.prelude)
     }
+    var checks = ["lu_ffi_allowed({name}, {line})"]
+    var cstrs: []str = []
     var call_args: []str = []
     var frees: []str = []
     for i in 0..sig.params.len() {
+        let arg = g.fresh("t_arg")
+        stmts.push("{c_type(sig.params[i].ty)} {arg} = {seq.cs[i]};")
         if is_str(sig.params[i].ty) {
             let cs = g.fresh("t_cstr")
-            stmts.push("char *{cs} = lu_cstr({seq.cs[i]});")
+            checks.push("lu_ffi_arg({arg}, {name}, {line})")
+            cstrs.push("char *{cs} = lu_cstr({arg});")
             call_args.push(cs)
             frees.push("lu_free({cs});")
         } else {
-            call_args.push(seq.cs[i])
+            call_args.push(arg)
         }
     }
-    let raw_call = "{callee}({call_args.join(", ")})"
-    if ret_str {
-        let rc = g.fresh("t_rcstr")
-        let rs = g.fresh("t_rstr")
-        stmts.push("const char *{rc} = {raw_call};")
-        for fl in frees {
-            stmts.push(fl)
-        }
-        stmts.push("lu_str {rs} = {rc} ? lu_str_new((int64_t)strlen({rc})) : LU_STR(\"\", 0);")
-        stmts.push("if ({rc} && {rs}.len > 0) memcpy((char *){rs}.ptr, {rc}, (size_t){rs}.len);")
-        return "(\{ {stmts.join(" ")} {rs}; \})"
+    var call = "lu_ext_{callee}({call_args.join(", ")})"
+    var result = ""
+    if is_str(sig.ret) {
+        result = g.fresh("t_ffi")
+        stmts.push("lu_str {result} = \{0\};")
+        call = "{result} = lu_ffi_result({call}, {name}, {line})"
+    } else if c_has_value(sig.ret) {
+        result = g.fresh("t_ffi")
+        stmts.push("{c_type(sig.ret)} {result} = 0;")
+        call = "{result} = {call}"
     }
-    if c_has_value(sig.ret) {
-        let rv = g.fresh("t_ffi")
-        stmts.push("{c_type(sig.ret)} {rv} = {raw_call};")
-        for fl in frees {
-            stmts.push(fl)
-        }
-        return "(\{ {stmts.join(" ")} {rv}; \})"
-    }
-    stmts.push("{raw_call};")
-    for fl in frees {
-        stmts.push(fl)
-    }
-    return "(\{ {stmts.join(" ")} \})"
+    stmts.push("if ({checks.join(" && ")}) \{ {cstrs.join(" ")} {call}; {frees.join(" ")} \}")
+    let value = if result == "" { "" } else { "{result}; " }
+    return "(\{ {stmts.join(" ")} {value}\})"
 }
 
 fn (g: mut Gen) unsafe_expr(e: Expr, body: Block) -> str {
@@ -4357,7 +4350,9 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
     match e.kind {
         Match(scrutinee, arms) => {
             let scrut_ty = g.info.ty(scrutinee)
-            let scrut_c = g.expr(scrutinee)
+            // A field or item of a temporary that is only counted (`make().name`) is
+            // read where it is: the temporary dies with the statement.
+            let scrut_c = if !owned_rvalue(g.info, scrutinee) && g.info.is_copy(scrut_ty) { g.borrowed(scrutinee) } else { g.expr(scrutinee) }
             let s = g.fresh("t_scrut")
             g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
             // The arms own what a temporary scrutinee holds.

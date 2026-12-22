@@ -119,7 +119,9 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("str_retain", "lu_str_retain", RtTy.Str, [RtTy.Str], false),
         rt_fn("str_concat", "lu_str_concat", RtTy.Str, [RtTy.Str, RtTy.Str], false),
         rt_fn("cstr", "lu_cstr", RtTy.Ptr, [RtTy.Str], false),
-        rt_fn("from_cstr", "lu_hl_from_cstr", RtTy.Str, [RtTy.Ptr], false),
+        rt_fn("ffi_allowed", "lu_ffi_allowed", RtTy.Bool, [RtTy.Str, RtTy.I64], false),
+        rt_fn("ffi_arg", "lu_ffi_arg", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.I64], false),
+        rt_fn("ffi_result", "lu_ffi_result", RtTy.Str, [RtTy.Ptr, RtTy.Str, RtTy.I64], false),
         rt_fn("str_eq", "lu_str_eq", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
         rt_fn("str_byte", "lu_str_byte", RtTy.I64, [RtTy.Str, RtTy.I64, RtTy.I64], false),
         rt_fn("str_slice", "lu_str_slice", RtTy.Str, [RtTy.Str, RtTy.I64, RtTy.I64, RtTy.I64], false),
@@ -532,14 +534,6 @@ fn shim_helpers() -> []str {
     c.push("    memcpy(q, p, (size_t)n);\n")
     c.push("    return q;\n")
     c.push("\}\n")
-    c.push("static lu_str lu_hl_from_cstr(const char *s) \{\n")
-    c.push("    if (!s) return LU_STR(\"\", 0);\n")
-    c.push("    int64_t n = (int64_t)strlen(s);\n")
-    c.push("    lu_str r = lu_str_new(n);\n")
-    c.push("    if (n > 0) memcpy((char *)r.ptr, s, (size_t)n);\n")
-    c.push("    return r;\n")
-    c.push("\}\n")
-
     // The release of a string that dropped the count to `n <= 0` (see `ir_inline_rt`).
     c.push("static void lu_hl_str_free_last(void *buf, int64_t n) \{\n")
     c.push("    if (n < 0) \{ /* released more often than retained */\n")

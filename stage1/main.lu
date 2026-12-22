@@ -122,14 +122,21 @@ fn main() -> ! {
                 for cap in l.caps {
                     shown.push(show_cap(cap))
                 }
-                let what = if l.is_tool { "tool" } else { "fn" }
+                var what = if l.is_tool { "tool" } else { "fn" }
+                var name = l.name
+                if name.starts_with("gen__") {
+                    // The clause of a `gen fn f` limits its `next`: `gen f.next`.
+                    what = "gen fn"
+                    name = shown_gen(name)
+                    name = name.slice(4, name.len() - 5)
+                }
                 let caps = if shown.len() == 0 { "nothing (pure)" } else { shown.join(", ") }
                 // What a tool is for an agent: a source, a reader of private data, a way out.
                 var labels = ""
                 if let t = facts.get(l.name) {
                     labels = tool_labels(t)
                 }
-                print("{what} {l.name}: {caps}{labels}")
+                print("{what} {name}: {caps}{labels}")
             }
             for line in audit_lines(f.map, f.program, f.limited) {
                 print(line)

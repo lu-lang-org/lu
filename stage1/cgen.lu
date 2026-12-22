@@ -4313,6 +4313,19 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "time.now_ms" {
         return "lu_time_now_ms()"
     }
+    if key == "time.unix_ms" {
+        return "lu_time_unix_ms()"
+    }
+    if key == "time.now_ns" {
+        return "lu_time_now_ns()"
+    }
+    if key == "time.format_iso" {
+        return "lu_time_format_iso({cs[0]})"
+    }
+    if key == "time.parse_iso" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_time_parse_iso({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
     return "lu_io_eprint({cs[0]})"
 }
 
@@ -4625,6 +4638,14 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "lower" => "lu_lower_ascii({cs[0]})"
         "md5_hex" => "lu_md5_hex({cs[0]})"
         "scram_sha256_proof" => "lu_scram_sha256_proof({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"
+        "sha256_hex" => "lu_sha256_hex({cs[0]})"
+        "hmac_sha256_hex" => "lu_hmac_sha256_hex({cs[0]}, {cs[1]})"
+        "hmac_sha256_b64url" => "lu_hmac_sha256_b64url({cs[0]}, {cs[1]})"
+        "random_hex" => "lu_random_hex({cs[0]})"
+        "b64_encode" => "lu_b64_encode({cs[0]})"
+        "b64url_encode" => "lu_b64url_encode({cs[0]})"
+        "b64_decode" => "lu_b64_decode_any({cs[0]})"
+        "ct_eq" => "lu_ct_eq({cs[0]}, {cs[1]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
         "percent_decode" => "lu_percent_decode({cs[0]})"

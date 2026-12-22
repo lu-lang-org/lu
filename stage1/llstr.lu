@@ -25,7 +25,7 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         tys.push(sig.params[i].ty.clone())
         exprs.push(args[i].e.clone())
     }
-    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "os.exit" || key == "os.args" {
+    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "time.unix_ms" || key == "time.now_ns" || key == "time.format_iso" || key == "os.exit" || key == "os.args" {
         let ops = g.operands(modes, tys, exprs)
         g.at = e.span.start
         let all = ops_text(ops)
@@ -45,6 +45,14 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
             return g.val("icmp ne i64 {r}, 0")
         } else if key == "time.now_ms" {
             return g.call_rt_val("now_ms", "i64", "")
+        } else if key == "time.unix_ms" {
+            return g.call_rt_val("time_unix_ms", "i64", "")
+        } else if key == "time.now_ns" {
+            return g.call_rt_val("time_now_ns", "i64", "")
+        } else if key == "time.format_iso" {
+            let out = g.new_slot(Ty.Str)
+            g.call_rt("time_format_iso", "ptr {out}, {all}")
+            return out
         } else {
             let out = g.new_slot(sig.ret)
             g.call_rt("os_args", "ptr {out}")
@@ -212,6 +220,9 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     tail = ", ptr {vp}"
                 } else if name == "durable_open" {
                     tail = ", ptr {vp}"
+                } else if key == "time.parse_iso" {
+                    rt = "time_parse_iso"
+                    tail = ", ptr {vp}"
                 }
                 ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
             }
@@ -265,7 +276,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.pan_check()
         return ""
     }
-    if name == "budget_reserve" || name == "utf8_valid" || name == "hung_up" || name == "reactor_add" || name == "http_write_fast" {
+    if name == "budget_reserve" || name == "utf8_valid" || name == "hung_up" || name == "reactor_add" || name == "http_write_fast" || name == "ct_eq" {
         let r = g.call_rt_val(name, "i64", args.join(", "))
         return g.val("icmp ne i64 {r}, 0")
     }

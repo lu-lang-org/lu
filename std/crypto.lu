@@ -1,0 +1,72 @@
+// std/crypto: SHA-256, HMAC-SHA-256, MD5, CSPRNG, Base64/Base64URL,
+// constant-time comparison, and HS256 JWT signing/verification.
+
+import "std/sys"
+
+/// SHA-256 hex digest (64 lowercase hex characters).
+fn crypto__sha256_hex(data: str) -> str {
+    return sys.sha256_hex(data)
+}
+
+/// HMAC-SHA-256 hex digest (64 lowercase hex characters).
+fn crypto__hmac_sha256_hex(key: str, data: str) -> str {
+    return sys.hmac_sha256_hex(key, data)
+}
+
+/// MD5 hex digest (32 lowercase hex characters).
+fn crypto__md5_hex(data: str) -> str {
+    return sys.md5_hex(data)
+}
+
+/// Cryptographically secure random bytes encoded as lowercase hex (`2 * nbytes` chars).
+fn crypto__random_hex(nbytes: int) -> str {
+    return sys.random_hex(nbytes)
+}
+
+/// Standard Base64 encoding.
+fn crypto__base64_encode(data: str) -> str {
+    return sys.b64_encode(data)
+}
+
+/// Standard Base64 decoding (also accepts Base64URL).
+fn crypto__base64_decode(data: str) -> str {
+    return sys.b64_decode(data)
+}
+
+/// URL-safe Base64 encoding without padding (RFC 4648 §5, used in JWT).
+fn crypto__base64url_encode(data: str) -> str {
+    return sys.b64url_encode(data)
+}
+
+/// URL-safe Base64 decoding.
+fn crypto__base64url_decode(data: str) -> str {
+    return sys.b64_decode(data)
+}
+
+/// Constant-time string equality check to prevent timing side-channels on secrets/MACs.
+fn crypto__constant_time_eq(a: str, b: str) -> bool {
+    return sys.ct_eq(a, b)
+}
+
+/// Signs a JSON payload string as a compact HS256 JWT (`header.payload.signature`).
+fn crypto__jwt_sign_hs256(payload_json: str, secret: str) -> str {
+    let hdr = sys.b64url_encode("\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}")
+    let pay = sys.b64url_encode(payload_json)
+    let signing_input = "{hdr}.{pay}"
+    let sig = sys.hmac_sha256_b64url(secret, signing_input)
+    return "{signing_input}.{sig}"
+}
+
+/// Verifies an HS256 JWT signature in constant time and returns the decoded payload JSON, or `none` if invalid.
+fn crypto__jwt_verify_hs256(token: str, secret: str) -> ?str {
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        return none
+    }
+    let signing_input = "{parts[0]}.{parts[1]}"
+    let expected = sys.hmac_sha256_b64url(secret, signing_input)
+    if !sys.ct_eq(expected, parts[2]) {
+        return none
+    }
+    return sys.b64_decode(parts[1])
+}

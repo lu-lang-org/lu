@@ -8536,6 +8536,220 @@ static lu_str lu_scram_sha256_proof(lu_str password, lu_str salt_b64, int64_t it
     return lu_b64_encode_bytes(proof, 32);
 }
 
+static lu_str lu_hex_lower(const uint8_t *in, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    lu_str s = lu_str_new((int64_t)(len * 2));
+    uint8_t *p = (uint8_t *)s.ptr;
+    for (size_t i = 0; i < len; i++) {
+        p[i * 2] = (uint8_t)hex[in[i] >> 4];
+        p[i * 2 + 1] = (uint8_t)hex[in[i] & 15];
+    }
+    return s;
+}
+
+static lu_str lu_sha256_hex(lu_str data) {
+    uint8_t digest[32];
+    lu_sha256_raw(data.ptr, (size_t)(data.len > 0 ? data.len : 0), digest);
+    return lu_hex_lower(digest, 32);
+}
+
+static lu_str lu_hmac_sha256_hex(lu_str key, lu_str data) {
+    uint8_t mac[32];
+    lu_hmac_sha256(key.ptr, (size_t)(key.len > 0 ? key.len : 0), data.ptr, (size_t)(data.len > 0 ? data.len : 0), mac);
+    return lu_hex_lower(mac, 32);
+}
+
+static lu_str lu_b64url_encode_bytes(const uint8_t *in, size_t len) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t full = (len / 3) * 4;
+    size_t rem = len % 3;
+    size_t olen = full + (rem == 0 ? 0 : (rem == 1 ? 2 : 3));
+    lu_str s = lu_str_new((int64_t)olen);
+    uint8_t *p = (uint8_t *)s.ptr;
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) | (i + 1 < len ? ((uint32_t)in[i + 1] << 8) : 0) | (i + 2 < len ? in[i + 2] : 0);
+        p[j++] = (uint8_t)t[(v >> 18) & 63];
+        p[j++] = (uint8_t)t[(v >> 12) & 63];
+        if (i + 1 < len) p[j++] = (uint8_t)t[(v >> 6) & 63];
+        if (i + 2 < len) p[j++] = (uint8_t)t[v & 63];
+    }
+    return s;
+}
+
+static lu_str lu_hmac_sha256_b64url(lu_str key, lu_str data) {
+    uint8_t mac[32];
+    lu_hmac_sha256(key.ptr, (size_t)(key.len > 0 ? key.len : 0), data.ptr, (size_t)(data.len > 0 ? data.len : 0), mac);
+    return lu_b64url_encode_bytes(mac, 32);
+}
+
+static lu_str lu_b64_encode(lu_str data) {
+    return lu_b64_encode_bytes(data.ptr, (size_t)(data.len > 0 ? data.len : 0));
+}
+
+static lu_str lu_b64url_encode(lu_str data) {
+    return lu_b64url_encode_bytes(data.ptr, (size_t)(data.len > 0 ? data.len : 0));
+}
+
+static lu_str lu_b64_decode_any(lu_str data) {
+    size_t len = (size_t)(data.len > 0 ? data.len : 0);
+    size_t cap = (len * 3) / 4 + 4;
+    uint8_t *tmp = lu_alloc((int64_t)cap);
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = data.ptr[i];
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62;
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break;
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n < cap) tmp[n++] = (uint8_t)((acc >> bits) & 0xff);
+        }
+    }
+    lu_str s = lu_str_new((int64_t)n);
+    if (n > 0) memcpy((uint8_t *)s.ptr, tmp, n);
+    lu_free(tmp);
+    return s;
+}
+
+static bool lu_ct_eq(lu_str a, lu_str b) {
+    if (a.len != b.len) return false;
+    uint8_t diff = 0;
+    for (int64_t i = 0; i < a.len; i++) diff |= (uint8_t)(a.ptr[i] ^ b.ptr[i]);
+    return diff == 0;
+}
+
+static lu_str lu_random_hex(int64_t nbytes) {
+    if (nbytes <= 0) return (lu_str){0};
+    if (nbytes > 4096) nbytes = 4096;
+    uint8_t *buf = lu_alloc(nbytes);
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(buf, (size_t)nbytes);
+#elif !defined(LU_WASM)
+    int fd = open("/dev/urandom", O_RDONLY);
+    int64_t got = 0;
+    if (fd >= 0) {
+        while (got < nbytes) {
+            ssize_t r = read(fd, buf + got, (size_t)(nbytes - got));
+            if (r <= 0) break;
+            got += r;
+        }
+        close(fd);
+    }
+    while (got < nbytes) { buf[got] = (uint8_t)(lu_fs_random() & 0xff); got++; }
+#else
+    for (int64_t i = 0; i < nbytes; i++) buf[i] = (uint8_t)(lu_fs_random() & 0xff);
+#endif
+    lu_str out = lu_hex_lower(buf, (size_t)nbytes);
+    lu_free(buf);
+    return out;
+}
+
+/* Wall-clock UTC epoch ms, monotonic ns, and portable UTC ISO-8601 format/parse. */
+static int64_t lu_time_unix_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static int64_t lu_time_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static lu_str lu_time_format_iso(int64_t unix_ms) {
+    int64_t secs = unix_ms / 1000;
+    int64_t ms = unix_ms % 1000;
+    if (ms < 0) { ms += 1000; secs -= 1; }
+    int64_t days = secs / 86400;
+    int64_t rem = secs % 86400;
+    if (rem < 0) { rem += 86400; days -= 1; }
+    int64_t hh = rem / 3600;
+    int64_t mm = (rem % 3600) / 60;
+    int64_t ss = rem % 60;
+    /* Howard Hinnant's civil-from-days algorithm (works identically on all OSes & Wasm). */
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t mo = mp + (mp < 10 ? 3 : -9);
+    y += (mo <= 2);
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld.%03lldZ",
+                     (long long)y, (long long)mo, (long long)d, (long long)hh, (long long)mm, (long long)ss, (long long)ms);
+    lu_str s = lu_str_new(n);
+    memcpy((uint8_t *)s.ptr, buf, (size_t)n);
+    return s;
+}
+
+static int lu_parse_dec(const uint8_t *p, int n, int64_t *out) {
+    int64_t v = 0;
+    for (int i = 0; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9') return 0;
+        v = v * 10 + (p[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+static bool lu_time_parse_iso(lu_str s, int64_t *out, lu_error *err) {
+    if (s.len < 19 || s.ptr[4] != '-' || s.ptr[7] != '-' || (s.ptr[10] != 'T' && s.ptr[10] != ' ') || s.ptr[13] != ':' || s.ptr[16] != ':') {
+        *err = lu_error_msg("invalid ISO-8601 timestamp", (lu_str){0});
+        return false;
+    }
+    int64_t y, mo, d, hh, mm, ss;
+    if (!lu_parse_dec(s.ptr + 0, 4, &y) || !lu_parse_dec(s.ptr + 5, 2, &mo) || !lu_parse_dec(s.ptr + 8, 2, &d) ||
+        !lu_parse_dec(s.ptr + 11, 2, &hh) || !lu_parse_dec(s.ptr + 14, 2, &mm) || !lu_parse_dec(s.ptr + 17, 2, &ss)) {
+        *err = lu_error_msg("invalid ISO-8601 timestamp digits", (lu_str){0});
+        return false;
+    }
+    int64_t ms = 0;
+    int64_t pos = 19;
+    if (pos < s.len && s.ptr[pos] == '.') {
+        pos++;
+        int64_t mult = 100;
+        while (pos < s.len && s.ptr[pos] >= '0' && s.ptr[pos] <= '9') {
+            if (mult > 0) { ms += (s.ptr[pos] - '0') * mult; mult /= 10; }
+            pos++;
+        }
+    }
+    int64_t tz_off_sec = 0;
+    if (pos < s.len && (s.ptr[pos] == '+' || s.ptr[pos] == '-')) {
+        int sign = s.ptr[pos] == '+' ? 1 : -1;
+        pos++;
+        int64_t tzh = 0, tzm = 0;
+        if (pos + 2 <= s.len && lu_parse_dec(s.ptr + pos, 2, &tzh)) {
+            pos += 2;
+            if (pos < s.len && s.ptr[pos] == ':') pos++;
+            if (pos + 2 <= s.len) lu_parse_dec(s.ptr + pos, 2, &tzm);
+            tz_off_sec = sign * (tzh * 3600 + tzm * 60);
+        }
+    }
+    int64_t yc = y - (mo <= 2 ? 1 : 0);
+    int64_t era = (yc >= 0 ? yc : yc - 399) / 400;
+    int64_t yoe = yc - era * 400;
+    int64_t doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    int64_t secs = days * 86400 + hh * 3600 + mm * 60 + ss - tz_off_sec;
+    *out = secs * 1000 + ms;
+    return true;
+}
+
 static void lu_sock_close(int64_t fd) {
 #ifndef LU_WASM
     if (fd >= 0 && fd < LU_FD_BUFS_CAP) {

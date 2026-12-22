@@ -2334,6 +2334,18 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "time.now_ms" {
         return "$now()"
     }
+    if key == "time.unix_ms" {
+        return "BigInt(Date.now())"
+    }
+    if key == "time.now_ns" {
+        return "BigInt(Date.now()) * 1000000n"
+    }
+    if key == "time.format_iso" {
+        return "new Date(Number({v[0]})).toISOString()"
+    }
+    if key == "time.parse_iso" {
+        return "(() => \{ const t = Date.parse({v[0]}); return Number.isNaN(t) ? \{ ok: false, err: \"invalid ISO-8601 timestamp\" \} : \{ ok: true, value: BigInt(t) \}; \})()"
+    }
     if key == "os.args" {
         return "$args()"
     }
@@ -2427,8 +2439,11 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.reactor_del" {
         return "undefined"
     }
-    if key == "sys.md5_hex" || key == "sys.scram_sha256_proof" {
+    if key == "sys.md5_hex" || key == "sys.scram_sha256_proof" || key == "sys.sha256_hex" || key == "sys.hmac_sha256_hex" || key == "sys.hmac_sha256_b64url" || key == "sys.random_hex" || key == "sys.b64_encode" || key == "sys.b64url_encode" || key == "sys.b64_decode" {
         return "\"\""
+    }
+    if key == "sys.ct_eq" {
+        return "({v[0]} === {v[1]})"
     }
     if key == "sys.task_cancelled" {
         return "$cancelled()"

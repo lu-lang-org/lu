@@ -1,27 +1,26 @@
 {
   "name": "lu-lang",
-  "displayName": "Lu",
-  "description": "Syntax highlighting for the Lu programming language",
+  "displayName": "Lu Language",
+  "description": "Syntax highlighting and Language Server (LSP) support for Lu — diagnostics, hover, go-to-definition, and formatting via `lu lsp`.",
+  "version": "0.1.0",
   "publisher": "lu-lang",
-  "version": "0.0.1",
-  "private": true,
   "engines": {
-    "vscode": "^1.80.0"
+    "vscode": "^1.85.0"
   },
   "categories": [
     "Programming Languages"
   ],
+  "activationEvents": [
+    "onLanguage:lu"
+  ],
+  "main": "./src/extension.js",
   "contributes": {
     "languages": [
       {
         "id": "lu",
-        "aliases": [
-          "Lu",
-          "lu"
-        ],
-        "extensions": [
-          ".lu"
-        ],
+        "aliases": ["Lu", "lu"],
+        "extensions": [".lu"],
+        "filenames": ["lu.pkg"],
         "configuration": "./language-configuration.json"
       }
     ],
@@ -31,6 +30,16 @@
         "scopeName": "source.lu",
         "path": "./syntaxes/lu.tmLanguage.json"
       }
-    ]
+    ],
+    "configuration": {
+      "title": "Lu Language",
+      "properties": {
+        "lu.executablePath": {
+          "type": "string",
+          "default": "lu",
+          "description": "Path to the `lu` compiler binary used to launch `lu lsp`."
+        }
+      }
+    }
   }
 }

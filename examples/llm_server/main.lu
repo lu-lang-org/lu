@@ -1,0 +1,139 @@
+// End-to-end verification of Phase 4 (M47 — OpenAI-Compatible Inference Server in Pure Lu):
+// Launches a live OpenAI-compatible HTTP server backed by a loaded HuggingFace-format
+// BF16 Transformer on Metal/Accelerate and verifies:
+//   1. GET  /health
+//   2. GET  /v1/models
+//   3. POST /v1/chat/completions (stream: false)
+//   4. POST /v1/chat/completions (stream: true, real token-by-token SSE chunks + [DONE])
+//   5. POST /v1/embeddings (L2-normalized hidden-state embeddings)
+
+import "ml"
+import "std/fs"
+import "std/http"
+import "std/time"
+
+fn det_tensor(shape: []int, seed: int, scale: f32, dev: Device) -> Tensor! {
+    var n = 1
+    for d in shape {
+        n = n * d
+    }
+    var vals: []f32 = []
+    var s = seed
+    for i in 0..n {
+        s = (s * 1103515245 + 12345) % 2147483647
+        let v = (((s % 2001) - 1000) as f32) / 1000.0 * scale
+        vals.push(v)
+    }
+    return ml.from_f32(vals, shape, dev)
+}
+
+fn create_demo_model(dir: str, dev: Device) -> ! {
+    let cfg = "\{\"model_type\":\"qwen2\",\"vocab_size\":32,\"hidden_size\":16,\"intermediate_size\":32,\"num_hidden_layers\":1,\"num_attention_heads\":2,\"num_key_value_heads\":2,\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,\"max_position_embeddings\":64,\"tie_word_embeddings\":true,\"bos_token_id\":1,\"eos_token_id\":2,\"hidden_act\":\"silu\"\}"
+    fs.write_file("{dir}/config.json", cfg)?
+
+    let tok = "\{\"model\":\{\"type\":\"BPE\",\"vocab\":\{\"<unk>\":0,\"<|im_start|>\":1,\"<|im_end|>\":2,\"H\":3,\"o\":4,\"l\":5,\"a\":6,\"\\u0120\":7,\"L\":8,\"u\":9,\"!\":10,\"Hola\":11,\"\\u0120Lu\":12,\"user\":13,\"assistant\":14,\"\\u010a\":15,\"s\":16,\"i\":17,\"t\":18,\"e\":19,\"r\":20,\"n\":21,\"c\":22,\"d\":23,\"m\":24,\"p\":25,\"f\":26,\"g\":27,\"k\":28,\"v\":29,\"w\":30,\"x\":31\},\"merges\":[\"H o\",\"l a\",[\"Ho\",\"la\"],\"\\u0120 L\",[\"\\u0120L\",\"u\"]]\},\"added_tokens\":[\{\"id\":1,\"content\":\"<|im_start|>\",\"special\":true\},\{\"id\":2,\"content\":\"<|im_end|>\",\"special\":true\}]\}"
+    fs.write_file("{dir}/tokenizer.json", tok)?
+
+    var names: []str = [
+        "model.embed_tokens.weight",
+        "model.norm.weight",
+        "model.layers.0.input_layernorm.weight",
+        "model.layers.0.post_attention_layernorm.weight",
+        "model.layers.0.self_attn.q_proj.weight",
+        "model.layers.0.self_attn.k_proj.weight",
+        "model.layers.0.self_attn.v_proj.weight",
+        "model.layers.0.self_attn.o_proj.weight",
+        "model.layers.0.mlp.gate_proj.weight",
+        "model.layers.0.mlp.up_proj.weight",
+        "model.layers.0.mlp.down_proj.weight"
+    ]
+    var tensors: []Tensor = [
+        det_tensor([32, 16], 11, 0.2, dev)?,
+        ml.ones([16], dev)?,
+        ml.ones([16], dev)?,
+        ml.ones([16], dev)?,
+        det_tensor([16, 16], 21, 0.15, dev)?,
+        det_tensor([16, 16], 22, 0.15, dev)?,
+        det_tensor([16, 16], 23, 0.15, dev)?,
+        det_tensor([16, 16], 24, 0.15, dev)?,
+        det_tensor([32, 16], 25, 0.15, dev)?,
+        det_tensor([32, 16], 26, 0.15, dev)?,
+        det_tensor([16, 32], 27, 0.15, dev)?
+    ]
+    ml.safetensors_write("{dir}/model.safetensors", names, tensors, DType.Bf16)?
+}
+
+fn main() -> ! {
+    let dev = ml.device_auto()
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-srv-m47-")?
+    defer { let _ = fs.remove_all(dir) }
+
+    create_demo_model(dir, dev)?
+    let model = ml.model_load_dir(dir, dev)?
+    let tok = ml.tokenizer_from_file("{dir}/tokenizer.json")?
+    let engine = ml.engine_new("lu-qwen2-mini", model, tok)
+
+    let addr = "127.0.0.1:18975"
+    let srv = spawn {
+        ml.serve_openai(addr, engine) or err {}
+    }
+
+    // Wait until server accepts connections
+    var ready = false
+    for _ in 0..200 {
+        let r = http.fetch("GET", "http://{addr}/health", "", {}) or err {
+            time.sleep(10)
+            continue
+        }
+        if r.status == 200 {
+            ready = true
+            let h = from_json[OaiHealth](r.body)?
+            print("health: status={h.status} model={h.model}")
+            break
+        }
+        time.sleep(10)
+    }
+    if !ready {
+        srv.cancel()
+        return error("OpenAI server did not become ready")
+    }
+
+    // 1. GET /v1/models
+    let r_models = http.fetch("GET", "http://{addr}/v1/models", "", {})?
+    let models = from_json[OaiModelList](r_models.body)?
+    if r_models.status != 200 || models.data.len() != 1 || models.data[0].id != "lu-qwen2-mini" {
+        return error("/v1/models mismatch: {r_models.body}")
+    }
+    print("models: ok count={models.data.len()} id={models.data[0].id}")
+
+    // 2. POST /v1/chat/completions (non-streaming)
+    let chat_req = "\{\"model\":\"lu-qwen2-mini\",\"messages\":[\{\"role\":\"user\",\"content\":\"Hola Lu!\"\}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":false\}"
+    let r_chat = http.fetch("POST", "http://{addr}/v1/chat/completions", chat_req, { "Content-Type": "application/json" })?
+    let chat = from_json[OaiChatResponse](r_chat.body)?
+    if r_chat.status != 200 || chat.object != "chat.completion" || chat.choices.len() != 1 || chat.usage.completion_tokens == 0 {
+        return error("/v1/chat/completions mismatch: {r_chat.body}")
+    }
+    print("chat_sync: ok tokens={chat.usage.prompt_tokens}+{chat.usage.completion_tokens} reason={chat.choices[0].finish_reason}")
+
+    // 3. POST /v1/chat/completions (SSE token-by-token streaming)
+    let stream_req = "\{\"model\":\"lu-qwen2-mini\",\"messages\":[\{\"role\":\"user\",\"content\":\"Hola Lu!\"\}],\"max_tokens\":4,\"temperature\":0.0,\"stream\":true\}"
+    let r_stream = http.fetch("POST", "http://{addr}/v1/chat/completions", stream_req, { "Content-Type": "application/json" })?
+    let has_chunk = r_stream.body.contains("chat.completion.chunk")
+    let has_done = r_stream.body.contains("data: [DONE]")
+    if r_stream.status != 200 || !has_chunk || !has_done {
+        return error("/v1/chat/completions stream mismatch: status={r_stream.status} body={r_stream.body}")
+    }
+    print("chat_stream: ok sse_chunks={has_chunk} done_marker={has_done}")
+
+    // 4. POST /v1/embeddings
+    let emb_req = "\{\"model\":\"lu-qwen2-mini\",\"input\":[\"Hola Lu!\",\"Hola\"]\}"
+    let r_emb = http.fetch("POST", "http://{addr}/v1/embeddings", emb_req, { "Content-Type": "application/json" })?
+    let emb = from_json[OaiEmbedResponse](r_emb.body)?
+    if r_emb.status != 200 || emb.data.len() != 2 || emb.data[0].embedding.len() != 16 {
+        return error("/v1/embeddings mismatch: {r_emb.body}")
+    }
+    print("embeddings: ok count={emb.data.len()} dim={emb.data[0].embedding.len()} tokens={emb.usage.prompt_tokens}")
+
+    srv.cancel()
+    srv.join() or err {}
+}

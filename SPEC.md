@@ -363,6 +363,35 @@ An unmatched `}` or an empty interpolation `{}` is a lexical error. String liter
 
 ## 4. Types
 
+A type determines a set of values together with operations and methods specific to those values. Every type expression accepted by `stage1/parser.lu` conforms to:
+
+```ebnf
+Type          = BaseType [ "!" [ BaseType ] ] .
+BaseType      = NamedType
+              | ArrayType
+              | ListType
+              | MapType
+              | OptionalType
+              | TupleType
+              | FunctionType
+              | ChanType .
+NamedType     = identifier [ TypeArgs ] .
+TypeArgs      = "[" Type { "," Type } [ "," ] "]" .
+ArrayType     = "[" decimal_digits "]" BaseType .
+ListType      = "[" "]" BaseType .
+MapType       = "map" "[" BaseType "]" BaseType .
+OptionalType  = "?" BaseType .
+TupleType     = "(" Type "," Type { "," Type } [ "," ] ")" .
+FunctionType  = "fn" "(" [ ParamTypeList ] ")" [ ReturnType ] .
+ParamTypeList = [ Mode ] Type { "," [ Mode ] Type } [ "," ] .
+Mode          = "mut" | "own" .
+ChanType      = "chan" "[" Type "]" .
+```
+
+- Nested optionals (`??T`) are rejected; use a single `?T`.
+- Tuple types require at least two elements.
+- `T!` applies to the entire preceding `BaseType` (`[]str!` is a fallible list of strings).
+
 ### Primitives
 
 | Type | Description |
@@ -490,6 +519,29 @@ The literal `{k: v, ...}` builds a map; `{}` is an empty map and needs a known t
 ---
 
 ## 5. Bindings and functions
+
+Top-level declarations, bindings, and functions conform to:
+
+```ebnf
+Item          = [ "pub" ] ( ImportDecl | ConstDecl | TypeAlias | StructDecl
+                          | EnumDecl | InterfaceDecl | FnDecl | ExternFnDecl | TestDecl ) .
+ImportDecl    = "import" string_lit .
+ConstDecl     = "const" identifier [ ":" Type ] "=" Expression .
+TypeAlias     = "type" identifier "=" Type .
+FnDecl        = [ "gen" ] "fn" [ Receiver ] identifier [ TypeParams ]
+                "(" [ ParamList ] ")" [ ReturnType ] [ UsesClause ] Block .
+ExternFnDecl  = "extern" '"C"' "fn" identifier "(" [ ParamList ] ")" [ ReturnType ] .
+TestDecl      = "test" "fn" identifier "(" ")" [ ReturnType ] Block .
+Receiver      = "(" identifier ":" [ Mode ] Type ")" .
+ParamList     = Param { "," Param } [ "," ] .
+Param         = identifier ":" [ Mode ] Type .
+ReturnType    = "->" ( Type | "!" [ BaseType ] ) .
+UsesClause    = "uses" Cap { "," Cap } .
+Cap           = identifier [ "." identifier ] [ "(" string_lit ")" ] .
+LetStmt       = "let" Pattern [ ":" Type ] "=" Expression .
+VarStmt       = "var" identifier [ ":" Type ] "=" Expression .
+DeferStmt     = "defer" ( Block | Statement ) .
+```
 
 ```lu
 let x = 10            // immutable binding
@@ -947,6 +999,18 @@ In JavaScript a `Weak` keeps its value reachable, and `upgrade()` always gives i
 
 ## 7. Structs, methods, enums, interfaces, generics
 
+```ebnf
+StructDecl     = [ "copy" ] "struct" identifier [ TypeParams ] "{" { FieldDecl } "}" .
+FieldDecl      = [ "pub" ] identifier ":" Type ( "," | ";" | newline ) .
+EnumDecl       = "enum" identifier [ TypeParams ] "{" { VariantDecl } "}" .
+VariantDecl    = identifier [ "(" [ VariantFields ] ")" ] ( "," | ";" | newline ) .
+VariantFields  = identifier ":" Type { "," identifier ":" Type } [ "," ] .
+InterfaceDecl  = "interface" identifier [ TypeParams ] "{" { IfaceMethod } "}" .
+IfaceMethod    = "fn" [ "mut" ] identifier [ TypeParams ] "(" [ ParamList ] ")" [ ReturnType ] .
+TypeParams     = "[" TypeParam { "," TypeParam } [ "," ] "]" .
+TypeParam      = identifier [ ":" Type { "+" Type } ] .
+```
+
 ### Structs
 
 ```lu
@@ -985,7 +1049,7 @@ fn (u: own User) into_name() -> str {  // consuming receiver
 
 Receivers are not marked at the call site (`user.birthday()`); the compiler requires `user` to be a `var`.
 
-A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. An interface method may declare them too (`fn m[U](...)`). A type meets it with a method of as many type parameters and the same signature (their names may differ), whose bounds ask for no more than the interface's do: `f[U]` meets `f[U: Show]`, and `f[U: Show]` does not meet `f[U]`. Such a method can be called through a bound (`fn run[T: M](t: T)`), not through an interface value, so an interface that has one cannot be used as a value.
+A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are either inferred at the call (from the arguments, and a function literal's `-> U` gives `U`) or supplied explicitly (`s.map[int](f)`). An interface method may declare them too (`fn m[U](...)`). A type meets it with a method of as many type parameters and the same signature (their names may differ), whose bounds ask for no more than the interface's do: `f[U]` meets `f[U: Show]`, and `f[U: Show]` does not meet `f[U]`. Such a method can be called through a bound (`fn run[T: M](t: T)`), not through an interface value, so an interface that has one cannot be used as a value.
 
 ### Enums and match
 
@@ -1131,6 +1195,14 @@ Built-in constraints: `Eq`, `Ordered`, `Hash`, `Clone`. Built-in generic types i
 ## 8. Errors
 
 Lu has no `if err != nil` and no exceptions. Errors are values checked by the type system, like Rust's `Result`, with `?` to propagate them and `try`/`catch` to handle several at once.
+
+```ebnf
+OptionalType   = "?" BaseType .
+ResultType     = BaseType "!" [ BaseType ] | "!" [ BaseType ] .
+PropagateExpr  = PostfixExpr "?" .
+OrExpr         = Expression "or" ( identifier Block | Expression ) .
+TryExpr        = "try" Block "catch" identifier Block .
+```
 
 Why not exceptions: every point that can fail is marked with `?`, so readers (and AIs) can see the control flow, the compiler checks that every error is handled, and there is no hidden unwinding cost.
 

@@ -1,0 +1,994 @@
+// packages/pg: native PostgreSQL v3.0 wire-protocol driver, connection pool,
+// RAII transactions, and fluent query builder (inspired by gopsql/psql & sqlx).
+// Zero C dependencies: speaks PostgreSQL binary wire protocol v3.0 directly over `std/net`.
+
+import "std/net"
+
+// ------------------------------------------------------------------ values
+
+/// A typed SQL parameter value bound safely via PostgreSQL Extended Query Protocol.
+enum PgValue {
+    Null
+    Int(v: int)
+    Bool(v: bool)
+    Str(v: str)
+    Json(v: str)
+}
+
+pub fn null() -> PgValue {
+    return PgValue.Null
+}
+
+pub fn int_val(v: int) -> PgValue {
+    return PgValue.Int(v)
+}
+
+pub fn bool_val(v: bool) -> PgValue {
+    return PgValue.Bool(v)
+}
+
+pub fn str_val(v: str) -> PgValue {
+    return PgValue.Str(v)
+}
+
+pub fn json_val(v: str) -> PgValue {
+    return PgValue.Json(v)
+}
+
+/// Safely binds an `Untrusted[str]` as a parameterized SQL value ($1, $2...).
+/// Because parameters travel out-of-band in PostgreSQL `Bind` frames, they can never alter SQL syntax.
+pub fn untrusted(v: Untrusted[str]) -> PgValue {
+    return PgValue.Str(v.trust("bound as an out-of-band PostgreSQL wire parameter, never interpolated into SQL"))
+}
+
+fn value_wire_text(v: PgValue) -> ?str {
+    return match v {
+        Null => none
+        Int(n) => "{n}"
+        Bool(b) => if b { "true" } else { "false" }
+        Str(s) => s
+        Json(s) => s
+    }
+}
+
+// ------------------------------------------------------------------ binary wire helpers
+
+fn push_u8(buf: mut []byte, v: int) {
+    let b: u8 = (v % 256) as u8
+    buf.push(b)
+}
+
+fn push_i16(buf: mut []byte, v: int) {
+    let x = if v < 0 { v + 65536 } else { v }
+    push_u8(mut buf, (x / 256) % 256)
+    push_u8(mut buf, x % 256)
+}
+
+fn push_i32(buf: mut []byte, v: int) {
+    let x = if v < 0 { v + 4294967296 } else { v }
+    push_u8(mut buf, (x / 16777216) % 256)
+    push_u8(mut buf, (x / 65536) % 256)
+    push_u8(mut buf, (x / 256) % 256)
+    push_u8(mut buf, x % 256)
+}
+
+fn push_str(buf: mut []byte, s: str) {
+    for i in 0..s.len() {
+        push_u8(mut buf, s.byte(i))
+    }
+}
+
+fn push_cstr(buf: mut []byte, s: str) {
+    push_str(mut buf, s)
+    push_u8(mut buf, 0)
+}
+
+fn read_i16_be(b: []byte, off: int) -> int {
+    let v = (b[off] as int) * 256 + (b[off + 1] as int)
+    if v >= 32768 {
+        return v - 65536
+    }
+    return v
+}
+
+fn read_i32_be(b: []byte, off: int) -> int {
+    let v = (b[off] as int) * 16777216 + (b[off + 1] as int) * 65536 + (b[off + 2] as int) * 256 + (b[off + 3] as int)
+    if v >= 2147483648 {
+        return v - 4294967296
+    }
+    return v
+}
+
+fn bytes_to_str(b: []byte, start: int, len: int) -> str {
+    var out = ""
+    for i in 0..len {
+        out += chr(b[start + i] as int)
+    }
+    return out
+}
+
+fn read_cstr_end(b: []byte, start: int) -> int {
+    var i = start
+    for i < b.len() {
+        if (b[i] as int) == 0 {
+            return i
+        }
+        i += 1
+    }
+    return b.len()
+}
+
+fn send_frame(sock: int, tag: int, payload: []byte) -> ! {
+    var frame: []byte = []
+    if tag > 0 {
+        push_u8(mut frame, tag)
+    }
+    push_i32(mut frame, payload.len() + 4)
+    for b in payload {
+        frame.push(b)
+    }
+    net.write_bytes(sock, frame)?
+}
+
+struct PgFrame {
+    tag: int
+    body: []byte
+}
+
+fn read_frame(sock: int) -> PgFrame! {
+    let head = net.read_bytes(sock, 5)?
+    let tag = head[0] as int
+    let length = read_i32_be(head, 1)
+    if length < 4 {
+        return error("pg: invalid wire frame length {length}")
+    }
+    let body_len = length - 4
+    let body = if body_len > 0 { net.read_bytes(sock, body_len)? } else { [] }
+    return PgFrame{ tag: tag, body: body }
+}
+
+fn parse_error_body(body: []byte) -> str {
+    var pos = 0
+    var code = ""
+    var msg = ""
+    for pos < body.len() {
+        let field = body[pos] as int
+        pos += 1
+        if field == 0 {
+            break
+        }
+        let end = read_cstr_end(body, pos)
+        let val = bytes_to_str(body, pos, end - pos)
+        pos = end + 1
+        if field == 67 {
+            // 'C': SQLSTATE code
+            code = val
+        } else if field == 77 {
+            // 'M': human-readable message
+            msg = val
+        }
+    }
+    if code != "" {
+        return "pg [{code}]: {msg}"
+    }
+    if msg != "" {
+        return "pg: {msg}"
+    }
+    return "pg: unknown server error"
+}
+
+// ------------------------------------------------------------------ URL config
+
+struct PgConfig {
+    host: str
+    port: int
+    user: str
+    password: str
+    database: str
+}
+
+pub fn parse_url(url: str) -> PgConfig! {
+    var rest = url
+    if rest.starts_with("postgres://") {
+        rest = rest.slice(11, rest.len())
+    } else if rest.starts_with("postgresql://") {
+        rest = rest.slice(13, rest.len())
+    } else {
+        return error("pg: url must start with postgres:// or postgresql://")
+    }
+    if let q = rest.find("?") {
+        rest = rest.slice(0, q)
+    }
+    var user = "postgres"
+    var password = ""
+    if let at = rest.find("@") {
+        let auth = rest.slice(0, at)
+        rest = rest.slice(at + 1, rest.len())
+        if let col = auth.find(":") {
+            user = auth.slice(0, col)
+            password = auth.slice(col + 1, auth.len())
+        } else {
+            user = auth
+        }
+    }
+    var host_port = rest
+    var database = user
+    if let sl = rest.find("/") {
+        host_port = rest.slice(0, sl)
+        database = rest.slice(sl + 1, rest.len())
+    }
+    var host = "127.0.0.1"
+    var port = 5432
+    if let col = host_port.find(":") {
+        host = host_port.slice(0, col)
+        port = host_port.slice(col + 1, host_port.len()).parse_int() ?? 5432
+    } else if host_port != "" {
+        host = host_port
+    }
+    return PgConfig{ host: host, port: port, user: user, password: password, database: database }
+}
+
+// ------------------------------------------------------------------ rows & results
+
+struct PgRow {
+    cols: []str
+    values: []?str
+}
+
+fn (r: PgRow) index_of(col: str) -> int {
+    for i in 0..r.cols.len() {
+        if r.cols[i] == col {
+            return i
+        }
+    }
+    return -1
+}
+
+fn (r: PgRow) is_null(col: str) -> bool {
+    let idx = r.index_of(col)
+    if idx < 0 {
+        return true
+    }
+    return r.values[idx].is_none()
+}
+
+fn (r: PgRow) opt_str(col: str) -> ?str {
+    let idx = r.index_of(col)
+    if idx < 0 {
+        return none
+    }
+    return r.values[idx]
+}
+
+fn (r: PgRow) str_col(col: str) -> str! {
+    let v = r.opt_str(col)
+    if let s = v {
+        return s
+    }
+    return error("pg: column `{col}` is null or missing")
+}
+
+fn (r: PgRow) opt_int(col: str) -> ?int {
+    if let s = r.opt_str(col) {
+        return s.parse_int()
+    }
+    return none
+}
+
+fn (r: PgRow) int_col(col: str) -> int! {
+    let s = r.str_col(col)?
+    if let n = s.parse_int() {
+        return n
+    }
+    return error("pg: column `{col}` is not an integer (`{s}`)")
+}
+
+fn (r: PgRow) bool_col(col: str) -> bool! {
+    let s = r.str_col(col)?
+    if s == "t" || s == "true" || s == "1" {
+        return true
+    }
+    if s == "f" || s == "false" || s == "0" {
+        return false
+    }
+    return error("pg: column `{col}` is not a boolean (`{s}`)")
+}
+
+fn (r: PgRow) col_count() -> int {
+    return r.cols.len()
+}
+
+/// Result set supporting `for row in rows` via Lu's structural iterator protocol (`next() -> ?PgRow`).
+struct PgRows {
+    items: []PgRow
+    pos: int
+    tag: str
+}
+
+fn (rs: mut PgRows) next() -> ?PgRow {
+    if rs.pos >= rs.items.len() {
+        return none
+    }
+    let row = rs.items[rs.pos].clone()
+    rs.pos += 1
+    return row
+}
+
+fn (rs: PgRows) len() -> int {
+    return rs.items.len()
+}
+
+fn (rs: PgRows) command_tag() -> str {
+    return rs.tag
+}
+
+fn (rs: PgRows) rows_affected() -> int {
+    let parts = rs.tag.split(" ")
+    if parts.len() == 0 {
+        return 0
+    }
+    return parts[parts.len() - 1].parse_int() ?? 0
+}
+
+// ------------------------------------------------------------------ connection
+
+struct PgConn {
+    sock: int
+    open: bool
+}
+
+fn (c: mut PgConn) drop() {
+    if c.open && c.sock >= 0 {
+        // Send PostgreSQL Terminate ('X', len=4) frame before closing socket.
+        var term: []byte = []
+        send_frame(c.sock, 88, term) or err {}
+        net.close(c.sock)
+        c.open = false
+        c.sock = -1
+    }
+}
+
+fn (c: mut PgConn) close() {
+    if c.open && c.sock >= 0 {
+        var term: []byte = []
+        send_frame(c.sock, 88, term) or err {}
+        net.close(c.sock)
+        c.open = false
+        c.sock = -1
+    }
+}
+
+/// Opens a native PostgreSQL v3.0 TCP connection and completes startup + auth handshake.
+pub fn connect(url: str) -> PgConn! {
+    let cfg = parse_url(url)?
+    let sock = net.connect("{cfg.host}:{cfg.port}")?
+    net.timeout(sock, 30000)
+
+    // StartupMessage (no tag byte): int32 length, int32 196608 (3.0), key\0val\0..., \0
+    var startup: []byte = []
+    push_i32(mut startup, 196608)
+    push_cstr(mut startup, "user")
+    push_cstr(mut startup, cfg.user)
+    push_cstr(mut startup, "database")
+    push_cstr(mut startup, cfg.database)
+    push_cstr(mut startup, "client_encoding")
+    push_cstr(mut startup, "UTF8")
+    push_u8(mut startup, 0)
+    send_frame(sock, 0, startup) or err {
+        net.close(sock)
+        return err
+    }
+
+    for {
+        let f = read_frame(sock) or err {
+            net.close(sock)
+            return err
+        }
+        if f.tag == 82 {
+            // 'R': Authentication request
+            let auth_type = read_i32_be(f.body, 0)
+            if auth_type == 0 {
+                // AuthenticationOk
+                continue
+            } else if auth_type == 3 {
+                // AuthenticationCleartextPassword
+                var pw: []byte = []
+                push_cstr(mut pw, cfg.password)
+                send_frame(sock, 112, pw) or err {
+                    net.close(sock)
+                    return err
+                }
+            } else if auth_type == 5 {
+                // AuthenticationMD5Password (4-byte salt at body[4..8])
+                let inner = net.md5_hex(cfg.password + cfg.user)
+                let salt = bytes_to_str(f.body, 4, 4)
+                let digest = "md5" + net.md5_hex(inner + salt)
+                var pw: []byte = []
+                push_cstr(mut pw, digest)
+                send_frame(sock, 112, pw) or err {
+                    net.close(sock)
+                    return err
+                }
+            } else {
+                net.close(sock)
+                return error("pg: unsupported authentication method {auth_type}")
+            }
+        } else if f.tag == 90 {
+            // 'Z': ReadyForQuery
+            return PgConn{ sock: sock, open: true }
+        } else if f.tag == 69 {
+            // 'E': ErrorResponse
+            net.close(sock)
+            return error(parse_error_body(f.body))
+        }
+        // Ignore 'S' (ParameterStatus), 'K' (BackendKeyData), 'N' (NoticeResponse)
+    }
+    return error("pg: unexpected end of startup")
+}
+
+/// Executes a parameterized SQL query using PostgreSQL Extended Query Protocol
+/// (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`).
+fn (c: mut PgConn) query(sql: str, params: []PgValue) -> PgRows! {
+    if !c.open || c.sock < 0 {
+        return error("pg: connection is closed")
+    }
+    // 1. Parse ('P'): stmt="", query=sql\0, int16 num_param_types=0
+    var parse_b: []byte = []
+    push_cstr(mut parse_b, "")
+    push_cstr(mut parse_b, sql)
+    push_i16(mut parse_b, 0)
+    send_frame(c.sock, 80, parse_b)?
+
+    // 2. Bind ('B'): portal="", stmt="", int16 nfmt=0 (text), int16 nparams, [len, bytes]..., int16 nresfmt=0 (text)
+    var bind_b: []byte = []
+    push_cstr(mut bind_b, "")
+    push_cstr(mut bind_b, "")
+    push_i16(mut bind_b, 0)
+    push_i16(mut bind_b, params.len())
+    for p in params {
+        if let txt = value_wire_text(p) {
+            push_i32(mut bind_b, txt.len())
+            push_str(mut bind_b, txt)
+        } else {
+            push_i32(mut bind_b, -1)
+        }
+    }
+    push_i16(mut bind_b, 0)
+    send_frame(c.sock, 66, bind_b)?
+
+    // 3. Describe ('D'): 'P' (portal) + ""\0
+    var desc_b: []byte = []
+    push_u8(mut desc_b, 80)
+    push_cstr(mut desc_b, "")
+    send_frame(c.sock, 68, desc_b)?
+
+    // 4. Execute ('E'): portal=""\0, max_rows=0 (unlimited)
+    var exec_b: []byte = []
+    push_cstr(mut exec_b, "")
+    push_i32(mut exec_b, 0)
+    send_frame(c.sock, 69, exec_b)?
+
+    // 5. Sync ('S'): empty payload
+    var sync_b: []byte = []
+    send_frame(c.sock, 83, sync_b)?
+
+    var cols: []str = []
+    var rows: []PgRow = []
+    var tag = ""
+    var err_msg = ""
+
+    for {
+        let f = read_frame(c.sock)?
+        if f.tag == 84 {
+            // 'T': RowDescription
+            cols = []
+            let ncols = read_i16_be(f.body, 0)
+            var pos = 2
+            for ci in 0..ncols {
+                let end = read_cstr_end(f.body, pos)
+                cols.push(bytes_to_str(f.body, pos, end - pos))
+                // Skip NUL + table_oid(4) + attr_num(2) + type_oid(4) + type_size(2) + type_mod(4) + fmt(2) = 19 bytes
+                pos = end + 19
+            }
+        } else if f.tag == 68 {
+            // 'D': DataRow
+            let ncols = read_i16_be(f.body, 0)
+            var pos = 2
+            var vals: []?str = []
+            for ci in 0..ncols {
+                let flen = read_i32_be(f.body, pos)
+                pos += 4
+                if flen < 0 {
+                    vals.push(none)
+                } else {
+                    vals.push(bytes_to_str(f.body, pos, flen))
+                    pos += flen
+                }
+            }
+            rows.push(PgRow{ cols: cols.clone(), values: vals })
+        } else if f.tag == 67 {
+            // 'C': CommandComplete
+            let end = read_cstr_end(f.body, 0)
+            tag = bytes_to_str(f.body, 0, end)
+        } else if f.tag == 69 {
+            // 'E': ErrorResponse (keep draining until ReadyForQuery 'Z')
+            err_msg = parse_error_body(f.body)
+        } else if f.tag == 90 {
+            // 'Z': ReadyForQuery
+            if err_msg != "" {
+                return error(err_msg)
+            }
+            return PgRows{ items: rows, pos: 0, tag: tag }
+        }
+    }
+    return PgRows{ items: rows, pos: 0, tag: tag }
+}
+
+/// Executes a statement and returns the number of affected rows.
+fn (c: mut PgConn) exec(sql: str, params: []PgValue) -> int! {
+    let rs = c.query(sql, params)?
+    return rs.rows_affected()
+}
+
+/// Executes a query expected to return at least one row, returning the first row.
+fn (c: mut PgConn) query_one(sql: str, params: []PgValue) -> PgRow! {
+    let rs = c.query(sql, params)?
+    if rs.items.len() == 0 {
+        return error("pg: no rows returned")
+    }
+    return rs.items[0].clone()
+}
+
+/// Begins a transaction with automatic RAII rollback on drop if not committed.
+fn (c: mut PgConn) begin() -> PgTx! {
+    if !c.open || c.sock < 0 {
+        return error("pg: connection is closed")
+    }
+    c.exec("BEGIN", [])?
+    let sock = c.sock
+    c.sock = -1
+    c.open = false
+    return PgTx{ sock: sock, active: true }
+}
+
+// ------------------------------------------------------------------ transactions (RAII)
+
+struct PgTx {
+    sock: int
+    active: bool
+}
+
+fn (tx: mut PgTx) drop() {
+    if tx.active && tx.sock >= 0 {
+        var tmp = PgConn{ sock: tx.sock, open: true }
+        let _ = tmp.exec("ROLLBACK", []) or err { 0 }
+        tmp.close()
+        tx.active = false
+        tx.sock = -1
+    }
+}
+
+fn (tx: mut PgTx) query(sql: str, params: []PgValue) -> PgRows! {
+    if !tx.active || tx.sock < 0 {
+        return error("pg: transaction is already finished")
+    }
+    var tmp = PgConn{ sock: tx.sock, open: true }
+    let res = tmp.query(sql, params)
+    tmp.open = false
+    tmp.sock = -1
+    return res
+}
+
+fn (tx: mut PgTx) exec(sql: str, params: []PgValue) -> int! {
+    if !tx.active || tx.sock < 0 {
+        return error("pg: transaction is already finished")
+    }
+    var tmp = PgConn{ sock: tx.sock, open: true }
+    let res = tmp.exec(sql, params)
+    tmp.open = false
+    tmp.sock = -1
+    return res
+}
+
+fn (tx: mut PgTx) commit() -> PgConn! {
+    if !tx.active || tx.sock < 0 {
+        return error("pg: transaction is already finished")
+    }
+    var conn = PgConn{ sock: tx.sock, open: true }
+    tx.active = false
+    tx.sock = -1
+    conn.exec("COMMIT", [])?
+    return conn
+}
+
+fn (tx: mut PgTx) rollback() -> PgConn! {
+    if !tx.active || tx.sock < 0 {
+        return error("pg: transaction is already finished")
+    }
+    var conn = PgConn{ sock: tx.sock, open: true }
+    tx.active = false
+    tx.sock = -1
+    conn.exec("ROLLBACK", [])?
+    return conn
+}
+
+// ------------------------------------------------------------------ connection pool
+
+struct PgPool {
+    url: str
+    idle: chan[PgConn]
+}
+
+/// Creates a bounded, thread-safe connection pool backed by a buffered channel.
+pub fn pool(url: str, max_conns: int) -> PgPool! {
+    let cap = if max_conns < 1 { 1 } else { max_conns }
+    let ch = chan[PgConn](cap)
+    for i in 0..cap {
+        let c = connect(url)?
+        ch <- c
+    }
+    return PgPool{ url: url, idle: ch }
+}
+
+fn (p: PgPool) acquire() -> PgConn! {
+    if let c = <-p.idle {
+        return c
+    }
+    return error("pg: pool is closed")
+}
+
+fn (p: PgPool) release(conn: own PgConn) {
+    if conn.open {
+        p.idle <- conn
+    }
+}
+
+fn (p: PgPool) close() {
+    p.idle.close()
+    for c in p.idle {
+        var conn = c
+        conn.close()
+    }
+}
+
+// ------------------------------------------------------------------ fluent query builder (gopsql/psql style)
+
+struct SqlQuery {
+    sql: str
+    params: []PgValue
+}
+
+/// Rewrites `$?` placeholders into `$N` starting from `start_idx` (just like gopsql/psql).
+fn renumber_placeholders(expr: str, start_idx: int) -> str {
+    var out = ""
+    var next_n = start_idx
+    var i = 0
+    for i < expr.len() {
+        if i + 1 < expr.len() && expr.byte(i) == 36 && expr.byte(i + 1) == 63 {
+            out += "${next_n}"
+            next_n += 1
+            i += 2
+        } else {
+            out += expr.slice(i, i + 1)
+            i += 1
+        }
+    }
+    return out
+}
+
+struct SelectQuery {
+    table: str
+    cols: []str
+    joins: []str
+    wheres: []str
+    params: []PgValue
+    groups: []str
+    orders: []str
+    limit_n: int
+    offset_n: int
+}
+
+/// Starts a fluent SELECT query on `table` (gopsql/psql style).
+pub fn from(table: str) -> SelectQuery {
+    return SelectQuery{ table: table, limit_n: -1, offset_n: -1 }
+}
+
+fn (q: own SelectQuery) columns(cols: own []str) -> SelectQuery {
+    var r = q
+    r.cols = cols
+    return r
+}
+
+fn (q: own SelectQuery) join(table: str, on: str) -> SelectQuery {
+    var r = q
+    r.joins.push("JOIN {table} ON {on}")
+    return r
+}
+
+fn (q: own SelectQuery) left_join(table: str, on: str) -> SelectQuery {
+    var r = q
+    r.joins.push("LEFT JOIN {table} ON {on}")
+    return r
+}
+
+fn (q: own SelectQuery) where_eq(col: str, val: own PgValue) -> SelectQuery {
+    var r = q
+    let idx = r.params.len() + 1
+    r.wheres.push("{col} = ${idx}")
+    r.params.push(val)
+    return r
+}
+
+fn (q: own SelectQuery) where_op(col: str, op: str, val: own PgValue) -> SelectQuery {
+    var r = q
+    let idx = r.params.len() + 1
+    r.wheres.push("{col} {op} ${idx}")
+    r.params.push(val)
+    return r
+}
+
+fn (q: own SelectQuery) where_raw(expr: str, args: own []PgValue) -> SelectQuery {
+    var r = q
+    let start_idx = r.params.len() + 1
+    r.wheres.push(renumber_placeholders(expr, start_idx))
+    for a in own args {
+        r.params.push(a)
+    }
+    return r
+}
+
+fn (q: own SelectQuery) group_by(cols: own []str) -> SelectQuery {
+    var r = q
+    r.groups = cols
+    return r
+}
+
+fn (q: own SelectQuery) order_by(col: str, desc: bool) -> SelectQuery {
+    var r = q
+    let dir = if desc { "DESC" } else { "ASC" }
+    r.orders.push("{col} {dir}")
+    return r
+}
+
+fn (q: own SelectQuery) limit(n: int) -> SelectQuery {
+    var r = q
+    r.limit_n = n
+    return r
+}
+
+fn (q: own SelectQuery) offset(n: int) -> SelectQuery {
+    var r = q
+    r.offset_n = n
+    return r
+}
+
+fn (q: SelectQuery) to_sql() -> SqlQuery {
+    let sel = if q.cols.len() == 0 { "*" } else { q.cols.join(", ") }
+    var sql = "SELECT {sel} FROM {q.table}"
+    if q.joins.len() > 0 {
+        sql += " " + q.joins.join(" ")
+    }
+    if q.wheres.len() > 0 {
+        sql += " WHERE " + q.wheres.join(" AND ")
+    }
+    if q.groups.len() > 0 {
+        sql += " GROUP BY " + q.groups.join(", ")
+    }
+    if q.orders.len() > 0 {
+        sql += " ORDER BY " + q.orders.join(", ")
+    }
+    if q.limit_n >= 0 {
+        sql += " LIMIT {q.limit_n}"
+    }
+    if q.offset_n >= 0 {
+        sql += " OFFSET {q.offset_n}"
+    }
+    return SqlQuery{ sql: sql, params: q.params.clone() }
+}
+
+fn (q: SelectQuery) all(conn: mut PgConn) -> PgRows! {
+    let built = q.to_sql()
+    return conn.query(built.sql, built.params)
+}
+
+fn (q: SelectQuery) one(conn: mut PgConn) -> PgRow! {
+    let built = q.to_sql()
+    return conn.query_one(built.sql, built.params)
+}
+
+// ------------------------------------------------------------------ INSERT builder
+
+struct InsertQuery {
+    table: str
+    permitted: []str
+    cols: []str
+    params: []PgValue
+    returning_cols: []str
+}
+
+/// Starts a fluent INSERT query on `table` (with optional `.permit(...)` mass-assignment guard).
+pub fn insert(table: str) -> InsertQuery {
+    return InsertQuery{ table: table }
+}
+
+fn col_permitted(permitted: []str, col: str) -> bool {
+    if permitted.len() == 0 {
+        return true
+    }
+    for p in permitted {
+        if p == col {
+            return true
+        }
+    }
+    return false
+}
+
+fn (q: own InsertQuery) permit(cols: own []str) -> InsertQuery {
+    var r = q
+    r.permitted = cols
+    return r
+}
+
+fn (q: own InsertQuery) set(col: str, val: own PgValue) -> InsertQuery {
+    var r = q
+    if col_permitted(r.permitted, col) {
+        r.cols.push(col)
+        r.params.push(val)
+    }
+    return r
+}
+
+fn (q: own InsertQuery) returning(cols: own []str) -> InsertQuery {
+    var r = q
+    r.returning_cols = cols
+    return r
+}
+
+fn (q: InsertQuery) to_sql() -> SqlQuery {
+    var phs: []str = []
+    for i in 0..q.params.len() {
+        let idx = i + 1
+        phs.push("${idx}")
+    }
+    let cols_s = q.cols.join(", ")
+    let phs_s = phs.join(", ")
+    var sql = "INSERT INTO {q.table} ({cols_s}) VALUES ({phs_s})"
+    if q.returning_cols.len() > 0 {
+        sql += " RETURNING " + q.returning_cols.join(", ")
+    }
+    return SqlQuery{ sql: sql, params: q.params.clone() }
+}
+
+fn (q: InsertQuery) exec(conn: mut PgConn) -> int! {
+    let built = q.to_sql()
+    return conn.exec(built.sql, built.params)
+}
+
+fn (q: InsertQuery) one(conn: mut PgConn) -> PgRow! {
+    let built = q.to_sql()
+    return conn.query_one(built.sql, built.params)
+}
+
+// ------------------------------------------------------------------ UPDATE builder
+
+struct UpdateQuery {
+    table: str
+    permitted: []str
+    sets: []str
+    wheres: []str
+    params: []PgValue
+    returning_cols: []str
+}
+
+pub fn update(table: str) -> UpdateQuery {
+    return UpdateQuery{ table: table }
+}
+
+fn (q: own UpdateQuery) permit(cols: own []str) -> UpdateQuery {
+    var r = q
+    r.permitted = cols
+    return r
+}
+
+fn (q: own UpdateQuery) set(col: str, val: own PgValue) -> UpdateQuery {
+    var r = q
+    if col_permitted(r.permitted, col) {
+        let idx = r.params.len() + 1
+        r.sets.push("{col} = ${idx}")
+        r.params.push(val)
+    }
+    return r
+}
+
+fn (q: own UpdateQuery) where_eq(col: str, val: own PgValue) -> UpdateQuery {
+    var r = q
+    let idx = r.params.len() + 1
+    r.wheres.push("{col} = ${idx}")
+    r.params.push(val)
+    return r
+}
+
+fn (q: own UpdateQuery) where_raw(expr: str, args: own []PgValue) -> UpdateQuery {
+    var r = q
+    let start_idx = r.params.len() + 1
+    r.wheres.push(renumber_placeholders(expr, start_idx))
+    for a in own args {
+        r.params.push(a)
+    }
+    return r
+}
+
+fn (q: own UpdateQuery) returning(cols: own []str) -> UpdateQuery {
+    var r = q
+    r.returning_cols = cols
+    return r
+}
+
+fn (q: UpdateQuery) to_sql() -> SqlQuery {
+    var sql = "UPDATE {q.table} SET " + q.sets.join(", ")
+    if q.wheres.len() > 0 {
+        sql += " WHERE " + q.wheres.join(" AND ")
+    }
+    if q.returning_cols.len() > 0 {
+        sql += " RETURNING " + q.returning_cols.join(", ")
+    }
+    return SqlQuery{ sql: sql, params: q.params.clone() }
+}
+
+fn (q: UpdateQuery) exec(conn: mut PgConn) -> int! {
+    let built = q.to_sql()
+    return conn.exec(built.sql, built.params)
+}
+
+// ------------------------------------------------------------------ DELETE builder
+
+struct DeleteQuery {
+    table: str
+    wheres: []str
+    params: []PgValue
+    returning_cols: []str
+}
+
+pub fn delete_from(table: str) -> DeleteQuery {
+    return DeleteQuery{ table: table }
+}
+
+fn (q: own DeleteQuery) where_eq(col: str, val: own PgValue) -> DeleteQuery {
+    var r = q
+    let idx = r.params.len() + 1
+    r.wheres.push("{col} = ${idx}")
+    r.params.push(val)
+    return r
+}
+
+fn (q: own DeleteQuery) where_raw(expr: str, args: own []PgValue) -> DeleteQuery {
+    var r = q
+    let start_idx = r.params.len() + 1
+    r.wheres.push(renumber_placeholders(expr, start_idx))
+    for a in own args {
+        r.params.push(a)
+    }
+    return r
+}
+
+fn (q: own DeleteQuery) returning(cols: own []str) -> DeleteQuery {
+    var r = q
+    r.returning_cols = cols
+    return r
+}
+
+fn (q: DeleteQuery) to_sql() -> SqlQuery {
+    var sql = "DELETE FROM {q.table}"
+    if q.wheres.len() > 0 {
+        sql += " WHERE " + q.wheres.join(" AND ")
+    }
+    if q.returning_cols.len() > 0 {
+        sql += " RETURNING " + q.returning_cols.join(", ")
+    }
+    return SqlQuery{ sql: sql, params: q.params.clone() }
+}
+
+fn (q: DeleteQuery) exec(conn: mut PgConn) -> int! {
+    let built = q.to_sql()
+    return conn.exec(built.sql, built.params)
+}

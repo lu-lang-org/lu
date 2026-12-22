@@ -30,7 +30,10 @@ fn main() -> ! {
         }
         "init" => {
             let name = if args.len() >= 2 { args[1] } else { "app" }
-            init_lu_mod(name)?
+            init_lu_pkg(name)?
+        }
+        "pkg" => {
+            pkg_command(args)?
         }
         "lex" => {
             let path = one_path(args)
@@ -281,7 +284,7 @@ fn front(path: str, wasm: bool) -> Front! {
             }
         }
         var added = false
-        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing", "std/log", "std/filepath", "std/iter", "std/fs", "std/fake", "std/mem"] {
+        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing", "std/log", "std/filepath", "std/iter", "std/fs", "std/fake", "std/mem", "std/net"] {
             var needed = false
             for i in imports {
                 if i == module || i.starts_with("{module}/") {

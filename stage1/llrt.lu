@@ -291,8 +291,11 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("sock_open", "lu_sock_open", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_accept", "lu_sock_accept", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_write", "lu_sock_write", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("sock_write_bytes", "lu_sock_write_bytes", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
         rt_fn("sock_read_until", "lu_sock_read_until", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_read_n", "lu_sock_read_n", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_read_bytes", "lu_hl_sock_read_bytes", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("md5_hex", "lu_md5_hex", RtTy.Str, [RtTy.Str], false),
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
@@ -576,6 +579,14 @@ fn shim_helpers() -> []str {
     c.push("    uint8_t *items = 0;\n")
     c.push("    int64_t n = 0;\n")
     c.push("    bool ok = lu_fs_read_bytes(path, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_sock_read_bytes(int64_t fd, int64_t max, void *list, lu_error *err) \{\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_sock_read_bytes(fd, max, &items, &n, err);\n")
     c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
     c.push("    lu_free(items);\n")
     c.push("    return ok;\n")

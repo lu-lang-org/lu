@@ -17,7 +17,7 @@ const FFI = 6
 const RELEASE = 7
 
 fn is_socket_native(name: str) -> bool {
-    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "write" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
+    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "read_bytes" || name == "write" || name == "write_bytes" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
 }
 
 fn is_sys_fs_read_native(name: str) -> bool {
@@ -250,6 +250,35 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
                     note: note,
                     note_at: es.site.span.start
                 })
+            }
+        }
+    }
+    // Enforce capability grants (`allow [...]`) declared per dependency in `lu.pkg`.
+    for key in order {
+        if let dep = program.fn_dep.get(key) {
+            if let grants = program.dep_allows.get(dep) {
+                let effects = reach.get(key) ?? []
+                for effect in 0..7 {
+                    for es in effects {
+                        if es.effect != effect {
+                            continue
+                        }
+                        var allowed = false
+                        for g in grants {
+                            if g == "*" || effect_allowed_by(effect, Capability{ kind: g, arg: none, span: es.site.span }) {
+                                allowed = true
+                            }
+                        }
+                        if !allowed {
+                            diags.push(Diagnostic{
+                                message: "package `{dep}` may {effect_doing(effect)}, which is not allowed by its `lu.pkg` grant",
+                                help: "add `{effect_capability(effect)}` to `allow [...]` for `{dep}` in `lu.pkg`",
+                                start: es.site.span.start,
+                                end: es.site.span.end
+                            })
+                        }
+                    }
+                }
             }
         }
     }

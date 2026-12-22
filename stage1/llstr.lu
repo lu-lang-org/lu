@@ -194,11 +194,21 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     tail = ", ptr {vp}"
                 } else if name == "write" {
                     rt = "sock_write"
+                } else if name == "write_bytes" {
+                    let lp = g.gep_at(Ty.List(Ty.U8), ops[1].v, 0)
+                    let dp = g.gep_at(Ty.List(Ty.U8), ops[1].v, 2)
+                    let len = g.val("load i64, ptr {lp}")
+                    let data = g.val("load ptr, ptr {dp}")
+                    args = ["i64 {ops[0].v}", "ptr {data}", "i64 {len}"]
+                    rt = "sock_write_bytes"
                 } else if name == "read_until" {
                     rt = "sock_read_until"
                     tail = ", ptr {vp}"
                 } else if name == "read_n" {
                     rt = "sock_read_n"
+                    tail = ", ptr {vp}"
+                } else if name == "read_bytes" {
+                    rt = "sock_read_bytes"
                     tail = ", ptr {vp}"
                 } else if name == "durable_open" {
                     tail = ", ptr {vp}"
@@ -209,7 +219,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
             let fp = g.gep_at(sig.ret, out, 0)
             g.store(fp, "i8", flag)
             // Blocking I/O is a cancellation point: a cancelled task leaves here.
-            if key == "http.get" || key == "http.post" || name == "accept" || name == "write" || name == "read_until" || name == "read_n" {
+            if key == "http.get" || key == "http.post" || name == "accept" || name == "write" || name == "write_bytes" || name == "read_until" || name == "read_n" || name == "read_bytes" {
                 g.pan_check()
             }
             return out

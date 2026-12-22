@@ -1,0 +1,42 @@
+// js: no, the program has `drop` methods, which JavaScript cannot run (mem_handles.lu has none)
+// An item of a pool or an arena is dropped once: `with` lends it, `take` hands it
+// to the caller, and only `cloned` makes a second value.
+import "std/mem"
+
+struct Res {
+    name: str
+}
+
+fn (r: mut Res) drop() {
+    print("drop {r.name}")
+}
+
+fn main() {
+    var pool: Pool[Res] = mem.pool()
+    let a = pool.alloc(Res{ name: "a" })
+    let b = pool.alloc(Res{ name: "b" })
+    let c = pool.alloc(Res{ name: "c" })
+    let size = pool.with(a, fn(r: Res) -> int {
+        print("with {r.name}")
+        return r.name.len()
+    })
+    print(size ?? -1)
+    print("free a")
+    print(pool.free(a))
+    print(pool.free(a))
+    if let taken = pool.take(b) {
+        print("took {taken.name}")
+    }
+    print("after take")
+    if let second = pool.cloned(c) {
+        print("cloned {second.name}")
+    }
+    print("after clone")
+    var arena: Arena[Res] = mem.arena()
+    let d = arena.alloc(Res{ name: "d" })
+    print(arena.set(d, Res{ name: "e" }))
+    arena.reset()
+    print("after reset")
+    let f = arena.alloc(Res{ name: "f" })
+    print("end")
+}

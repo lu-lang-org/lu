@@ -116,7 +116,16 @@ fn instantiate_sig(m: MethodSig, env: map[str]Ty) -> MethodSig {
     for p in m.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
     }
-    return MethodSig{ recv_mode: m.recv_mode, type_params: m.type_params.clone(), params: params, ret: subst(m.ret, env) }
+    // The bounds of the method's own type parameters can name the interface's.
+    var type_params: []TypeParamInfo = []
+    for p in m.type_params {
+        var bounds: []Ty = []
+        for bound in p.bounds {
+            bounds.push(subst(bound, env))
+        }
+        type_params.push(TypeParamInfo{ name: p.name.clone(), bounds: bounds })
+    }
+    return MethodSig{ recv_mode: m.recv_mode, type_params: type_params, params: params, ret: subst(m.ret, env) }
 }
 
 /// Whether two method signatures match, as an interface requires: same

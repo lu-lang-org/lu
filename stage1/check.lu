@@ -855,11 +855,116 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
             if !same_sig(found, wanted) {
                 return "its method `{show_sig(im.name, found)}` does not match `{show_sig(im.name, wanted)}`"
             }
+            // Callers only know the bounds the interface declares, so the method
+            // cannot ask for more (it may ask for less).
+            var bound_env: map[str]Ty = {}
+            for j in 0..recv_n {
+                if j < decl.type_params.len() {
+                    bound_env.set(decl.type_params[j].name, type_args(t)[j].clone())
+                }
+            }
+            for j in 0..want_own {
+                bound_env.set(decl.type_params[recv_n + j].name, Ty.Param(im.sig.type_params[j].name))
+            }
+            for j in 0..want_own {
+                for bound in decl.type_params[recv_n + j].bounds {
+                    let asked = subst(bound, bound_env)
+                    if !c.bound_given(asked, wanted.type_params[j].bounds, 0) {
+                        return "its method `{im.name}` requires `{im.sig.type_params[j].name}: {show(asked)}`, which `{iface_name}` does not"
+                    }
+                }
+            }
         } else {
             return "it has no method `{im.name}`"
         }
     }
     return none
+}
+
+/// Whether a type parameter with the bounds `given` also meets the bound `asked`.
+/// Interfaces are structural: what counts is that the methods of `asked` are
+/// among those of `given`, under whatever names the interfaces have.
+fn (c: Checker) bound_given(asked: Ty, given: []Ty, depth: int) -> bool {
+    var name = ""
+    var args: []Ty = []
+    match asked {
+        Iface(n, a) => {
+            name = n
+            args = a.clone()
+        }
+        // Not a bound: that is already reported.
+        _ => {
+            return true
+        }
+    }
+    // Every type can be cloned, and `Ordered` and `Hash` include `Eq`.
+    if name == "Clone" {
+        return true
+    }
+    for bound in given {
+        if same(bound, asked) {
+            return true
+        }
+        match bound {
+            Iface(other, other_args) => {
+                if name == "Eq" && (other == "Ordered" || other == "Hash") {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_builtin_bound(name) {
+        return false
+    }
+    let asked_info = c.info.interfaces.get(name) ?? InterfaceInfo{}
+    for im in asked_info.methods {
+        let wanted = c.iface_method(name, args, im.name) ?? im.sig.clone()
+        var found = false
+        for bound in given {
+            match bound {
+                Iface(other, other_args) => {
+                    if let have = c.iface_method(other, other_args, im.name) {
+                        found = found || c.method_given(wanted, have, depth)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the method `have` of one bound does for the method `wanted` of
+/// another: the same signature, asking no more of its own type parameters.
+fn (c: Checker) method_given(wanted: MethodSig, have: MethodSig, depth: int) -> bool {
+    // Interfaces can name each other in the bounds of their methods: deep down,
+    // what is being proved is taken as given.
+    if depth > 8 {
+        return true
+    }
+    if wanted.type_params.len() != have.type_params.len() {
+        return false
+    }
+    var rename: map[str]Ty = {}
+    for i in 0..have.type_params.len() {
+        rename.set(have.type_params[i].name, Ty.Param(wanted.type_params[i].name))
+    }
+    let renamed = instantiate_sig(have, rename)
+    if !same_sig(renamed, wanted) {
+        return false
+    }
+    for i in 0..renamed.type_params.len() {
+        for bound in renamed.type_params[i].bounds {
+            if !c.bound_given(bound, wanted.type_params[i].bounds, depth + 1) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 /// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or an
@@ -879,7 +984,7 @@ fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
         if is_builtin_bound(name) {
             return Ty.Iface(name, [])
         }
-        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) {
+        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) && !c.alias_exprs.has(name) {
             c.error_help("unknown bound `{name}`", bound.span, "a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`")
             return Ty.Bad
         }
@@ -4379,6 +4484,20 @@ fn (c: Checker) deep_untrusted(t: Ty, visiting: mut []str) -> bool {
     }
 }
 
+/// Whether the struct is an opaque handle of the standard library, which only
+/// the library makes and looks into: it has a field named `opaque__...`, a name
+/// that user code cannot declare. No literal, no field access, no JSON form.
+fn (c: Checker) is_opaque(name: str) -> bool {
+    if let info = c.info.structs.get(name) {
+        for f in info.fields {
+            if f.name.starts_with("opaque__") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// Why a type has no JSON form, if it has none.
 fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
     return match t {
@@ -4412,6 +4531,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
             }
         }
         Struct(name, args) => {
+            if c.is_opaque(name) {
+                return "`{name}` is an opaque handle of the standard library, which cannot be written or read as JSON"
+            }
             var seen = false
             for v in visiting {
                 if same(v, t) {
@@ -4561,6 +4683,10 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
     }
     match base_ty {
         Struct(name, args) => {
+            if field.starts_with("opaque__") && field_span.start < c.std_from {
+                c.error_help("the fields of the handle `{name}` are private to the standard library", field_span, "keep the handle as it was given, and use its methods")
+                return Ty.Bad
+            }
             if let t = c.info.field_of(base_ty, field) {
                 return if is_untrusted(given_ty) { make_untrusted(t.clone()) } else { t }
             }
@@ -5358,6 +5484,29 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     // generic method on a bounded type parameter `T: Iface`): they are solved
     // from the arguments, as for a generic function.
     if c.own_methods && !untrusted_recv {
+        // A generic method of an interface value: there is no such value. Where
+        // one was converted, that is already reported, and nothing else is said.
+        if let gm = c.iface_generic_method(recv_ty.clone()) {
+            var calls_generic = false
+            if let raw = c.method_sig(recv_ty, method) {
+                calls_generic = raw.type_params.len() > 0
+            }
+            if calls_generic {
+                var reported = false
+                for d in c.diags {
+                    if d.message.contains("has generic method `{gm}` and cannot be used as a value") {
+                        reported = true
+                    }
+                }
+                if !reported {
+                    c.error_help("interface `{show(recv_ty.clone())}` has generic method `{gm}` and cannot be used as a value", span, "use it as a generic bound instead: `fn f[T: {show(recv_ty.clone())}](x: T)`")
+                }
+                for a in args {
+                    c.check_value(a.e, none)
+                }
+                return Ty.Bad
+            }
+        }
         if let tn = type_name(recv_ty) {
             if let raw = c.info.method(tn, method) {
                 if raw.type_params.len() > type_args(recv_ty).len() {
@@ -6108,6 +6257,14 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
         return Ty.Bad
     }
     var info = c.info.structs.get(name) ?? StructInfo{}
+    // An opaque handle means something only as the standard library made it.
+    if c.is_opaque(name) && span.start < c.std_from {
+        c.error_help("a `{name}` cannot be written as a literal", span, "it is an opaque handle: the standard library function that owns it makes one (`alloc`, for a `Slot`)")
+        for given in fields {
+            c.check_value(given.value, none)
+        }
+        return Ty.Bad
+    }
     if info.params.len() == 0 && type_args.len() > 0 {
         c.error_help("`{name}` is not generic", span, "write `{name}\{ ... \}`")
     }

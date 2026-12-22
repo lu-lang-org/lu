@@ -1,0 +1,23 @@
+// error: its method `f` requires `U: Show`, which `M` does not
+
+interface Show {
+    fn show() -> str
+}
+
+interface M {
+    fn f[U](x: U) -> str
+}
+
+struct A {}
+
+fn (a: A) f[U: Show](x: U) -> str {
+    return x.show()
+}
+
+fn run[T: M](t: T) -> str {
+    return t.f(1)
+}
+
+fn main() {
+    print(run(A{}))
+}

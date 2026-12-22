@@ -1,0 +1,34 @@
+// Tasks behind an interface value are fine while nothing clones it.
+
+import "std/iter"
+
+fn job(n: int) -> int {
+    return n
+}
+
+fn jobs() -> []Task[int] {
+    var ts: []Task[int] = []
+    for i in 0..3 {
+        ts.push(spawn job(i))
+    }
+    return ts
+}
+
+fn main() {
+    var it = iter.of(jobs())
+    for {
+        if let t = it.next() {
+            print("{t.wait()}")
+        } else {
+            break
+        }
+    }
+    var s = iter.seq(iter.of(jobs()))
+    for t in s {
+        print("{t.wait()}")
+    }
+    // Another instance of the same interface may be cloned.
+    var n = iter.of([4])
+    var m = n.clone()
+    print("{n.next() ?? 0} {m.next() ?? 0}")
+}

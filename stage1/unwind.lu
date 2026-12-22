@@ -221,6 +221,14 @@ fn may_run_drop(info: Info, t: Ty, seen: map[str]bool) -> bool {
         List(item) => may_run_drop(info, item, seen)
         Map(key, value) => may_run_drop(info, key, seen) || may_run_drop(info, value, seen)
         Optional(inner) => may_run_drop(info, inner, seen)
+        Array(len, item) => may_run_drop(info, item, seen)
+        Tuple(items) => {
+            var any = false
+            for it in items {
+                any = any || may_run_drop(info, it, seen)
+            }
+            any
+        }
         Untrusted(inner) => may_run_drop(info, inner, seen)
         Result(value, err) => may_run_drop(info, value, seen) || may_run_drop(info, err, seen)
         Handle(kind, inner) => may_run_drop(info, inner, seen)

@@ -140012,6 +140012,17 @@ error: `http.upgrade` is not available in the browser
   = help: the program has no `fn browser()`, so all of it runs in JavaScript
 
 2 errors found
+=== tests/run/http_fetch.lu (exit 1)
+--- stderr
+error: `http.serve_n` is not available in the browser
+  --> tests/run/http_fetch.lu:18:9
+  = help: the program has no `fn browser()`, so all of it runs in JavaScript
+
+error: `http.fetch` is not available in the browser
+  --> tests/run/http_fetch.lu:8:13
+  = help: the program has no `fn browser()`, so all of it runs in JavaScript
+
+2 errors found
 === tests/run/http_half_close.lu (exit 1)
 --- stderr
 error: `os.run` is not available in the browser
@@ -176378,7 +176389,7 @@ function f_Ui__void(l_tag_45) {
 }
 
 function f_Http__response(l_status_49, l_content_type_50, l_body_51) {
-    return ({ status: l_status_49, headers: new Map(), body: l_body_51, content_type: l_content_type_50, events: null, chunks: null, websocket: null });
+    return ({ status: l_status_49, headers: new Map([["content-type", l_content_type_50]]), body: l_body_51, content_type: "", events: null, chunks: null, websocket: null });
 }
 
 function c_T5Email(v) { return { from: v.from, subject: v.subject, score: v.score, tags: c_Ls(v.tags) }; }

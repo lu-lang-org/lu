@@ -1,5 +1,6 @@
 // js: no, serves HTTP/2
 // wasm: no, serves HTTP/2
+// env: PORT=$PORT
 // M43: native HTTP/2 (RFC 9113) — h2c prior knowledge, h2 over TLS 1.3 ALPN,
 // POST request bodies, and chunked streaming over HTTP/2 DATA frames, verified
 // against real curl/nghttp2.
@@ -29,14 +30,15 @@ fn handle(req: Request) -> Response {
 }
 
 fn main() -> ! {
+    let port = (os.env("PORT") ?? "18971").parse_int() ?? 18971
     // 1. Cleartext HTTP/2 (h2c prior knowledge)
     let h2c = spawn {
-        http.serve_h2c("127.0.0.1:18971", handle) or err {}
+        http.serve_h2c("127.0.0.1:{port}", handle) or err {}
     }
     time.sleep(200)
-    let _ = os.run("curl", ["-sS", "--retry", "10", "--retry-connrefused", "--retry-delay", "0", "--http2-prior-knowledge", "-w", "\n", "http://127.0.0.1:18971/hello"])?
-    let _ = os.run("curl", ["-sS", "--http2-prior-knowledge", "-X", "POST", "-d", "payload", "-w", "\n", "http://127.0.0.1:18971/echo"])?
-    let _ = os.run("curl", ["-sS", "--http2-prior-knowledge", "-w", "\n", "http://127.0.0.1:18971/stream"])?
+    let _ = os.run("curl", ["-sS", "--retry", "10", "--retry-connrefused", "--retry-delay", "0", "--http2-prior-knowledge", "-w", "\n", "http://127.0.0.1:{port}/hello"])?
+    let _ = os.run("curl", ["-sS", "--http2-prior-knowledge", "-X", "POST", "-d", "payload", "-w", "\n", "http://127.0.0.1:{port}/echo"])?
+    let _ = os.run("curl", ["-sS", "--http2-prior-knowledge", "-w", "\n", "http://127.0.0.1:{port}/stream"])?
 
     // 2. HTTP/2 over TLS 1.3 via ALPN ("h2")
     let dir = fs.make_temp_dir(fs.temp_dir(), "lu-m43-")?
@@ -48,11 +50,11 @@ fn main() -> ! {
         return error("openssl cert generation failed")
     }
     let h2s = spawn {
-        http.serve_tls("127.0.0.1:18972", cert, key, handle) or err {}
+        http.serve_tls("127.0.0.1:{port + 10000}", cert, key, handle) or err {}
     }
     time.sleep(200)
-    let _ = os.run("curl", ["-sS", "-k", "--retry", "10", "--retry-connrefused", "--retry-delay", "0", "--http2", "-w", "\n", "https://127.0.0.1:18972/hello"])?
-    let _ = os.run("curl", ["-sS", "-k", "--http2", "-X", "POST", "-d", "tls-h2", "-w", "\n", "https://127.0.0.1:18972/echo"])?
+    let _ = os.run("curl", ["-sS", "-k", "--retry", "10", "--retry-connrefused", "--retry-delay", "0", "--http2", "-w", "\n", "https://127.0.0.1:{port + 10000}/hello"])?
+    let _ = os.run("curl", ["-sS", "-k", "--http2", "-X", "POST", "-d", "tls-h2", "-w", "\n", "https://127.0.0.1:{port + 10000}/echo"])?
 
     h2c.cancel()
     h2s.cancel()

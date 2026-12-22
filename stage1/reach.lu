@@ -280,7 +280,7 @@ fn native_problems(program: Program, info: Info) -> []Diagnostic {
 /// processes, no sockets and no way to load a library, and the HTTP client and
 /// server use sockets.
 fn wasm_unavailable(what: str) -> bool {
-    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_send_bytes", "sys.ws_recv_bytes", "sys.ws_close", "sys.tls_server_ctx", "sys.tls_accept", "sys.tls_connect", "sys.net_resolve_host", "sys.udp_bind", "sys.udp_send_to", "sys.udp_recv_from"], what) || wasm_missing_library(what) != ""
+    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.read_some", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_send_bytes", "sys.ws_recv_bytes", "sys.ws_close", "sys.tls_server_ctx", "sys.tls_accept", "sys.tls_connect", "sys.net_resolve_host", "sys.udp_bind", "sys.udp_send_to", "sys.udp_recv_from"], what) || wasm_missing_library(what) != ""
 }
 
 /// What a built-in function needs that WebAssembly does not have, or "".

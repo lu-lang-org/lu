@@ -76,6 +76,9 @@ struct Expanded {
     /// Where each instantiated function or method was first asked for, by
     /// its name in `program` (methods: `Type.method`).
     origins: map[str]Origin
+    /// Each instantiated type and function: the name it has in `program`, and
+    /// `name[args]`, as messages say it.
+    names: map[str]str
 }
 
 /// Where a generic function was first instantiated.
@@ -241,7 +244,12 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
                 m.items.push(Item.Import(path, span))
             }
             TypeAlias(a) => {
-                m.items.push(Item.TypeAlias(a.clone()))
+                // The generic declarations are gone: name the instance.
+                var ty = a.ty.clone()
+                if let t = m.info.aliases.get(a.name) {
+                    ty = m.type_expr_of(t, a.ty.span)
+                }
+                m.items.push(Item.TypeAlias(TypeAliasDecl{ name: a.name, name_span: a.name_span, ty: ty, span: a.span }))
             }
             Interface(i) => {
                 if i.type_params.len() == 0 {
@@ -260,7 +268,9 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
         }
         let request = m.queue[m.next].clone()
         m.next += 1
+        let queued = m.queue.len()
         m.instantiate(request)
+        m.inherit_origin(request, queued)
         if m.runaway != "" {
             break
         }
@@ -268,7 +278,37 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
     if m.runaway != "" {
         return Expanded{ program: Program{}, error: m.runaway }
     }
-    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), dep_allows: program.dep_allows.clone(), fn_dep: program.fn_dep.clone(), method_type_args: program.method_type_args.clone() }, hints: m.hints, origins: m.origins.clone() }
+    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), dep_allows: program.dep_allows.clone(), fn_dep: program.fn_dep.clone(), method_type_args: program.method_type_args.clone() }, hints: m.hints, origins: m.origins.clone(), names: instance_names(m.queue) }
+}
+
+/// What `from` asked for (the requests from `queued` on) without a call to
+/// name, as a method behind an interface value, comes from where `from` does.
+fn (m: mut Mono) inherit_origin(from: Request, queued: int) {
+    let at = m.origins.get(request_key(from))
+    if let origin = at {
+        for i in queued..m.queue.len() {
+            let key = request_key(m.queue[i])
+            if !m.origins.has(key) {
+                m.origins.set(key, Origin{ label: origin.label, at: origin.at })
+            }
+        }
+    }
+}
+
+fn instance_names(requests: []Request) -> map[str]str {
+    var names: map[str]str = {}
+    for r in requests {
+        if r.method == "" {
+            names.set(mangle_name(r.name, r.args), instance_label(r.name, r.args))
+        }
+    }
+    return names
+}
+
+/// The name the checker gives the code a request expands.
+fn request_key(r: Request) -> str {
+    let name = mangle_name(r.name, r.args)
+    return if r.method == "" { name } else { "{name}.{r.method}" }
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.
@@ -1159,9 +1199,9 @@ fn (m: mut Mono) variant_base(e: Expr, base: Expr, env: map[str]Ty) -> Expr {
         TypePath(n, args) => n
         _ => ""
     }
-    var concrete = name
-    if m.generic_enums.has(name) {
-        concrete = m.request(name, m.args_of(e.id, env), false)
+    var concrete = m.info.aliased(name)
+    if m.generic_enums.has(concrete) {
+        concrete = m.request(concrete, m.args_of(e.id, env), false)
     }
     return Expr{ id: m.fresh_id(), kind: ExprKind.Ident(concrete), span: base.span }
 }
@@ -1307,9 +1347,9 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             }
         }
         StructLit(name, type_args, fields) => {
-            var concrete = name
-            if m.generic_structs.has(name) {
-                concrete = m.request(name, m.args_of(e.id, env), false)
+            var concrete = m.info.aliased(name)
+            if m.generic_structs.has(concrete) {
+                concrete = m.request(concrete, m.args_of(e.id, env), false)
             }
             var out: []FieldInit = []
             for f in fields {

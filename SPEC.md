@@ -266,7 +266,22 @@ for x in it { }          // any iterator: a type with fn mut next() -> ?T
 let label = if score > 50 { "pass" } else { "fail" }
 ```
 
-`defer` runs a statement when the enclosing function returns, in reverse order.
+`defer` runs a statement when the enclosing **block** ends, however it is left (its end, `return`, `break`, `continue`, `?`, or a panic that unwinds a task), in reverse order.
+
+```lu
+for path in paths {
+    let lock = acquire(path)
+    defer release(lock)      // at the end of this iteration
+    process(path)?           // also when this leaves
+}
+```
+
+- A block's deferred statements run **before** the locals declared before them are dropped, so they can use them.
+- The value of a `return`, or of a block, is computed **before** the deferred statements run: a `defer` that changes a copy-type variable does not change the value already given.
+- From the `defer` line to the end of its block, a local that the deferred statement mentions and that is not a copy type **cannot be moved**: not by assignment, to an `own` parameter, by `return`, as the value of the block, or into a task. It can still be borrowed and modified. To give the value away, clone it.
+- A pending `defer` **borrows** what it mentions, until the block ends. For a `match` or `if let` binding that is the place the binding points into: reassigning it, changing it through `mut`, or moving it is an error. A binding of a copy type with no heap data (`int`, `bool`) is a copy and borrows nothing. A local that owns its value can be reassigned or changed (but not moved), and the deferred statement sees what it holds when the block ends.
+- A deferred statement runs **at most once**. One that panics is not run again: in a task, the panic unwinds it like any other, running the statements deferred before it. If it panics while the task is already unwinding, the program ends with both messages, as for a `drop`.
+- A panic in `main` and `os.exit` end the program without running deferred statements, on every backend.
 
 ---
 
@@ -351,7 +366,7 @@ What can be moved:
 
 - **Variables the function owns:** `let` and `var` variables, `own` parameters, the variables of `for x in own list`, and `or err` / `catch err` bindings.
 - **Fields of an owned variable**, one at a time: `let items = bag.items` moves `bag.items`, and the rest of `bag` stays usable (but not `bag` as a whole).
-- **Bindings of a match on an owned value**, which move that part of it: `match tree { Node(l, v, r) => ... size(l) }`. A match on a temporary (`match parse(s) { ... }`) owns its bindings.
+- **Bindings of a match on an owned value**, which move that part of it: `match tree { Node(l, v, r) => ... size(l) }`. A match on a temporary (`match parse(s) { ... }`) owns its bindings. A branch that moves something out of a binding this way cannot also move the whole value (`if let a = c { if k { sink(c) } else { eat(a) } }` is an error).
 
 What cannot be moved, only borrowed (clone it to keep a copy):
 
@@ -374,7 +389,11 @@ let t = user.tags.clone() // ok anywhere
 let n = user.name         // ok: `str` is a copy type
 ```
 
-Slicing produces a borrowed view, usable only where a borrow is allowed: `total(nums[1..3])`.
+Slicing a list, `nums[1..3]`, makes a **new list** that owns clones of the items in that range; it can be kept, moved and changed like any other list. So the items must be cloneable without saying so: a list whose items hold a `Task` cannot be sliced, and neither can one whose items have a `drop` method (it would run again for each copy). Slicing a `str` shares its buffer (§4).
+
+A `Task` is waited for once, so nothing may duplicate it: `clone()`, a slice, and the methods that give copies (`get`, `values`, `filter`, `find`) are errors on any type that holds one, also inside a generic instance; such a value cannot be an interface value (which `clone()` copies; a generic instance may make one of an interface type that the program never clones, as `iter.of(tasks)` does), and a closure that escapes cannot capture it (it keeps a copy).
+
+A value with a `drop` method is different: `clone()`, and a closure that escapes and captures it, make copies, and `drop` runs once for each of them.
 
 ### Loops
 
@@ -383,6 +402,8 @@ for item in list { }          // read borrow of each element
 for mut item in list { }      // mutable borrow, `list` must be `var`
 for item in own list { }      // consumes the list, `item` is owned
 ```
+
+The same three forms work on a fixed-size array `[N]T`. `for mut` lends one item at a time with `mut`, so until the loop ends the body **cannot use the iterated place at all**: not read it, borrow it, move it or change it, directly or through a closure or a binding that is part of it. Use the loop variable, or take what the body needs (the length, another item) before the loop. A tuple or an array has value semantics: assigning, storing or passing one never lets two places see each other's changes.
 
 ### Iterators
 
@@ -589,7 +610,7 @@ if ready {
 // end of scope: b, a
 ```
 
-`defer` statements run when the function returns, before its locals are dropped, so a deferred statement can still use them.
+The `defer` statements of a block run when the block ends, before the locals declared before them are dropped, so a deferred statement can still use them; those locals cannot be moved in between (§5).
 
 Drops run at **every** way out of a scope: the end of a block, `return`, `break`, `continue`, a `?`, and the handlers of `or` and `catch`. A value that was moved on some paths only is dropped only on the paths where it was not moved (the compiler keeps a drop flag for it).
 
@@ -960,7 +981,9 @@ A panic in a spawned task ends **that task only**. Nothing inside the task can c
 - Every runtime panic counts (an index out of bounds, an integer overflow, a send on a closed channel, a poisoned Mutex), and so does `panic(msg)`.
 - A task that was cancelled (§9, "Cancellation") unwinds the same way; `join()` and `wait()` say "task cancelled" instead of "task panicked", and nobody reports it.
 
-What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (the C and LLVM backends crash, as any native program does; give a deep recursion a thread of its own and a bigger stack with care); and the panics of the WebAssembly scheduler.
+What stays an abort: a panic in `main`; a panic in a `drop` that runs during unwinding; running out of stack in a native build (on macOS and Linux the C and LLVM backends print `panic: stack overflow` and end the program with 101, from `main` or from a task); and the panics of the WebAssembly scheduler.
+
+A native task has 64 MiB of stack (reserved address space: only the pages it uses take memory). `LU_TASK_STACK_KB` changes it, from 256 to 65536; any other value ends the program with a message when it starts a task.
 
 The backends differ in these ways:
 
@@ -2458,6 +2481,7 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | `std/io` | `read_line()` | `?str` from stdin, without the newline; `none` at end of input |
 | | `write(text)` | writes to stdout without a newline |
 | | `eprint(text)` | writes a line to stderr |
+| | `flush()` | sends what was written to whoever reads stdout: through a pipe it is otherwise buffered |
 | `std/time` | `sleep(ms)` | pauses the task (a cancellation point, §9) |
 | | `now_ms()` | `int`, milliseconds since 1970 |
 | `std/task` | `cancelled()` | `bool`: whether this task was asked to stop (§9, "Cancellation"); `false` in `main` |
@@ -2575,13 +2599,24 @@ fn main() -> ! {
 ```
 
 - `Request`: `method`, `path` (without the query), `query` (decoded), `headers` (names in lower case), `body`, and `socket` (the connection).
-- `Response`: `status`, `headers`, `body`, and optionally `events` (server-sent events) or `websocket`.
-- `WebSocket`: `send(text) -> !`, `receive() -> ?str!` (`none` once closed; pings are answered), `close()`.
+- `Response`: `status`, `headers`, `body`, and optionally `events` (server-sent events), `chunks` (a streamed body, as `http.stream(status, content_type, chunks)` makes) or `websocket`.
+- `WebSocket`: `send(text) -> !`, `receive() -> ?str!` (`none` once closed; pings are answered), `send_bytes(data) -> !`, `receive_bytes() -> ?[]byte!`, `close()`.
 - `http.serve_n(addr, count, handler) -> !` serves `count` connections, waits for them to finish and returns, closing the listener: a server that ends, for tests and one-shot tools.
-- `std/http` serves HTTP/1.1 without TLS, one request per connection. Listening and connecting need `net("<host>")` inside a limited function.
-- A handler that panics answers `500` (`internal server error`, and the panic on stderr); the socket is closed, the connection is given back, and the server goes on. The handler of each request runs in a task of its own.
-- Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` (chunked requests get a `400`). Header names and values with line breaks are dropped from a `Response`, and the server writes `content-length` and `connection` itself.
-- A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. Binary messages close the connection (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
+- `std/http` serves HTTP/1.1; `http.serve_tls(addr, cert_path, key_path, handler)` serves the same over TLS, or HTTP/2 to a client that asks for it. Listening and connecting need `net("<host>")` inside a limited function.
+- **Connections.** Each connection has a task of its own, which reads, runs the handler and writes, so a slow client or handler does not hold up another. An HTTP/1.1 connection is kept alive and takes one request after another, in order, until the client sends `Connection: close` (alone or in a list) or a request is bad; an HTTP/1.0 connection closes after one, and so does one that answered with events, chunks or a WebSocket. A connection that has not sent a whole request 30 seconds after the last one ended (or after it opened) is closed. Cancelling the task that serves cancels its connections.
+- Each request has a task, and so a cancel token, of its own: a connection that breaks while the handler runs cancels that request's handler and nothing an earlier request left running.
+- A handler that panics answers `500` (`internal server error`, and the panic on stderr); the socket is closed, the connection is given back, and the server goes on.
+- Limits: at most 1024 connections at once (others get a `503`), 30 seconds to send a request, a head of 64 KB and a body of 16 MB. Requests must be valid UTF-8 and carry a `content-length` or `transfer-encoding: chunked`. A request that is not strictly HTTP gets a `400` and the connection closes: a header name that is not a token (which covers a space before the colon and a folded line), a second `content-length` or `transfer-encoding`, both of them, any other transfer coding, badly framed chunks, or a bare CR, LF or NUL. In a `Response`, a header whose name is not a token or whose value has a control character is dropped, and the server writes `content-length`, `transfer-encoding` and `connection` itself. A `HEAD` request gets the headers and no body.
+- A `WebSocket` can only be used while it is open: on a server, until its handler returns, even through copies kept elsewhere. A binary message closes a connection read with `receive()` (`1003`), as do protocol errors (`1002`) and text that is not UTF-8 (`1007`).
+
+`http.fetch(method, url, body, headers) -> Response!` is the client over sockets (native only):
+
+- The URL is `http://` or `https://`, then `host[:port][/path][?query]`; an IPv6 address goes in brackets, and a `#fragment` is not sent. The method must be an HTTP token, and a URL with a space, a control character, a backslash or a user name is refused (`http.events` and `http.connect_ws` read URLs the same way, with `ws://` and `wss://` for the latter), so a URL cannot add a header or a second request.
+- Over TLS the server's certificate must be signed by a trusted authority and be for the host (or address) in the URL; otherwise the call fails before anything is sent, and nothing turns the check off. The authorities are the system's; `SSL_CERT_FILE` (a PEM file) or `SSL_CERT_DIR` replaces them, for example to trust a private one.
+- Caller headers need a token for a name and no control characters in the value, and `host`, `connection`, `content-length` and `transfer-encoding` are refused; `http.get` and `http.post` do the same with their `name: value` lines. A reply body that is not UTF-8 is an error in all three.
+- Any status is a `Response`. A reply that is not HTTP, or whose body is cut short or badly framed (`content-length`, chunk sizes), is an error. Interim `1xx` replies are skipped; `HEAD`, `204` and `304` have no body; the trailers of a chunked body are read and left out.
+- Limits: a head of 64 KB, a body of 16 MB, and 30 seconds for the whole exchange (less if a time budget has less left). Resolving the host name is not counted.
+- Like `http.get`, it returns plain text, not `Untrusted`; it needs `net("<host>")` inside a limited function, and untrusted data cannot go into it.
 
 ### The browser
 
@@ -2730,6 +2765,8 @@ A single `lu` binary, Go-style:
 | `lu run --wasm`, `lu build --wasm [-o out.wasm]` | Compile to WebAssembly (wasm32-wasip1) and run it with wasmtime (or Node's WASI), or write the `.wasm` |
 | `lu run --llvm`, `lu build --llvm [-o out]` | Compile through LLVM IR (with line tables and variables for debuggers) and run it, or write the binary |
 | `lu check [--wasm] module` | Check for errors only (`--wasm`: as a WebAssembly program, which cannot start processes or use sockets) |
+| `lu check --json [--wasm] module` | The same checks and exit code, with the errors as a JSON list (also when the module cannot be read) |
+| `lu lsp` | Language server over stdio: diagnostics of the open buffer (with its imports, read from disk), hover, definition and formatting. Positions are in UTF-16 code units; a file that does not parse is not formatted |
 | `lu caps module` | List what each function with `uses` and each tool may touch |
 | `lu emit-c module`, `lu emit-js module` | Print the generated C or JavaScript |
 | `lu emit-ll [--shim] module` | Print the generated LLVM IR (`--shim`: the C file it is linked with) |
@@ -2786,7 +2823,7 @@ A method that returns a value and has nothing scripted panics with `fake Store.g
 
 | Call | What it does |
 |---|---|
-| `fake.http(method, url, status, body)`, `fake.http_fail(method, url, message)` | A rule for `http.get`, `http.post` and the other requests: `method` and `url` may have `*` for any text. A status from 200 to 299 is the reply; any other is the error a server's answer gives (`HTTP 404 from <url>: <body>`); `http_fail` is a network failure (`request failed: <message>`). The newest rule that matches wins, and rules are not used up. |
+| `fake.http(method, url, status, body)`, `fake.http_fail(method, url, message)` | A rule for `http.get`, `http.post` and the other requests: `method` and `url` may have `*` for any text. A status from 200 to 299 is the reply; any other is the error a server's answer gives (`HTTP 404 from <url>: <body>`); `http_fail` is a network failure (`request failed: <message>`). `http.fetch` takes any status as its `Response`, with no headers. The newest rule that matches wins, and rules are not used up. |
 | `fake.requests()` | The requests the code made, in order, with `method`, `url` and `body`, answered or not. |
 | `fake.file(path, content)`, `fake.dir(path)`, `fake.written(path)` | Files. From the first one on, the file system of the test is only the fake's, for every operation of `std/fs`: `read_file`, `read_bytes`, `write_file`, `write_bytes`, `append_file`, `exists`, `list_dir` (sorted), `create_dir`, `create_dir_all`, `remove`, `remove_dir`, `remove_all`, `rename`, `copy_file`, `make_temp`, `make_temp_dir`, `metadata` and `link_metadata` (the fake has no links), and the `File` handles (`open`, `create`, `open_append` with `read_line`, `read_line_max`, `read`, `read_bytes`, `write`, `write_bytes`, `flush`, `sync`, `close`). What was not set up is missing, and writes stay in memory, where `fake.written` reads what the code wrote (`none` if it did not): so does anything that writes through `fs`, such as a `std/log` sink that appends to a file. Paths are read as `filepath.clean` reads them: `a//b`, `a/./b` and `a/c/../b` are `a/b`, a trailing `/` does not matter, `..` never goes above `/`, and `/` and `.` always exist. A directory is there if it was declared or has something inside it, and it stays when what was inside is removed. The errors are the real ones: a missing path, a file where a directory is needed (`list_dir` of a file, a write under a file), a directory where a file is needed (`read_file` of a directory, `remove` of one, with its note), `create_dir` of what exists, `remove_dir` of one that is not empty, `rename` to a missing directory. `make_temp` and `make_temp_dir` number their names in the test (`<dir>/<prefix>000000000001`, then `...02`), in a directory that the fake has (or the system's `fs.temp_dir()`, where nothing is created on the disk), and `metadata` gives the size and, as `modified_ms`, the time on the clock of the test when the file was set up or last written. The journals of `durable` runs are not covered: they stay real. |
 | `fake.run(program, exit_code, stdout)`, `fake.runs()` | A rule for `os.run` (`*` in the name matches any text), whose `stdout` goes to the output of the test; `runs()` has the program and the arguments of each run. |
@@ -3028,13 +3065,13 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M28 | Multi-module system, `pub` visibility, and `lu.mod` manifests (`stage1/modules.lu`): relative `./...` imports, `lu.mod` `require` dependencies, `lu init [name]`, compile-time `pub` visibility enforcement on module functions, and capability propagation across imported modules | Done |
 | M29 | Scoped `unsafe { ... }` blocks, `extern "C" fn` FFI declarations, and the `uses ffi` capability: compile-time FFI-safe type checking, mandatory `unsafe` blocks for `extern "C"` calls, zero-leak `str` <-> `const char *` marshaling in C11 and LLVM IR backends, and capability enforcement via `uses ffi` | Done |
 | M30 | Diagnostics and Language Server (`stage1/lsp.lu`): stable `E0xxx` diagnostic codes (`E0100` lex, `E0200` parse, `E0300` type, `E0400` ownership, `E0500` capabilities/taint/FFI), `lu check --json [--wasm] <path>` structured diagnostics, and `lu lsp` JSON-RPC 2.0 server over stdio supporting live diagnostics, hover, go-to-definition, and document formatting | Done |
-| M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and compact configurable task stacks (8 MiB default, configurable down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
+| M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and configurable task stacks (64 MiB reserved by default, down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
 | M32 | Competitive benchmark suite (`benchmarks/`): `fib(38)`, `sieve(1M)`, and `fanout(2000)` comparing Lu (C11 `-O2` and LLVM `-O2`) against C (`cc -O2`) via `benchmarks/run.sh` | Done |
 | M33 | Generators with `yield` (`stage1/gen.lu`): a `gen fn name(...) -> T` is checked as written and becomes a type with M26's `fn mut next() -> ?T`, whose body the expansion of generics writes with the types known (§6, "Generators"): locals keep their scopes, moves and drops, a half-run generator drops what is alive at its `yield` and runs its pending `defer`s, and generic, recursive and module-level generators work. The same on C11, LLVM IR, WebAssembly and JavaScript (there, without pending `defer`s). `tests/run/gen_same_as_fn.lu` and `tests/drops/gen_same_as_fn.lu` compare generators with the same bodies written as functions, stopped at every item | Done |
 | M34 | Approval timeouts (`std/ai`): `Agent.approval_timeout: ?Duration` composes with time budgets in `Approvals.Ai__answer`, atomically retiring expired approval tickets and denying timed-out tool calls without hanging across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M35 | Custom allocators (`std/mem`): safe generational `Arena[T]` with O(1) bulk `reset()`, free-list `Pool[T]` with generation-checked `Slot` handles, and 8-byte aligned contiguous `ByteArena` slab allocator with full RAII drops and parity across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M36 | Generic methods on interfaces (§16): interface declarations support method-level type parameters (`fn m[U](...)`) for static-dispatch generic bounds (`fn f[T: Iface]`) with alpha-equivalent signature conformance, full monomorphisation across all 4 backends, and compile-time object-safety diagnostics rejecting dynamic boxing of interfaces with generic methods | Done |
-| M37 | High-performance Thread-per-Core HTTP/1.1 server (`std/http`, `runtime/lu_rt.h`): native sharded `kqueue` (macOS/BSD) / `epoll` (Linux) N-worker reactor with 64-event batching and persistent Keep-Alive connections, zero-allocation `send()`/`writev()` response writer (`sys.http_write_fast`), per-fd single-syscall read buffering, 64-way cache-line-sharded allocation counter (`lu_live_shards`), 8-byte SWAR ASCII UTF-8 validation, O(1) length-dispatched header normalization, single shared client hang-up watchdog, and panic-isolated worker supervision — outperforming Go 1.26 + Fiber v2 and Rust 1.94 + Axum 0.8 on 128-concurrency HTTP/1.1 benchmarks with 2.5 MB peak RSS | Done |
+| M37 | High-performance Thread-per-Core HTTP/1.1 server (`std/http`, `runtime/lu_rt.h`): native sharded `kqueue` (macOS/BSD) / `epoll` (Linux) N-worker reactor with 64-event batching and persistent Keep-Alive connections, zero-allocation `send()`/`writev()` response writer (`sys.http_write_fast`), per-fd single-syscall read buffering, 64-way cache-line-sharded allocation counter (`lu_live_shards`), 8-byte SWAR ASCII UTF-8 validation, O(1) length-dispatched header normalization, single shared client hang-up watchdog, and panic-isolated worker supervision — outperforming Go 1.26 + Fiber v2 and Rust 1.94 + Axum 0.8 on 128-concurrency HTTP/1.1 benchmarks with 2.5 MB peak RSS. Superseded in part: handlers on the reactor's workers held up other connections, so `std/http` gives each connection a task of its own again (§ HTTP servers) and those benchmark figures no longer describe it | Done |
 | M38 | Core polish and `std/fs` completion: explicit type arguments on generic method calls (`x.m[T](a)`), poisoned `Mutex` inspection and recovery (`Mutex.is_poisoned()`, `Mutex.clear_poison()`), and `std/fs` `File.seek(offset, whence)`, `fs.chmod(path, mode)`, and atomic `fs.replace_file(path, text)` across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M39 | HTTP/1.1 streaming and binary WebSockets (`std/http`, `runtime/lu_rt.h`): incoming `Transfer-Encoding: chunked` request body decoding, outgoing chunked streaming responses via `http.stream(status, content_type, chunks: own chan[str])`, and RFC 6455 binary WebSocket frames (opcode 2) via `WebSocket.send_bytes([]byte)` and `WebSocket.receive_bytes() -> ?[]byte!` across C11 and LLVM IR | Done |
 | M40 | Native Lu Package System (`lu.pkg` + `lu.lock`, `stage1/modules.lu`, `stage1/caps.lu`): replaces `lu.mod` with Lu's own capability-gated manifest supporting versioned dependencies (`name = "source" @ "version" allow [...]`), local `replace { name => path(...) }` overrides, deterministic `lu.lock` content hashes, `lu pkg init|add|replace|lock|audit` CLI, transitive `std/*` loading for external packages, and compile-time supply-chain enforcement rejecting dependencies that use capabilities outside their `allow [...]` grant (defaulting to pure `allow []`) | Done |

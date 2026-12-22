@@ -1,0 +1,10 @@
+// error: cannot move `xs`, because a `defer` uses `xs` when the block ends
+fn eat(xs: own []int) {
+    print("{xs.len()}")
+}
+
+fn main() {
+    let xs = [1, 2]
+    defer print("{xs.len()}")
+    eat(xs)
+}

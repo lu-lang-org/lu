@@ -1,0 +1,76 @@
+// What a later `spawn` would take is dropped by a path that leaves before it.
+
+struct D {
+    n: str
+}
+
+fn (d: mut D) drop() {
+    print("drop {d.n}")
+}
+
+fn eat(d: own D) {
+    print("eat {d.n}")
+}
+
+fn call(early: bool) {
+    let a = D{ n: "a{1}" }
+    if early {
+        print("early")
+        return
+    }
+    let t = spawn eat(a)
+    t.wait()
+}
+
+fn block(early: bool) {
+    let a = D{ n: "b{1}" }
+    if early {
+        return
+    }
+    let t = spawn {
+        eat(a)
+    }
+    t.wait()
+}
+
+fn branch(spawned: bool) {
+    let a = D{ n: "c{1}" }
+    if spawned {
+        let t = spawn eat(a)
+        t.wait()
+    }
+    print("end")
+}
+
+fn nested() {
+    let a = D{ n: "n{1}" }
+    let t = spawn {
+        let u = spawn eat(a)
+        u.wait()
+    }
+    t.wait()
+}
+
+fn main() {
+    call(true)
+    print("--")
+    call(false)
+    print("--")
+    block(true)
+    print("--")
+    block(false)
+    print("--")
+    branch(true)
+    print("--")
+    branch(false)
+    print("--")
+    nested()
+    for i in 0..2 {
+        let a = D{ n: "l{i}" }
+        if i == 0 {
+            continue
+        }
+        let t = spawn eat(a)
+        t.wait()
+    }
+}

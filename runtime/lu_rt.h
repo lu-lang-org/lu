@@ -1662,6 +1662,10 @@ static void lu_fake_enter(lu_str name) {
  * it on every switch. "" is no key. The slot owns one count of the string. */
 static __thread lu_str lu_task_key_cur = {0};
 
+/* When (on `lu_now_ms`) the socket operations of this thread have to be done; 0: no limit.
+ * `sys.deadline` sets it, around one exchange (`http.fetch`). */
+static __thread int64_t lu_sock_until = 0;
+
 static void lu_task_key_set(lu_str key) {
     lu_str old = lu_task_key_cur;
     lu_task_key_cur = lu_str_retain(key);
@@ -2541,7 +2545,9 @@ static void lu_fake_push_locked(lu_fake *f, int64_t kind, lu_str a, lu_str b, lu
 
 /* The network: 0 nothing is faked (the real request runs), 1 answered (`out`), 2 failed (`err`, or a panic
  * that is recorded and `err` empty). The newest rule that matches wins. */
-static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_body, lu_str *out, lu_error *err) {
+/* The rule for a request, logging it: 0 nothing is faked, 1 a rule (`status`, and its `reply`,
+ * owned), 2 no rule may answer it (`err`, or a panic that is recorded and `err` empty). */
+static int lu_fake_http_rule(lu_str m, lu_str url, lu_str body, bool has_body, int64_t *status_out, lu_str *reply_out, lu_error *err) {
     lu_fake *f = lu_fake_cur();
     if (!f) return 0;
     if (lu_cancel_io()) {
@@ -2553,7 +2559,6 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
         *err = (lu_error){spent};
         return 2;
     }
-    lu_str m = {(const uint8_t *)method, (int64_t)strlen(method), NULL};
     bool found = false;
     int64_t status = 0;
     lu_str reply = {0};
@@ -2571,7 +2576,7 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
     if (!found) {
         if (lu_fake_real_ok(f, "net")) return 0;
         lu_buf d = {0};
-        lu_buf_cstr(&d, method);
+        lu_buf_raw(&d, m);
         lu_buf_cstr(&d, " ");
         lu_buf_raw(&d, url);
         lu_str detail = lu_buf_str(&d);
@@ -2580,6 +2585,19 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
         *err = (lu_error){0};
         return 2;
     }
+    *status_out = status;
+    *reply_out = reply;
+    return 1;
+}
+
+/* `http.get` and `http.post` under a fake: 0 nothing is faked (the real request runs),
+ * 1 answered (`out`), 2 failed (`err`). */
+static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_body, lu_str *out, lu_error *err) {
+    lu_str m = {(const uint8_t *)method, (int64_t)strlen(method), NULL};
+    int64_t status = 0;
+    lu_str reply = {0};
+    int rule = lu_fake_http_rule(m, url, body, has_body, &status, &reply, err);
+    if (rule != 1) return rule;
     lu_buf e = {0};
     if (status < 0) {
         lu_buf_cstr(&e, "request failed: ");
@@ -2600,6 +2618,36 @@ static int lu_fake_http(const char *method, lu_str url, lu_str body, bool has_bo
     lu_str_release(reply);
     *err = (lu_error){lu_buf_str(&e)};
     return 2;
+}
+
+/* `http.fetch` asks before it opens a socket: "" when nothing is faked, or "<status> <body>"
+ * (any status is an answer there). Capabilities are checked before a fake answers. */
+static bool lu_http_fake(lu_str method, lu_str url, lu_str body, lu_str *out, lu_error *err) {
+    lu_caps *denied = lu_caps_deny("net", url);
+    if (denied) {
+        *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
+        return false;
+    }
+    int64_t status = 0;
+    lu_str reply = {0};
+    *out = (lu_str){0};
+    int rule = lu_fake_http_rule(method, url, body, body.len > 0, &status, &reply, err);
+    if (rule == 0) return true;
+    if (rule == 2) return false;
+    lu_buf b = {0};
+    if (status < 0) {
+        lu_buf_cstr(&b, "request failed: ");
+        lu_buf_raw(&b, reply);
+        *err = (lu_error){lu_buf_str(&b)};
+    } else {
+        char code[24];
+        snprintf(code, sizeof code, "%lld ", (long long)status);
+        lu_buf_cstr(&b, code);
+        lu_buf_raw(&b, reply);
+        *out = lu_buf_str(&b);
+    }
+    lu_str_release(reply);
+    return status >= 0;
 }
 
 /* The files of a test that has fake ones are in memory, and only theirs: the operations are
@@ -5300,6 +5348,9 @@ static bool lu_io_read_line(lu_str *out) {
     return true;
 }
 
+/* `io.flush`: what was written reaches the reader now, also through a pipe. */
+static void lu_io_flush(void) { fflush(stdout); }
+
 static void lu_io_write(lu_str s) {
     if (s.len > 0) fwrite(s.ptr, 1, (size_t)s.len, stdout);
 }
@@ -6271,8 +6322,103 @@ static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 static int64_t lu_time_now_ms(void) { return lu_clock_ms(); }
 #endif
 
+/* ---------------------------------------------------------- stack overflow */
+/* A native stack that runs out faults on the guard below it. The handler runs on a
+ * stack of its own, says so and ends the program as a panic does; any other fault
+ * crashes as it always did. */
+#if !defined(LU_WASM) && (defined(__APPLE__) || defined(__linux__))
+#include <sys/resource.h>
+#define LU_HAVE_STACK_GUARD 1
+#define LU_SIGNAL_STACK (64 * 1024)
+#define LU_GUARD_BELOW ((uintptr_t)1 << 20)
+#define LU_GUARD_ABOVE ((uintptr_t)64 << 10)
+#ifdef __linux__
+extern int pthread_getattr_np(pthread_t thread, pthread_attr_t *attr);
+#endif
+
+/* The lowest address of this thread's stack. */
+static __thread uintptr_t lu_guard_low = 0;
+
+static void lu_overflow_handler(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    uintptr_t at = (uintptr_t)info->si_addr;
+    /* A signal that was sent (`kill`) has a code of its own, and no fault address. */
+    bool sent = info->si_code <= 0 || info->si_code == SI_USER || info->si_code == SI_QUEUE;
+    if (!sent && lu_guard_low && at >= lu_guard_low - LU_GUARD_BELOW && at < lu_guard_low + LU_GUARD_ABOVE) {
+        /* What was printed before must not be lost with the buffer. */
+        if (ftrylockfile(stdout) == 0) {
+            fflush(stdout);
+            funlockfile(stdout);
+        }
+        static const char message[] = "panic: stack overflow\n";
+        ssize_t written = write(2, message, sizeof message - 1);
+        (void)written;
+        _exit(LU_PANIC_EXIT);
+    }
+    /* Not ours: the default action, now. A signal that was sent does not happen again. */
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static bool lu_guard_on = false;
+
+/* Called on each thread that runs Lu code, with memory for its handler's stack. True if
+ * that memory is in use, and `lu_unguard_thread` has to be called before it goes. A thread
+ * that already has a stack for its signals (a sanitizer's) keeps it. */
+static bool lu_guard_thread(void *signal_stack, bool main_thread) {
+    stack_t current;
+    if (!lu_guard_on || sigaltstack(NULL, &current) != 0 || !(current.ss_flags & SS_DISABLE)) return false;
+#ifdef __APPLE__
+    uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+    size_t size = pthread_get_stacksize_np(pthread_self());
+    if (main_thread) {
+        struct rlimit limit;
+        if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY) size = (size_t)limit.rlim_cur;
+    }
+    lu_guard_low = top - size;
+#else
+    (void)main_thread;
+    pthread_attr_t attr;
+    void *low = NULL;
+    size_t size = 0;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return false;
+    if (pthread_attr_getstack(&attr, &low, &size) == 0) lu_guard_low = (uintptr_t)low;
+    pthread_attr_destroy(&attr);
+#endif
+    stack_t alternate;
+    memset(&alternate, 0, sizeof alternate);
+    alternate.ss_sp = signal_stack;
+    alternate.ss_size = LU_SIGNAL_STACK;
+    return sigaltstack(&alternate, NULL) == 0;
+}
+
+static void lu_unguard_thread(void) {
+    stack_t none;
+    memset(&none, 0, sizeof none);
+    none.ss_flags = SS_DISABLE;
+    none.ss_size = LU_SIGNAL_STACK; /* macOS wants a size even then */
+    sigaltstack(&none, NULL);
+}
+
+__attribute__((constructor)) static void lu_guard_init(void) {
+    static char signal_stack[LU_SIGNAL_STACK];
+    int faults[2] = {SIGSEGV, SIGBUS};
+    for (int i = 0; i < 2; i++) {
+        struct sigaction old, ours;
+        /* A sanitizer, or the program that embeds this one, has its own handler. */
+        if (sigaction(faults[i], NULL, &old) != 0 || old.sa_handler != SIG_DFL) continue;
+        memset(&ours, 0, sizeof ours);
+        ours.sa_sigaction = lu_overflow_handler;
+        ours.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        if (sigaction(faults[i], &ours, NULL) == 0) lu_guard_on = true;
+    }
+    lu_guard_thread(signal_stack, true);
+}
+#endif
+
 #if !defined(LU_WASM) && !defined(LU_WASM_TASKS)
-/* Elastic worker thread pool with compact task stacks (default 2 MiB instead of 64 MiB). */
+/* Elastic worker thread pool. A task's stack is reserved address space: only the
+ * pages it touches take memory. */
 #define LU_POOL_CAP 1024
 #define LU_POOL_MAX_IDLE 256
 
@@ -6287,14 +6433,25 @@ static int lu_pool_idle = 0;
 static size_t lu_task_stack_size(void) {
     const char *env = getenv("LU_TASK_STACK_KB");
     if (env && env[0] != '\0') {
-        long kb = atol(env);
-        if (kb >= 256 && kb <= 65536) return (size_t)kb << 10;
+        char *end = NULL;
+        long kb = strtol(env, &end, 10);
+        if (*end != '\0' || kb < 256 || kb > 65536) {
+            lu_abnormal_exit = 1;
+            fprintf(stderr, "fatal: LU_TASK_STACK_KB must be a number from 256 to 65536, not `%s`\n", env);
+            exit(LU_PANIC_EXIT);
+        }
+        return (size_t)kb << 10;
     }
-    return (size_t)8 << 20; /* 8 MiB default (8x smaller than 64 MiB; configurable via LU_TASK_STACK_KB) */
+    return (size_t)64 << 20;
 }
 
 static void *lu_pool_worker(void *first_arg) {
     lu_task_boot *boot = first_arg;
+#ifdef LU_HAVE_STACK_GUARD
+    /* At the top of this thread's stack, far from the end that overflows. */
+    char signal_stack[LU_SIGNAL_STACK];
+    bool guarded = lu_guard_thread(signal_stack, false);
+#endif
     for (;;) {
         if (boot) {
 #ifdef LU_UNWIND
@@ -6305,6 +6462,7 @@ static void *lu_pool_worker(void *first_arg) {
             lu_cancel_cur = NULL;
             lu_cancel_mask = 0;
 #endif
+            lu_sock_until = 0;
             lu_task_boot_run(boot);
             boot = NULL;
         }
@@ -6318,7 +6476,7 @@ static void *lu_pool_worker(void *first_arg) {
         }
         if (lu_pool_idle >= LU_POOL_MAX_IDLE) {
             pthread_mutex_unlock(&lu_pool_mu);
-            return NULL;
+            break;
         }
         lu_pool_idle++;
         struct timespec ts;
@@ -6341,8 +6499,13 @@ static void *lu_pool_worker(void *first_arg) {
             continue;
         }
         pthread_mutex_unlock(&lu_pool_mu);
-        return NULL;
+        break;
     }
+#ifdef LU_HAVE_STACK_GUARD
+    /* The signal stack goes with this thread's: nothing may still point at it. */
+    if (guarded) lu_unguard_thread();
+#endif
+    return NULL;
 }
 #endif
 
@@ -7606,6 +7769,27 @@ static void lu_shell_quote(lu_buf *b, lu_str s) {
     lu_buf_cstr(b, "'");
 }
 
+/* Whether a "Name: value" line of a request can be sent: the name is a token and not one of
+ * the framing headers, which curl writes itself, and there is no control character. */
+static bool lu_http_header_ok(lu_str h) {
+    int64_t colon = 0;
+    while (colon < h.len && h.ptr[colon] != ':') colon++;
+    if (colon == 0 || colon == h.len) return false;
+    for (int64_t i = 0; i < h.len; i++) {
+        uint8_t c = (uint8_t)h.ptr[i];
+        if ((c < 32 && c != '\t') || c == 127) return false;
+        if (i < colon && (c > 126 || c == 0 || c == ' ' || strchr("\"(),/;<=>?@[\\]{}\t", c))) return false;
+    }
+    static const char *const framing[] = {"host", "connection", "content-length", "transfer-encoding"};
+    for (int k = 0; k < 4; k++) {
+        if ((int64_t)strlen(framing[k]) != colon) continue;
+        int64_t i = 0;
+        while (i < colon && (h.ptr[i] | 32) == framing[k][i]) i++;
+        if (i == colon) return false;
+    }
+    return true;
+}
+
 /* `method` is "GET" or "POST"; `headers` are "Name: value" lines. */
 static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64_t nheaders, lu_str body, bool has_body,
                     lu_str *out, lu_error *err) {
@@ -7613,6 +7797,12 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     if (denied) {
         *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
         return false;
+    }
+    for (int64_t i = 0; i < nheaders; i++) {
+        if (!lu_http_header_ok(headers[i])) {
+            *err = lu_error_msg("a header must be `name: value`, without control characters, and cannot set the framing or the host: ", headers[i]);
+            return false;
+        }
     }
     {
         int faked = lu_fake_http(method, url, body, has_body, out, err);
@@ -7639,11 +7829,6 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     int64_t left_ms = lu_budget_left_ms();
     lu_buf hb = {0};
     for (int64_t i = 0; i < nheaders; i++) {
-        if (memchr(headers[i].ptr, '\n', (size_t)headers[i].len) || memchr(headers[i].ptr, '\r', (size_t)headers[i].len)) {
-            *err = lu_error_msg("a header cannot contain a line break: ", headers[i]);
-            lu_buf_free(&hb);
-            return false;
-        }
         lu_buf_raw(&hb, headers[i]);
         lu_buf_cstr(&hb, "\n");
     }
@@ -7794,6 +7979,11 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
         lu_buf_free(&res);
         return false;
     }
+    if (!lu_utf8_valid((const uint8_t *)content.ptr, content.len)) {
+        *err = lu_error_msg("the body is not valid UTF-8, from ", url);
+        lu_buf_free(&res);
+        return false;
+    }
     /* The answer is a part of the response buffer, which it now owns. */
     content.buf = lu_str_adopt(res.ptr, res.len).buf;
     *out = content;
@@ -7879,6 +8069,36 @@ static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
     return true;
 }
 
+/* From now on, the socket operations of this thread end within `ms` (0: no limit). The
+ * limit is on all of them together, so a peer that sends a byte now and then cannot
+ * outlast it. */
+static void lu_sock_deadline(int64_t ms) { lu_sock_until = ms > 0 ? lu_now_ms() + ms : 0; }
+
+#ifndef LU_WASM
+static int lu_sock_ready(int fd, short events);
+
+/* `connect`, ended by the deadline or a cancel when there is one. */
+static int lu_sock_connect(int fd, const struct sockaddr *addr, socklen_t len) {
+    if (!lu_sock_until && !lu_cancel_armed()) return connect(fd, addr, len);
+    int flags = fcntl(fd, F_GETFL, 0);
+    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    int rc = connect(fd, addr, len);
+    if (rc != 0 && errno == EINPROGRESS) {
+        int why = ETIMEDOUT;
+        if (lu_sock_ready(fd, POLLOUT) == 1) {
+            socklen_t wl = sizeof why;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &why, &wl) != 0) why = errno;
+        }
+        rc = why == 0 ? 0 : -1;
+        errno = why;
+    }
+    int saved = errno;
+    fcntl(fd, F_SETFL, flags);
+    errno = saved;
+    return rc;
+}
+#endif
+
 static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err) {
     lu_no_sigpipe();
     if (lu_sock_denied(addr, listening ? "listen on" : "connect to", err)) return false;
@@ -7928,7 +8148,7 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
             if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 1024) == 0) break;
         } else {
-            if (connect(s, a->ai_addr, a->ai_addrlen) == 0) {
+            if (lu_sock_connect(s, a->ai_addr, a->ai_addrlen) == 0) {
                 setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
                 break;
             }
@@ -7949,9 +8169,10 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 }
 
 #ifndef LU_WASM
-/* A task under a token waits for a socket in slices of 100 ms, so a cancel ends the wait.
- * 1: ready (or something the call itself reports), 0: cancelled (the cancel is recorded),
- * 2: the read timeout of the socket (`sys.timeout`) went by. */
+/* A task under a token or a deadline waits for a socket in slices of 100 ms or less, so a
+ * cancel or the deadline ends the wait. `lu_sock_ready` gives 1: ready (or something the call
+ * itself reports), 0: cancelled (the cancel is recorded), 2: the read timeout of the socket
+ * (`sys.timeout`) or the deadline (`sys.deadline`) went by. */
 #define LU_FD_BUFS_CAP 2048
 typedef struct {
     uint8_t *ptr;
@@ -7990,6 +8211,15 @@ typedef struct {
     void (*SSL_free)(void *);
     long (*SSL_ctrl)(void *, int, long, void *);
     void (*SSL_get0_alpn_selected)(const void *, const unsigned char **, unsigned int *);
+    /* Checking the server's certificate; the X509 ones live in libcrypto. */
+    void (*SSL_CTX_set_verify)(void *, int, void *);
+    int (*SSL_CTX_set_default_verify_paths)(void *);
+    int (*SSL_CTX_load_verify_locations)(void *, const char *, const char *);
+    void *(*SSL_get0_param)(void *);
+    long (*SSL_get_verify_result)(const void *);
+    int (*X509_VERIFY_PARAM_set1_host)(void *, const char *, size_t);
+    int (*X509_VERIFY_PARAM_set1_ip_asc)(void *, const char *);
+    const char *(*X509_verify_cert_error_string)(long);
 } lu_tls_api_t;
 
 static lu_tls_api_t lu_tls_api = {0};
@@ -8043,6 +8273,14 @@ static bool lu_tls_load(lu_error *err) {
             lu_tls_api.SSL_free = (void (*)(void *))dlsym(h, "SSL_free");
             lu_tls_api.SSL_ctrl = (long (*)(void *, int, long, void *))dlsym(h, "SSL_ctrl");
             lu_tls_api.SSL_get0_alpn_selected = (void (*)(const void *, const unsigned char **, unsigned int *))dlsym(h, "SSL_get0_alpn_selected");
+            lu_tls_api.SSL_CTX_set_verify = (void (*)(void *, int, void *))dlsym(h, "SSL_CTX_set_verify");
+            lu_tls_api.SSL_CTX_set_default_verify_paths = (int (*)(void *))dlsym(h, "SSL_CTX_set_default_verify_paths");
+            lu_tls_api.SSL_CTX_load_verify_locations = (int (*)(void *, const char *, const char *))dlsym(h, "SSL_CTX_load_verify_locations");
+            lu_tls_api.SSL_get0_param = (void *(*)(void *))dlsym(h, "SSL_get0_param");
+            lu_tls_api.SSL_get_verify_result = (long (*)(const void *))dlsym(h, "SSL_get_verify_result");
+            lu_tls_api.X509_VERIFY_PARAM_set1_host = (int (*)(void *, const char *, size_t))dlsym(h, "X509_VERIFY_PARAM_set1_host");
+            lu_tls_api.X509_VERIFY_PARAM_set1_ip_asc = (int (*)(void *, const char *))dlsym(h, "X509_VERIFY_PARAM_set1_ip_asc");
+            lu_tls_api.X509_verify_cert_error_string = (const char *(*)(long))dlsym(h, "X509_verify_cert_error_string");
             lu_tls_api.ok = lu_tls_api.TLS_server_method && lu_tls_api.TLS_client_method &&
                             lu_tls_api.SSL_CTX_new && lu_tls_api.SSL_new && lu_tls_api.SSL_set_fd &&
                             lu_tls_api.SSL_accept && lu_tls_api.SSL_connect &&
@@ -8128,6 +8366,25 @@ static void lu_tls_ctx_free(int64_t id) {
     if (ctx && lu_tls_api.SSL_CTX_free) lu_tls_api.SSL_CTX_free(ctx);
 }
 
+static void lu_sock_arm_slice_timeo(int fd, int64_t limit);
+
+/* `SSL_accept` or `SSL_connect`, resumed after each read slice until the socket's timeout
+ * or the deadline: a cancel or a peer that sends nothing ends it. */
+static bool lu_tls_handshake(int fd, void *ssl, int (*step)(void *)) {
+    bool sliced = lu_cancel_armed() || lu_sock_until;
+    int64_t limit = lu_fd_bufs[fd].timeout_ms;
+    if (sliced) lu_sock_arm_slice_timeo(fd, limit);
+    int64_t start = lu_now_ms();
+    for (;;) {
+        if (lu_cancel_io()) return false;
+        if (lu_sock_until && lu_now_ms() >= lu_sock_until) return false;
+        errno = 0;
+        if (step(ssl) == 1) return true;
+        if (!sliced || (errno != EAGAIN && errno != EWOULDBLOCK)) return false;
+        if (limit > 0 && lu_now_ms() - start >= limit) return false;
+    }
+}
+
 static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
     if (!lu_tls_load(err)) return false;
     if (fd < 0 || fd >= LU_FD_BUFS_CAP || ctx_id <= 0 || ctx_id >= LU_TLS_CTXS_CAP) {
@@ -8148,13 +8405,41 @@ static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
         return false;
     }
     lu_tls_api.SSL_set_fd(ssl, (int)fd);
-    if (lu_tls_api.SSL_accept(ssl) != 1) {
+    if (!lu_tls_handshake((int)fd, ssl, lu_tls_api.SSL_accept)) {
         lu_tls_api.SSL_free(ssl);
         *err = lu_error_msg("TLS handshake failed", (lu_str){0});
         return false;
     }
     lu_fd_bufs[fd].tls_ssl = ssl;
     return true;
+}
+
+/* Makes the client accept only a certificate that a trusted authority signed.
+   The authorities are the system's, or those in `SSL_CERT_FILE` and
+   `SSL_CERT_DIR` (read here because LibreSSL ignores them). */
+static bool lu_tls_trust(void *ctx) {
+    if (!lu_tls_api.SSL_CTX_set_verify || !lu_tls_api.SSL_CTX_set_default_verify_paths || !lu_tls_api.SSL_CTX_load_verify_locations) return false;
+    lu_tls_api.SSL_CTX_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, NULL);
+    const char *file = getenv("SSL_CERT_FILE");
+    const char *dir = getenv("SSL_CERT_DIR");
+    if (file && !*file) file = NULL;
+    if (dir && !*dir) dir = NULL;
+    if (file || dir) return lu_tls_api.SSL_CTX_load_verify_locations(ctx, file, dir) == 1;
+    return lu_tls_api.SSL_CTX_set_default_verify_paths(ctx) == 1;
+}
+
+/* Makes the client accept only a certificate for `host`, a name or an address. */
+static bool lu_tls_expect_host(void *ssl, const char *host) {
+    if (!*host || !lu_tls_api.SSL_ctrl || !lu_tls_api.SSL_get0_param || !lu_tls_api.X509_VERIFY_PARAM_set1_host || !lu_tls_api.X509_VERIFY_PARAM_set1_ip_asc) return false;
+    void *param = lu_tls_api.SSL_get0_param(ssl);
+    if (!param) return false;
+    struct in6_addr addr;
+    if (inet_pton(AF_INET, host, &addr) == 1 || inet_pton(AF_INET6, host, &addr) == 1) {
+        return lu_tls_api.X509_VERIFY_PARAM_set1_ip_asc(param, host) == 1;
+    }
+    /* Only names go in the SNI extension. */
+    lu_tls_api.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, (void *)host);
+    return lu_tls_api.X509_VERIFY_PARAM_set1_host(param, host, 0) == 1;
 }
 
 static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
@@ -8168,21 +8453,35 @@ static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
         *err = lu_error_msg("cannot create TLS client context", (lu_str){0});
         return false;
     }
+    if (!lu_tls_trust(ctx)) {
+        lu_tls_api.SSL_CTX_free(ctx);
+        *err = lu_error_msg("cannot load the trusted TLS certificates", (lu_str){0});
+        return false;
+    }
     void *ssl = lu_tls_api.SSL_new(ctx);
     lu_tls_api.SSL_CTX_free(ctx);
     if (!ssl) {
         *err = lu_error_msg("cannot create TLS session", (lu_str){0});
         return false;
     }
-    if (lu_tls_api.SSL_ctrl && host.len > 0) {
-        char *chost = lu_cstr(host);
-        lu_tls_api.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, chost);
-        lu_free(chost);
+    char *chost = lu_cstr(host);
+    bool named = strlen(chost) == (size_t)host.len && lu_tls_expect_host(ssl, chost);
+    lu_free(chost);
+    if (!named) {
+        lu_tls_api.SSL_free(ssl);
+        *err = lu_error_msg("cannot check a TLS certificate for ", host);
+        return false;
     }
     lu_tls_api.SSL_set_fd(ssl, (int)fd);
-    if (lu_tls_api.SSL_connect(ssl) != 1) {
+    if (!lu_tls_handshake((int)fd, ssl, lu_tls_api.SSL_connect)) {
+        long bad = lu_tls_api.SSL_get_verify_result ? lu_tls_api.SSL_get_verify_result(ssl) : 0;
         lu_tls_api.SSL_free(ssl);
-        *err = lu_error_msg("TLS client handshake failed", host);
+        if (bad != 0 && lu_tls_api.X509_verify_cert_error_string) {
+            const char *why = lu_tls_api.X509_verify_cert_error_string(bad);
+            *err = lu_error_msg("the server's TLS certificate is not trusted: ", (lu_str){.ptr = (uint8_t *)why, .len = (int64_t)strlen(why)});
+        } else {
+            *err = lu_error_msg("TLS client handshake failed: ", host);
+        }
         return false;
     }
     lu_fd_bufs[fd].tls_ssl = ssl;
@@ -8234,7 +8533,14 @@ static void lu_hangup_arm(int fd) {
     if (fd < 0 || fd >= LU_FD_BUFS_CAP) return;
     lu_fd_buf_t *fb = &lu_fd_bufs[fd];
     if (!fb->is_server_conn || !lu_cancel_self) return;
-    __atomic_store_n(&fb->watch_cancel, lu_cancel_self, __ATOMIC_RELEASE);
+    /* The watch holds the token: the watchdog may fire it after its task has ended. */
+    pthread_mutex_lock(&lu_hangup_mu);
+    if (fb->watch_cancel != lu_cancel_self) {
+        lu_cancel_release(fb->watch_cancel);
+        __atomic_add_fetch(&lu_cancel_self->rc, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&fb->watch_cancel, lu_cancel_self, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lu_hangup_mu);
     int cur_max = __atomic_load_n(&lu_hangup_max_fd, __ATOMIC_RELAXED);
     if (fd > cur_max) {
         pthread_mutex_lock(&lu_hangup_mu);
@@ -8268,7 +8574,7 @@ static void lu_sock_arm_slice_timeo(int fd, int64_t limit) {
 }
 
 static int lu_sock_ready(int fd, short events) {
-    if (!lu_cancel_armed()) return 1;
+    if (!lu_cancel_armed() && !lu_sock_until) return 1;
     int64_t limit = 0;
     if (events == POLLIN) {
         if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
@@ -8282,8 +8588,14 @@ static int lu_sock_ready(int fd, short events) {
     int64_t start = 0;
     for (;;) {
         if (lu_cancel_io()) return 0;
+        int slice = 100;
+        if (lu_sock_until) {
+            int64_t left = lu_sock_until - lu_now_ms();
+            if (left <= 0) return 2;
+            if (left < slice) slice = (int)left;
+        }
         struct pollfd p = {fd, events, 0};
-        int r = poll(&p, 1, 100);
+        int r = poll(&p, 1, slice);
         if (r > 0 || (r < 0 && errno != EINTR)) return 1;
         if (limit > 0) {
             if (start == 0) start = lu_now_ms();
@@ -8298,10 +8610,15 @@ static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
     if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
         void *ssl = lu_fd_bufs[fd].tls_ssl;
         int64_t limit = lu_fd_bufs[fd].timeout_ms;
-        if (lu_cancel_armed() && !lu_fd_bufs[fd].slice_timeo) lu_sock_arm_slice_timeo(fd, limit);
+        if ((lu_cancel_armed() || lu_sock_until) && !lu_fd_bufs[fd].slice_timeo) lu_sock_arm_slice_timeo(fd, limit);
         int64_t start = 0;
         for (;;) {
             if (lu_cancel_io()) return -2;
+            if (lu_sock_until && lu_now_ms() >= lu_sock_until) {
+                errno = EAGAIN;
+                return -1;
+            }
+            errno = 0; /* a connection cut without a TLS goodbye sets none */
             int r = lu_tls_api.SSL_read(ssl, buf, (int)(n > 65536 ? 65536 : n));
             if (r > 0) return (ssize_t)r;
             if (r == 0) return 0;
@@ -8316,9 +8633,15 @@ static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
             return -1;
         }
     }
-    if (!lu_cancel_armed()) return recv(fd, buf, n, flags);
-    if (fd < 0 || fd >= LU_FD_BUFS_CAP) {
+    if (!lu_cancel_armed() && !lu_sock_until) return recv(fd, buf, n, flags);
+    /* Under a deadline the wait is a `poll`, which looks at it between slices. */
+    if (lu_sock_until || fd < 0 || fd >= LU_FD_BUFS_CAP) {
         for (;;) {
+            /* A peer that never stops sending is held to the deadline too. */
+            if (lu_sock_until && lu_now_ms() >= lu_sock_until) {
+                errno = EAGAIN;
+                return -1;
+            }
             ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
             if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
             int ready = lu_sock_ready(fd, POLLIN);
@@ -8421,6 +8744,13 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
     if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
         void *ssl = lu_fd_bufs[fd].tls_ssl;
         int64_t done = 0;
+        if (lu_sock_until) {
+            /* A send that waits past the deadline fails. */
+            int64_t left = lu_sock_until - lu_now_ms();
+            if (left < 1) left = 1;
+            struct timeval tv = {(time_t)(left / 1000), (suseconds_t)((left % 1000) * 1000)};
+            setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        }
         while (done < data.len) {
             int chunk = (int)((data.len - done) > 65536 ? 65536 : (data.len - done));
             int n = lu_tls_api.SSL_write(ssl, data.ptr + done, chunk);
@@ -8434,16 +8764,18 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
     }
     int64_t done = 0;
     while (done < data.len) {
-        bool armed = lu_cancel_armed();
+        bool armed = lu_cancel_armed() || lu_sock_until != 0;
         ssize_t n = send((int)fd, data.ptr + done, (size_t)(data.len - done), armed ? MSG_DONTWAIT : 0);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (armed && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (lu_sock_ready((int)fd, POLLOUT) == 0) {
+                int ready = lu_sock_ready((int)fd, POLLOUT);
+                if (ready == 0) {
                     *err = (lu_error){0};
                     return false;
                 }
-                continue;
+                if (ready == 1) continue;
+                errno = ETIMEDOUT;
             }
             *err = lu_sock_error("cannot write to the connection", (lu_str){0});
             return false;
@@ -8492,6 +8824,55 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
         *got += r;
     }
     return true;
+#endif
+}
+
+/* What one receive gives, at most `max` bytes (and at most 64 KiB); "" once the peer has
+ * closed. */
+static bool lu_sock_read_some(int64_t fd, int64_t max, lu_str *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)fd;
+    (void)max;
+    (void)out;
+    (void)err;
+    lu_unavailable("sockets (http.serve, http.listen, connecting)");
+    return false;
+#else
+    uint8_t tmp[65536];
+    if (max < 1 || max > (int64_t)sizeof tmp) max = sizeof tmp;
+    /* What `read_until` received and did not give yet comes first. */
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+        int64_t avail = fb->len - fb->pos;
+        if (avail > 0) {
+            int64_t take = avail < max ? avail : max;
+            lu_str s = lu_str_new(take);
+            memcpy((uint8_t *)s.ptr, fb->ptr + fb->pos, (size_t)take);
+            fb->pos += take;
+            if (fb->pos == fb->len) fb->pos = fb->len = 0;
+            *out = s;
+            return true;
+        }
+    }
+    for (;;) {
+        ssize_t r = lu_sock_recv((int)fd, tmp, (size_t)max, 0);
+        if (r == -2) {
+            *err = (lu_error){0};
+            return false;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+            return false;
+        }
+        *out = (lu_str){0};
+        if (r > 0) {
+            lu_str s = lu_str_new(r);
+            memcpy((uint8_t *)s.ptr, tmp, (size_t)r);
+            *out = s;
+        }
+        return true;
+    }
 #endif
 }
 
@@ -10116,6 +10497,7 @@ static void lu_sock_close(int64_t fd) {
         __atomic_store_n(&fb->watch_state, 0, __ATOMIC_RELEASE);
         if (__atomic_load_n(&fb->watch_cancel, __ATOMIC_ACQUIRE)) {
             pthread_mutex_lock(&lu_hangup_mu);
+            lu_cancel_release(fb->watch_cancel);
             __atomic_store_n(&fb->watch_cancel, NULL, __ATOMIC_RELEASE);
             pthread_mutex_unlock(&lu_hangup_mu);
         }

@@ -1,0 +1,14 @@
+// error: type `Task[int]` has no method `clone`
+import "std/iter"
+
+fn job() -> int {
+    return 7
+}
+
+fn main() {
+    let s = Shared([spawn job()])
+    var a = iter.shared(s)
+    if let t = a.next() {
+        print("{t.wait()}")
+    }
+}

@@ -169,6 +169,13 @@ fn (c: Checker) may_mutate(e: Expr, path: []str) -> bool {
             }
             any
         }
+        Tuple(items) => {
+            var any = false
+            for x in items {
+                any = any || c.may_mutate(x, path)
+            }
+            any
+        }
         Map(entries) => {
             var any = false
             for entry in entries {
@@ -378,6 +385,13 @@ fn mentions(e: Expr, name: str) -> bool {
             any
         }
         List(items) => {
+            var any = false
+            for x in items {
+                any = any || mentions(x, name)
+            }
+            any
+        }
+        Tuple(items) => {
             var any = false
             for x in items {
                 any = any || mentions(x, name)
@@ -651,6 +665,13 @@ fn expr_breaks(e: Expr) -> bool {
         Index(base, index) => expr_breaks(base) || expr_breaks(index)
         Binary(op, left, right) => expr_breaks(left) || expr_breaks(right)
         List(items) => {
+            var any = false
+            for x in items {
+                any = any || expr_breaks(x)
+            }
+            any
+        }
+        Tuple(items) => {
             var any = false
             for x in items {
                 any = any || expr_breaks(x)

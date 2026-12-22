@@ -1,0 +1,16 @@
+// error: `Iter__List[Task[int]]` cannot be an interface value: it holds a `Task`
+import "std/iter"
+
+fn job() -> int {
+    return 7
+}
+
+fn main() {
+    var ts: []Task[int] = []
+    ts.push(spawn job())
+    var s = iter.of(ts)
+    var other = s.clone()
+    if let t = other.next() {
+        print("{t.wait()}")
+    }
+}

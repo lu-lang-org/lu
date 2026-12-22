@@ -37,6 +37,22 @@ function $panic(message, site) {
     throw new $Panic(message, site);
 }
 
+// Whether `e` ends the program without running deferred statements: a panic in
+// `main` aborts, and `os.exit` leaves at once. A panic in a task unwinds it.
+function $aborts(e) {
+    if (e instanceof $Exit) return true;
+    return ($cur === null || $cur === $mainTask) && (e instanceof $Panic || e instanceof RangeError);
+}
+
+// A deferred statement panicked while the task was already unwinding from
+// `first`: as in native code, the program ends there with both.
+function $double(e, first) {
+    if (!(e instanceof $Panic && first instanceof $Panic)) return e;
+    $err_out($panic_text("panic", e) + `\n  while unwinding from: ${first.message}` + (first.site ? `\n    at ${first.site}` : ""));
+    $end(101);
+    return new $Exit(101);
+}
+
 // --------------------------------------------------------------------- output
 
 let $line = ""; // what io.write wrote since the last line break, in the browser

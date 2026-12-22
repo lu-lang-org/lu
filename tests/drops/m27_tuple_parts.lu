@@ -1,0 +1,41 @@
+// Moving one item out of a tuple leaves the others to be dropped.
+
+struct D {
+    n: str
+}
+
+fn (d: mut D) drop() {
+    print("drop {d.n}")
+}
+
+fn eat(x: own D) {
+    print("eat {x.n}")
+}
+
+struct H {
+    t: (D, D)
+}
+
+fn main() {
+    for i in 0..2 {
+        var t = (D{ n: "a{i}" }, D{ n: "b{i}" })
+        eat(t.0)
+        if i == 1 {
+            t.0 = D{ n: "c{i}" }
+        }
+        print(t.1.n)
+    }
+    print("-- struct")
+    for i in 0..2 {
+        var h = H{ t: (D{ n: "h{i}" }, D{ n: "j{i}" }) }
+        eat(h.t.1)
+    }
+    print("-- nested")
+    for i in 0..2 {
+        let n = ((D{ n: "p{i}" }, D{ n: "q{i}" }), D{ n: "r{i}" })
+        if i == 0 {
+            eat((n.0).1)
+        }
+    }
+    print("-- end")
+}

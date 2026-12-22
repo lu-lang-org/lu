@@ -621,7 +621,7 @@ fn plan_moves(info: Info) -> MovePlan {
         }
         for t in site.captures {
             if t.moved {
-                plan.leaky.set(t.outer, true)
+                plan.flagged.set(t.outer, true)
             }
         }
     }
@@ -701,6 +701,9 @@ fn owned_rvalue(info: Info, e: Expr) -> bool {
         Propagate(inner) => true
         StructLit(name, type_args, fields) => true
         List(items) => true
+        Tuple(items) => true
+        // A slice is a new list, or one more count of a string.
+        Slice(base, start, end) => true
         Map(entries) => true
         Str(segments) => has_code(segments)
         Recv(channel) => true
@@ -1035,6 +1038,12 @@ fn (g: Gen) drop_fields(t: Ty, place: str, prefix: str, parts: []PartFlag) -> st
                 fields = s.fields.clone()
             }
         }
+        // The items of a tuple are fields named by their position.
+        Tuple(items) => {
+            for i in 0..items.len() {
+                fields.push(Field{ name: "{i}", ty: items[i].clone() })
+            }
+        }
         _ => {}
     }
     for f in fields {
@@ -1094,16 +1103,27 @@ fn (g: Gen) drop_lines(mark: int) -> []str {
         }
         var d = g.drop_value(c)
         if c.rest != "" {
-            // The unreached items of a list a loop owns, then the buffer.
+            // The unreached items of a list or array a loop owns, then the
+            // buffer of a list.
             var item = Ty.Bad
+            var arr_len = -1
             match c.ty {
                 List(x) => {
                     item = x.clone()
                 }
+                Array(n, x) => {
+                    arr_len = n
+                    item = x.clone()
+                }
                 _ => {}
             }
-            let each = drop_stmt(g.info, item, "{c.c_name}.ptr[t_j]")
-            d = "for (int64_t t_j = {c.rest}; t_j < {c.c_name}.len; t_j++) \{ {each} \} lu_free({c.c_name}.ptr);"
+            if arr_len >= 0 {
+                let each = drop_stmt(g.info, item, "{c.c_name}.items[t_j]")
+                d = "for (int64_t t_j = {c.rest}; t_j < {arr_len}; t_j++) \{ {each} \}"
+            } else {
+                let each = drop_stmt(g.info, item, "{c.c_name}.ptr[t_j]")
+                d = "for (int64_t t_j = {c.rest}; t_j < {c.c_name}.len; t_j++) \{ {each} \} lu_free({c.c_name}.ptr);"
+            }
         } else if d != "" {
             d = d + c.after
         } else if c.after != "" {

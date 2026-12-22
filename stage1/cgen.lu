@@ -1996,6 +1996,8 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.line("{c_type(opt_ty)} {t} = {cond_c};")
                 g.line("if ({t}.some) \{")
                 g.let_else = g.drop_lines(base)
+                // Asked before the binding exists: it may reuse the name.
+                let apart = g.taken_apart(cond)
                 g.scopes.push({})
                 // The binding owns the value of a temporary.
                 let owns = owned_rvalue(g.info, cond) && needs_drop(g.info, inner)
@@ -2008,7 +2010,7 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                         g.indent -= 1
                     } else if g.binding_moves(b) {
                         // The branch takes the variable apart.
-                        if let flag = g.taken_apart(cond) {
+                        if let flag = apart {
                             g.line("    {flag} = false;")
                             g.indent += 1
                             g.own_local(b.span.start, c_name, inner)
@@ -2204,7 +2206,8 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 }
                 _ => {}
             }
-            if arr_len >= 0 {
+            // An array the loop owns moves into it, like a list below.
+            if arr_len >= 0 && !(owned && needs_drop(g.info, item)) {
                 let iter_c = if mutable { g.place(iter) } else { g.borrowed(iter) }
                 let t_arr = g.fresh("t_arr")
                 let t_i = g.fresh("t_i")
@@ -2248,16 +2251,18 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 // ends, early or not, is dropped, and then the buffer is freed.
                 g.line("int64_t {t_i} = 0;")
                 g.cleanups.push(Cleanup{ key: -1, c_name: t_list, ty: list_ty.clone(), rest: "{t_i} + 1" })
-                g.line("for (; {t_i} < {t_list}.len; {t_i}++) \{")
+                let count = if arr_len >= 0 { "{arr_len}" } else { "{t_list}.len" }
+                g.line("for (; {t_i} < {count}; {t_i}++) \{")
             } else {
                 g.line("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) \{")
             }
             g.scopes.push({})
             let x = g.declare(name, mutable)
+            let items = if arr_len >= 0 { "items" } else { "ptr" }
             if mutable {
-                g.line("    {c_type(item)} *{x} = &{t_list}.ptr[{t_i}];")
+                g.line("    {c_type(item)} *{x} = &{t_list}.{items}[{t_i}];")
             } else {
-                g.line("    {c_type(item)} {x} = {t_list}.ptr[{t_i}];")
+                g.line("    {c_type(item)} {x} = {t_list}.{items}[{t_i}];")
             }
             let mark = g.cleanups.len()
             g.loops.push(mark)
@@ -3265,6 +3270,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
             g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} lu_caps_release(e->caps); \}\n")
             init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; {t}->caps = lu_caps_retain({t}->caps); "
         }
+        let taken = g.info.moves.get(e.id) ?? MoveSite{}
         for i in 0..names.len() {
             var value = ""
             if info.by_ref[i] {
@@ -3273,6 +3279,15 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
                 let v = if ptrs[i] { "(*{names[i]})" } else { names[i] }
                 // A task takes another reference to a copy it shares with the code around it.
                 value = if info.task { g.copy_c(info.captures[i].ty, v) } else { g.clone_c(info.captures[i].ty, v) }
+                // What moves into a task is no longer dropped out here.
+                if info.task && i < taken.captures.len() && taken.captures[i].moved {
+                    if let j = g.find_cleanup(taken.captures[i].outer) {
+                        let flag = g.cleanups[j].flag
+                        if flag != "" {
+                            value = "({flag} = false, {value})"
+                        }
+                    }
+                }
             }
             init += "{t}->c{i} = {value}; "
         }
@@ -4445,6 +4460,9 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "io.write" {
         return "lu_io_write({cs[0]})"
     }
+    if key == "io.flush" {
+        return "lu_io_flush()"
+    }
     if key == "http.get" || key == "http.post" {
         let r = c_type(fallible(Ty.Str))
         let h = g.fresh("t_headers")
@@ -4651,6 +4669,9 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         }
         return g.unavailable_guard("(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
     }
+    if name == "deadline" {
+        return "lu_sock_deadline({cs[0]})"
+    }
     if name == "write_bytes" {
         let r = c_type(fallible(Ty.Unit))
         let data = g.fresh("t_data")
@@ -4664,11 +4685,15 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let res = g.fresh("t_res")
         return g.unavailable_guard("(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_sock_read_bytes({cs[0]}, {cs[1]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})", fallible(bytes))
     }
-    if name == "read_until" || name == "read_n" {
+    if name == "read_until" || name == "read_n" || name == "read_some" || name == "http_fake" {
         let r = c_type(fallible(Ty.Str))
         var call = "lu_sock_read_until({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err})"
         if name == "read_n" {
             call = "lu_sock_read_n({cs[0]}, {cs[1]}, &{out}, &{err})"
+        } else if name == "read_some" {
+            call = "lu_sock_read_some({cs[0]}, {cs[1]}, &{out}, &{err})"
+        } else if name == "http_fake" {
+            call = "lu_http_fake({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err})"
         }
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Str))
     }

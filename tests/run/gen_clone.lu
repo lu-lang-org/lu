@@ -1,0 +1,34 @@
+// A generator can be cloned half way, and the copy goes on by itself.
+gen fn plain() -> int {
+    yield 1
+    yield 2
+}
+
+gen fn holding() -> str {
+    let t = ("a", [1, 2])
+    yield t.0.clone()
+    yield "{t.1.len()}"
+}
+
+gen fn items[T](xs: own []T) -> T {
+    for x in xs {
+        yield x.clone()
+    }
+}
+
+fn main() {
+    var a = plain()
+    a.next()
+    var b = a.clone()
+    print("{a.next() ?? 0} {a.next() ?? 0} {b.next() ?? 0}")
+
+    var c = holding()
+    c.next()
+    var d = c.clone()
+    print("{c.next() ?? "-"} {d.next() ?? "-"} {d.next() ?? "-"}")
+
+    var e = items(["x", "y", "z"])
+    e.next()
+    var f = e.clone()
+    print("{e.next() ?? "-"} {e.next() ?? "-"} {f.next() ?? "-"}")
+}

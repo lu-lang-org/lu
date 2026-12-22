@@ -1,0 +1,20 @@
+// panic: while unwinding from: index out of bounds: the index is 9
+// A deferred statement that panics while its task is already unwinding ends
+// the program, as a `drop` does.
+
+fn work() {
+    let a = [1]
+    defer print("not run")
+    defer {
+        print("inner {a[7]}")
+    }
+    print("{a[9]}")
+}
+
+fn main() {
+    print("start")
+    let t = spawn work()
+    t.join() or err {
+        print("not caught")
+    }
+}

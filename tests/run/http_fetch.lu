@@ -1,0 +1,61 @@
+// js: no, native socket HTTP server/client
+// wasm: no, WASI has no sockets
+
+import "std/http"
+import "std/time"
+
+fn ask(method: str, url: str) {
+    let r = http.fetch(method, url, "", {}) or err {
+        print("error: {err.message()}")
+        return
+    }
+    print("{r.status} [{r.body}]")
+}
+
+fn main() -> ! {
+    let port = 18928
+    let server = spawn {
+        http.serve_n("127.0.0.1:{port}", 4, fn(req: Request) -> Response {
+            let q = req.query.get("q") ?? ""
+            return http.text(200, "{req.method} {req.path} {q}")
+        }) or err {
+            panic(err.message())
+        }
+    }
+    time.sleep(100)
+    let base = "http://127.0.0.1:{port}"
+
+    // Nothing that could add a header or a request reaches the wire.
+    ask("GET", "{base}/a HTTP/1.1\r\nx-injected: 1\r\n\r\nGET /smuggled")
+    ask("GET\r\nx-m: 1", "{base}/m")
+    ask("GET /other", "{base}/m")
+    ask("", "{base}/m")
+    ask("GET", "{base}/a b")
+    ask("GET", "{base}/a\0b")
+    ask("GET", "http://127.0.0.1\r\n:{port}/")
+    ask("GET", "http://user@127.0.0.1:{port}/")
+    ask("GET", "http://127.0.0.1:99999/")
+    ask("GET", "http://:{port}/")
+    ask("GET", "ftp://127.0.0.1:{port}/")
+
+    // URL forms.
+    ask("GET", "{base}?q=1")
+    ask("GET", "HTTP://127.0.0.1:{port}/upper#part")
+    ask("GET", "{base}")
+
+    // A HEAD reply has a content-length and no body to wait for.
+    ask("HEAD", "{base}/head")
+    server.wait()
+
+    // An IPv6 address in brackets.
+    let six = spawn {
+        http.serve_n("[::1]:{port}", 1, fn(req: Request) -> Response {
+            return http.text(200, "six {req.path}")
+        }) or err {
+            print("no IPv6 loopback")
+        }
+    }
+    time.sleep(100)
+    ask("GET", "http://[::1]:{port}/x")
+    six.wait()
+}

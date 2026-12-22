@@ -1,0 +1,75 @@
+// A deferred statement reads the variable it named, also on a path that
+// leaves from a block where another one shadows it.
+
+struct D {
+    n: str
+}
+
+fn mk(n: int) -> str {
+    return "abcdefgh{n}"
+}
+
+fn strs(early: bool) {
+    let b = mk(1)
+    defer print("defer {b}")
+    if true {
+        let b = mk(2)
+        if early {
+            print(b)
+            return
+        }
+    }
+    print("end")
+}
+
+fn structs(early: bool) {
+    let b = D{ n: mk(4) }
+    defer {
+        print("defer {b.n}")
+    }
+    for i in 0..2 {
+        let b = D{ n: mk(5 + i) }
+        if early {
+            print(b.n)
+            return
+        }
+    }
+    print("end")
+}
+
+fn opt(early: bool) {
+    let b = mk(7)
+    defer print("defer {b}")
+    let o: ?str = mk(8)
+    if let b = o {
+        if early {
+            print(b)
+            return
+        }
+    }
+    print("end")
+}
+
+fn ints(early: bool) {
+    let b = 1
+    defer print("defer {b}")
+    if true {
+        let b = 2
+        if early {
+            print(b)
+            return
+        }
+    }
+    print("end")
+}
+
+fn main() {
+    strs(true)
+    strs(false)
+    structs(true)
+    structs(false)
+    opt(true)
+    opt(false)
+    ints(true)
+    ints(false)
+}

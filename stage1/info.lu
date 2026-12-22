@@ -269,6 +269,9 @@ struct MoveSite {
     dups: []Place
     /// For a `spawn`: what the task takes.
     captures: []TaskCapture
+    /// A copy-type place with a tuple or a fixed-size array in it used where a
+    /// value is owned: JavaScript, where those are references, copies it.
+    copied: bool
 }
 
 /// The built-ins that convert values to and from JSON.
@@ -434,6 +437,22 @@ fn (i: Info) is_plain(name: str) -> bool {
     return true
 }
 
+/// The struct or enum that `name` is an alias of, for building a value through
+/// the alias; `name` itself otherwise. The types the compiler reads by name in
+/// a literal are built by their own name only.
+fn (i: Info) aliased(name: str) -> str {
+    if let t = i.aliases.get(name) {
+        if let real = type_name(t) {
+            if real != "Tool" && real != "Agent" && real != "Budget" && real != "Limits" {
+                if i.structs.has(real) || i.enums.has(real) {
+                    return real
+                }
+            }
+        }
+    }
+    return name
+}
+
 /// Copy types are duplicated instead of moved: `int`, `bool`, `str`,
 /// `Error`, plain enums, copy structs, and optionals and results of those.
 fn (i: Info) is_copy(t: Ty) -> bool {
@@ -552,6 +571,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         // Showing is not an effect: untrusted text can be written.
         "io.write" => FnSig{ params: [param("text", make_untrusted(Ty.Str))], ret: Ty.Unit }
         "io.eprint" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Unit }
+        "io.flush" => FnSig{ params: [], ret: Ty.Unit }
         "time.sleep" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
         "time.now_ms" => FnSig{ params: [], ret: Ty.Int }
         "time.unix_ms" => FnSig{ params: [], ret: Ty.Int }
@@ -581,6 +601,12 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.write_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.read_until" => FnSig{ params: [param("socket", Ty.Int), param("end", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
+        // What one receive gives ("" at the end), and the time all the socket operations of
+        // this thread have from now on (0: no limit): for `http.fetch`, which also asks
+        // `http_fake` what a test's fake answers ("" if nothing is faked).
+        "sys.read_some" => FnSig{ params: [param("socket", Ty.Int), param("max", Ty.Int)], ret: fallible(Ty.Str) }
+        "sys.deadline" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
+        "sys.http_fake" => FnSig{ params: [param("method", Ty.Str), param("url", Ty.Str), param("body", Ty.Str)], ret: fallible(Ty.Str) }
         "sys.read_bytes" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.List(Ty.U8)) }
         "sys.md5_hex" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
         "sys.scram_sha256_proof" => FnSig{ params: [param("password", Ty.Str), param("salt_b64", Ty.Str), param("iterations", Ty.Int), param("auth_msg", Ty.Str)], ret: Ty.Str }

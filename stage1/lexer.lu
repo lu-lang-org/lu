@@ -249,7 +249,9 @@ fn (l: mut Lexer) number() -> ! {
         return l.fail("integer literal has no digits", start, l.pos)
     }
     // Float literal: decimal digits followed by `.digit` and/or `e`/`E` exponent.
-    if radix == 10 && ((l.peek() == 46 && is_digit(l.peek_at(1))) || l.peek() == 101 || l.peek() == 69) {
+    // After a `.` the digits name an item of a tuple: `t.0.1` is two accesses.
+    let item = l.tokens.len() > 0 && l.tokens[l.tokens.len() - 1].kind == Kind.Dot
+    if radix == 10 && !item && ((l.peek() == 46 && is_digit(l.peek_at(1))) || l.peek() == 101 || l.peek() == 69) {
         if l.peek() == 46 {
             l.pos += 1
             for is_digit(l.peek()) || l.peek() == 95 {

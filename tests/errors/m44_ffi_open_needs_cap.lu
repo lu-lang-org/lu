@@ -1,0 +1,10 @@
+// error: add `uses ffi`
+import "std/ffi"
+
+fn restricted() -> ! uses exit {
+    let _ = ffi.open("")?
+}
+
+fn main() {
+    let _ = restricted()
+}

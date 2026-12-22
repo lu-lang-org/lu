@@ -1,0 +1,255 @@
+// packages/ml/ops.lu: composite Transformer operations written ONCE in pure Lu
+// over the minimal Tensor primitives (RMSNorm, LayerNorm, Softmax, SiLU, GELU,
+// SwiGLU, Rotary Position Embeddings, GQA/MHA Scaled Dot-Product Attention, and KvCache).
+
+/// Root Mean Square Layer Normalization (Llama, Qwen2, Mistral, Gemma):
+/// `y = (x / sqrt(mean(x^2) + eps)) * weight`
+pub fn rms_norm(x: Tensor, weight: Tensor, eps: f32) -> Tensor! {
+    let x2 = x.mul(x)?
+    let mean_x2 = x2.mean_last()?
+    let inv_rms = mean_x2.rsqrt(eps)?
+    let normed = x.mul(inv_rms)?
+    return normed.mul(weight)
+}
+
+/// Standard Layer Normalization (GPT-2, BERT, Whisper):
+/// `y = ((x - mean) / sqrt(var + eps)) * weight + bias`
+pub fn layer_norm(x: Tensor, weight: Tensor, bias: Tensor, eps: f32) -> Tensor! {
+    let mean = x.mean_last()?
+    let centered = x.sub(mean)?
+    let sq = centered.mul(centered)?
+    let var_x = sq.mean_last()?
+    let inv_std = var_x.rsqrt(eps)?
+    let normed = centered.mul(inv_std)?
+    let scaled = normed.mul(weight)?
+    return scaled.add(bias)
+}
+
+/// Numerically stable softmax over the last dimension.
+pub fn softmax(x: Tensor) -> Tensor! {
+    let mx = x.max_last()?
+    let shifted = x.sub(mx)?
+    let ex = shifted.exp()?
+    let denom = ex.sum_last()?
+    return ex.div(denom)
+}
+
+/// SiLU / Swish activation: `x / (1 + exp(-x))` (used in Llama/Qwen/Mistral FFN).
+pub fn silu(x: Tensor) -> Tensor! {
+    let src = x.to_vec_f32()?
+    var out: []f32 = []
+    for v in src {
+        let sig = 1.0 / (1.0 + ml_exp_f32(-v))
+        out.push(v * sig)
+    }
+    return tensor_from_storage(out, x.shape, x.dtype, x.dev)
+}
+
+/// Tanh-approximated GELU activation (GPT-2, BERT, Gemma):
+/// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`
+pub fn gelu(x: Tensor) -> Tensor! {
+    let src = x.to_vec_f32()?
+    let k: f32 = 0.7978845608
+    var out: []f32 = []
+    for v in src {
+        let inner = k * (v + 0.044715 * v * v * v)
+        out.push(0.5 * v * (1.0 + ml_tanh_f32(inner)))
+    }
+    return tensor_from_storage(out, x.shape, x.dtype, x.dev)
+}
+
+/// SwiGLU gated feed-forward block: `silu(gate) * up`.
+pub fn swiglu(gate: Tensor, up: Tensor) -> Tensor! {
+    let g = silu(gate)?
+    return g.mul(up)
+}
+
+// ------------------------------------------------------------------ Rotary Position Embeddings (RoPE)
+
+/// Precomputed cosine and sine tables of shape `(max_seq, head_dim / 2)`.
+struct RopeCache {
+    cos: []f32
+    sin: []f32
+    max_seq: int
+    half_dim: int
+}
+
+/// Builds a Rotary Position Embedding cache for `max_seq` positions and `head_dim` channels
+/// with base frequency `theta` (typically `10000.0` for Llama2, `500000.0` for Llama3, `1000000.0` for Qwen2.5).
+pub fn rope_cache(max_seq: int, head_dim: int, theta: f32) -> RopeCache! {
+    if head_dim <= 0 || head_dim % 2 != 0 {
+        return error("rope_cache: head_dim must be positive and even, got {head_dim}")
+    }
+    let half = head_dim / 2
+    var inv_freq: []f64 = []
+    for i in 0..half {
+        let exp = -((2 * i) as f64) / (head_dim as f64)
+        inv_freq.push(ml_pow_f64(theta as f64, exp))
+    }
+    var cos_tab: []f32 = []
+    var sin_tab: []f32 = []
+    for pos in 0..max_seq {
+        let p = pos as f64
+        for i in 0..half {
+            let angle = p * inv_freq[i]
+            cos_tab.push(ml_cos_f64(angle) as f32)
+            sin_tab.push(ml_sin_f64(angle) as f32)
+        }
+    }
+    return RopeCache{ cos: cos_tab, sin: sin_tab, max_seq: max_seq, half_dim: half }
+}
+
+/// Applies NeoX/HuggingFace half-split RoPE to tensor `x` of shape `(batch, n_heads, seq_len, head_dim)`
+/// starting at sequence position `pos_offset`.
+pub fn apply_rope(x: Tensor, cache: RopeCache, pos_offset: int) -> Tensor! {
+    if x.shape.len() != 4 {
+        return error("apply_rope: expected 4D tensor (batch, heads, seq, head_dim), got rank {x.shape.len()}")
+    }
+    let b = x.shape[0]
+    let h = x.shape[1]
+    let seq = x.shape[2]
+    let d = x.shape[3]
+    let half = d / 2
+    if half != cache.half_dim {
+        return error("apply_rope: head_dim {d} does not match cache dim {cache.half_dim * 2}")
+    }
+    if pos_offset < 0 || pos_offset + seq > cache.max_seq {
+        return error("apply_rope: positions [{pos_offset}..{pos_offset + seq}) exceed max_seq {cache.max_seq}")
+    }
+    let src = x.to_vec_f32()?
+    var out = src.clone()
+    for bi in 0..b {
+        for hi in 0..h {
+            for s in 0..seq {
+                let c_base = (pos_offset + s) * half
+                let x_base = ((bi * h + hi) * seq + s) * d
+                for i in 0..half {
+                    let x0 = src[x_base + i]
+                    let x1 = src[x_base + half + i]
+                    let cv = cache.cos[c_base + i]
+                    let sv = cache.sin[c_base + i]
+                    out[x_base + i] = x0 * cv - x1 * sv
+                    out[x_base + half + i] = x1 * cv + x0 * sv
+                }
+            }
+        }
+    }
+    return tensor_from_storage(out, x.shape, x.dtype, x.dev)
+}
+
+// ------------------------------------------------------------------ Scaled Dot-Product Attention (MHA & GQA)
+
+/// Repeats KV heads `n_rep` times along axis 1 for Grouped-Query Attention (GQA).
+fn repeat_kv(x: Tensor, n_rep: int) -> Tensor! {
+    if n_rep == 1 {
+        return x.clone()
+    }
+    let b = x.shape[0]
+    let kv_h = x.shape[1]
+    let seq = x.shape[2]
+    let d = x.shape[3]
+    let src = x.to_vec_f32()?
+    let head_stride = seq * d
+    var out: []f32 = []
+    for bi in 0..b {
+        for h in 0..kv_h {
+            let base = (bi * kv_h + h) * head_stride
+            for _ in 0..n_rep {
+                for j in 0..head_stride {
+                    out.push(src[base + j])
+                }
+            }
+        }
+    }
+    return tensor_from_storage(out, [b, kv_h * n_rep, seq, d], x.dtype, x.dev)
+}
+
+/// Scaled Dot-Product Attention supporting both Multi-Head Attention (MHA) and
+/// Grouped-Query Attention (GQA):
+/// - `q`: `(batch, n_q_heads, q_len, head_dim)`
+/// - `k`: `(batch, n_kv_heads, kv_len, head_dim)`
+/// - `v`: `(batch, n_kv_heads, kv_len, head_dim)`
+/// When `causal == true`, masks future keys where `key_pos > past_len + query_pos`.
+pub fn scaled_dot_product_attention(q: Tensor, k: Tensor, v: Tensor, causal: bool, past_len: int) -> Tensor! {
+    if q.shape.len() != 4 || k.shape.len() != 4 || v.shape.len() != 4 {
+        return error("sdpa: q, k, v must be 4D (batch, heads, seq, head_dim)")
+    }
+    let q_heads = q.shape[1]
+    let kv_heads = k.shape[1]
+    if q_heads % kv_heads != 0 {
+        return error("sdpa: q_heads ({q_heads}) must be divisible by kv_heads ({kv_heads})")
+    }
+    let n_rep = q_heads / kv_heads
+    let k_exp = repeat_kv(k, n_rep)?
+    let v_exp = repeat_kv(v, n_rep)?
+
+    let head_dim = q.shape[3]
+    let scale = 1.0 / ml_sqrt_f32(head_dim as f32)
+    let kt = k_exp.transpose(2, 3)?
+    var scores = q.matmul(kt)?.scale(scale)?
+
+    if causal {
+        let q_len = q.shape[2]
+        let kv_len = k.shape[2]
+        var mask_data: []f32 = []
+        for qi in 0..q_len {
+            let limit = past_len + qi
+            for ki in 0..kv_len {
+                if ki > limit {
+                    mask_data.push(-1.0e9)
+                } else {
+                    mask_data.push(0.0)
+                }
+            }
+        }
+        let mask = from_f32(mask_data, [1, 1, q_len, kv_len], q.dev)?
+        scores = scores.add(mask)?
+    }
+
+    let probs = softmax(scores)?
+    return probs.matmul(v_exp)
+}
+
+// ------------------------------------------------------------------ KV-Cache
+
+/// Per-layer Key/Value cache for autoregressive LLM decoding.
+struct KvCache {
+    k: ?Tensor
+    v: ?Tensor
+}
+
+/// Creates an empty `KvCache`.
+pub fn kv_cache_new() -> KvCache {
+    return KvCache{ k: none, v: none }
+}
+
+/// Appends new keys/values `(batch, n_kv_heads, new_seq, head_dim)` along sequence dim 2
+/// and returns the full cached `(K, V)` pair.
+fn (c: mut KvCache) append(new_k: Tensor, new_v: Tensor) -> (Tensor, Tensor)! {
+    if let prev_k = c.k {
+        if let prev_v = c.v {
+            let full_k = cat([prev_k.clone(), new_k.clone()], 2)?
+            let full_v = cat([prev_v.clone(), new_v.clone()], 2)?
+            c.k = full_k.clone()
+            c.v = full_v.clone()
+            return (full_k, full_v)
+        }
+    }
+    c.k = new_k.clone()
+    c.v = new_v.clone()
+    return (new_k.clone(), new_v.clone())
+}
+
+/// Number of cached tokens currently stored in this layer's KV cache.
+fn (c: KvCache) seq_len() -> int {
+    if let k = c.k {
+        return k.shape[2]
+    }
+    return 0
+}
+
+/// Clears the cached tensors, deterministically releasing their backing storage.
+fn (c: mut KvCache) clear() {
+    c.k = none
+    c.v = none
+}

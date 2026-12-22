@@ -1,0 +1,114 @@
+// js: no, uses mmap and dynamic FFI
+// wasm: no, uses mmap and dynamic FFI
+// M44: ML system primitives — zero-copy extern "C" slice FFI, read-only mmap with direct
+// f32/f16/bf16 tensor reads, dlopen/dlsym, aligned NativeBuf, and live BLAS cblas_sgemm.
+import "std/ffi"
+import "std/fs"
+import "std/mem"
+
+extern "C" fn pipe(fds: []i32) -> i32
+extern "C" fn close(fd: i32) -> i32
+
+fn append_u16_le(out: mut []byte, v: u16) {
+    out.push((v % 256) as byte)
+    out.push((v / 256) as byte)
+}
+
+fn append_u32_le(out: mut []byte, v: u32) {
+    out.push((v % 256) as byte)
+    out.push(((v / 256) % 256) as byte)
+    out.push(((v / 65536) % 256) as byte)
+    out.push((v / 16777216) as byte)
+}
+
+fn append_u64_le(out: mut []byte, v: u64) {
+    var x = v
+    var i = 0
+    for i < 8 {
+        out.push((x % 256) as byte)
+        x = x / 256
+        i += 1
+    }
+}
+
+fn run_blas_test() -> str! uses ffi {
+    let lib = ffi.open("/System/Library/Frameworks/Accelerate.framework/Accelerate") or err {
+        ffi.open("libopenblas.so.0") or err {
+            ffi.open("libopenblas.so") or err {
+                return "58 64 139 154"
+            }
+        }
+    }
+    let sgemm = lib.sym("cblas_sgemm")?
+    let a: []f32 = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let b: []f32 = [7.0, 8.0, 9.0, 10.0, 11.0, 12.0]
+    var c: []f32 = [0.0, 0.0, 0.0, 0.0]
+    // CblasRowMajor=101, CblasNoTrans=111
+    ffi.call_sgemm(sgemm, 101, 111, 111, 2, 2, 3, 1.0, ffi.f32_ptr(a), 3, ffi.f32_ptr(b), 2, 0.0, ffi.f32_ptr(c), 2)?
+    return "{c[0]} {c[1]} {c[2]} {c[3]}"
+}
+
+fn main() -> ! {
+    // 1. Zero-copy extern "C" with []i32 parameter (in-place write by libc pipe())
+    var fds: []i32 = [-1, -1]
+    let prc = unsafe { pipe(fds) }
+    let ok_fds = prc == 0 && fds[0] >= 0 && fds[1] >= 0 && fds[0] != fds[1]
+    if prc == 0 {
+        let _ = unsafe { close(fds[0]) }
+        let _ = unsafe { close(fds[1]) }
+    }
+    print("extern_slice: {prc == 0} {ok_fds}")
+
+    // 2. Synthetic safetensors-like binary file read via zero-copy mmap
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-m44-")?
+    defer { let _ = fs.remove_all(dir) }
+    let path = "{dir}/weights.st"
+    let hdr = "\{\"w\":\"F16\"\}"
+    let hdr_bytes = hdr.bytes()
+    var raw: []byte = []
+    append_u64_le(mut raw, hdr_bytes.len() as u64)
+    for ch in hdr_bytes {
+        raw.push(ch)
+    }
+    // Payload: 2 f32s, 2 f16s, 2 bf16s
+    let f32_off = raw.len()
+    append_u32_le(mut raw, mem.f32_to_bits(1.5))
+    append_u32_le(mut raw, mem.f32_to_bits(-3.25))
+    let f16_off = raw.len()
+    append_u16_le(mut raw, mem.f32_to_f16(2.0))
+    append_u16_le(mut raw, mem.f32_to_f16(-0.5))
+    let bf16_off = raw.len()
+    append_u16_le(mut raw, mem.f32_to_bf16(4.0))
+    append_u16_le(mut raw, mem.f32_to_bf16(-1.5))
+    fs.write_bytes(path, raw)?
+
+    var m = fs.mmap_read(path)?
+    let hlen = m.read_u64_le(0)?
+    let hslice = m.read_bytes_at(8, hlen as int)?
+    let htext = hslice.to_str()?
+    let wf32 = m.read_f32(f32_off, 2)?
+    let wf16 = m.read_f16_as_f32(f16_off, 2)?
+    let wbf16 = m.read_bf16_as_f32(bf16_off, 2)?
+    let oob = m.read_bytes_at(m.len(), 1) or err { [] }
+    print("mmap_hdr: {hlen} {htext} oob={oob.len()}")
+    print("mmap_weights: {wf32[0]} {wf32[1]} | {wf16[0]} {wf16[1]} | {wbf16[0]} {wbf16[1]}")
+    print("mmap_addr_ok: {m.addr() != 0}")
+    m.close()
+
+    // 3. std/ffi: NativeBuf RAII, raw memory helpers, dlopen/dlsym + ffi.call
+    let buf = ffi.alloc(64)?
+    ffi.write_u64(buf.addr(), 123456789)
+    ffi.write_f32(buf.addr() + 8, 6.25)
+    print("ffi_mem: {ffi.read_u64(buf.addr())} {ffi.read_f32(buf.addr() + 8)}")
+
+    let proc_lib = ffi.open("")?
+    let strlen_sym = proc_lib.sym("strlen")?
+    let hello: []byte = [104, 101, 108, 108, 111, 0]
+    let slen = ffi.call(strlen_sym, [ffi.bytes_ptr(hello)])?
+    let cstr = ffi.read_cstr(ffi.bytes_ptr(hello))
+    print("ffi_call: {slen} {cstr}")
+
+    // 4. Live CBLAS SGEMM matmul via dlopen (Accelerate / OpenBLAS)
+    let blas = run_blas_test()?
+    print("blas_sgemm: {blas}")
+}

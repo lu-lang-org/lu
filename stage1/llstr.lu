@@ -230,7 +230,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                 } else if name == "read_bytes" {
                     rt = "sock_read_bytes"
                     tail = ", ptr {vp}"
-                } else if name == "durable_open" || name == "http_fake" || name == "tls_server_ctx" {
+                } else if name == "durable_open" || name == "http_fake" || name == "tls_server_ctx" || name == "mmap_open" || name == "mmap_slice" || name == "mmap_read_f32" || name == "mmap_read_f16_as_f32" || name == "mmap_read_bf16_as_f32" || name == "ffi_open" || name == "ffi_sym" || name == "ffi_call" || name == "ffi_alloc" {
                     tail = ", ptr {vp}"
                 } else if key == "time.parse_iso" {
                     rt = "time_parse_iso"
@@ -267,7 +267,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "deadline" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" || name == "sqlite_close" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "deadline" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" || name == "sqlite_close" || name == "mmap_close" || name == "ffi_close" || name == "ffi_free" || name == "ffi_write_u64" || name == "ffi_write_f32" || name == "ffi_memcpy" {
         var rt = name
         if name == "deadline" {
             rt = "sock_deadline"
@@ -281,12 +281,23 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.call_rt(rt, args.join(", "))
         return ""
     }
-    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" || name == "test_live" || name == "test_late_tag" || name == "fake_len" || name == "fake_clock" || name == "real_ms" || name == "reactor_new" || name == "reactor_next" || name == "reactor_workers" {
+    if name == "budget_reserve_up_to" || name == "budget_left" || name == "budget_spent" || name == "budget_exceeded" || name == "test_live" || name == "test_late_tag" || name == "fake_len" || name == "fake_clock" || name == "real_ms" || name == "reactor_new" || name == "reactor_next" || name == "reactor_workers" || name == "f32_to_bits" || name == "f32_to_f16" || name == "f32_to_bf16" || name == "mmap_len" || name == "mmap_addr" || name == "ffi_read_u64" {
         let r = g.call_rt_val(name, "i64", args.join(", "))
         if name == "reactor_next" {
             g.pan_check()
         }
         return r
+    }
+    if name == "ffi_bytes_ptr" || name == "ffi_f32_ptr" || name == "ffi_f64_ptr" || name == "ffi_u16_ptr" || name == "ffi_i32_ptr" || name == "ffi_u64_ptr" {
+        return g.call_rt_val("ptr_addr", "i64", args.join(", "))
+    }
+    if name == "f32_from_bits" || name == "f16_to_f32" || name == "bf16_to_f32" || name == "ffi_read_f32" {
+        return g.call_rt_val(name, "float", args.join(", "))
+    }
+    if name == "f16_slice_to_f32" || name == "f32_slice_to_f16" || name == "bf16_slice_to_f32" || name == "f32_slice_to_bf16" {
+        let out = g.new_slot(sig.ret)
+        g.call_rt(name, "ptr {out}, {args.join(", ")}")
+        return out
     }
     if name == "task_cancelled" {
         let r = g.call_rt_val("task_cancelled", "i64", "")

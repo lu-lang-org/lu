@@ -1,0 +1,154 @@
+// End-to-end verification of `packages/ml` (Phase 2):
+// Device auto-detection (Metal / CUDA / CPU Accelerate BLAS), O(1) strided views,
+// broadcasting, 2D & batched 4D matmul, F16/Bf16 loading, RMSNorm, LayerNorm,
+// Softmax, SiLU, GELU, SwiGLU, RoPE, GQA causal SDPA, and KvCache autoregressive equivalence.
+
+import "ml"
+import "std/mem"
+
+fn approx(a: f32, b: f32, tol: f32) -> bool {
+    let diff = if a > b { a - b } else { b - a }
+    return diff <= tol
+}
+
+fn vec_approx(a: []f32, b: []f32, tol: f32) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !approx(a[i], b[i], tol) {
+            return false
+        }
+    }
+    return true
+}
+
+fn main() -> ! {
+    // 1. Hardware device probing
+    let dev = ml.device_auto()
+    print("auto_device: {dev.description()} blas={dev.has_blas()} metal={dev.is_metal()} cuda={dev.is_cuda()}")
+
+    let cpu = ml.device_cpu()
+    print("cpu_device: {cpu.description()} blas={cpu.has_blas()}")
+
+    // 2. 2D matmul + O(1) zero-copy transpose & narrow views
+    let a = ml.from_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], dev)?
+    let b = ml.from_f32([7.0, 8.0, 9.0, 10.0, 11.0, 12.0], [3, 2], dev)?
+    let c = a.matmul(b)?
+    let cv = c.to_vec_f32()?
+    if !vec_approx(cv, [58.0, 64.0, 139.0, 154.0], 1.0e-4) {
+        return error("2D matmul mismatch")
+    }
+
+    let at = a.t()?
+    let at_is_noncontig = !at.is_contiguous()
+    let atv = at.to_vec_f32()?
+    if !vec_approx(atv, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0], 1.0e-5) {
+        return error("transpose view mismatch")
+    }
+    let slice_row = a.narrow(0, 1, 1)?.squeeze(0)?
+    if !vec_approx(slice_row.to_vec_f32()?, [4.0, 5.0, 6.0], 1.0e-5) {
+        return error("narrow/squeeze mismatch")
+    }
+    print("views_and_matmul: ok noncontig={at_is_noncontig} c0={cv[0]} c3={cv[3]}")
+
+    // 3. Broadcasting binary ops & F16/Bf16 weight loading
+    let bias = ml.from_f32([10.0, 20.0, 30.0], [3], dev)?
+    let added = a.add(bias)?
+    if !vec_approx(added.to_vec_f32()?, [11.0, 22.0, 33.0, 14.0, 25.0, 36.0], 1.0e-5) {
+        return error("broadcast add mismatch")
+    }
+    let f16_t = ml.from_f16_bits([mem.f32_to_f16(1.5), mem.f32_to_f16(-2.5)], [2], dev)?
+    let bf16_t = ml.from_bf16_bits([mem.f32_to_bf16(3.0), mem.f32_to_bf16(-0.5)], [2], dev)?
+    let f16_v = f16_t.to_vec_f32()?
+    let bf16_v = bf16_t.to_vec_f32()?
+    if !vec_approx(f16_v, [1.5, -2.5], 1.0e-3) || !vec_approx(bf16_v, [3.0, -0.5], 1.0e-3) {
+        return error("f16/bf16 tensor load mismatch")
+    }
+    print("broadcast_and_half: ok")
+
+    // 4. RMSNorm, LayerNorm, Softmax, SiLU, GELU, SwiGLU
+    let x = ml.from_f32([1.0, 2.0, 3.0, 4.0], [1, 4], dev)?
+    let w = ml.ones([4], dev)?
+    let b0 = ml.zeros([4], dev)?
+    let rn = ml.rms_norm(x, w, 1.0e-5)?.to_vec_f32()?
+    // rms([1,2,3,4]) = sqrt((1+4+9+16)/4) = sqrt(7.5) = 2.7386127
+    if !approx(rn[0], 0.365148, 1.0e-4) || !approx(rn[3], 1.460593, 1.0e-4) {
+        return error("rms_norm mismatch")
+    }
+    let ln = ml.layer_norm(x, w, b0, 1.0e-5)?.to_vec_f32()?
+    // mean=2.5, std=sqrt(1.25)=1.118034 => [-1.34164, -0.44721, 0.44721, 1.34164]
+    if !approx(ln[0], -1.34164, 1.0e-3) || !approx(ln[3], 1.34164, 1.0e-3) {
+        return error("layer_norm mismatch")
+    }
+    let sm = ml.softmax(x)?
+    let sm_sum = sm.sum_last()?.to_vec_f32()?
+    let argm = sm.argmax_last()?
+    if !approx(sm_sum[0], 1.0, 1.0e-5) || argm[0] != 3 {
+        return error("softmax/argmax mismatch")
+    }
+    let sg = ml.swiglu(ml.from_f32([0.0, 2.0], [2], dev)?, ml.from_f32([5.0, 3.0], [2], dev)?)?.to_vec_f32()?
+    // silu(0)=0, silu(2)=2/(1+e^-2)=1.761594 => *3 = 5.28478
+    if !approx(sg[0], 0.0, 1.0e-5) || !approx(sg[1], 5.28478, 1.0e-3) {
+        return error("swiglu mismatch")
+    }
+    let gl = ml.gelu(ml.from_f32([0.0, 1.0], [2], dev)?)?.to_vec_f32()?
+    if !approx(gl[0], 0.0, 1.0e-5) || !approx(gl[1], 0.84119, 1.0e-3) {
+        return error("gelu mismatch")
+    }
+    print("norms_and_activations: ok")
+
+    // 5. RoPE norm preservation + Embedding lookup
+    let rope = ml.rope_cache(16, 4, 10000.0)?
+    let q_in = ml.from_f32([1.0, 0.5, -0.25, 0.75, 0.2, -0.4, 0.6, 0.8], [1, 1, 2, 4], dev)?
+    let q_rot = ml.apply_rope(q_in, rope, 3)?
+    let n_before = q_in.mul(q_in)?.sum_last()?.to_vec_f32()?
+    let n_after = q_rot.mul(q_rot)?.sum_last()?.to_vec_f32()?
+    if !vec_approx(n_before, n_after, 1.0e-4) {
+        return error("RoPE did not preserve L2 norm")
+    }
+    let emb_tbl = ml.from_f32([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2], dev)?
+    let emb_out = ml.embedding(emb_tbl, [2, 0, 2])?.to_vec_f32()?
+    if !vec_approx(emb_out, [5.0, 6.0, 1.0, 2.0, 5.0, 6.0], 1.0e-5) {
+        return error("embedding lookup mismatch")
+    }
+    print("rope_and_embedding: ok")
+
+    // 6. GQA (4 Q heads, 2 KV heads) Causal SDPA + KvCache prefill/decode equivalence
+    // Verify that running full seq=3 at once gives the EXACT same last-token output as
+    // prefilling seq=2 into KvCache and then decoding token 2 with past_len=2!
+    var q_vals: []f32 = []
+    for i in 0..48 {
+        q_vals.push((((i * 7 + 3) % 11) - 5) as f32 * 0.15)
+    }
+    var k_vals: []f32 = []
+    var v_vals: []f32 = []
+    for i in 0..24 {
+        k_vals.push((((i * 5 + 1) % 9) - 4) as f32 * 0.2)
+        v_vals.push((((i * 3 + 2) % 7) - 3) as f32 * 0.25)
+    }
+    let q_full = ml.from_f32(q_vals, [1, 4, 3, 4], dev)?
+    let k_full = ml.from_f32(k_vals, [1, 2, 3, 4], dev)?
+    let v_full = ml.from_f32(v_vals, [1, 2, 3, 4], dev)?
+
+    let attn_full = ml.scaled_dot_product_attention(q_full, k_full, v_full, true, 0)?
+    let last_full = attn_full.narrow(2, 2, 1)?.to_vec_f32()?
+
+    var cache = ml.kv_cache_new()
+    let k_pre = k_full.narrow(2, 0, 2)?
+    let v_pre = v_full.narrow(2, 0, 2)?
+    let (kp, vp) = cache.append(k_pre, v_pre)?
+    let _ = ml.scaled_dot_product_attention(q_full.narrow(2, 0, 2)?, kp, vp, true, 0)?
+    let past = cache.seq_len()
+
+    let k_step = k_full.narrow(2, 2, 1)?
+    let v_step = v_full.narrow(2, 2, 1)?
+    let (kf, vf) = cache.append(k_step, v_step)?
+    let attn_step = ml.scaled_dot_product_attention(q_full.narrow(2, 2, 1)?, kf, vf, true, past)?
+    let last_step = attn_step.to_vec_f32()?
+
+    if !vec_approx(last_full, last_step, 1.0e-5) {
+        return error("GQA KvCache decode diverged from full causal prefill")
+    }
+    print("gqa_kv_cache: ok seq_len={cache.seq_len()}")
+}

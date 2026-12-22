@@ -1,0 +1,179 @@
+// std/ffi: dynamic library loading (`dlopen`/`dlsym`), 64-byte aligned native
+// staging buffers, zero-copy slice pointers, and C-ABI call trampolines.
+//
+// All dynamic loading and raw memory operations require the `ffi` capability
+// (`uses ffi`). `Library` and `NativeBuf` release their resources deterministically
+// on `drop`.
+
+import "std/sys"
+
+/// A dynamically loaded shared library handle (`.dylib` / `.so`).
+/// Automatically closed via `dlclose` when dropped.
+struct Library {
+    handle: u64
+}
+
+/// Loads a shared library by path (`""` opens symbols in the current process).
+/// Needs `ffi`.
+fn ffi__open(path: str) -> Library! {
+    let h = sys.ffi_open(path)?
+    return Library{ handle: h }
+}
+
+/// Resolves a symbol address inside this library. Needs `ffi`.
+fn (lib: Library) sym(name: str) -> u64! {
+    return sys.ffi_sym(lib.handle, name)
+}
+
+/// Returns the raw OS handle of this library.
+fn (lib: Library) raw() -> u64 {
+    return lib.handle
+}
+
+/// Explicitly closes the library handle early; idempotent with `drop`.
+fn (lib: mut Library) close() {
+    if lib.handle != 0 {
+        sys.ffi_close(lib.handle)
+        lib.handle = 0
+    }
+}
+
+fn (lib: mut Library) drop() {
+    if lib.handle != 0 {
+        sys.ffi_close(lib.handle)
+        lib.handle = 0
+    }
+}
+
+/// A 64-byte aligned zero-initialized native memory buffer (ideal for SIMD,
+/// C out-parameters, and GPU staging transfers). Automatically freed on `drop`.
+struct NativeBuf {
+    ptr: u64
+    size: int
+}
+
+/// Allocates a 64-byte aligned zeroed native buffer of `bytes` bytes. Needs `ffi`.
+fn ffi__alloc(bytes: int) -> NativeBuf! {
+    let p = sys.ffi_alloc(bytes)?
+    return NativeBuf{ ptr: p, size: bytes }
+}
+
+/// Returns the base address of this buffer.
+fn (b: NativeBuf) addr() -> u64 {
+    return b.ptr
+}
+
+/// Returns the allocated byte length of this buffer.
+fn (b: NativeBuf) len() -> int {
+    return b.size
+}
+
+/// Frees the buffer early; idempotent with `drop`.
+fn (b: mut NativeBuf) free() {
+    if b.ptr != 0 {
+        sys.ffi_free(b.ptr)
+        b.ptr = 0
+        b.size = 0
+    }
+}
+
+fn (b: mut NativeBuf) drop() {
+    if b.ptr != 0 {
+        sys.ffi_free(b.ptr)
+        b.ptr = 0
+        b.size = 0
+    }
+}
+
+/// Resolves a symbol from a raw library handle. Needs `ffi`.
+fn ffi__sym(lib: u64, name: str) -> u64! {
+    return sys.ffi_sym(lib, name)
+}
+
+/// Calls a dynamically resolved C function pointer taking 0..16 integer/pointer arguments.
+/// Needs `ffi`.
+fn ffi__call(sym: u64, args: []u64) -> u64! {
+    return sys.ffi_call(sym, args)
+}
+
+/// Calls a dynamically resolved CBLAS `cblas_sgemm` symbol (macOS Accelerate / Linux OpenBLAS).
+/// Needs `ffi`.
+fn ffi__call_sgemm(
+    sym: u64,
+    order: int,
+    ta: int,
+    tb: int,
+    m: int,
+    n: int,
+    k: int,
+    alpha: f32,
+    a: u64,
+    lda: int,
+    b: u64,
+    ldb: int,
+    beta: f32,
+    c: u64,
+    ldc: int
+) -> ! {
+    return sys.ffi_call_sgemm(sym, order, ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+}
+
+/// Reads a `u64` from raw memory address `addr`. Needs `ffi`.
+fn ffi__read_u64(addr: u64) -> u64 {
+    return sys.ffi_read_u64(addr)
+}
+
+/// Writes `val` as a `u64` to raw memory address `addr`. Needs `ffi`.
+fn ffi__write_u64(addr: u64, val: u64) {
+    sys.ffi_write_u64(addr, val)
+}
+
+/// Reads an `f32` from raw memory address `addr`. Needs `ffi`.
+fn ffi__read_f32(addr: u64) -> f32 {
+    return sys.ffi_read_f32(addr)
+}
+
+/// Writes `val` as an `f32` to raw memory address `addr`. Needs `ffi`.
+fn ffi__write_f32(addr: u64, val: f32) {
+    sys.ffi_write_f32(addr, val)
+}
+
+/// Copies a NUL-terminated C string at `addr` into an owned Lu `str`. Needs `ffi`.
+fn ffi__read_cstr(addr: u64) -> str {
+    return sys.ffi_read_cstr(addr)
+}
+
+/// Copies `n` bytes from `src` to `dst`. Needs `ffi`.
+fn ffi__memcpy(dst: u64, src: u64, n: int) {
+    sys.ffi_memcpy(dst, src, n)
+}
+
+/// Returns the zero-copy backing pointer of a `[]byte` slice. Needs `ffi`.
+fn ffi__bytes_ptr(buf: []byte) -> u64 {
+    return sys.ffi_bytes_ptr(buf)
+}
+
+/// Returns the zero-copy backing pointer of a `[]f32` slice. Needs `ffi`.
+fn ffi__f32_ptr(buf: []f32) -> u64 {
+    return sys.ffi_f32_ptr(buf)
+}
+
+/// Returns the zero-copy backing pointer of a `[]f64` slice. Needs `ffi`.
+fn ffi__f64_ptr(buf: []f64) -> u64 {
+    return sys.ffi_f64_ptr(buf)
+}
+
+/// Returns the zero-copy backing pointer of a `[]u16` slice. Needs `ffi`.
+fn ffi__u16_ptr(buf: []u16) -> u64 {
+    return sys.ffi_u16_ptr(buf)
+}
+
+/// Returns the zero-copy backing pointer of a `[]i32` slice. Needs `ffi`.
+fn ffi__i32_ptr(buf: []i32) -> u64 {
+    return sys.ffi_i32_ptr(buf)
+}
+
+/// Returns the zero-copy backing pointer of a `[]u64` slice. Needs `ffi`.
+fn ffi__u64_ptr(buf: []u64) -> u64 {
+    return sys.ffi_u64_ptr(buf)
+}

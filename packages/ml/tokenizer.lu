@@ -1,0 +1,460 @@
+// packages/ml/tokenizer.lu: native pure-Lu HuggingFace `tokenizer.json` BPE tokenizer.
+// Supports GPT-2 / Llama-3 / Qwen-2 / SmolLM byte-level BPE (with exact GPT-2
+// bytes_to_unicode bijection) and SentencePiece Metaspace BPE (Llama-2 / Mistral / Gemma),
+// plus greedy special-token matching and token-by-token streaming decode.
+
+import "std/fs"
+
+struct HfAddedToken {
+    id: int
+    content: str
+    special: ?bool
+}
+
+struct HfTokenizerModel {
+    type_: ?str
+    vocab: map[str]int
+    merges: []Json
+}
+
+struct HfTokenizerJson {
+    model: HfTokenizerModel
+    added_tokens: []HfAddedToken
+}
+
+/// A compiled HuggingFace BPE tokenizer ready for fast `encode` and streaming `decode`.
+struct Tokenizer {
+    vocab: map[str]int
+    id_to_token: map[int]str
+    merge_ranks: map[str]int
+    special_tokens: []str
+    special_ids: map[str]int
+    special_id_set: map[int]bool
+    byte_encoder: []str
+    byte_decoder: map[str]int
+    byte_level: bool
+    metaspace: bool
+    bos_id: ?int
+    eos_id: ?int
+}
+
+fn tok_utf8_char(cp: int) -> str {
+    var out: []byte = []
+    if cp < 128 {
+        out.push(cp as byte)
+    } else if cp < 2048 {
+        out.push((192 + cp / 64) as byte)
+        out.push((128 + cp % 64) as byte)
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096) as byte)
+        out.push((128 + (cp / 64) % 64) as byte)
+        out.push((128 + cp % 64) as byte)
+    } else {
+        out.push((240 + cp / 262144) as byte)
+        out.push((128 + (cp / 4096) % 64) as byte)
+        out.push((128 + (cp / 64) % 64) as byte)
+        out.push((128 + cp % 64) as byte)
+    }
+    return out.to_str() or err { "" }
+}
+
+/// Builds the exact GPT-2 / Llama-3 / Qwen-2 `bytes_to_unicode` 256-entry table.
+fn tok_build_byte_encoder() -> ([]str, map[str]int) {
+    var enc: []str = []
+    for _ in 0..256 {
+        enc.push("")
+    }
+    var dec: map[str]int = {}
+    var is_direct: []bool = []
+    for _ in 0..256 {
+        is_direct.push(false)
+    }
+    for b in 33..127 {
+        is_direct[b] = true
+    }
+    for b in 161..173 {
+        is_direct[b] = true
+    }
+    for b in 174..256 {
+        is_direct[b] = true
+    }
+    var extra = 0
+    for b in 0..256 {
+        let cp = if is_direct[b] { b } else { 256 + extra }
+        if !is_direct[b] {
+            extra += 1
+        }
+        let s = tok_utf8_char(cp)
+        enc[b] = s
+        dec.set(s, b)
+    }
+    return (enc, dec)
+}
+
+fn tok_try_json_str(raw: str) -> ?str {
+    let s = from_json[str](raw) or err { return none }
+    return s
+}
+
+fn tok_try_json_str_list(raw: str) -> ?[]str {
+    let xs = from_json[[]str](raw) or err { return none }
+    return xs
+}
+
+fn tok_parse_merge_key(item: Json) -> ?str {
+    let raw = item.text()
+    // Format 1: legacy string `"a b"`
+    if raw.starts_with("\"") {
+        if let s = tok_try_json_str(raw) {
+            if let sp = s.find(" ") {
+                let a = s.slice(0, sp)
+                let b = s.slice(sp + 1, s.len())
+                return "{a}\t{b}"
+            }
+            return none
+        }
+    }
+    // Format 2: modern pair `["a", "b"]`
+    if raw.starts_with("[") {
+        if let pair = tok_try_json_str_list(raw) {
+            if pair.len() == 2 {
+                return "{pair[0]}\t{pair[1]}"
+            }
+        }
+    }
+    return none
+}
+
+fn tok_hex_digit(b: int) -> int {
+    if b >= 48 && b <= 57 {
+        return b - 48
+    }
+    if b >= 65 && b <= 70 {
+        return 10 + (b - 65)
+    }
+    if b >= 97 && b <= 102 {
+        return 10 + (b - 97)
+    }
+    return -1
+}
+
+/// Parses a HuggingFace `tokenizer.json` document into a ready-to-use `Tokenizer`.
+pub fn tokenizer_from_json(text: str) -> Tokenizer! {
+    let parsed = from_json[HfTokenizerJson](text)?
+    var vocab = parsed.model.vocab.clone()
+    var id_to_token: map[int]str = {}
+    for k in vocab.keys() {
+        if let id = vocab.get(k) {
+            id_to_token.set(id, k)
+        }
+    }
+
+    var special_tokens: []str = []
+    var special_ids: map[str]int = {}
+    var special_id_set: map[int]bool = {}
+    var bos_id: ?int = none
+    var eos_id: ?int = none
+
+    for at in parsed.added_tokens {
+        vocab.set(at.content, at.id)
+        id_to_token.set(at.id, at.content)
+        if at.special ?? false {
+            special_tokens.push(at.content)
+            special_ids.set(at.content, at.id)
+            special_id_set.set(at.id, true)
+            if at.content == "<s>" || at.content == "<|begin_of_text|>" {
+                bos_id = at.id
+            }
+            if at.content == "</s>" || at.content == "<|end_of_text|>" || at.content == "<|endoftext|>" || at.content == "<|im_end|>" {
+                if eos_id.is_none() {
+                    eos_id = at.id
+                }
+            }
+        }
+    }
+
+    // Sort special tokens longest-first for greedy prefix matching.
+    var i = 0
+    for i < special_tokens.len() {
+        var j = i + 1
+        for j < special_tokens.len() {
+            if special_tokens[j].len() > special_tokens[i].len() {
+                let tmp = special_tokens[i]
+                special_tokens[i] = special_tokens[j]
+                special_tokens[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    var merge_ranks: map[str]int = {}
+    for rank in 0..parsed.model.merges.len() {
+        if let key = tok_parse_merge_key(parsed.model.merges[rank]) {
+            merge_ranks.set(key, rank)
+        }
+    }
+
+    let (byte_enc, byte_dec) = tok_build_byte_encoder()
+    let space_g = tok_utf8_char(288) // 'Ġ' U+0120 (GPT-2 / Llama-3 / Qwen-2)
+    let space_m = tok_utf8_char(9601) // '▁' U+2581 (SentencePiece Metaspace)
+    let is_byte_level = vocab.has(space_g) || vocab.has(tok_utf8_char(266))
+    let is_metaspace = !is_byte_level && vocab.has(space_m)
+
+    return Tokenizer{
+        vocab: vocab,
+        id_to_token: id_to_token,
+        merge_ranks: merge_ranks,
+        special_tokens: special_tokens,
+        special_ids: special_ids,
+        special_id_set: special_id_set,
+        byte_encoder: byte_enc,
+        byte_decoder: byte_dec,
+        byte_level: is_byte_level,
+        metaspace: is_metaspace,
+        bos_id: bos_id,
+        eos_id: eos_id
+    }
+}
+
+/// Loads a HuggingFace `tokenizer.json` directly from disk.
+pub fn tokenizer_from_file(path: str) -> Tokenizer! {
+    let text = fs.read_file(path)?
+    return tokenizer_from_json(text)
+}
+
+fn (tok: Tokenizer) vocab_size() -> int {
+    return tok.vocab.len()
+}
+
+/// Applies BPE merge ranks to an initial list of symbols.
+fn (tok: Tokenizer) bpe_merge(symbols: []str) -> []str {
+    var syms = symbols.clone()
+    if syms.len() < 2 {
+        return syms
+    }
+    for {
+        var best_rank = 2147483647
+        var best_idx = -1
+        for i in 0..(syms.len() - 1) {
+            let key = "{syms[i]}\t{syms[i + 1]}"
+            if let r = tok.merge_ranks.get(key) {
+                if r < best_rank {
+                    best_rank = r
+                    best_idx = i
+                }
+            }
+        }
+        if best_idx < 0 {
+            break
+        }
+        let merged = syms[best_idx] + syms[best_idx + 1]
+        var next: []str = []
+        var i = 0
+        for i < syms.len() {
+            if i == best_idx {
+                next.push(merged)
+                i += 2
+            } else {
+                next.push(syms[i])
+                i += 1
+            }
+        }
+        syms = next
+        if syms.len() < 2 {
+            break
+        }
+    }
+    return syms
+}
+
+/// Splits plain text into word-like pre-tokenization chunks (preserving leading spaces).
+fn tok_pretokenize(text: str) -> []str {
+    var chunks: []str = []
+    let bytes = text.bytes()
+    let n = bytes.len()
+    var i = 0
+    for i < n {
+        let start = i
+        // Keep a single leading space attached to the following word (GPT-2 / Qwen / Llama style).
+        if (bytes[i] as int) == 32 && i + 1 < n && (bytes[i + 1] as int) != 32 && (bytes[i + 1] as int) != 10 && (bytes[i + 1] as int) != 13 {
+            i += 1
+        }
+        let b0 = bytes[i] as int
+        if b0 == 10 || b0 == 13 {
+            i += 1
+        } else if b0 == 32 || b0 == 9 {
+            for i < n && ((bytes[i] as int) == 32 || (bytes[i] as int) == 9) {
+                i += 1
+            }
+        } else if (b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 >= 128 {
+            for i < n {
+                let c = bytes[i] as int
+                if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128 {
+                    i += 1
+                } else {
+                    break
+                }
+            }
+        } else if b0 >= 48 && b0 <= 57 {
+            for i < n && (bytes[i] as int) >= 48 && (bytes[i] as int) <= 57 {
+                i += 1
+            }
+        } else {
+            i += 1
+        }
+        let piece = text.slice(start, i)
+        if piece.len() > 0 {
+            chunks.push(piece)
+        }
+    }
+    return chunks
+}
+
+fn (tok: Tokenizer) encode_plain(text: str, out: mut []int) {
+    if text.len() == 0 {
+        return
+    }
+    if tok.byte_level {
+        let chunks = tok_pretokenize(text)
+        for chunk in chunks {
+            var syms: []str = []
+            for b in chunk.bytes() {
+                syms.push(tok.byte_encoder[b as int])
+            }
+            let merged = tok.bpe_merge(syms)
+            for m in merged {
+                if let id = tok.vocab.get(m) {
+                    out.push(id)
+                }
+            }
+        }
+        return
+    }
+    // Metaspace or raw character BPE
+    var prepared = text
+    if tok.metaspace {
+        let sp = tok_utf8_char(9601)
+        prepared = sp + text.split(" ").join(sp)
+    }
+    var syms: []str = []
+    for r in prepared.runes() {
+        syms.push(tok_utf8_char(r as int))
+    }
+    let merged = tok.bpe_merge(syms)
+    for m in merged {
+        if let id = tok.vocab.get(m) {
+            out.push(id)
+        } else {
+            // Byte fallback `<0xXX>`
+            let hex = "0123456789ABCDEF"
+            for b in m.bytes() {
+                let bi = b as int
+                let hi = hex.slice(bi / 16, bi / 16 + 1)
+                let lo = hex.slice(bi % 16, bi % 16 + 1)
+                if let id = tok.vocab.get("<0x{hi}{lo}>") {
+                    out.push(id)
+                }
+            }
+        }
+    }
+}
+
+/// Encodes `text` into token IDs, matching special tokens greedily before BPE.
+fn (tok: Tokenizer) encode(text: str, add_bos: bool) -> []int {
+    var out: []int = []
+    if add_bos {
+        if let bid = tok.bos_id {
+            out.push(bid)
+        }
+    }
+    let n = text.len()
+    var pos = 0
+    var plain_start = 0
+    for pos < n {
+        var matched = ""
+        for sp in tok.special_tokens {
+            if sp.len() > 0 && pos + sp.len() <= n && text.slice(pos, pos + sp.len()) == sp {
+                matched = sp
+                break
+            }
+        }
+        if matched != "" {
+            if pos > plain_start {
+                tok.encode_plain(text.slice(plain_start, pos), mut out)
+            }
+            if let sid = tok.special_ids.get(matched) {
+                out.push(sid)
+            }
+            pos = pos + matched.len()
+            plain_start = pos
+        } else {
+            pos += 1
+        }
+    }
+    if plain_start < n {
+        tok.encode_plain(text.slice(plain_start, n), mut out)
+    }
+    return out
+}
+
+/// Decodes a single token ID into its text piece (useful for streaming SSE output).
+fn (tok: Tokenizer) decode_token(id: int) -> str {
+    return tok.decode([id], false)
+}
+
+/// Decodes a sequence of token IDs back into UTF-8 text.
+fn (tok: Tokenizer) decode(ids: []int, skip_special: bool) -> str {
+    if tok.byte_level {
+        var raw_bytes: []byte = []
+        for id in ids {
+            if skip_special && tok.special_id_set.has(id) {
+                continue
+            }
+            let piece = tok.id_to_token.get(id) ?? ""
+            if tok.special_id_set.has(id) {
+                for b in piece.bytes() {
+                    raw_bytes.push(b)
+                }
+            } else {
+                for r in piece.runes() {
+                    let ch = tok_utf8_char(r as int)
+                    if let b = tok.byte_decoder.get(ch) {
+                        raw_bytes.push(b as byte)
+                    } else {
+                        for rb in ch.bytes() {
+                            raw_bytes.push(rb)
+                        }
+                    }
+                }
+            }
+        }
+        return raw_bytes.to_str() or err { "" }
+    }
+
+    let sp = tok_utf8_char(9601)
+    var out = ""
+    for id in ids {
+        if skip_special && tok.special_id_set.has(id) {
+            continue
+        }
+        let piece = tok.id_to_token.get(id) ?? ""
+        if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with(">") {
+            let hi = tok_hex_digit(piece.byte(3))
+            let lo = tok_hex_digit(piece.byte(4))
+            if hi >= 0 && lo >= 0 {
+                let b: []byte = [(hi * 16 + lo) as byte]
+                out += b.to_str() or err { "" }
+                continue
+            }
+        }
+        out += piece
+    }
+    if tok.metaspace {
+        out = out.split(sp).join(" ")
+        if out.starts_with(" ") {
+            out = out.slice(1, out.len())
+        }
+    }
+    return out
+}

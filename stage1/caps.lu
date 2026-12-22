@@ -21,7 +21,11 @@ fn is_socket_native(name: str) -> bool {
 }
 
 fn is_sys_fs_read_native(name: str) -> bool {
-    return name == "fs_stat" || name == "file_open_read" || name == "file_read_line" || name == "file_read" || name == "file_read_bytes" || name == "file_seek"
+    return name == "fs_stat" || name == "file_open_read" || name == "file_read_line" || name == "file_read" || name == "file_read_bytes" || name == "file_seek" || name == "mmap_open" || name == "mmap_slice" || name == "mmap_read_f32" || name == "mmap_read_f16_as_f32" || name == "mmap_read_bf16_as_f32"
+}
+
+fn is_sys_ffi_native(name: str) -> bool {
+    return name == "mmap_addr" || name == "ffi_open" || name == "ffi_sym" || name == "ffi_call" || name == "ffi_call_sgemm" || name == "ffi_alloc" || name == "ffi_read_u64" || name == "ffi_write_u64" || name == "ffi_read_f32" || name == "ffi_write_f32" || name == "ffi_read_cstr" || name == "ffi_memcpy" || name == "ffi_bytes_ptr" || name == "ffi_f32_ptr" || name == "ffi_f64_ptr" || name == "ffi_u16_ptr" || name == "ffi_i32_ptr" || name == "ffi_u64_ptr"
 }
 
 fn is_sys_fs_write_native(name: str) -> bool {
@@ -45,9 +49,12 @@ fn is_fs_write_native(name: str) -> bool {
 
 /// The effect of a standard library function, or -1.
 fn effect_of(module: str, name: str) -> int {
-    // Closing a file is a release too, like closing a socket: the `drop` of a `File` does it.
-    if module == "sys" && (name == "close" || name == "shutdown" || name == "file_close" || name == "sqlite_close" || name == "tls_ctx_free") {
+    // Closing a file, SQLite DB, TLS context, unmapping a file, or releasing a native library/buffer is a release: `drop` does it.
+    if module == "sys" && (name == "close" || name == "shutdown" || name == "file_close" || name == "sqlite_close" || name == "tls_ctx_free" || name == "mmap_close" || name == "ffi_close" || name == "ffi_free") {
         return RELEASE
+    }
+    if module == "sys" && is_sys_ffi_native(name) {
+        return FFI
     }
     if module == "sys" && is_sys_fs_write_native(name) {
         return FS_WRITE

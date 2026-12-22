@@ -1,0 +1,247 @@
+// packages/ml/safetensors.lu: pure-Lu HuggingFace `.safetensors` zero-copy mmap loader
+// and writer, supporting both single-file (`model.safetensors`) and sharded
+// (`model.safetensors.index.json`) weights in F32, F16, and BF16.
+
+import "std/fs"
+import "std/mem"
+
+/// Per-tensor metadata parsed from the `.safetensors` JSON header.
+struct SafetensorMeta {
+    dtype: str
+    shape: []int
+    data_offsets: []int
+}
+
+/// An open read-only memory-mapped `.safetensors` file. Unmapped automatically on `drop`.
+struct SafeTensors {
+    file: MappedFile
+    data_base: int
+    tensors: map[str]SafetensorMeta
+    names: []str
+}
+
+/// Opens a `.safetensors` file via zero-copy read-only `mmap` and parses its header.
+pub fn safetensors_open(path: str) -> SafeTensors! {
+    let m = fs.mmap_read(path)?
+    let total = m.len()
+    if total < 8 {
+        return error("safetensors: file `{path}` is too small ({total} bytes)")
+    }
+    let header_len_u = m.read_u64_le(0)?
+    let header_len = header_len_u as int
+    if header_len <= 0 || header_len > 104857600 || 8 + header_len > total {
+        return error("safetensors: invalid header length {header_len} in `{path}`")
+    }
+    let hdr_bytes = m.read_bytes_at(8, header_len)?
+    let hdr_str = hdr_bytes.to_str()?
+    let raw_map = from_json[map[str]Json](hdr_str)?
+
+    var metas: map[str]SafetensorMeta = {}
+    var names: []str = []
+    for k in raw_map.keys() {
+        if k == "__metadata__" {
+            continue
+        }
+        if let entry = raw_map.get(k) {
+            let meta = from_json[SafetensorMeta](entry.text())?
+            if meta.data_offsets.len() != 2 {
+                return error("safetensors: tensor `{k}` has invalid data_offsets")
+            }
+            metas.set(k, meta)
+            names.push(k)
+        }
+    }
+    return SafeTensors{
+        file: m,
+        data_base: 8 + header_len,
+        tensors: metas,
+        names: names
+    }
+}
+
+/// Lists all tensor names present in this `.safetensors` file.
+fn (st: SafeTensors) tensor_names() -> []str {
+    return st.names.clone()
+}
+
+/// Returns whether a tensor named `name` exists in this file.
+fn (st: SafeTensors) has(name: str) -> bool {
+    return st.tensors.has(name)
+}
+
+/// Loads tensor `name` directly from `mmap` into `dev` (zero intermediate file buffer).
+fn (st: SafeTensors) tensor(name: str, dev: Device) -> Tensor! {
+    let meta = st.tensors.get(name) ?? SafetensorMeta{}
+    if meta.dtype == "" {
+        return error("safetensors: tensor `{name}` not found")
+    }
+    let start = meta.data_offsets[0]
+    let end = meta.data_offsets[1]
+    if start < 0 || end < start {
+        return error("safetensors: invalid offsets [{start}, {end}] for `{name}`")
+    }
+    let n = shape_numel(meta.shape)?
+    let abs_off = st.data_base + start
+    if meta.dtype == "F32" {
+        if end - start != n * 4 {
+            return error("safetensors: F32 byte size mismatch for `{name}`")
+        }
+        let data = st.file.read_f32(abs_off, n)?
+        return tensor_from_storage(data, meta.shape, DType.F32, dev)
+    }
+    if meta.dtype == "F16" {
+        if end - start != n * 2 {
+            return error("safetensors: F16 byte size mismatch for `{name}`")
+        }
+        let data = st.file.read_f16_as_f32(abs_off, n)?
+        return tensor_from_storage(data, meta.shape, DType.F16, dev)
+    }
+    if meta.dtype == "BF16" {
+        if end - start != n * 2 {
+            return error("safetensors: BF16 byte size mismatch for `{name}`")
+        }
+        let data = st.file.read_bf16_as_f32(abs_off, n)?
+        return tensor_from_storage(data, meta.shape, DType.Bf16, dev)
+    }
+    return error("safetensors: unsupported dtype `{meta.dtype}` for tensor `{name}`")
+}
+
+// ------------------------------------------------------------------ sharded weight store
+
+struct SafetensorsIndex {
+    weight_map: map[str]str
+}
+
+/// Unified weight loader supporting both single `model.safetensors` and sharded
+/// `model.safetensors.index.json` HuggingFace directories.
+struct WeightStore {
+    shards: []SafeTensors
+    tensor_to_shard: map[str]int
+}
+
+/// Opens all `.safetensors` weights in a HuggingFace model directory `dir`.
+pub fn weights_open_dir(dir: str) -> WeightStore! {
+    let single = "{dir}/model.safetensors"
+    if fs.exists(single) {
+        let st = safetensors_open(single)?
+        var mapping: map[str]int = {}
+        for name in st.names {
+            mapping.set(name, 0)
+        }
+        return WeightStore{ shards: [st], tensor_to_shard: mapping }
+    }
+    let idx_path = "{dir}/model.safetensors.index.json"
+    if !fs.exists(idx_path) {
+        return error("weights_open_dir: neither model.safetensors nor model.safetensors.index.json found in `{dir}`")
+    }
+    let idx_text = fs.read_file(idx_path)?
+    let idx = from_json[SafetensorsIndex](idx_text)?
+    var file_to_idx: map[str]int = {}
+    var shards: []SafeTensors = []
+    var mapping: map[str]int = {}
+    for tname in idx.weight_map.keys() {
+        let fname = idx.weight_map.get(tname) ?? ""
+        var si = file_to_idx.get(fname) ?? -1
+        if si < 0 {
+            let st = safetensors_open("{dir}/{fname}")?
+            si = shards.len()
+            shards.push(st)
+            file_to_idx.set(fname, si)
+        }
+        mapping.set(tname, si)
+    }
+    return WeightStore{ shards: shards, tensor_to_shard: mapping }
+}
+
+fn (w: WeightStore) has(name: str) -> bool {
+    return w.tensor_to_shard.has(name)
+}
+
+fn (w: WeightStore) tensor(name: str, dev: Device) -> Tensor! {
+    if let si = w.tensor_to_shard.get(name) {
+        return w.shards[si].tensor(name, dev)
+    }
+    return error("weights: tensor `{name}` not found")
+}
+
+// ------------------------------------------------------------------ safetensors writer
+
+fn st_push_u16_le(out: mut []byte, v: u16) {
+    out.push((v % 256) as byte)
+    out.push((v / 256) as byte)
+}
+
+fn st_push_u32_le(out: mut []byte, v: u32) {
+    out.push((v % 256) as byte)
+    out.push(((v / 256) % 256) as byte)
+    out.push(((v / 65536) % 256) as byte)
+    out.push((v / 16777216) as byte)
+}
+
+fn st_push_u64_le(out: mut []byte, v: u64) {
+    var x = v
+    var i = 0
+    for i < 8 {
+        out.push((x % 256) as byte)
+        x = x / 256
+        i += 1
+    }
+}
+
+/// Writes named tensors to `path` in standard HuggingFace `.safetensors` format (`F32`, `F16`, or `Bf16`).
+pub fn safetensors_write(path: str, names: []str, tensors: []Tensor, dtype: DType) -> ! {
+    if names.len() != tensors.len() {
+        return error("safetensors_write: names and tensors length mismatch")
+    }
+    let dt_str = match dtype {
+        F32 => "F32"
+        F16 => "F16"
+        Bf16 => "BF16"
+    }
+    let elem_bytes = match dtype {
+        F32 => 4
+        _ => 2
+    }
+    var meta_map: map[str]SafetensorMeta = {}
+    var payload: []byte = []
+    var cursor = 0
+    for i in 0..names.len() {
+        let t = tensors[i].clone()
+        let vals = t.to_vec_f32()?
+        let nbytes = vals.len() * elem_bytes
+        meta_map.set(names[i], SafetensorMeta{
+            dtype: dt_str,
+            shape: t.shape.clone(),
+            data_offsets: [cursor, cursor + nbytes]
+        })
+        cursor = cursor + nbytes
+        match dtype {
+            F32 => {
+                for v in vals {
+                    st_push_u32_le(mut payload, mem.f32_to_bits(v))
+                }
+            }
+            F16 => {
+                for v in vals {
+                    st_push_u16_le(mut payload, mem.f32_to_f16(v))
+                }
+            }
+            Bf16 => {
+                for v in vals {
+                    st_push_u16_le(mut payload, mem.f32_to_bf16(v))
+                }
+            }
+        }
+    }
+    let hdr_str = to_json(meta_map)
+    let hdr_bytes = hdr_str.bytes()
+    var out: []byte = []
+    st_push_u64_le(mut out, hdr_bytes.len() as u64)
+    for b in hdr_bytes {
+        out.push(b)
+    }
+    for b in payload {
+        out.push(b)
+    }
+    fs.write_bytes(path, out)?
+}

@@ -1558,6 +1558,7 @@ fn c_extern_type(t: Ty) -> str {
     return match t {
         Str => "const char *"
         Unit => "void"
+        List(elem) => "{c_type(elem)} *"
         _ => c_type(t)
     }
 }
@@ -3874,7 +3875,7 @@ fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
 }
 
 /// A call of an `extern "C"` function: the capability check, the C strings of
-/// the `str` arguments, the call, and a `str` result copied before those die
+/// the `str` arguments, zero-copy slice pointers, the call, and a `str` result copied before those die
 /// (C may return a pointer into an argument). See "FFI" in `lu_rt.h`.
 fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq, line: int) -> str {
     let name = str_literal(callee)
@@ -3889,12 +3890,21 @@ fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq, line: int) -> str
     for i in 0..sig.params.len() {
         let arg = g.fresh("t_arg")
         stmts.push("{c_type(sig.params[i].ty)} {arg} = {seq.cs[i]};")
+        var is_list = false
+        match sig.params[i].ty {
+            List(_) => {
+                is_list = true
+            }
+            _ => {}
+        }
         if is_str(sig.params[i].ty) {
             let cs = g.fresh("t_cstr")
             checks.push("lu_ffi_arg({arg}, {name}, {line})")
             cstrs.push("char *{cs} = lu_cstr({arg});")
             call_args.push(cs)
             frees.push("lu_free({cs});")
+        } else if is_list {
+            call_args.push("{arg}.ptr")
         } else {
             call_args.push(arg)
         }
@@ -4848,6 +4858,79 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         }
         return "(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})"
     }
+    // M44: ML system primitives (mmap, dynamic FFI, f16/bf16 bulk converters).
+    if name == "mmap_open" {
+        let r = c_type(fallible(Ty.Int))
+        return g.unavailable_guard("(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_mmap_open({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Int))
+    }
+    if name == "mmap_slice" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let r = c_type(fallible(bytes.clone()))
+        let n = g.fresh("t_count")
+        return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_mmap_slice({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{n}, &{err}); ({r})\{{ok}, {ok} ? ({l})\{.ptr = {out}, .len = {n}, .cap = {n}\} : ({l})\{0\}, {err}\}; \})"
+    }
+    if name == "mmap_read_f32" || name == "mmap_read_f16_as_f32" || name == "mmap_read_bf16_as_f32" {
+        let floats = Ty.List(Ty.F32)
+        let l = c_type(floats)
+        let r = c_type(fallible(floats.clone()))
+        let n = g.fresh("t_count")
+        return "(\{ float *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_{name}({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{n}, &{err}); ({r})\{{ok}, {ok} ? ({l})\{.ptr = {out}, .len = {n}, .cap = {n}\} : ({l})\{0\}, {err}\}; \})"
+    }
+    if name == "f16_slice_to_f32" || name == "bf16_slice_to_f32" {
+        let src_ty = c_type(Ty.List(Ty.U16))
+        let l = c_type(Ty.List(Ty.F32))
+        let src = g.fresh("t_src")
+        let n = g.fresh("t_count")
+        return "(\{ {src_ty} {src} = {cs[0]}; float *{out} = 0; int64_t {n} = 0; lu_{name}({src}.ptr, {src}.len, &{out}, &{n}); ({l})\{.ptr = {out}, .len = {n}, .cap = {n}\}; \})"
+    }
+    if name == "f32_slice_to_f16" || name == "f32_slice_to_bf16" {
+        let src_ty = c_type(Ty.List(Ty.F32))
+        let l = c_type(Ty.List(Ty.U16))
+        let src = g.fresh("t_src")
+        let n = g.fresh("t_count")
+        return "(\{ {src_ty} {src} = {cs[0]}; uint16_t *{out} = 0; int64_t {n} = 0; lu_{name}({src}.ptr, {src}.len, &{out}, &{n}); ({l})\{.ptr = {out}, .len = {n}, .cap = {n}\}; \})"
+    }
+    if name == "ffi_open" || name == "ffi_sym" || name == "ffi_alloc" {
+        let r = c_type(fallible(Ty.U64))
+        var call = "lu_ffi_alloc({cs[0]}, &{out}, &{err})"
+        if name == "ffi_open" {
+            call = "lu_ffi_open({cs[0]}, &{out}, &{err})"
+        } else if name == "ffi_sym" {
+            call = "lu_ffi_sym({cs[0]}, {cs[1]}, &{out}, &{err})"
+        }
+        let expr = "(\{ uint64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
+        if name == "ffi_alloc" {
+            return expr
+        }
+        return g.unavailable_guard(expr, fallible(Ty.U64))
+    }
+    if name == "ffi_call" {
+        let r = c_type(fallible(Ty.U64))
+        let av = g.fresh("t_args")
+        let av_ty = c_type(Ty.List(Ty.U64))
+        return g.unavailable_guard("(\{ {av_ty} {av} = {cs[1]}; uint64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_ffi_call({cs[0]}, {av}.ptr, {av}.len, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.U64))
+    }
+    if name == "ffi_call_sgemm" {
+        let r = c_type(fallible(Ty.Unit))
+        return g.unavailable_guard("(\{ lu_error {err} = \{0\}; bool {ok} = lu_ffi_call_sgemm({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]}, {cs[5]}, {cs[6]}, {cs[7]}, {cs[8]}, {cs[9]}, {cs[10]}, {cs[11]}, {cs[12]}, {cs[13]}, {cs[14]}, &{err}); ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
+    }
+    if name == "ffi_bytes_ptr" || name == "ffi_f32_ptr" || name == "ffi_f64_ptr" || name == "ffi_u16_ptr" || name == "ffi_i32_ptr" || name == "ffi_u64_ptr" {
+        var elem = Ty.U8
+        if name == "ffi_f32_ptr" {
+            elem = Ty.F32
+        } else if name == "ffi_f64_ptr" {
+            elem = Ty.F64
+        } else if name == "ffi_u16_ptr" {
+            elem = Ty.U16
+        } else if name == "ffi_i32_ptr" {
+            elem = Ty.I32
+        } else if name == "ffi_u64_ptr" {
+            elem = Ty.U64
+        }
+        let b = g.fresh("t_ptr")
+        return "(\{ {c_type(Ty.List(elem))} {b} = {cs[0]}; (uint64_t)(uintptr_t){b}.ptr; \})"
+    }
     return match name {
         "durable_close" => "lu_durable_close({cs[0]})"
         "durable_crash_point" => "lu_durable_crash_point({cs[0]}, {cs[1]}, {cs[2]})"
@@ -4891,6 +4974,23 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "http_write_fast" => "lu_sock_write_http({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]}, {cs[5]})"
         "tls_ctx_free" => "lu_tls_ctx_free({cs[0]})"
         "tls_alpn" => "lu_tls_alpn({cs[0]})"
+        "f32_to_bits" => "lu_f32_to_bits({cs[0]})"
+        "f32_from_bits" => "lu_f32_from_bits({cs[0]})"
+        "f16_to_f32" => "lu_f16_to_f32({cs[0]})"
+        "f32_to_f16" => "lu_f32_to_f16({cs[0]})"
+        "bf16_to_f32" => "lu_bf16_to_f32({cs[0]})"
+        "f32_to_bf16" => "lu_f32_to_bf16({cs[0]})"
+        "mmap_close" => "lu_mmap_close({cs[0]})"
+        "mmap_len" => "lu_mmap_len({cs[0]})"
+        "mmap_addr" => "lu_mmap_addr({cs[0]})"
+        "ffi_close" => "lu_ffi_close({cs[0]})"
+        "ffi_free" => "lu_ffi_free({cs[0]})"
+        "ffi_read_u64" => "lu_ffi_read_u64({cs[0]})"
+        "ffi_write_u64" => "lu_ffi_write_u64({cs[0]}, {cs[1]})"
+        "ffi_read_f32" => "lu_ffi_read_f32({cs[0]})"
+        "ffi_write_f32" => "lu_ffi_write_f32({cs[0]}, {cs[1]})"
+        "ffi_read_cstr" => "lu_ffi_read_cstr({cs[0]})"
+        "ffi_memcpy" => "lu_ffi_memcpy({cs[0]}, {cs[1]}, {cs[2]})"
         "lower" => "lu_lower_ascii({cs[0]})"
         "md5_hex" => "lu_md5_hex({cs[0]})"
         "scram_sha256_proof" => "lu_scram_sha256_proof({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"

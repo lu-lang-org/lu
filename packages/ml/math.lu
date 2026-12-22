@@ -1,0 +1,177 @@
+// packages/ml/math.lu: pure-Lu IEEE-754 FP32 math primitives (zero C/FFI deps,
+// portable across C11, LLVM IR, WebAssembly, and JavaScript).
+
+const ML_PI: f64 = 3.14159265358979323846
+const ML_TWO_PI: f64 = 6.28318530717958647692
+const ML_HALF_PI: f64 = 1.57079632679489661923
+const ML_LN2: f64 = 0.69314718055994530942
+const ML_INV_LN2: f64 = 1.44269504088896340736
+
+fn ml_abs_f32(x: f32) -> f32 {
+    return if x < 0.0 { -x } else { x }
+}
+
+fn ml_abs_f64(x: f64) -> f64 {
+    return if x < 0.0 { -x } else { x }
+}
+
+fn ml_sqrt_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    // Normalize into [0.5, 2.0) by powers of 4 for fast quadratic Newton convergence.
+    var m = x
+    var scale: f64 = 1.0
+    for m >= 4.0 {
+        m = m * 0.25
+        scale = scale * 2.0
+    }
+    for m < 0.25 {
+        m = m * 4.0
+        scale = scale * 0.5
+    }
+    var g: f64 = 0.5 * (1.0 + m)
+    var i = 0
+    for i < 7 {
+        g = 0.5 * (g + m / g)
+        i += 1
+    }
+    return g * scale
+}
+
+fn ml_sqrt_f32(x: f32) -> f32 {
+    return ml_sqrt_f64(x as f64) as f32
+}
+
+fn ml_exp_f64(x: f64) -> f64 {
+    if x > 88.0 {
+        return 1.6516362549940018e38
+    }
+    if x < -88.0 {
+        return 0.0
+    }
+    // Range reduction: x = k * ln(2) + r, |r| <= ln(2)/2
+    let kf = x * ML_INV_LN2
+    var k = kf as int
+    if kf - (k as f64) > 0.5 {
+        k += 1
+    } else if kf - (k as f64) < -0.5 {
+        k -= 1
+    }
+    let r = x - (k as f64) * ML_LN2
+    // Degree-9 Horner Taylor polynomial on |r| <= 0.347 (accuracy < 1e-12)
+    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 + r * (0.041666666666666664 + r * (0.008333333333333333 + r * (0.001388888888888889 + r * (0.0001984126984126984 + r * 0.0000248015873015873)))))))
+    var res = p
+    if k > 0 {
+        var i = 0
+        for i < k {
+            res = res * 2.0
+            i += 1
+        }
+    } else if k < 0 {
+        var i = 0
+        let nk = -k
+        for i < nk {
+            res = res * 0.5
+            i += 1
+        }
+    }
+    return res
+}
+
+fn ml_exp_f32(x: f32) -> f32 {
+    return ml_exp_f64(x as f64) as f32
+}
+
+fn ml_log_f64(x: f64) -> f64 {
+    if x <= 0.0 {
+        return -1.0e38
+    }
+    // Range reduction into [sqrt(0.5), sqrt(2)]
+    var m = x
+    var k = 0
+    for m >= 1.4142135623730951 {
+        m = m * 0.5
+        k += 1
+    }
+    for m < 0.7071067811865476 {
+        m = m * 2.0
+        k -= 1
+    }
+    // atanh series: ln(m) = 2 * (y + y^3/3 + y^5/5 + ...), y = (m-1)/(m+1)
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    let series = y * (1.0 + y2 * (0.3333333333333333 + y2 * (0.2 + y2 * (0.14285714285714285 + y2 * (0.1111111111111111 + y2 * (0.09090909090909091 + y2 * 0.07692307692307693))))))
+    return 2.0 * series + (k as f64) * ML_LN2
+}
+
+fn ml_log_f32(x: f32) -> f32 {
+    return ml_log_f64(x as f64) as f32
+}
+
+fn ml_pow_f64(base: f64, exp: f64) -> f64 {
+    if exp == 0.0 {
+        return 1.0
+    }
+    if base <= 0.0 {
+        return 0.0
+    }
+    return ml_exp_f64(exp * ml_log_f64(base))
+}
+
+fn ml_reduce_angle(x: f64) -> f64 {
+    let q = (x / ML_TWO_PI) as int
+    var r = x - (q as f64) * ML_TWO_PI
+    for r > ML_PI {
+        r = r - ML_TWO_PI
+    }
+    for r < -ML_PI {
+        r = r + ML_TWO_PI
+    }
+    return r
+}
+
+fn ml_sin_f64(x: f64) -> f64 {
+    var r = ml_reduce_angle(x)
+    var sign: f64 = 1.0
+    if r < 0.0 {
+        r = -r
+        sign = -1.0
+    }
+    if r > ML_HALF_PI {
+        r = ML_PI - r
+    }
+    let r2 = r * r
+    let s = r * (1.0 - r2 * (0.16666666666666666 - r2 * (0.008333333333333333 - r2 * (0.0001984126984126984 - r2 * (0.0000027557319223985893 - r2 * 0.00000002505210838544172)))))
+    return sign * s
+}
+
+fn ml_cos_f64(x: f64) -> f64 {
+    return ml_sin_f64(x + ML_HALF_PI)
+}
+
+fn ml_sin_f32(x: f32) -> f32 {
+    return ml_sin_f64(x as f64) as f32
+}
+
+fn ml_cos_f32(x: f32) -> f32 {
+    return ml_cos_f64(x as f64) as f32
+}
+
+fn ml_tanh_f32(x: f32) -> f32 {
+    if x > 10.0 {
+        return 1.0
+    }
+    if x < -10.0 {
+        return -1.0
+    }
+    let e2 = ml_exp_f64((2.0 * (x as f64)))
+    return ((e2 - 1.0) / (e2 + 1.0)) as f32
+}
+
+/// Converts a Lu string to a NUL-terminated `[]byte` for passing to `dlopen`/`dlsym` C APIs.
+fn ml_cstr_bytes(s: str) -> []byte {
+    var b = s.bytes()
+    b.push(0)
+    return b
+}

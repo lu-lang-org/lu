@@ -4559,6 +4559,34 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let r = c_type(fallible(Ty.Str))
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_query_tsv({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
+    if name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" || name == "ed25519_sign" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_{name}({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "ed25519_keypair" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_ed25519_keypair(&{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "ed25519_verify" {
+        let r = c_type(fallible(Ty.Bool))
+        return "(\{ bool {out} = false; lu_error {err} = \{0\}; bool {ok} = lu_ed25519_verify({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "net_resolve_host" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_net_resolve_host({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "udp_bind" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_udp_bind({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "udp_send_to" {
+        let r = c_type(fallible(Ty.Unit))
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = lu_udp_send_to({cs[0]}, {cs[1]}, {cs[2]}, &{err}); ({r})\{{ok}, {err}\}; \})"
+    }
+    if name == "udp_recv_from" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_udp_recv_from({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
     if name == "ws_recv" {
         let r = c_type(fallible(Ty.Optional(Ty.Str)))
         let some = g.fresh("t_some")

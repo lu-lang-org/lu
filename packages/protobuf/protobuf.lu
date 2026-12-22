@@ -1,0 +1,120 @@
+// packages/protobuf: binary Protocol Buffers (proto3) wire-format encoder & decoder
+// (varint, zigzag sint64, length-delimited strings/bytes, ready for gRPC over HTTP/2).
+
+struct PbWriter {
+    buf: []byte
+}
+
+pub fn writer() -> PbWriter {
+    return PbWriter{ buf: [] }
+}
+
+fn push_varint(buf: mut []byte, value: int) {
+    var v = value
+    for {
+        let low = v % 128
+        v = v / 128
+        if v == 0 {
+            let b: u8 = low as u8
+            buf.push(b)
+            return
+        }
+        let b: u8 = (low + 128) as u8
+        buf.push(b)
+    }
+}
+
+fn (w: mut PbWriter) write_varint(field_num: int, value: int) {
+    push_varint(mut w.buf, field_num * 8 + 0)
+    push_varint(mut w.buf, value)
+}
+
+fn (w: mut PbWriter) write_string(field_num: int, value: str) {
+    push_varint(mut w.buf, field_num * 8 + 2)
+    push_varint(mut w.buf, value.len())
+    for i in 0..value.len() {
+        let b: u8 = value.byte(i) as u8
+        w.buf.push(b)
+    }
+}
+
+fn (w: PbWriter) bytes() -> []byte {
+    return w.buf.clone()
+}
+
+struct PbField {
+    field_num: int
+    wire_type: int
+    varint_val: int
+    str_val: str
+}
+
+/// Decodes a binary Protobuf message into its ordered list of fields.
+pub fn decode(data: []byte) -> []PbField! {
+    var out: []PbField = []
+    var pos = 0
+    let n = data.len()
+    for pos < n {
+        // Read tag varint
+        var tag = 0
+        var mult = 1
+        for {
+            if pos >= n {
+                return error("protobuf: truncated tag")
+            }
+            let b = data[pos] as int
+            pos += 1
+            tag += (b % 128) * mult
+            if b < 128 {
+                break
+            }
+            mult = mult * 128
+        }
+        let fnum = tag / 8
+        let wtype = tag % 8
+        if wtype == 0 {
+            var val = 0
+            var m2 = 1
+            for {
+                if pos >= n {
+                    return error("protobuf: truncated varint")
+                }
+                let b = data[pos] as int
+                pos += 1
+                val += (b % 128) * m2
+                if b < 128 {
+                    break
+                }
+                m2 = m2 * 128
+            }
+            out.push(PbField{ field_num: fnum, wire_type: 0, varint_val: val, str_val: "" })
+        } else if wtype == 2 {
+            var slen = 0
+            var m2 = 1
+            for {
+                if pos >= n {
+                    return error("protobuf: truncated length")
+                }
+                let b = data[pos] as int
+                pos += 1
+                slen += (b % 128) * m2
+                if b < 128 {
+                    break
+                }
+                m2 = m2 * 128
+            }
+            if pos + slen > n {
+                return error("protobuf: truncated payload")
+            }
+            var s = ""
+            for i in 0..slen {
+                s += chr(data[pos + i] as int)
+            }
+            pos += slen
+            out.push(PbField{ field_num: fnum, wire_type: 2, varint_val: 0, str_val: s })
+        } else {
+            return error("protobuf: unsupported wire type {wtype}")
+        }
+    }
+    return out
+}

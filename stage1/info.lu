@@ -605,6 +605,15 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.sqlite_close" => FnSig{ params: [param("db", Ty.Int)], ret: Ty.Unit }
         "sys.sqlite_exec" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Int) }
         "sys.sqlite_query_tsv" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aes_gcm_encrypt" => FnSig{ params: [param("key_hex", Ty.Str), param("plaintext", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aes_gcm_decrypt" => FnSig{ params: [param("key_hex", Ty.Str), param("ct_b64", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.ed25519_keypair" => FnSig{ params: [], ret: fallible(Ty.Str) }
+        "sys.ed25519_sign" => FnSig{ params: [param("priv_hex", Ty.Str), param("msg", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.ed25519_verify" => FnSig{ params: [param("pub_hex", Ty.Str), param("msg", Ty.Str), param("sig_hex", Ty.Str)], ret: fallible(Ty.Bool) }
+        "sys.net_resolve_host" => FnSig{ params: [param("host", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.udp_bind" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.udp_send_to" => FnSig{ params: [param("sock", Ty.Int), param("addr", Ty.Str), param("data", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.udp_recv_from" => FnSig{ params: [param("sock", Ty.Int), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }

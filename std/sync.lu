@@ -1,0 +1,94 @@
+// std/sync: Semaphore, WaitGroup, Once, and RwLock[T] synchronization primitives.
+
+/// Counting semaphore limiting concurrent access to `permits` tasks.
+struct Semaphore {
+    slots: chan[int]
+}
+
+fn sync__semaphore(permits: int) -> Semaphore {
+    let n = if permits < 1 { 1 } else { permits }
+    let ch = chan[int](n)
+    for i in 0..n {
+        ch <- 1
+    }
+    return Semaphore{ slots: ch }
+}
+
+fn (s: Semaphore) acquire() {
+    let _ = <-s.slots
+}
+
+fn (s: Semaphore) release() {
+    s.slots <- 1
+}
+
+/// Waits for a dynamic group of spawned tasks to finish (like Go `sync.WaitGroup`).
+struct WaitGroup {
+    count: Atomic[int]
+    done_ch: chan[int]
+}
+
+fn sync__wait_group() -> WaitGroup {
+    return WaitGroup{ count: Atomic(0), done_ch: chan[int](1) }
+}
+
+fn (wg: WaitGroup) add(n: int) {
+    let _ = wg.count.add(n)
+}
+
+fn (wg: WaitGroup) done() {
+    if wg.count.add(-1) == 0 {
+        wg.done_ch <- 1
+    }
+}
+
+fn (wg: WaitGroup) wait() {
+    if wg.count.get() <= 0 {
+        return
+    }
+    let _ = <-wg.done_ch
+}
+
+/// Ensures an initialization closure runs at most once across concurrent tasks.
+struct Once {
+    done: Mutex[bool]
+}
+
+fn sync__once() -> Once {
+    return Once{ done: Mutex(false) }
+}
+
+fn (o: Once) call(f: fn()) {
+    o.done.with(fn(ran: mut bool) {
+        if !ran {
+            f()
+            ran = true
+        }
+    })
+}
+
+/// Reader-Writer lock allowing concurrent readers or a single exclusive writer.
+struct RwLock[T] {
+    value: Mutex[T]
+}
+
+fn sync__rw_lock[T](initial: own T) -> RwLock[T] {
+    return RwLock[T]{ value: Mutex(initial) }
+}
+
+fn (rw: RwLock[T]) get() -> T {
+    return rw.value.get()
+}
+
+fn (rw: RwLock[T]) set(v: own T) {
+    rw.value.set(v)
+}
+
+fn (rw: RwLock[T]) read[R](f: fn(T) -> R) -> R {
+    let snap = rw.value.get()
+    return f(snap)
+}
+
+fn (rw: RwLock[T]) write[R](f: fn(mut T) -> R) -> R {
+    return rw.value.with(f)
+}

@@ -1,0 +1,78 @@
+// js: no, native crypto/udp/sync
+import "std/crypto"
+import "std/metrics"
+import "std/net"
+import "std/sync"
+
+fn main() -> ! {
+    // 1. AES-256-GCM encrypt, decrypt, and wrong-key rejection
+    let key = crypto.random_hex(32)
+    let bad_key = crypto.random_hex(32)
+    let ct = crypto.aes_gcm_encrypt(key, "top secret lu payload")?
+    let pt = crypto.aes_gcm_decrypt(key, ct)?
+    let rejected = crypto.aes_gcm_decrypt(bad_key, ct) or err { "rejected" }
+    print("aes: pt={pt} bad={rejected}")
+
+    // 2. Ed25519 keygen, sign, verify, and tamper rejection
+    let kp = crypto.ed25519_keypair()?
+    let sig = crypto.ed25519_sign(kp.private_hex, "lu 2027 message")?
+    let v_ok = crypto.ed25519_verify(kp.public_hex, "lu 2027 message", sig)?
+    let v_bad = crypto.ed25519_verify(kp.public_hex, "tampered", sig)?
+    print("ed25519: ok={v_ok} bad={v_bad}")
+
+    // 3. DNS + UDP loopback
+    let ips = net.resolve_host("localhost")?
+    let has_ip = ips.len() > 0
+    let s1 = net.udp_bind("127.0.0.1:19481")?
+    let s2 = net.udp_bind("127.0.0.1:19482")?
+    defer {
+        net.close(s1)
+        net.close(s2)
+    }
+    net.udp_send_to(s2, "127.0.0.1:19481", "ping-udp")?
+    let pkt = net.udp_recv_from(s1, 1024)?
+    print("net: dns={has_ip} udp={pkt.data}")
+
+    // 4. std/sync: Semaphore, WaitGroup, Once, RwLock
+    let sem = sync.semaphore(2)
+    let wg = sync.wait_group()
+    let once = sync.once()
+    let once_cnt = Atomic(0)
+    let rw = sync.rw_lock(10)
+    wg.add(3)
+    for i in 0..3 {
+        let s = sem.clone()
+        let w = wg.clone()
+        let o = once.clone()
+        let oc = once_cnt.clone()
+        let r = rw.clone()
+        spawn {
+            s.acquire()
+            o.call(fn() { let _ = oc.add(1) })
+            let _ = r.write(fn(v: mut int) -> int { v += 1; return v })
+            s.release()
+            w.done()
+        }
+    }
+    wg.wait()
+    let rw_val = rw.get()
+    let oc_val = once_cnt.get()
+    print("sync: once={oc_val} rw={rw_val}")
+
+    // 5. std/metrics: Prometheus Counter, Gauge, Histogram
+    let c = metrics.counter("http_requests_total", "Total HTTP requests")
+    c.inc()
+    c.add(4)
+    let g = metrics.gauge("active_conns", "Active connections")
+    g.set(12)
+    g.dec()
+    let h = metrics.histogram("req_ms", "Request latency ms", [5, 10, 50])
+    h.observe(3)
+    h.observe(12)
+    let h_txt = h.render()
+    let has_b5 = h_txt.contains("req_ms_bucket\{le=\"5\"\} 1")
+    let has_inf = h_txt.contains("req_ms_bucket\{le=\"+Inf\"\} 2")
+    let c_val = c.get()
+    let g_val = g.get()
+    print("metrics: c={c_val} g={g_val} b5={has_b5} inf={has_inf}")
+}

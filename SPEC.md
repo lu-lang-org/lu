@@ -250,7 +250,21 @@ for x in it { }          // any iterator: a type with fn mut next() -> ?T
 let label = if score > 50 { "pass" } else { "fail" }
 ```
 
-`defer` runs a statement when the enclosing function returns, in reverse order.
+`defer` runs a statement when the enclosing **block** ends, however it is left (its end, `return`, `break`, `continue`, `?`, or a panic that unwinds a task), in reverse order.
+
+```lu
+for path in paths {
+    let lock = acquire(path)
+    defer release(lock)      // at the end of this iteration
+    process(path)?           // also when this leaves
+}
+```
+
+- A block's deferred statements run **before** the locals declared before them are dropped, so they can use them.
+- The value of a `return`, or of a block, is computed **before** the deferred statements run: a `defer` that changes a copy-type variable does not change the value already given.
+- From the `defer` line to the end of its block, a local that the deferred statement mentions and that is not a copy type **cannot be moved**: not by assignment, to an `own` parameter, by `return`, as the value of the block, or into a task. It can still be borrowed and modified. To give the value away, clone it.
+- A deferred statement runs **at most once**. One that panics is not run again: in a task, the panic unwinds it like any other, running the statements deferred before it. If it panics while the task is already unwinding, the program ends with both messages, as for a `drop`.
+- A panic in `main` and `os.exit` end the program without running deferred statements, on every backend.
 
 ---
 
@@ -358,7 +372,9 @@ let t = user.tags.clone() // ok anywhere
 let n = user.name         // ok: `str` is a copy type
 ```
 
-Slicing produces a borrowed view, usable only where a borrow is allowed: `total(nums[1..3])`.
+Slicing a list, `nums[1..3]`, makes a **new list** that owns clones of the items in that range; it can be kept, moved and changed like any other list. So the items must be cloneable without saying so: a list whose items hold a `Task` cannot be sliced, and neither can one whose items have a `drop` method (it would run again for each copy). Slicing a `str` shares its buffer (§4).
+
+A `Task` is waited for once, so nothing may duplicate it: `clone()`, a slice, and the methods that give copies (`get`, `values`, `filter`, `find`) are errors on any type that holds one, also inside a generic instance, and such a value cannot be an interface value (which `clone()` copies).
 
 ### Loops
 
@@ -367,6 +383,8 @@ for item in list { }          // read borrow of each element
 for mut item in list { }      // mutable borrow, `list` must be `var`
 for item in own list { }      // consumes the list, `item` is owned
 ```
+
+The same three forms work on a fixed-size array `[N]T`. `for mut` lends one item at a time with `mut`, so until the loop ends the body **cannot use the iterated place at all**: not read it, borrow it, move it or change it, directly or through a closure or a binding that is part of it. Use the loop variable, or take what the body needs (the length, another item) before the loop. A tuple or an array has value semantics: assigning, storing or passing one never lets two places see each other's changes.
 
 ### Iterators
 
@@ -537,7 +555,7 @@ if ready {
 // end of scope: b, a
 ```
 
-`defer` statements run when the function returns, before its locals are dropped, so a deferred statement can still use them.
+The `defer` statements of a block run when the block ends, before the locals declared before them are dropped, so a deferred statement can still use them; those locals cannot be moved in between (§5).
 
 Drops run at **every** way out of a scope: the end of a block, `return`, `break`, `continue`, a `?`, and the handlers of `or` and `catch`. A value that was moved on some paths only is dropped only on the paths where it was not moved (the compiler keeps a drop flag for it).
 

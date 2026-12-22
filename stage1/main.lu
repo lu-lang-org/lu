@@ -150,14 +150,21 @@ fn main() -> ! {
                 for cap in l.caps {
                     shown.push(show_cap(cap))
                 }
-                let what = if l.is_tool { "tool" } else { "fn" }
+                var what = if l.is_tool { "tool" } else { "fn" }
+                var name = l.name
+                if name.starts_with("gen__") {
+                    // The clause of a `gen fn f` limits its `next`: `gen f.next`.
+                    what = "gen fn"
+                    name = shown_gen(name)
+                    name = name.slice(4, name.len() - 5)
+                }
                 let caps = if shown.len() == 0 { "nothing (pure)" } else { shown.join(", ") }
                 // What a tool is for an agent: a source, a reader of private data, a way out.
                 var labels = ""
                 if let t = facts.get(l.name) {
                     labels = tool_labels(t)
                 }
-                print("{what} {l.name}: {caps}{labels}")
+                print("{what} {name}: {caps}{labels}")
             }
             for line in audit_lines(f.map, f.program, f.limited) {
                 print(line)
@@ -603,6 +610,10 @@ fn browser_js(c: Checked, runtime: str) -> str {
     for key in r.order {
         if key.ends_with(".drop") && c.info.methods.has(key) {
             if let site = r.call_into(key, c.program.std_from) {
+                if key.starts_with("gen__") {
+                    dropping.push(Diagnostic{ message: "this generator has a `defer` pending at a `yield`, which the browser cannot run if it is dropped", help: "JavaScript has no deterministic destruction: `yield` outside the block of the `defer`", start: site.span.start, end: site.span.end })
+                    continue
+                }
                 let shown = shown_key(key)
                 dropping.push(Diagnostic{ message: "`{shown.slice(0, shown.len() - 5)}` has a `drop` method, which the browser cannot run", help: "JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches", start: site.span.start, end: site.span.end })
             }

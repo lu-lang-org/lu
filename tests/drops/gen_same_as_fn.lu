@@ -1,0 +1,431 @@
+// A generator against the same body written as a function that pushes to a
+// list: `yield v` is `out.push(v)`, and dropping the generator after `stop`
+// items is a `return` after the push number `stop`. What both do, drops and
+// `defer`s included, must be the same, in the same order, for every `stop`.
+
+type Log = Shared[Mutex[[]str]]
+
+fn say(log: Log, text: str) {
+    log.get().with(fn(lines: mut []str) { lines.push(text) })
+}
+
+struct D {
+    n: int
+    log: Log
+}
+
+fn (d: mut D) drop() {
+    say(d.log, "drop {d.n}")
+}
+
+fn mk(log: Log, n: int) -> D {
+    say(log, "make {n}")
+    return D{ n: n, log: log }
+}
+
+fn odd(log: Log, n: int) -> ?D {
+    if n % 2 == 0 {
+        return none
+    }
+    return mk(log, n)
+}
+
+fn eat(d: own D) -> int {
+    say(d.log, "eat {d.n}")
+    return d.n
+}
+
+fn may(n: int) -> int! {
+    if n % 3 == 2 {
+        return error("bad {n}")
+    }
+    return n
+}
+
+enum E {
+    One(a: D)
+    Two(a: D, b: D)
+    Num(n: int)
+    Nil
+}
+
+fn pick(log: Log, n: int) -> E {
+    return match n % 4 {
+        0 => E.One(mk(log, n * 10))
+        1 => E.Two(mk(log, n * 10), mk(log, n * 10 + 1))
+        2 => E.Num(n)
+        _ => E.Nil
+    }
+}
+
+interface Ints {
+    fn mut next() -> ?int
+}
+
+fn shown(log: Log, items: []int) -> str {
+    var text = log.get().with(fn(lines: mut []str) -> str { return lines.join(", ") })
+    text += " and gave"
+    for i in items {
+        text += " {i}"
+    }
+    return text
+}
+
+/// Runs both for every `stop` and compares what they log and what they give.
+fn compare(name: str, start: fn(Log) -> Ints, whole: fn(Log, int, mut []int)) {
+    var steps = 0
+    for stop in 1..12 {
+        let a: Log = Shared(Mutex([]))
+        var items: []int = []
+        if true {
+            var it = start(a)
+            for items.len() < stop {
+                if let v = it.next() {
+                    items.push(v)
+                } else {
+                    break
+                }
+            }
+        }
+        let b: Log = Shared(Mutex([]))
+        var expected: []int = []
+        whole(b, stop, mut expected)
+        let got = shown(a, items)
+        let want = shown(b, expected)
+        if got != want {
+            print("{name}, {stop} items: the generator did {got}")
+            print("{name}, {stop} items: the function did {want}")
+            return
+        }
+        steps = got.len()
+    }
+    print("{name}: same, {steps} bytes of log")
+}
+
+// ---- locals of several blocks, and parameters
+
+gen fn locals_gen(log: Log, d: own D, unused: own D) -> int {
+    let a = mk(log, 3)
+    yield a.n + d.n
+    let b = mk(log, 4)
+    if b.n == 4 {
+        let c = mk(log, 5)
+        yield c.n
+        say(log, "after c")
+    }
+    for i in 0..3 {
+        let a = mk(log, 10 + i)
+        for i in 0..2 {
+            let b = mk(log, a.n * 10 + i)
+            if i == 1 && a.n == 11 {
+                break
+            }
+            yield b.n
+        }
+        if a.n == 11 {
+            continue
+        }
+        yield a.n
+    }
+    yield a.n
+}
+
+fn locals_fn(log: Log, d: own D, unused: own D, stop: int, out: mut []int) {
+    let a = mk(log, 3)
+    out.push(a.n + d.n)
+    if out.len() == stop { return }
+    let b = mk(log, 4)
+    if b.n == 4 {
+        let c = mk(log, 5)
+        out.push(c.n)
+        if out.len() == stop { return }
+        say(log, "after c")
+    }
+    for i in 0..3 {
+        let a = mk(log, 10 + i)
+        for i in 0..2 {
+            let b = mk(log, a.n * 10 + i)
+            if i == 1 && a.n == 11 {
+                break
+            }
+            out.push(b.n)
+            if out.len() == stop { return }
+        }
+        if a.n == 11 {
+            continue
+        }
+        out.push(a.n)
+        if out.len() == stop { return }
+    }
+    out.push(a.n)
+}
+
+// ---- moves: in a branch, in a loop with a new value, out of a list
+
+gen fn moves_gen(log: Log, xs: own []D) -> int {
+    let a = mk(log, 1)
+    var b = mk(log, 2)
+    if xs.len() == 3 {
+        yield eat(a)
+    }
+    for i in 3..6 {
+        let n = eat(b)
+        b = mk(log, i)
+        yield n
+    }
+    for x in own xs {
+        if x.n == 102 {
+            break
+        }
+        yield x.n
+        let kept = x
+        yield kept.n
+    }
+    say(log, "end {b.n}")
+    yield b.n
+}
+
+fn moves_fn(log: Log, xs: own []D, stop: int, out: mut []int) {
+    let a = mk(log, 1)
+    var b = mk(log, 2)
+    if xs.len() == 3 {
+        out.push(eat(a))
+        if out.len() == stop { return }
+    }
+    for i in 3..6 {
+        let n = eat(b)
+        b = mk(log, i)
+        out.push(n)
+        if out.len() == stop { return }
+    }
+    for x in own xs {
+        if x.n == 102 {
+            break
+        }
+        out.push(x.n)
+        if out.len() == stop { return }
+        let kept = x
+        out.push(kept.n)
+        if out.len() == stop { return }
+    }
+    say(log, "end {b.n}")
+    out.push(b.n)
+}
+
+// ---- `if let` and `match`, over variables and temporaries
+
+gen fn patterns_gen(log: Log) -> int {
+    for i in 0..4 {
+        if let d = odd(log, i) {
+            yield d.n
+            say(log, "odd {d.n}")
+        } else {
+            yield -i
+        }
+        let e = pick(log, i)
+        match e {
+            One(a) => {
+                yield a.n
+                say(log, "one {a.n}")
+            }
+            Two(a, b) => {
+                yield a.n
+                yield b.n
+            }
+            Num(n) => {
+                yield n
+            }
+            Nil => say(log, "nil")
+        }
+    }
+    let held = odd(log, 7)
+    if let d = held {
+        yield d.n
+        let n = eat(d)
+        yield n
+    }
+    match pick(log, 1) {
+        Two(a, b) => {
+            say(log, "two")
+            let x = eat(b)
+            yield x
+        }
+        _ => {}
+    }
+    say(log, "end")
+}
+
+fn patterns_fn(log: Log, stop: int, out: mut []int) {
+    for i in 0..4 {
+        if let d = odd(log, i) {
+            out.push(d.n)
+            if out.len() == stop { return }
+            say(log, "odd {d.n}")
+        } else {
+            out.push(-i)
+            if out.len() == stop { return }
+        }
+        let e = pick(log, i)
+        match e {
+            One(a) => {
+                out.push(a.n)
+                if out.len() == stop { return }
+                say(log, "one {a.n}")
+            }
+            Two(a, b) => {
+                out.push(a.n)
+                if out.len() == stop { return }
+                out.push(b.n)
+                if out.len() == stop { return }
+            }
+            Num(n) => {
+                out.push(n)
+                if out.len() == stop { return }
+            }
+            Nil => say(log, "nil")
+        }
+    }
+    let held = odd(log, 7)
+    if let d = held {
+        out.push(d.n)
+        if out.len() == stop { return }
+        let n = eat(d)
+        out.push(n)
+        if out.len() == stop { return }
+    }
+    match pick(log, 1) {
+        Two(a, b) => {
+            say(log, "two")
+            let x = eat(b)
+            out.push(x)
+            if out.len() == stop { return }
+        }
+        _ => {}
+    }
+    say(log, "end")
+}
+
+// ---- `defer`: of the body, of a loop, of a `try`, using locals
+
+gen fn defers_gen(log: Log) -> int {
+    var count = 0
+    defer { say(log, "count {count}") }
+    let d = mk(log, 1)
+    defer { say(log, "d {d.n}") }
+    for i in 0..4 {
+        defer { say(log, "round {i}") }
+        count += 1
+        if i == 1 {
+            continue
+        }
+        try {
+            defer { say(log, "try {i}") }
+            yield may(i)?
+            count += 10
+            yield may(i + 2)?
+        } catch e {
+            say(log, e.message())
+        }
+    }
+    if count > 0 {
+        yield 50
+        defer { say(log, "late") }
+        say(log, "mid")
+    }
+    yield d.n
+}
+
+fn defers_fn(log: Log, stop: int, out: mut []int) {
+    var count = 0
+    defer { say(log, "count {count}") }
+    let d = mk(log, 1)
+    defer { say(log, "d {d.n}") }
+    for i in 0..4 {
+        defer { say(log, "round {i}") }
+        count += 1
+        if i == 1 {
+            continue
+        }
+        try {
+            defer { say(log, "try {i}") }
+            out.push(may(i)?)
+            if out.len() == stop { return }
+            count += 10
+            out.push(may(i + 2)?)
+            if out.len() == stop { return }
+        } catch e {
+            say(log, e.message())
+        }
+    }
+    if count > 0 {
+        out.push(50)
+        if out.len() == stop { return }
+        defer { say(log, "late") }
+        say(log, "mid")
+    }
+    out.push(d.n)
+}
+
+// ---- lists: borrowed, changed in place, temporary
+
+gen fn lists_gen(log: Log) -> int {
+    var xs = [mk(log, 1), mk(log, 2)]
+    for x in xs {
+        yield x.n
+        say(log, "still {x.n}")
+    }
+    for mut x in xs {
+        x.n += 10
+        yield x.n
+        x.n += 100
+    }
+    xs.push(mk(log, 3))
+    for x in [mk(log, 4), mk(log, 5)] {
+        yield x.n + xs[0].n
+    }
+    for !xs.is_empty() {
+        if let last = xs.pop() {
+            yield last.n
+        }
+    }
+    say(log, "end")
+}
+
+fn lists_fn(log: Log, stop: int, out: mut []int) {
+    var xs = [mk(log, 1), mk(log, 2)]
+    for x in xs {
+        out.push(x.n)
+        if out.len() == stop { return }
+        say(log, "still {x.n}")
+    }
+    for mut x in xs {
+        x.n += 10
+        out.push(x.n)
+        if out.len() == stop { return }
+        x.n += 100
+    }
+    xs.push(mk(log, 3))
+    for x in [mk(log, 4), mk(log, 5)] {
+        out.push(x.n + xs[0].n)
+        if out.len() == stop { return }
+    }
+    for !xs.is_empty() {
+        if let last = xs.pop() {
+            out.push(last.n)
+            if out.len() == stop { return }
+        }
+    }
+    say(log, "end")
+}
+
+fn three(log: Log) -> []D {
+    return [mk(log, 100), mk(log, 101), mk(log, 102)]
+}
+
+fn main() {
+    compare("locals", fn(log: Log) -> Ints { return locals_gen(log, mk(log, 1), mk(log, 2)) }, fn(log: Log, stop: int, out: mut []int) { locals_fn(log, mk(log, 1), mk(log, 2), stop, mut out) })
+    compare("moves", fn(log: Log) -> Ints { return moves_gen(log, three(log)) }, fn(log: Log, stop: int, out: mut []int) { moves_fn(log, three(log), stop, mut out) })
+    compare("patterns", fn(log: Log) -> Ints { return patterns_gen(log) }, fn(log: Log, stop: int, out: mut []int) { patterns_fn(log, stop, mut out) })
+    compare("defers", fn(log: Log) -> Ints { return defers_gen(log) }, fn(log: Log, stop: int, out: mut []int) { defers_fn(log, stop, mut out) })
+    compare("lists", fn(log: Log) -> Ints { return lists_gen(log) }, fn(log: Log, stop: int, out: mut []int) { lists_fn(log, stop, mut out) })
+}

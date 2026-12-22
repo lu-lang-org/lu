@@ -1,0 +1,21 @@
+// Generators of another module, generic or not, that use its private names.
+import "./../fixtures/gen_nums"
+import "std/iter"
+
+// The same name as one of the module.
+gen fn nums() -> str {
+    yield "mine"
+}
+
+fn main() {
+    for x in gen_nums.nums(3) {
+        print(x)
+    }
+    for x in nums() {
+        print(x)
+    }
+    for x in gen_nums.each(["a", "b"]) {
+        print(x)
+    }
+    print(iter.seq(gen_nums.each([1, 2, 3])).collect().len())
+}

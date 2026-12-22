@@ -1905,7 +1905,14 @@ fn (g: mut JsGen) closure(e: Expr, c: Closure) -> str {
             captured.set(name, outer)
         } else {
             let v = outer.value()
-            let value = if info.task { v } else { g.clone_of(info.captures[i].ty, v) }
+            if info.task {
+                // A task owns what it captures, and may change it.
+                let mine = g.fresh("l_{name}_")
+                g.line("let {mine} = {v};")
+                captured.set(name, JsLocal{ js: mine, boxed: false })
+                continue
+            }
+            let value = g.clone_of(info.captures[i].ty, v)
             let duplicate = g.fresh("t")
             g.line("const {duplicate} = {value};")
             captured.set(name, JsLocal{ js: duplicate, boxed: false })

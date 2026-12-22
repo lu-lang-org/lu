@@ -1,0 +1,9 @@
+// error: `f` may read the environment, but its `uses` clause does not allow it
+import "std/os"
+gen fn g() -> str {
+    yield os.env("HOME") ?? ""
+}
+fn f() uses fs.read("data") {
+    for x in g() { print(x) }
+}
+fn main() {}

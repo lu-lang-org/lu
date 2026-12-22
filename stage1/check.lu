@@ -37,6 +37,8 @@ struct Checker {
     diags: []Diagnostic
     scopes: []map[str]Local
     ret: Ty
+    /// In the body of a `gen fn`: the type of what it yields.
+    gen_item: ?Ty
     loop_depth: int
     in_loop_header: bool
     iter_borrows: []IterBorrow
@@ -178,7 +180,10 @@ fn check(program: Program) -> CheckResult {
     let result = check_with(program, false, Hints{})
     // Ownership is checked once the program is well typed (SPEC §6).
     if result.diags.len() == 0 {
-        let moves = check_ownership(program, result.info.clone())
+        var moves = check_ownership(program, result.info.clone())
+        if moves.len() == 0 && has_generators(program) {
+            moves = generator_problems(program, result.info.clone())
+        }
         return CheckResult{ info: result.info, diags: moves }
     }
     return result
@@ -1457,6 +1462,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 }
                 return Ty.Handle(kind, arg_types[0].clone())
             }
+            if c.hidden_type(name, t.span) {
+                return Ty.Bad
+            }
             if let params = c.decl_params(name) {
                 if params.len() == 0 {
                     c.error_help("`{name}` is not generic", t.span, "write `{name}` without type arguments")
@@ -1545,6 +1553,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             }
             if c.alias_exprs.has(name) {
                 return c.resolve_alias(name, t.span)
+            }
+            if c.hidden_type(name, t.span) {
+                return Ty.Bad
             }
             if let params = c.decl_params(name) {
                 if params.len() > 0 {
@@ -2089,6 +2100,10 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
 // ------------------------------------------------------------- functions
 
 fn (c: mut Checker) check_fn(f: FnDecl) {
+    if f.is_gen {
+        c.check_generator(f)
+        return
+    }
     var params: []ParamSig = []
     var ret = Ty.Unit
     var what = "function"
@@ -2182,6 +2197,10 @@ fn (c: Checker) lookup(name: str) -> ?Local {
 
 fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
     c.info.local_types.set(span.start, erase_untrusted(local.ty))
+    // A local of a generator may become a field, declared with its whole type (see `gen.lu`).
+    if c.gen_item.is_some() && has_untrusted(local.ty) {
+        c.info.local_types.set(-1 - span.start, local.ty.clone())
+    }
     c.reserved(name, span)
     let last = c.scopes.len() - 1
     if c.scopes[last].has(name) {
@@ -2364,7 +2383,12 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.loop_depth = saved_loop
         }
         Yield(value, span) => {
-            c.error("`yield` can only be used inside a `gen fn`", span)
+            if let item = c.gen_item {
+                c.check_against(value, item)
+            } else {
+                c.check_value(value, none)
+                c.error("`yield` can only be used inside a `gen fn`", span)
+            }
         }
     }
 }
@@ -3389,6 +3413,9 @@ fn (c: Checker) named_method_impurity(method: str) -> ?Impurity {
 
 fn (c: mut Checker) record(e: Expr, ty: own Ty) -> Ty {
     c.info.expr_types.set(e.id, erase_untrusted(ty))
+    if c.gen_item.is_some() && has_untrusted(ty) {
+        c.info.expr_types.set(-1 - e.id, ty.clone())
+    }
     return ty
 }
 
@@ -3986,6 +4013,10 @@ fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
                 // The `catch` decides how errors arrive (see `check_try`).
                 let top = c.try_errors.len() - 1
                 c.try_errors[top].push(TryError{ ty: err.clone(), span: span })
+                return value.clone()
+            }
+            if c.gen_item.is_some() && c.closures.len() == 0 {
+                c.error_help("`?` cannot leave a `gen fn`: `next()` gives a `?T`, which has no place for the error", span, "handle the error with `or`, or with a `try` inside the `gen fn`")
                 return value.clone()
             }
             match c.ret {
@@ -4812,7 +4843,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
                 }
             }
             var problem: ?str = none
-            if !seen {
+            if name.starts_with("gen__") {
+                problem = "a generator has no JSON form"
+            } else if !seen {
                 visiting.push(t.clone())
                 if let info = c.info.structs.get(name) {
                     let env = param_map(info.params, args)
@@ -6514,7 +6547,7 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
     if name == "Budget" && span.start < c.std_from {
         c.error_help("a `Budget` cannot be written as a literal", span, "make one with `Budget(Limits\{ ... \})`")
     }
-    if !c.info.structs.has(name) {
+    if !c.info.structs.has(name) || c.hidden_type(name, span) {
         for f in fields {
             c.check_value(f.value, none)
         }

@@ -93,11 +93,20 @@ fn expand_tools(program: Program, generated: int, tests: []str, runner_from: int
     gen.functions = functions.clone()
 
     // Capabilities: only on plain functions.
+    var gen_limited: []Limited = []
     var guarded: []str = []
     for item in program.items {
         match item {
             Fn(f) => {
                 if let caps = f.caps {
+                    // The body of a `gen fn` pushes its own frame (see `gen.lu`).
+                    if f.is_gen && !gen_is_generic(f) {
+                        for cap in caps {
+                            gen.check_capability(cap)
+                        }
+                        gen_limited.push(Limited{ name: caps_fn_key(f), span: f.name_span, caps: caps.clone(), is_tool: false })
+                        continue
+                    }
                     if f.receiver.is_some() || f.type_params.len() > 0 {
                         gen.error("`uses` is only supported on functions that are not methods or generic, in Lu0", f.name_span)
                         continue
@@ -125,9 +134,12 @@ fn expand_tools(program: Program, generated: int, tests: []str, runner_from: int
                 if let r = f.receiver {
                     names.set(r.name, true)
                 }
+                for p in f.gen_params {
+                    names.set(p.name, true)
+                }
                 gen.scopes = [names]
                 let body = gen.block(f.body)
-                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, is_test: f.is_test, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
+                items.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, is_extern: f.is_extern, is_gen: f.is_gen, gen_params: f.gen_params.clone(), is_test: f.is_test, caps: f.caps.clone(), type_params: f.type_params.clone(), receiver: f.receiver.clone(), params: f.params.clone(), ret: f.ret.clone(), body: body }))
             }
             _ => {
                 items.push(item.clone())
@@ -135,7 +147,7 @@ fn expand_tools(program: Program, generated: int, tests: []str, runner_from: int
         }
     }
 
-    var limited: []Limited = []
+    var limited: []Limited = gen_limited
     let tool_names = gen.tools.clone()
     for name in tool_names {
         if let f = functions.get(name) {

@@ -1,0 +1,9 @@
+// error: cannot use `held` in a block that takes it apart, in a `gen fn`
+fn eat(xs: own []int) {}
+gen fn g(held: own ?[]int) -> bool {
+    if let xs = held {
+        yield held.is_some()
+        eat(xs)
+    }
+}
+fn main() {}

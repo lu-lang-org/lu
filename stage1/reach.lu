@@ -276,7 +276,7 @@ fn native_problems(program: Program, info: Info) -> []Diagnostic {
 /// runtime panics when it runs (`lu_unavailable`). WASI preview 1 has no
 /// processes and no sockets, and the HTTP client and server use sockets.
 fn wasm_unavailable(what: str) -> bool {
-    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_close"], what)
+    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_send_bytes", "sys.ws_recv_bytes", "sys.ws_close"], what)
 }
 
 /// What a program cannot do as WebAssembly: start processes (`os.run`) and

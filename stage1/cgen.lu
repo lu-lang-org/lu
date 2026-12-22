@@ -4488,6 +4488,21 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let some = g.fresh("t_some")
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})", fallible(Ty.Optional(Ty.Str)))
     }
+    if name == "ws_send_bytes" {
+        let r = c_type(fallible(Ty.Unit))
+        let data = g.fresh("t_data")
+        return g.unavailable_guard("(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_ws_send_bytes({cs[0]}, {data}.ptr, {data}.len, {cs[2]}, &{err}); ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
+    }
+    if name == "ws_recv_bytes" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let opt_b = c_type(Ty.Optional(bytes.clone()))
+        let r = c_type(fallible(Ty.Optional(bytes.clone())))
+        let some = g.fresh("t_some")
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return g.unavailable_guard("(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv_bytes({cs[0]}, {cs[1]}, &{some}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{.ok = {ok}, .value = ({opt_b})\{{some}, ({ok} && {some}) ? {l}_from({n}, {out}) : ({l})\{0\}\}, .err = {err}\}; lu_free({out}); {res}; \})", fallible(Ty.Optional(bytes)))
+    }
     // The open files of `std/fs` (M25): `lu_<name>(args, where the value goes, error)`.
     if name == "file_open_read" || name == "file_open_write" || name == "file_seek" {
         let r = c_type(fallible(Ty.Int))

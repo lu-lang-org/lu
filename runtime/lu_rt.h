@@ -8720,16 +8720,22 @@ static bool lu_ws_frame(int64_t fd, int opcode, lu_str payload, bool mask, lu_er
 
 static bool lu_ws_send(int64_t fd, lu_str text, bool mask, lu_error *err) { return lu_ws_frame(fd, 1, text, mask, err); }
 
+static bool lu_ws_send_bytes(int64_t fd, const uint8_t *ptr, int64_t len, bool mask, lu_error *err) {
+    return lu_ws_frame(fd, 2, (lu_str){ptr, len, NULL}, mask, err);
+}
+
 static void lu_ws_close(int64_t fd, bool mask) {
     lu_error ignored;
     lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xe8", 2}, mask, &ignored); /* 1000: normal closure */
 }
 
 /* The next message: false in `*some` once the peer closed. Answers pings,
- * and puts fragments together. */
-static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err, lu_buf *msgp) {
+ * and puts fragments together. When `allow_binary` is true, opcode 2 (binary)
+ * is accepted and raw bytes are returned without UTF-8 validation. */
+static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool allow_binary, bool *some, lu_error *err, lu_buf *msgp) {
 #define msg (*msgp)
     bool started = false; /* a fragmented message is going on */
+    bool is_binary = false;
     for (;;) {
         uint8_t h[2];
         int64_t got;
@@ -8752,9 +8758,12 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
             return false;
         }
         if (opcode == 2) {
-            lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xeb", 2}, mask_replies, err); /* 1003: unsupported data */
-            *err = lu_error_msg("binary WebSocket messages are not supported", (lu_str){0});
-            return false;
+            if (!allow_binary) {
+                lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xeb", 2}, mask_replies, err); /* 1003: unsupported data */
+                *err = lu_error_msg("binary WebSocket messages are not supported", (lu_str){0});
+                return false;
+            }
+            is_binary = true;
         }
         uint64_t len = h[1] & 0x7f;
         uint8_t ext[8];
@@ -8806,13 +8815,12 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
         started = true;
         if (fin) break;
     }
-    if (!lu_utf8_valid(msg.ptr, msg.len)) {
+    if (!allow_binary && !is_binary && !lu_utf8_valid(msg.ptr, msg.len)) {
         lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xef", 2}, mask_replies, err); /* 1007: invalid data */
         *err = lu_error_msg("the WebSocket message is not valid UTF-8", (lu_str){0});
         return false;
     }
     *some = true;
-    *out = lu_buf_str(&msg);
     return true;
 }
 #undef msg
@@ -8820,7 +8828,27 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
 /* The message is in a buffer that is freed unless it is handed out. */
 static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {
     lu_buf msg = {0};
-    bool ok = lu_ws_recv_into(fd, mask_replies, some, out, err, &msg);
-    if (!(ok && *some)) lu_buf_free(&msg);
+    bool ok = lu_ws_recv_into(fd, mask_replies, false, some, err, &msg);
+    if (ok && *some) {
+        *out = lu_buf_str(&msg);
+    } else {
+        lu_buf_free(&msg);
+    }
+    return ok;
+}
+
+static bool lu_ws_recv_bytes(int64_t fd, bool mask_replies, bool *some, uint8_t **out_ptr, int64_t *out_len, lu_error *err) {
+    lu_buf msg = {0};
+    bool ok = lu_ws_recv_into(fd, mask_replies, true, some, err, &msg);
+    if (ok && *some) {
+        uint8_t *copy = msg.len > 0 ? lu_alloc(msg.len) : NULL;
+        if (msg.len > 0) memcpy(copy, msg.ptr, (size_t)msg.len);
+        *out_ptr = copy;
+        *out_len = msg.len;
+    } else {
+        *out_ptr = NULL;
+        *out_len = 0;
+    }
+    lu_buf_free(&msg);
     return ok;
 }

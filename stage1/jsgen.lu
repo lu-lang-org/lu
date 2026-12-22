@@ -2466,6 +2466,12 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.ws_recv" {
         return g.yield_call("$ws_recv({v[0]})")
     }
+    if key == "sys.ws_send_bytes" {
+        return "$ws_send({v[0]}, {v[1]})"
+    }
+    if key == "sys.ws_recv_bytes" {
+        return g.yield_call("$ws_recv({v[0]})")
+    }
     if key == "sys.ws_close" || key == "sys.close" || key == "sys.shutdown" {
         return "$sock_close({v[0]})"
     }

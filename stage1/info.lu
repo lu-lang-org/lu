@@ -583,6 +583,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.ws_new_key" => FnSig{ params: [], ret: Ty.Str }
         "sys.ws_send" => FnSig{ params: [param("socket", Ty.Int), param("text", Ty.Str), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
         "sys.ws_recv" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.Str)) }
+        "sys.ws_send_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8)), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
+        "sys.ws_recv_bytes" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.List(Ty.U8))) }
         "sys.ws_close" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: Ty.Unit }
         // The journals of durable runs (`std/durable`).
         "sys.durable_open" => FnSig{ params: [param("path", Ty.Str), param("name", Ty.Str)], ret: fallible(Ty.Str) }

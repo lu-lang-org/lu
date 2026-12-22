@@ -527,6 +527,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "fs.remove_dir" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.remove_all" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.rename" => FnSig{ params: [param("from", Ty.Str), param("to", Ty.Str)], ret: fallible(Ty.Unit) }
+        "fs.chmod" => FnSig{ params: [param("path", Ty.Str), param("mode", Ty.Int)], ret: fallible(Ty.Unit) }
+        "fs.replace_file" => FnSig{ params: [param("path", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.copy_file" => FnSig{ params: [param("from", Ty.Str), param("to", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.temp_dir" => FnSig{ params: [], ret: Ty.Str }
         "fs.make_temp" => FnSig{ params: [param("dir", Ty.Str), param("prefix", Ty.Str)], ret: fallible(Ty.Str) }
@@ -555,6 +557,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.file_write_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.file_flush" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.file_sync" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.file_seek" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("offset", Ty.Int), param("whence", Ty.Int)], ret: fallible(Ty.Int) }
         "sys.file_close" => FnSig{ params: [param("file", Ty.Int)], ret: fallible(Ty.Unit) }
         "sys.listen" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
         "sys.connect" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
@@ -565,6 +568,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.read_bytes" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.List(Ty.U8)) }
         "sys.md5_hex" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.scram_sha256_proof" => FnSig{ params: [param("password", Ty.Str), param("salt_b64", Ty.Str), param("iterations", Ty.Int), param("auth_msg", Ty.Str)], ret: Ty.Str }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }
@@ -583,6 +587,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.ws_new_key" => FnSig{ params: [], ret: Ty.Str }
         "sys.ws_send" => FnSig{ params: [param("socket", Ty.Int), param("text", Ty.Str), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
         "sys.ws_recv" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.Str)) }
+        "sys.ws_send_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8)), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
+        "sys.ws_recv_bytes" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.List(Ty.U8))) }
         "sys.ws_close" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: Ty.Unit }
         // The journals of durable runs (`std/durable`).
         "sys.durable_open" => FnSig{ params: [param("path", Ty.Str), param("name", Ty.Str)], ret: fallible(Ty.Str) }
@@ -784,6 +790,12 @@ fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
             }
             if name == "set" {
                 return MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "value", mode: Mode.Own, ty: inner.clone() }], ret: Ty.Unit }
+            }
+            if name == "is_poisoned" {
+                return read_method([], Ty.Bool)
+            }
+            if name == "clear_poison" {
+                return read_method([], Ty.Unit)
             }
         }
         Shared => {

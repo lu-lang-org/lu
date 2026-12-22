@@ -238,7 +238,7 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
     if m.runaway != "" {
         return Expanded{ program: Program{}, error: m.runaway }
     }
-    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), dep_allows: program.dep_allows.clone(), fn_dep: program.fn_dep.clone() }, hints: m.hints, origins: m.origins.clone() }
+    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), dep_allows: program.dep_allows.clone(), fn_dep: program.fn_dep.clone(), method_type_args: program.method_type_args.clone() }, hints: m.hints, origins: m.origins.clone() }
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.

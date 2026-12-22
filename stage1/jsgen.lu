@@ -2093,6 +2093,12 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
         }
         return g.yield_call("$wait({r}, {site})")
     }
+    if kind == HandleKind.Mutex && method == "is_poisoned" {
+        return "false"
+    }
+    if kind == HandleKind.Mutex && method == "clear_poison" {
+        return "undefined"
+    }
     if kind == HandleKind.Mutex && method == "get" {
         let m = g.temp(r)
         let lock = g.yield_call("$lock({m}, {site})")
@@ -2421,7 +2427,7 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.reactor_del" {
         return "undefined"
     }
-    if key == "sys.md5_hex" {
+    if key == "sys.md5_hex" || key == "sys.scram_sha256_proof" {
         return "\"\""
     }
     if key == "sys.task_cancelled" {
@@ -2461,6 +2467,12 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
         return "$ws_send({v[0]}, {v[1]})"
     }
     if key == "sys.ws_recv" {
+        return g.yield_call("$ws_recv({v[0]})")
+    }
+    if key == "sys.ws_send_bytes" {
+        return "$ws_send({v[0]}, {v[1]})"
+    }
+    if key == "sys.ws_recv_bytes" {
         return g.yield_call("$ws_recv({v[0]})")
     }
     if key == "sys.ws_close" || key == "sys.close" || key == "sys.shutdown" {

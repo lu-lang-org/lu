@@ -17,11 +17,11 @@ const FFI = 6
 const RELEASE = 7
 
 fn is_socket_native(name: str) -> bool {
-    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "read_bytes" || name == "write" || name == "write_bytes" || name == "ws_send" || name == "ws_recv" || name == "ws_close"
+    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "read_bytes" || name == "write" || name == "write_bytes" || name == "ws_send" || name == "ws_recv" || name == "ws_send_bytes" || name == "ws_recv_bytes" || name == "ws_close"
 }
 
 fn is_sys_fs_read_native(name: str) -> bool {
-    return name == "fs_stat" || name == "file_open_read" || name == "file_read_line" || name == "file_read" || name == "file_read_bytes"
+    return name == "fs_stat" || name == "file_open_read" || name == "file_read_line" || name == "file_read" || name == "file_read_bytes" || name == "file_seek"
 }
 
 fn is_sys_fs_write_native(name: str) -> bool {
@@ -34,7 +34,7 @@ fn is_fs_read_native(name: str) -> bool {
 
 /// `fs.temp_dir` is neither: it reads the environment of the process only.
 fn is_fs_write_native(name: str) -> bool {
-    return name == "write_file" || name == "append_file" || name == "write_bytes" || name == "create_dir" || name == "create_dir_all" || name == "remove" || name == "remove_dir" || name == "remove_all" || name == "rename" || name == "copy_file" || name == "make_temp" || name == "make_temp_dir"
+    return name == "write_file" || name == "append_file" || name == "write_bytes" || name == "create_dir" || name == "create_dir_all" || name == "remove" || name == "remove_dir" || name == "remove_all" || name == "rename" || name == "copy_file" || name == "make_temp" || name == "make_temp_dir" || name == "chmod" || name == "replace_file"
 }
 
 /// The effect of a standard library function, or -1.

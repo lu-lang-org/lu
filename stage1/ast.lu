@@ -63,6 +63,8 @@ struct Program {
     dep_allows: map[str][]str
     /// Maps a function/method caps key to the `lu.pkg` dependency that defined it.
     fn_dep: map[str]str
+    /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
+    method_type_args: map[int][]TypeExpr
 }
 
 struct StdFile {

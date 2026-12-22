@@ -169,6 +169,8 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("fs_remove_dir", "lu_fs_remove_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_remove_all", "lu_fs_remove_all", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_rename", "lu_fs_rename", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_chmod", "lu_fs_chmod", RtTy.Bool, [RtTy.Str, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("fs_replace_file", "lu_fs_replace_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_copy_file", "lu_fs_copy_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
         // The open files of std/fs (M25).
         rt_fn("file_open_read", "lu_file_open_read", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
@@ -180,6 +182,7 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("file_write_bytes", "lu_file_write_bytes", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
         rt_fn("file_flush", "lu_file_flush", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
         rt_fn("file_sync", "lu_file_sync", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_seek", "lu_file_seek", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("file_close", "lu_file_close", RtTy.Bool, [RtTy.I64, RtTy.Ptr], false),
         rt_fn("fs_stat", "lu_hl_fs_stat", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("fs_temp_dir", "lu_fs_temp_dir", RtTy.Str, [], false),
@@ -238,6 +241,8 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("mutex_init", "lu_mutex_init", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("mutex_destroy", "lu_mutex_destroy", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("mutex_lock", "lu_mutex_lock", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("mutex_is_poisoned", "lu_mutex_is_poisoned", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("mutex_clear_poison", "lu_mutex_clear_poison", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("mutex_unlock", "lu_mutex_unlock", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("atomic_new", "lu_atomic_new", RtTy.Ptr, [RtTy.I64], false),
         rt_fn("atomic_load", "lu_atomic_load", RtTy.I64, [RtTy.Ptr], false),
@@ -296,6 +301,7 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("sock_read_n", "lu_sock_read_n", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_read_bytes", "lu_hl_sock_read_bytes", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("md5_hex", "lu_md5_hex", RtTy.Str, [RtTy.Str], false),
+        rt_fn("scram_sha256_proof", "lu_scram_sha256_proof", RtTy.Str, [RtTy.Str, RtTy.Str, RtTy.I64, RtTy.Str], false),
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
@@ -311,6 +317,8 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("percent_decode", "lu_percent_decode", RtTy.Str, [RtTy.Str], false),
         rt_fn("ws_send", "lu_ws_send", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Bool, RtTy.Ptr], false),
         rt_fn("ws_recv", "lu_ws_recv", RtTy.Bool, [RtTy.I64, RtTy.Bool, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ws_send_bytes", "lu_ws_send_bytes", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.I64, RtTy.Bool, RtTy.Ptr], false),
+        rt_fn("ws_recv_bytes", "lu_hl_ws_recv_bytes", RtTy.Bool, [RtTy.I64, RtTy.Bool, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("ws_close", "lu_ws_close", RtTy.Void, [RtTy.I64, RtTy.Bool], false),
         rt_fn("ws_accept_key", "lu_ws_accept_key", RtTy.Str, [RtTy.Str], false),
         rt_fn("ws_new_key", "lu_ws_new_key", RtTy.Str, [], false),
@@ -584,10 +592,20 @@ fn shim_helpers() -> []str {
     c.push("    return ok;\n")
     c.push("\}\n")
     c.push("static bool lu_hl_sock_read_bytes(int64_t fd, int64_t max, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
     c.push("    uint8_t *items = 0;\n")
     c.push("    int64_t n = 0;\n")
     c.push("    bool ok = lu_sock_read_bytes(fd, max, &items, &n, err);\n")
     c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_ws_recv_bytes(int64_t fd, bool mask, bool *some, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_ws_recv_bytes(fd, mask, some, &items, &n, err);\n")
+    c.push("    if (ok && *some) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
     c.push("    lu_free(items);\n")
     c.push("    return ok;\n")
     c.push("\}\n")

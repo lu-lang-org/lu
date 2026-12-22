@@ -52,3 +52,8 @@ fn net__close(socket: int) {
 fn net__md5_hex(data: str) -> str {
     return sys.md5_hex(data)
 }
+
+/// Computes the base64 SCRAM-SHA-256 ClientProof (RFC 7677) for PostgreSQL 14+ authentication.
+fn net__scram_sha256_proof(password: str, salt_b64: str, iterations: int, auth_msg: str) -> str {
+    return sys.scram_sha256_proof(password, salt_b64, iterations, auth_msg)
+}

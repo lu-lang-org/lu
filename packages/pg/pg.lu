@@ -379,6 +379,7 @@ pub fn connect(url: str) -> PgConn! {
         return err
     }
 
+    var scram_client_first_bare = ""
     for {
         let f = read_frame(sock) or err {
             net.close(sock)
@@ -409,6 +410,47 @@ pub fn connect(url: str) -> PgConn! {
                     net.close(sock)
                     return err
                 }
+            } else if auth_type == 10 {
+                // AuthenticationSASL: send SASLInitialResponse for SCRAM-SHA-256
+                let cnonce = "lu-pg-nonce-2027"
+                scram_client_first_bare = "n=,r={cnonce}"
+                let client_first = "n,,{scram_client_first_bare}"
+                var resp: []byte = []
+                push_cstr(mut resp, "SCRAM-SHA-256")
+                push_i32(mut resp, client_first.len())
+                push_str(mut resp, client_first)
+                send_frame(sock, 112, resp) or err {
+                    net.close(sock)
+                    return err
+                }
+            } else if auth_type == 11 {
+                // AuthenticationSASLContinue: parse r=<nonce>,s=<salt_b64>,i=<iters>
+                let server_first = bytes_to_str(f.body, 4, f.body.len() - 4)
+                var snonce = ""
+                var salt_b64 = ""
+                var iters = 4096
+                for part in server_first.split(",") {
+                    if part.starts_with("r=") {
+                        snonce = part.slice(2, part.len())
+                    } else if part.starts_with("s=") {
+                        salt_b64 = part.slice(2, part.len())
+                    } else if part.starts_with("i=") {
+                        iters = part.slice(2, part.len()).parse_int() ?? 4096
+                    }
+                }
+                let final_no_proof = "c=biws,r={snonce}"
+                let auth_msg = "{scram_client_first_bare},{server_first},{final_no_proof}"
+                let proof = net.scram_sha256_proof(cfg.password, salt_b64, iters, auth_msg)
+                let client_final = "{final_no_proof},p={proof}"
+                var resp: []byte = []
+                push_str(mut resp, client_final)
+                send_frame(sock, 112, resp) or err {
+                    net.close(sock)
+                    return err
+                }
+            } else if auth_type == 12 {
+                // AuthenticationSASLFinal: server signature received, wait for AuthenticationOk
+                continue
             } else {
                 net.close(sock)
                 return error("pg: unsupported authentication method {auth_type}")

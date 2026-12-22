@@ -165,8 +165,8 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     has_body = "1"
                 }
                 ok = g.call_rt_val("http", "i64", "i64 {post}, ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {body}, i64 {has_body}, ptr {vp}, ptr {ep}")
-            } else if name == "ws_recv" || name == "file_read_line" {
-                // The optional text: whether there was one, and the text.
+            } else if name == "ws_recv" || name == "ws_recv_bytes" || name == "file_read_line" {
+                // The optional text or bytes: whether there was one, and the payload.
                 let some_p = g.gep_at(value, vp, 0)
                 let text_p = g.gep_at(value, vp, 1)
                 ok = g.call_rt_val(name, "i64", "{args.join(", ")}, ptr {some_p}, ptr {text_p}, ptr {ep}")

@@ -3484,6 +3484,12 @@ fn (g: mut Gen) handle_method(recv_ty: Ty, kind: HandleKind, inner: Ty, method: 
         return "(\{ {c} {t} = {r}; lu_task_join(&{t}->done); {release} \})"
     }
     if kind == HandleKind.Mutex {
+        if method == "is_poisoned" {
+            return "lu_mutex_is_poisoned(&({r})->mu)"
+        }
+        if method == "clear_poison" {
+            return "lu_mutex_clear_poison(&({r})->mu)"
+        }
         if g.unwinds() {
             return g.mutex_method(recv_ty, inner, method, cs, line)
         }
@@ -4252,10 +4258,10 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
             let data = g.fresh("t_data")
             return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_fs_write_bytes({cs[0]}, {data}.ptr, {data}.len, &{err}); ({r})\{{ok}, {err}\}; \})"
         }
-        if name == "append_file" || name == "create_dir" || name == "create_dir_all" || name == "remove" || name == "remove_dir" || name == "remove_all" || name == "rename" || name == "copy_file" {
+        if name == "append_file" || name == "create_dir" || name == "create_dir_all" || name == "remove" || name == "remove_dir" || name == "remove_all" || name == "rename" || name == "copy_file" || name == "chmod" || name == "replace_file" {
             let r = c_type(fallible(Ty.Unit))
             var args = cs[0]
-            if name == "append_file" || name == "rename" || name == "copy_file" {
+            if name == "append_file" || name == "rename" || name == "copy_file" || name == "chmod" || name == "replace_file" {
                 args = "{cs[0]}, {cs[1]}"
             }
             return "(\{ lu_error {err} = \{0\}; bool {ok} = lu_fs_{name}({args}, &{err}); ({r})\{{ok}, {err}\}; \})"
@@ -4495,12 +4501,29 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let some = g.fresh("t_some")
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})", fallible(Ty.Optional(Ty.Str)))
     }
+    if name == "ws_send_bytes" {
+        let r = c_type(fallible(Ty.Unit))
+        let data = g.fresh("t_data")
+        return g.unavailable_guard("(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[1]}; lu_error {err} = \{0\}; bool {ok} = lu_ws_send_bytes({cs[0]}, {data}.ptr, {data}.len, {cs[2]}, &{err}); ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
+    }
+    if name == "ws_recv_bytes" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let opt_b = c_type(Ty.Optional(bytes.clone()))
+        let r = c_type(fallible(Ty.Optional(bytes.clone())))
+        let some = g.fresh("t_some")
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return g.unavailable_guard("(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_ws_recv_bytes({cs[0]}, {cs[1]}, &{some}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{.ok = {ok}, .value = ({opt_b})\{{some}, ({ok} && {some}) ? {l}_from({n}, {out}) : ({l})\{0\}\}, .err = {err}\}; lu_free({out}); {res}; \})", fallible(Ty.Optional(bytes)))
+    }
     // The open files of `std/fs` (M25): `lu_<name>(args, where the value goes, error)`.
-    if name == "file_open_read" || name == "file_open_write" {
+    if name == "file_open_read" || name == "file_open_write" || name == "file_seek" {
         let r = c_type(fallible(Ty.Int))
         var call = "lu_file_open_read({cs[0]}, &{out}, &{err})"
         if name == "file_open_write" {
             call = "lu_file_open_write({cs[0]}, {cs[1]}, &{out}, &{err})"
+        } else if name == "file_seek" {
+            call = "lu_file_seek({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, &{out}, &{err})"
         }
         return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})"
     }
@@ -4601,6 +4624,7 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "http_write_fast" => "lu_sock_write_http({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]}, {cs[5]})"
         "lower" => "lu_lower_ascii({cs[0]})"
         "md5_hex" => "lu_md5_hex({cs[0]})"
+        "scram_sha256_proof" => "lu_scram_sha256_proof({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
         "percent_decode" => "lu_percent_decode({cs[0]})"

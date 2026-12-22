@@ -34,6 +34,9 @@ struct Response {
     /// Server-sent events: each value received becomes an event, until the
     /// channel is closed.
     events: ?chan[str]
+    /// Chunked HTTP/1.1 streaming response body: each string received is sent as
+    /// an HTTP chunk until the channel is closed.
+    chunks: ?chan[str]
     /// A WebSocket: after the upgrade, this runs with the connection.
     websocket: ?fn(WebSocket)
 }
@@ -69,6 +72,30 @@ fn (ws: WebSocket) receive() -> ?str! {
         return none
     }
     return sys.ws_recv(ws.socket, ws.client)
+}
+
+/// Sends a binary WebSocket message (RFC 6455 opcode 2).
+fn (ws: WebSocket) send_bytes(data: []byte) -> ! {
+    let socket = ws.socket
+    let client = ws.client
+    let sent = ws.open.with(fn(open: mut bool) -> str {
+        if !open {
+            return "the WebSocket is closed"
+        }
+        sys.ws_send_bytes(socket, data, client) or err { return err.message() }
+        return ""
+    })
+    if sent != "" {
+        return error(sent)
+    }
+}
+
+/// The next binary (or text) WebSocket message as raw bytes; `none` once closed.
+fn (ws: WebSocket) receive_bytes() -> ?[]byte! {
+    if !ws.open.get() {
+        return none
+    }
+    return sys.ws_recv_bytes(ws.socket, ws.client)
 }
 
 /// Closes the connection. On a server, the connection itself ends when the
@@ -116,6 +143,12 @@ fn http__json[T](value: T) -> Response {
 /// client as an event, until the channel is closed.
 fn http__sse(events: own chan[str]) -> Response {
     return Response{ status: 200, headers: {"content-type": "text/event-stream"}, body: "", events: events, websocket: none }
+}
+
+/// A chunked HTTP/1.1 streaming response: each value received from `chunks`
+/// is written as an HTTP/1.1 chunk until the channel is closed.
+fn http__stream(status: int, content_type: str, chunks: own chan[str]) -> Response {
+    return Response{ status: status, headers: {}, body: "", content_type: content_type, events: none, chunks: chunks, websocket: none }
 }
 
 /// An event with a name, to send through `sse`: the browser's
@@ -284,7 +317,7 @@ fn Http__reactor_worker(reactor: int, active: Atomic[int], handler: own fn(Reque
             in_handler = true
             let response = handler(req)
             in_handler = false
-            if response.websocket.is_some() || response.events.is_some() {
+            if response.websocket.is_some() || response.events.is_some() || response.chunks.is_some() {
                 sys.reactor_del(reactor, socket)
                 let s = socket
                 let act = active.clone()
@@ -360,7 +393,7 @@ fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
                 in_handler.set(1)
                 let response = handler(req)
                 in_handler.set(0)
-                let can_keep = keep_alive && response.websocket.is_none() && response.events.is_none()
+                let can_keep = keep_alive && response.websocket.is_none() && response.events.is_none() && response.chunks.is_none()
                 if !Http__respond(socket, response, can_keep) || !can_keep {
                     return 0
                 }
@@ -462,21 +495,57 @@ fn Http__read(socket: int) -> ?Request! {
         }
         pos += nl + 2
     }
-    if headers.has("transfer-encoding") {
-        return error("chunked requests are not supported: send a content-length")
-    }
-    var length = 0
-    if let cl = headers.get("content-length") {
-        length = cl.parse_int() ?? -1
-    }
-    if length < 0 || length > 16777216 {
-        return error("the content-length is not valid")
-    }
     var body = ""
-    if length > 0 {
-        body = sys.read_n(socket, length)?
+    if let te = headers.get("transfer-encoding") {
+        if !sys.lower(te).contains("chunked") {
+            return error("unsupported transfer-encoding: `{te}`")
+        }
+        var total = 0
+        for {
+            let size_line = sys.read_until(socket, "\r\n", 4096)?
+            if size_line == "" {
+                return error("the connection closed in the middle of a chunked body")
+            }
+            let sz = Http__hex(size_line.split(";")[0].trim()) ?? -1
+            if sz < 0 {
+                return error("the chunk size is not valid")
+            }
+            if sz == 0 {
+                // Consume trailers up to the terminating CRLF.
+                for {
+                    let tr = sys.read_until(socket, "\r\n", 4096)?
+                    if tr == "" || tr == "\r\n" {
+                        break
+                    }
+                }
+                break
+            }
+            total += sz
+            if total > 16777216 {
+                return error("the chunked body is too large")
+            }
+            body += sys.read_n(socket, sz)?
+            let crlf = sys.read_n(socket, 2)?
+            if crlf != "\r\n" {
+                return error("invalid chunk framing")
+            }
+        }
         if !sys.utf8_valid(body) {
             return error("the body is not valid UTF-8")
+        }
+    } else {
+        var length = 0
+        if let cl = headers.get("content-length") {
+            length = cl.parse_int() ?? -1
+        }
+        if length < 0 || length > 16777216 {
+            return error("the content-length is not valid")
+        }
+        if length > 0 {
+            body = sys.read_n(socket, length)?
+            if !sys.utf8_valid(body) {
+                return error("the body is not valid UTF-8")
+            }
         }
     }
     return Request{ method: method, path: path, query: query, headers: headers, body: body, socket: socket }
@@ -484,11 +553,11 @@ fn Http__read(socket: int) -> ?Request! {
 
 fn Http__respond(socket: int, response: own Response, keep_alive: bool) -> bool {
     // Zero-map, zero-allocation fast path for standard text/json/html responses.
-    if response.websocket.is_none() && response.events.is_none() && response.headers.len() == 0 && response.content_type != "" {
+    if response.websocket.is_none() && response.events.is_none() && response.chunks.is_none() && response.headers.len() == 0 && response.content_type != "" {
         return sys.http_write_fast(socket, response.status, Http__reason(response.status), response.content_type, response.body, keep_alive)
     }
     // Fast path for standard text/json/html responses with a single content-type header.
-    if response.websocket.is_none() && response.events.is_none() && response.headers.len() == 1 {
+    if response.websocket.is_none() && response.events.is_none() && response.chunks.is_none() && response.headers.len() == 1 {
         if let ct = response.headers.get("content-type") {
             if !ct.contains("\r") && !ct.contains("\n") {
                 return sys.http_write_fast(socket, response.status, Http__reason(response.status), ct, response.body, keep_alive)
@@ -531,6 +600,20 @@ fn Http__respond(socket: int, response: own Response, keep_alive: bool) -> bool 
             if open {
                 sys.write(socket, Http__event_text(event)) or err { open = false }
             }
+        }
+        return false
+    }
+    if let chunks = response.chunks {
+        head += "transfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+        var open = true
+        sys.write(socket, head) or err { open = false }
+        for chunk in chunks {
+            if open && chunk.len() > 0 {
+                sys.write(socket, "{Http__to_hex(chunk.len())}\r\n{chunk}\r\n") or err { open = false }
+            }
+        }
+        if open {
+            sys.write(socket, "0\r\n\r\n") or err {}
         }
         return false
     }
@@ -735,6 +818,22 @@ fn Http__next_line(socket: int, chunked: bool, buffer: mut str) -> ?str! {
         buffer += sys.read_n(socket, size)?
         sys.read_n(socket, 2)?
     }
+}
+
+/// Lowercase hexadecimal representation of a non-negative integer (for HTTP chunk sizes).
+fn Http__to_hex(n: int) -> str {
+    if n <= 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    var v = n
+    var out = ""
+    for v > 0 {
+        let d = v % 16
+        out = "{digits.slice(d, d + 1)}{out}"
+        v = v / 16
+    }
+    return out
 }
 
 /// A hexadecimal number, such as a chunk size ("1a" is 26).

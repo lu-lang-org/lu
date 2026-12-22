@@ -46,6 +46,7 @@
 #include <stddef.h>
 #include <string.h>
 #ifndef LU_WASM
+#include <dlfcn.h>
 #include <spawn.h>
 #include <poll.h>
 #include <sys/uio.h>
@@ -7832,12 +7833,245 @@ typedef struct {
     int64_t timeout_ms;
     bool slice_timeo;
     bool is_server_conn;
+    void *tls_ssl;           /* optional OpenSSL/LibreSSL SSL* for TLS sockets */
 #ifdef LU_UNWIND
     int64_t watch_state;     /* atomic: 1 while HTTP handler is running */
     lu_cancel *watch_cancel; /* protected by lu_hangup_mu */
 #endif
 } lu_fd_buf_t;
 static lu_fd_buf_t lu_fd_bufs[LU_FD_BUFS_CAP];
+
+/* --- Native TLS 1.2/1.3 (M40) via lazy dlopen of OpenSSL 3 / LibreSSL --- */
+typedef struct {
+    bool tried;
+    bool ok;
+    void *lib;
+    const void *(*TLS_server_method)(void);
+    const void *(*TLS_client_method)(void);
+    void *(*SSL_CTX_new)(const void *);
+    void (*SSL_CTX_free)(void *);
+    int (*SSL_CTX_use_certificate_chain_file)(void *, const char *);
+    int (*SSL_CTX_use_PrivateKey_file)(void *, const char *, int);
+    void (*SSL_CTX_set_alpn_select_cb)(void *, int (*)(void *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *), void *);
+    void *(*SSL_new)(void *);
+    int (*SSL_set_fd)(void *, int);
+    int (*SSL_accept)(void *);
+    int (*SSL_connect)(void *);
+    int (*SSL_read)(void *, void *, int);
+    int (*SSL_write)(void *, const void *, int);
+    int (*SSL_shutdown)(void *);
+    void (*SSL_free)(void *);
+    long (*SSL_ctrl)(void *, int, long, void *);
+    void (*SSL_get0_alpn_selected)(const void *, const unsigned char **, unsigned int *);
+} lu_tls_api_t;
+
+static lu_tls_api_t lu_tls_api = {0};
+static pthread_mutex_t lu_tls_mu = PTHREAD_MUTEX_INITIALIZER;
+#define LU_TLS_CTXS_CAP 64
+static void *lu_tls_ctxs[LU_TLS_CTXS_CAP] = {0};
+
+static bool lu_tls_load(lu_error *err) {
+    if (__atomic_load_n(&lu_tls_api.tried, __ATOMIC_ACQUIRE)) {
+        if (!lu_tls_api.ok && err) *err = lu_error_msg("TLS library (libssl) is not available on this system", (lu_str){0});
+        return lu_tls_api.ok;
+    }
+    pthread_mutex_lock(&lu_tls_mu);
+    if (!lu_tls_api.tried) {
+        static const char *candidates[] = {
+#if defined(__APPLE__)
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+            "/usr/lib/libssl.48.dylib",
+            "/usr/lib/libssl.46.dylib",
+            "libssl.3.dylib",
+            "libssl.dylib",
+#else
+            "libssl.so.3",
+            "libssl.so.1.1",
+            "libssl.so",
+#endif
+            NULL
+        };
+        void *h = NULL;
+        for (int i = 0; candidates[i]; i++) {
+            h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+            if (h) break;
+        }
+        if (h) {
+            lu_tls_api.lib = h;
+            lu_tls_api.TLS_server_method = (const void *(*)(void))dlsym(h, "TLS_server_method");
+            lu_tls_api.TLS_client_method = (const void *(*)(void))dlsym(h, "TLS_client_method");
+            lu_tls_api.SSL_CTX_new = (void *(*)(const void *))dlsym(h, "SSL_CTX_new");
+            lu_tls_api.SSL_CTX_free = (void (*)(void *))dlsym(h, "SSL_CTX_free");
+            lu_tls_api.SSL_CTX_use_certificate_chain_file = (int (*)(void *, const char *))dlsym(h, "SSL_CTX_use_certificate_chain_file");
+            lu_tls_api.SSL_CTX_use_PrivateKey_file = (int (*)(void *, const char *, int))dlsym(h, "SSL_CTX_use_PrivateKey_file");
+            lu_tls_api.SSL_CTX_set_alpn_select_cb = (void (*)(void *, int (*)(void *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *), void *))dlsym(h, "SSL_CTX_set_alpn_select_cb");
+            lu_tls_api.SSL_new = (void *(*)(void *))dlsym(h, "SSL_new");
+            lu_tls_api.SSL_set_fd = (int (*)(void *, int))dlsym(h, "SSL_set_fd");
+            lu_tls_api.SSL_accept = (int (*)(void *))dlsym(h, "SSL_accept");
+            lu_tls_api.SSL_connect = (int (*)(void *))dlsym(h, "SSL_connect");
+            lu_tls_api.SSL_read = (int (*)(void *, void *, int))dlsym(h, "SSL_read");
+            lu_tls_api.SSL_write = (int (*)(void *, const void *, int))dlsym(h, "SSL_write");
+            lu_tls_api.SSL_shutdown = (int (*)(void *))dlsym(h, "SSL_shutdown");
+            lu_tls_api.SSL_free = (void (*)(void *))dlsym(h, "SSL_free");
+            lu_tls_api.SSL_ctrl = (long (*)(void *, int, long, void *))dlsym(h, "SSL_ctrl");
+            lu_tls_api.SSL_get0_alpn_selected = (void (*)(const void *, const unsigned char **, unsigned int *))dlsym(h, "SSL_get0_alpn_selected");
+            lu_tls_api.ok = lu_tls_api.TLS_server_method && lu_tls_api.TLS_client_method &&
+                            lu_tls_api.SSL_CTX_new && lu_tls_api.SSL_new && lu_tls_api.SSL_set_fd &&
+                            lu_tls_api.SSL_accept && lu_tls_api.SSL_connect &&
+                            lu_tls_api.SSL_read && lu_tls_api.SSL_write && lu_tls_api.SSL_free;
+        }
+        __atomic_store_n(&lu_tls_api.tried, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (!lu_tls_api.ok && err) *err = lu_error_msg("TLS library (libssl) is not available on this system", (lu_str){0});
+    return lu_tls_api.ok;
+}
+
+static int lu_tls_alpn_select(void *ssl, const unsigned char **out, unsigned char *outlen,
+                              const unsigned char *in, unsigned int inlen, void *arg) {
+    (void)ssl; (void)arg;
+    /* Prefer "h2" if offered by client, else "http/1.1". */
+    const unsigned char *h1 = NULL;
+    unsigned int i = 0;
+    while (i < inlen) {
+        unsigned char plen = in[i++];
+        if (i + plen > inlen) break;
+        if (plen == 2 && memcmp(in + i, "h2", 2) == 0) {
+            *out = in + i;
+            *outlen = 2;
+            return 0; /* SSL_TLSEXT_ERR_OK */
+        }
+        if (plen == 8 && memcmp(in + i, "http/1.1", 8) == 0) {
+            h1 = in + i;
+        }
+        i += plen;
+    }
+    if (h1) {
+        *out = h1;
+        *outlen = 8;
+        return 0;
+    }
+    return 3; /* SSL_TLSEXT_ERR_NOACK */
+}
+
+static bool lu_tls_server_ctx(lu_str cert_path, lu_str key_path, int64_t *out, lu_error *err) {
+    if (!lu_tls_load(err)) return false;
+    void *ctx = lu_tls_api.SSL_CTX_new(lu_tls_api.TLS_server_method());
+    if (!ctx) {
+        *err = lu_error_msg("cannot create TLS server context", (lu_str){0});
+        return false;
+    }
+    char *cert = lu_cstr(cert_path);
+    char *key = lu_cstr(key_path);
+    int r1 = lu_tls_api.SSL_CTX_use_certificate_chain_file(ctx, cert);
+    int r2 = r1 == 1 ? lu_tls_api.SSL_CTX_use_PrivateKey_file(ctx, key, 1 /* SSL_FILETYPE_PEM */) : 0;
+    lu_free(cert);
+    lu_free(key);
+    if (r1 != 1 || r2 != 1) {
+        lu_tls_api.SSL_CTX_free(ctx);
+        *err = lu_error_msg("cannot load TLS certificate or private key", cert_path);
+        return false;
+    }
+    if (lu_tls_api.SSL_CTX_set_alpn_select_cb) {
+        lu_tls_api.SSL_CTX_set_alpn_select_cb(ctx, lu_tls_alpn_select, NULL);
+    }
+    pthread_mutex_lock(&lu_tls_mu);
+    int slot = -1;
+    for (int i = 1; i < LU_TLS_CTXS_CAP; i++) {
+        if (!lu_tls_ctxs[i]) { lu_tls_ctxs[i] = ctx; slot = i; break; }
+    }
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (slot < 0) {
+        lu_tls_api.SSL_CTX_free(ctx);
+        *err = lu_error_msg("too many TLS contexts", (lu_str){0});
+        return false;
+    }
+    *out = (int64_t)slot;
+    return true;
+}
+
+static void lu_tls_ctx_free(int64_t id) {
+    if (id <= 0 || id >= LU_TLS_CTXS_CAP) return;
+    pthread_mutex_lock(&lu_tls_mu);
+    void *ctx = lu_tls_ctxs[id];
+    lu_tls_ctxs[id] = NULL;
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (ctx && lu_tls_api.SSL_CTX_free) lu_tls_api.SSL_CTX_free(ctx);
+}
+
+static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
+    if (!lu_tls_load(err)) return false;
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP || ctx_id <= 0 || ctx_id >= LU_TLS_CTXS_CAP) {
+        *err = lu_error_msg("invalid TLS socket or context", (lu_str){0});
+        return false;
+    }
+    pthread_mutex_lock(&lu_tls_mu);
+    void *ctx = lu_tls_ctxs[ctx_id];
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (!ctx) {
+        *err = lu_error_msg("TLS context is closed", (lu_str){0});
+        return false;
+    }
+    void *ssl = lu_tls_api.SSL_new(ctx);
+    if (!ssl) {
+        *err = lu_error_msg("cannot create TLS session", (lu_str){0});
+        return false;
+    }
+    lu_tls_api.SSL_set_fd(ssl, (int)fd);
+    if (lu_tls_api.SSL_accept(ssl) != 1) {
+        lu_tls_api.SSL_free(ssl);
+        *err = lu_error_msg("TLS handshake failed", (lu_str){0});
+        return false;
+    }
+    lu_fd_bufs[fd].tls_ssl = ssl;
+    return true;
+}
+
+static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
+    if (!lu_tls_load(err)) return false;
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP) {
+        *err = lu_error_msg("invalid TLS socket", (lu_str){0});
+        return false;
+    }
+    void *ctx = lu_tls_api.SSL_CTX_new(lu_tls_api.TLS_client_method());
+    if (!ctx) {
+        *err = lu_error_msg("cannot create TLS client context", (lu_str){0});
+        return false;
+    }
+    void *ssl = lu_tls_api.SSL_new(ctx);
+    lu_tls_api.SSL_CTX_free(ctx);
+    if (!ssl) {
+        *err = lu_error_msg("cannot create TLS session", (lu_str){0});
+        return false;
+    }
+    if (lu_tls_api.SSL_ctrl && host.len > 0) {
+        char *chost = lu_cstr(host);
+        lu_tls_api.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, chost);
+        lu_free(chost);
+    }
+    lu_tls_api.SSL_set_fd(ssl, (int)fd);
+    if (lu_tls_api.SSL_connect(ssl) != 1) {
+        lu_tls_api.SSL_free(ssl);
+        *err = lu_error_msg("TLS client handshake failed", host);
+        return false;
+    }
+    lu_fd_bufs[fd].tls_ssl = ssl;
+    return true;
+}
+
+static lu_str lu_tls_alpn(int64_t fd) {
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP || !lu_fd_bufs[fd].tls_ssl || !lu_tls_api.SSL_get0_alpn_selected) {
+        return (lu_str){0};
+    }
+    const unsigned char *proto = NULL;
+    unsigned int plen = 0;
+    lu_tls_api.SSL_get0_alpn_selected(lu_fd_bufs[fd].tls_ssl, &proto, &plen);
+    if (!proto || plen == 0) return (lu_str){0};
+    lu_str s = lu_str_new((int64_t)plen);
+    memcpy((uint8_t *)s.ptr, proto, plen);
+    return s;
+}
 #ifdef LU_UNWIND
 static pthread_mutex_t lu_hangup_mu = PTHREAD_MUTEX_INITIALIZER;
 static int lu_hangup_max_fd = 0;
@@ -7932,6 +8166,27 @@ static int lu_sock_ready(int fd, short events) {
 /* `recv` that a cancel ends (-2, the cancel is recorded). Uses blocking recv() with a
  * 100ms kernel SO_RCVTIMEO slice so the hot path executes a single syscall (no EAGAIN+poll). */
 static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
+        void *ssl = lu_fd_bufs[fd].tls_ssl;
+        int64_t limit = lu_fd_bufs[fd].timeout_ms;
+        if (lu_cancel_armed() && !lu_fd_bufs[fd].slice_timeo) lu_sock_arm_slice_timeo(fd, limit);
+        int64_t start = 0;
+        for (;;) {
+            if (lu_cancel_io()) return -2;
+            int r = lu_tls_api.SSL_read(ssl, buf, (int)(n > 65536 ? 65536 : n));
+            if (r > 0) return (ssize_t)r;
+            if (r == 0) return 0;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (lu_cancel_io()) return -2;
+                if (limit > 0) {
+                    if (start == 0) start = lu_now_ms();
+                    else if (lu_now_ms() - start >= limit) { errno = EAGAIN; return -1; }
+                }
+                continue;
+            }
+            return -1;
+        }
+    }
     if (!lu_cancel_armed()) return recv(fd, buf, n, flags);
     if (fd < 0 || fd >= LU_FD_BUFS_CAP) {
         for (;;) {
@@ -7964,6 +8219,26 @@ static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
         }
     }
 }
+#endif
+
+#ifdef LU_WASM
+static bool lu_tls_server_ctx(lu_str cert_path, lu_str key_path, int64_t *out, lu_error *err) {
+    (void)cert_path; (void)key_path; (void)out; (void)err;
+    lu_unavailable("TLS (http.serve_tls)");
+    return false;
+}
+static void lu_tls_ctx_free(int64_t id) { (void)id; }
+static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
+    (void)fd; (void)ctx_id; (void)err;
+    lu_unavailable("TLS (http.serve_tls)");
+    return false;
+}
+static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
+    (void)fd; (void)host; (void)err;
+    lu_unavailable("TLS (https://)");
+    return false;
+}
+static lu_str lu_tls_alpn(int64_t fd) { (void)fd; return (lu_str){0}; }
 #endif
 
 static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
@@ -8014,6 +8289,20 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
         __atomic_store_n(&lu_fd_bufs[fd].watch_state, 0, __ATOMIC_RELEASE);
     }
 #endif
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
+        void *ssl = lu_fd_bufs[fd].tls_ssl;
+        int64_t done = 0;
+        while (done < data.len) {
+            int chunk = (int)((data.len - done) > 65536 ? 65536 : (data.len - done));
+            int n = lu_tls_api.SSL_write(ssl, data.ptr + done, chunk);
+            if (n <= 0) {
+                *err = lu_error_msg("cannot write to the TLS connection", (lu_str){0});
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
     int64_t done = 0;
     while (done < data.len) {
         bool armed = lu_cancel_armed();
@@ -8321,6 +8610,11 @@ static void lu_sock_close(int64_t fd) {
             pthread_mutex_unlock(&lu_hangup_mu);
         }
 #endif
+        if (fb->tls_ssl) {
+            if (lu_tls_api.SSL_shutdown) lu_tls_api.SSL_shutdown(fb->tls_ssl);
+            if (lu_tls_api.SSL_free) lu_tls_api.SSL_free(fb->tls_ssl);
+            fb->tls_ssl = NULL;
+        }
         if (fb->ptr) {
             free(fb->ptr);
             fb->ptr = NULL;
@@ -8544,6 +8838,34 @@ static bool lu_sock_write_http(int64_t fd, int64_t status, lu_str reason, lu_str
         memcpy(p, "\r\nconnection: close\r\n\r\n", 23); p += 23;
     }
     int64_t hlen = p - hdr;
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
+        void *ssl = lu_fd_bufs[fd].tls_ssl;
+        if (hlen + body.len <= (int64_t)sizeof hdr) {
+            if (body.len > 0) memcpy(p, body.ptr, (size_t)body.len);
+            int64_t total = hlen + body.len;
+            int64_t done = 0;
+            while (done < total) {
+                int n = lu_tls_api.SSL_write(ssl, hdr + done, (int)(total - done));
+                if (n <= 0) return false;
+                done += n;
+            }
+            return true;
+        }
+        int64_t done = 0;
+        while (done < hlen) {
+            int n = lu_tls_api.SSL_write(ssl, hdr + done, (int)(hlen - done));
+            if (n <= 0) return false;
+            done += n;
+        }
+        done = 0;
+        while (done < body.len) {
+            int chunk = (int)((body.len - done) > 65536 ? 65536 : (body.len - done));
+            int n = lu_tls_api.SSL_write(ssl, body.ptr + done, chunk);
+            if (n <= 0) return false;
+            done += n;
+        }
+        return true;
+    }
     if (hlen + body.len <= (int64_t)sizeof hdr) {
         if (body.len > 0) memcpy(p, body.ptr, (size_t)body.len);
         int64_t total = hlen + body.len;

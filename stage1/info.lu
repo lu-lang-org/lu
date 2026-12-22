@@ -575,6 +575,11 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.reactor_next" => FnSig{ params: [param("reactor", Ty.Int), param("rearm_fd", Ty.Int)], ret: Ty.Int }
         "sys.reactor_workers" => FnSig{ params: [], ret: Ty.Int }
         "sys.http_write_fast" => FnSig{ params: [param("socket", Ty.Int), param("status", Ty.Int), param("reason", Ty.Str), param("ct", Ty.Str), param("body", Ty.Str), param("keep_alive", Ty.Bool)], ret: Ty.Bool }
+        "sys.tls_server_ctx" => FnSig{ params: [param("cert", Ty.Str), param("key", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.tls_ctx_free" => FnSig{ params: [param("ctx", Ty.Int)], ret: Ty.Unit }
+        "sys.tls_accept" => FnSig{ params: [param("socket", Ty.Int), param("ctx", Ty.Int)], ret: fallible(Ty.Unit) }
+        "sys.tls_connect" => FnSig{ params: [param("socket", Ty.Int), param("host", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.tls_alpn" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Str }
         "sys.lower" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Str }
         "sys.script" => FnSig{ params: [], ret: Ty.Str }
         "sys.utf8_valid" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Bool }

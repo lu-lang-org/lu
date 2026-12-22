@@ -200,7 +200,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                 } else if name == "read_n" {
                     rt = "sock_read_n"
                     tail = ", ptr {vp}"
-                } else if name == "durable_open" {
+                } else if name == "durable_open" || name == "tls_server_ctx" {
                     tail = ", ptr {vp}"
                 }
                 ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
@@ -227,7 +227,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" {
         var rt = name
         if name == "close" {
             rt = "sock_close"

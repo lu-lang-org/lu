@@ -1,0 +1,62 @@
+// js: no, serves HTTPS
+// wasm: no, serves HTTPS
+// M40: native TLS 1.2/1.3 server (http.serve_tls), native https:// client (http.fetch),
+// and native wss:// WebSocket client (http.connect_ws).
+import "std/fs"
+import "std/http"
+import "std/os"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    if req.path == "/tls" {
+        return http.text(200, "secure:{req.body}")
+    }
+    if req.path == "/wss" {
+        return http.upgrade(req, fn(ws: WebSocket) {
+            let received = ws.receive() or err { none }
+            if let msg = received {
+                ws.send("wss:{msg}") or err {}
+            }
+            ws.close()
+        })
+    }
+    return http.text(200, "ok")
+}
+
+fn main() -> ! {
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-m40-")?
+    defer { let _ = fs.remove_all(dir) }
+    let cert = "{dir}/cert.pem"
+    let key = "{dir}/key.pem"
+    let gen = os.run("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-keyout", key, "-out", cert, "-days", "1", "-nodes", "-subj", "/CN=localhost"])?
+    if gen != 0 {
+        return error("openssl cert generation failed")
+    }
+    let server = spawn {
+        http.serve_tls("127.0.0.1:18960", cert, key, handle) or err { print("serve_tls err: {err.message()}") }
+    }
+    for attempt in 0..200 {
+        let r = http.fetch("GET", "https://127.0.0.1:18960/ping", "", {}) or err {
+            time.sleep(10)
+            continue
+        }
+        if r.body == "ok" {
+            break
+        }
+    }
+
+    // 1. Native https:// POST via http.fetch
+    let resp = http.fetch("POST", "https://127.0.0.1:18960/tls", "lu-tls", {})?
+    print("https: {resp.status} {resp.body}")
+
+    // 2. Native wss:// WebSocket over TLS
+    let ws = http.connect_ws("wss://127.0.0.1:18960/wss")?
+    ws.send("encrypted")?
+    if let msg = ws.receive()? {
+        print("wss: {msg}")
+    }
+    ws.close()
+
+    server.cancel()
+    server.join() or err {}
+}

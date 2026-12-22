@@ -4457,21 +4457,27 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         cs.push("")
     }
     let opt_str = c_type(Ty.Optional(Ty.Str))
-    if name == "listen" || name == "connect" || name == "accept" {
+    if name == "listen" || name == "connect" || name == "accept" || name == "tls_server_ctx" {
         let r = c_type(fallible(Ty.Int))
         var call = "lu_sock_accept({cs[0]}, &{out}, &{err})"
         if name == "listen" {
             call = "lu_sock_open({cs[0]}, true, &{out}, &{err})"
         } else if name == "connect" {
             call = "lu_sock_open({cs[0]}, false, &{out}, &{err})"
+        } else if name == "tls_server_ctx" {
+            call = "lu_tls_server_ctx({cs[0]}, {cs[1]}, &{out}, &{err})"
         }
         return g.unavailable_guard("(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Int))
     }
-    if name == "write" || name == "ws_send" {
+    if name == "write" || name == "ws_send" || name == "tls_accept" || name == "tls_connect" {
         let r = c_type(fallible(Ty.Unit))
         var call = "lu_sock_write({cs[0]}, {cs[1]}, &{err})"
         if name == "ws_send" {
             call = "lu_ws_send({cs[0]}, {cs[1]}, {cs[2]}, &{err})"
+        } else if name == "tls_accept" {
+            call = "lu_tls_accept({cs[0]}, {cs[1]}, &{err})"
+        } else if name == "tls_connect" {
+            call = "lu_tls_connect({cs[0]}, {cs[1]}, &{err})"
         }
         return g.unavailable_guard("(\{ lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {err}\}; \})", fallible(Ty.Unit))
     }
@@ -4609,6 +4615,8 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "reactor_next" => "lu_reactor_next({cs[0]}, {cs[1]})"
         "reactor_workers" => "lu_reactor_workers()"
         "http_write_fast" => "lu_sock_write_http({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]}, {cs[5]})"
+        "tls_ctx_free" => "lu_tls_ctx_free({cs[0]})"
+        "tls_alpn" => "lu_tls_alpn({cs[0]})"
         "lower" => "lu_lower_ascii({cs[0]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"

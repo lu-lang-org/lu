@@ -906,6 +906,12 @@ fn (g: Gen) drop_fields(t: Ty, place: str, prefix: str, parts: []PartFlag) -> st
                 fields = s.fields.clone()
             }
         }
+        // The items of a tuple are fields named by their position.
+        Tuple(items) => {
+            for i in 0..items.len() {
+                fields.push(Field{ name: "{i}", ty: items[i].clone() })
+            }
+        }
         _ => {}
     }
     for f in fields {

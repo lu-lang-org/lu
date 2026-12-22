@@ -65,6 +65,9 @@ fn split_dunder(name: str) -> ?[]str {
 /// A function as the user writes it: `http.serve` for `http__serve`, `max`
 /// for the instance `max__i`, `Agent.ask` for `Agent__s.ask`.
 fn shown_key(key: str) -> str {
+    if key.starts_with("gen__") {
+        return shown_gen(key)
+    }
     if let dot = key.find(".") {
         let type_name = key.slice(0, dot)
         let method = key.slice(dot + 1, key.len())

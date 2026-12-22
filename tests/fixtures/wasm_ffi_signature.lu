@@ -1,0 +1,6 @@
+// `size_t` is 32 bits in WebAssembly, so this is not the signature of `strlen`.
+extern "C" fn strlen(s: str) -> int
+
+fn main() {
+    print(unsafe { strlen("abc") })
+}

@@ -879,9 +879,15 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         }
     }
 
-    g.line("int main(int argc, char **argv) \{")
-    g.line("    lu_argc = argc;")
-    g.line("    lu_argv = argv;")
+    // With `LU_MAIN_STACK_MB`, the body of `main` runs on a stack of that size.
+    let stack_mb = main_stack_mb(program)
+    if stack_mb > 0 {
+        g.line("static int lu_program(void) \{")
+    } else {
+        g.line("int main(int argc, char **argv) \{")
+        g.line("    lu_argc = argc;")
+        g.line("    lu_argv = argv;")
+    }
     // A `main` with a `uses` clause runs within its capabilities.
     let main_fn = "lu_fn_{g.info.main_entry()}"
     if g.info.main_fallible {
@@ -903,6 +909,34 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         g.line("    return 0;")
     }
     g.line("\}")
+    if stack_mb > 0 {
+        g.line("int main(int argc, char **argv) \{")
+        g.line("    lu_argc = argc;")
+        g.line("    lu_argv = argv;")
+        g.line("    return lu_main_on_stack(lu_program, {stack_mb});")
+        g.line("\}")
+    }
+}
+
+/// The value of the program's `const LU_MAIN_STACK_MB`, or 0.
+fn main_stack_mb(program: Program) -> int {
+    var mb = 0
+    for item in program.items {
+        match item {
+            Const(decl) => {
+                if decl.name == "LU_MAIN_STACK_MB" {
+                    match decl.value.kind {
+                        Int(value) => {
+                            mb = value
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return mb
 }
 
 /// The values behind task, mutex and shared handles, and the thread entry of
@@ -1535,12 +1569,12 @@ fn (g: mut Gen) prototype(f: FnDecl, declare_params: bool) -> str {
         var ret = Ty.Unit
         if let sig = g.info.fns.get(f.name) {
             for p in sig.params {
-                params.push("{c_extern_type(p.ty)} l_{p.name}")
+                params.push(c_extern_type(p.ty))
             }
             ret = sig.ret
         }
         let shown = if params.len() == 0 { "void" } else { params.join(", ") }
-        return "extern {c_extern_type(ret)} {f.name}({shown})"
+        return "extern {c_extern_type(ret)} lu_ext_{f.name}({shown}) __asm__(LU_SYMBOL(\"{f.name}\"))"
     }
     var names: []str = []
     var modes: []Mode = []
@@ -1943,7 +1977,10 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.begin_temps()
             }
             let base = g.cleanups.len()
-            let cond_c = g.expr(cond)
+            // Like a `match` scrutinee: a counted field of a temporary (`make().v`)
+            // is read where it is.
+            let read = binding.is_some() && !owned_rvalue(g.info, cond) && g.info.is_copy(g.info.ty(cond))
+            let cond_c = if read { g.borrowed(cond) } else { g.expr(cond) }
             if let b = binding {
                 let opt_ty = g.info.ty(cond)
                 var inner = Ty.Bad
@@ -2470,6 +2507,14 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         Cast(value, ty) => {
             let target = untrusted_inner(g.info.ty(e))
+            let source = untrusted_inner(g.info.ty(value))
+            if is_float(source) && is_any_int(target) {
+                return "lu_ftoi_{show(target)}({g.expr(value)}, {line})"
+            }
+            if is_any_int(source) && is_rune(target) {
+                // A negative value becomes a huge unsigned one: out of range too.
+                return "lu_to_rune((uint64_t)({g.expr(value)}), {line})"
+            }
             return "(({c_type(target)})({g.expr(value)}))"
         }
         Duration(ms) => {
@@ -2690,7 +2735,9 @@ fn struct_lit_expr(g: mut Gen, name: str, fields: []FieldInit) -> str {
 
 fn index_expr(g: mut Gen, e: Expr, base: Expr, index: Expr, line: int, hold_root: bool) -> str {
     let list = c_type(g.info.ty(base))
-    let temp_base = owned_rvalue(g.info, base)
+    // A list made on the spot, or one that is a field or item of such a value
+    // (`make().list[0]`): it dies with the statement.
+    let temp_base = owned_rvalue(g.info, base) || (!hold_root && temp_root(g.info, base))
     let seq = g.sequenced([base.clone(), index.clone()], [hold_root || temp_base, hold_root])
     let item_c = "{list}_get({seq.cs[0]}, {seq.cs[1]}, {line})"
     if temp_base && !hold_root {
@@ -3557,6 +3604,10 @@ fn (g: mut Gen) handle_with(recv_ty: Ty, result: Ty, cs: []str, line: int) -> st
 }
 
 fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
+    // Decided here once for the whole chain: what is below is not visited again.
+    if goes_on(op, left, FLAT_CHAIN) {
+        return g.flat_chain(op, left, right, line)
+    }
     if op == "&&" || op == "||" {
         // Short-circuit: the right operand must stay unevaluated.
         let lc = g.expr(left)
@@ -3596,6 +3647,112 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
         body = "({a} {op} {b})"
     }
     return wrap(seq.prelude, body)
+}
+
+/// From this many links on, a chain of operators is written as a list of
+/// statements: nested C that deep is more than the C compiler takes.
+const FLAT_CHAIN = 32
+
+/// Whether a chain of `op` goes on through a left operand with operator `other`.
+fn chains_with(op: str, other: str) -> bool {
+    if op == "&&" || op == "||" {
+        return other == op
+    }
+    return is_arithmetic(op) && is_arithmetic(other)
+}
+
+/// Whether at least `more` operators of the same chain are below `left`. It
+/// looks no further than that.
+fn goes_on(op: str, left: Expr, more: int) -> bool {
+    if more == 0 {
+        return true
+    }
+    match left.kind {
+        Binary(other, l, r) => {
+            if chains_with(op, other) {
+                return goes_on(op, l, more - 1)
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// Splits the chain of `op` in `e` into its first operand, which is returned,
+/// and the operators and operands after it, in order. Only the operands are
+/// copied: a copy of each link would copy the chain below it.
+fn chain_spine(op: str, e: Expr, ops: mut []str, operands: mut []Expr) -> Expr {
+    match e.kind {
+        Binary(other, l, r) => {
+            if chains_with(op, other) {
+                let first = chain_spine(op, l, mut ops, mut operands)
+                ops.push(other)
+                operands.push(r.clone())
+                return first
+            }
+        }
+        _ => {}
+    }
+    return e.clone()
+}
+
+/// `a + b + c + ...` (or a long `&&` or `||`) as one statement per operator,
+/// in the order the nested form evaluates.
+fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> str {
+    let ty = untrusted_inner(g.info.ty(left))
+    var ops: []str = []
+    var operands: []Expr = []
+    let first = chain_spine(op, left, mut ops, mut operands)
+    ops.push(op)
+    operands.push(right.clone())
+    let n = operands.len()
+    let acc = g.fresh("t_chain")
+    var parts: []str = []
+    if is_str(ty) {
+        // Whether an operand after each one may change what it was read from.
+        var later: []bool = []
+        var seen = false
+        for i in 0..n {
+            later.push(seen)
+            seen = seen || has_effects(operands[n - 1 - i])
+        }
+        parts.push("lu_str {acc}[{n + 1}];")
+        parts.push("{acc}[0] = {g.joined(first, seen)};")
+        for i in 0..n {
+            let c = g.joined(operands[i], later[n - 1 - i])
+            parts.push("{acc}[{i + 1}] = {c};")
+        }
+        parts.push("lu_str_join({n + 1}, {acc});")
+    } else {
+        let start = g.expr(first)
+        parts.push("{c_type(ty)} {acc} = {start};")
+        for i in 0..n {
+            let o = ops[i]
+            let c = g.expr(operands[i])
+            if o == "&&" || o == "||" {
+                parts.push("{acc} = {acc} {o} ({c});")
+            } else {
+                parts.push("{acc} = {c_arith(o, ty, acc, c, line)};")
+                if g.unwinds() && !is_float(ty) {
+                    parts.push(g.leave_if_panicking())
+                }
+            }
+        }
+        parts.push("{acc};")
+    }
+    return "(\{ {parts.join(" ")} \})"
+}
+
+/// An operand of a chain of strings, which is read when the whole chain has
+/// been evaluated. With `kept`, a string that is not a new one gets a reference
+/// of its own, so that what comes later cannot free it first.
+fn (g: mut Gen) joined(e: Expr, kept: bool) -> str {
+    let c = g.borrowed(e)
+    if !kept || owned_rvalue(g.info, e) {
+        return c
+    }
+    let t = g.info.final_ty(e)
+    return g.hold(dup_expr(g.info, t, c), t)
 }
 
 fn (g: Gen) as_str(e: Expr, c: str) -> str {
@@ -3691,64 +3848,52 @@ fn (g: mut Gen) call(callee: str, args: []Arg, line: int) -> str {
     let seq = g.call_operands(operands)
     if let sig = g.info.fns.get(callee) {
         if sig.is_extern {
-            return g.extern_call(callee, sig, seq)
+            return g.extern_call(callee, sig, seq, line)
         }
     }
     return wrap(seq.prelude, "lu_fn_{callee}({seq.cs.join(", ")})")
 }
 
-fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq) -> str {
-    var has_str_arg = false
-    for p in sig.params {
-        if is_str(p.ty) {
-            has_str_arg = true
-        }
-    }
-    let ret_str = is_str(sig.ret)
-    if !has_str_arg && !ret_str {
-        return wrap(seq.prelude, "{callee}({seq.cs.join(", ")})")
-    }
+/// A call of an `extern "C"` function: the capability check, the C strings of
+/// the `str` arguments, the call, and a `str` result copied before those die
+/// (C may return a pointer into an argument). See "FFI" in `lu_rt.h`.
+fn (g: mut Gen) extern_call(callee: str, sig: FnSig, seq: Seq, line: int) -> str {
+    let name = str_literal(callee)
     var stmts: []str = []
     if seq.prelude != "" {
         stmts.push(seq.prelude)
     }
+    var checks = ["lu_ffi_allowed({name}, {line})"]
+    var cstrs: []str = []
     var call_args: []str = []
     var frees: []str = []
     for i in 0..sig.params.len() {
+        let arg = g.fresh("t_arg")
+        stmts.push("{c_type(sig.params[i].ty)} {arg} = {seq.cs[i]};")
         if is_str(sig.params[i].ty) {
             let cs = g.fresh("t_cstr")
-            stmts.push("char *{cs} = lu_cstr({seq.cs[i]});")
+            checks.push("lu_ffi_arg({arg}, {name}, {line})")
+            cstrs.push("char *{cs} = lu_cstr({arg});")
             call_args.push(cs)
             frees.push("lu_free({cs});")
         } else {
-            call_args.push(seq.cs[i])
+            call_args.push(arg)
         }
     }
-    let raw_call = "{callee}({call_args.join(", ")})"
-    if ret_str {
-        let rc = g.fresh("t_rcstr")
-        let rs = g.fresh("t_rstr")
-        stmts.push("const char *{rc} = {raw_call};")
-        for fl in frees {
-            stmts.push(fl)
-        }
-        stmts.push("lu_str {rs} = {rc} ? lu_str_new((int64_t)strlen({rc})) : LU_STR(\"\", 0);")
-        stmts.push("if ({rc} && {rs}.len > 0) memcpy((char *){rs}.ptr, {rc}, (size_t){rs}.len);")
-        return "(\{ {stmts.join(" ")} {rs}; \})"
+    var call = "lu_ext_{callee}({call_args.join(", ")})"
+    var result = ""
+    if is_str(sig.ret) {
+        result = g.fresh("t_ffi")
+        stmts.push("lu_str {result} = \{0\};")
+        call = "{result} = lu_ffi_result({call}, {name}, {line})"
+    } else if c_has_value(sig.ret) {
+        result = g.fresh("t_ffi")
+        stmts.push("{c_type(sig.ret)} {result} = 0;")
+        call = "{result} = {call}"
     }
-    if c_has_value(sig.ret) {
-        let rv = g.fresh("t_ffi")
-        stmts.push("{c_type(sig.ret)} {rv} = {raw_call};")
-        for fl in frees {
-            stmts.push(fl)
-        }
-        return "(\{ {stmts.join(" ")} {rv}; \})"
-    }
-    stmts.push("{raw_call};")
-    for fl in frees {
-        stmts.push(fl)
-    }
-    return "(\{ {stmts.join(" ")} \})"
+    stmts.push("if ({checks.join(" && ")}) \{ {cstrs.join(" ")} {call}; {frees.join(" ")} \}")
+    let value = if result == "" { "" } else { "{result}; " }
+    return "(\{ {stmts.join(" ")} {value}\})"
 }
 
 fn (g: mut Gen) unsafe_expr(e: Expr, body: Block) -> str {
@@ -4360,7 +4505,9 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
     match e.kind {
         Match(scrutinee, arms) => {
             let scrut_ty = g.info.ty(scrutinee)
-            let scrut_c = g.expr(scrutinee)
+            // A field or item of a temporary that is only counted (`make().name`) is
+            // read where it is: the temporary dies with the statement.
+            let scrut_c = if !owned_rvalue(g.info, scrutinee) && g.info.is_copy(scrut_ty) { g.borrowed(scrutinee) } else { g.expr(scrutinee) }
             let s = g.fresh("t_scrut")
             g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
             // The arms own what a temporary scrutinee holds.
@@ -4568,6 +4715,34 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
     if name == "sqlite_query_tsv" {
         let r = c_type(fallible(Ty.Str))
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_query_tsv({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" || name == "ed25519_sign" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_{name}({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "ed25519_keypair" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_ed25519_keypair(&{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "ed25519_verify" {
+        let r = c_type(fallible(Ty.Bool))
+        return "(\{ bool {out} = false; lu_error {err} = \{0\}; bool {ok} = lu_ed25519_verify({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "net_resolve_host" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_net_resolve_host({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "udp_bind" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_udp_bind({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "udp_send_to" {
+        let r = c_type(fallible(Ty.Unit))
+        return "(\{ lu_error {err} = \{0\}; bool {ok} = lu_udp_send_to({cs[0]}, {cs[1]}, {cs[2]}, &{err}); ({r})\{{ok}, {err}\}; \})"
+    }
+    if name == "udp_recv_from" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_udp_recv_from({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
     if name == "ws_recv" {
         let r = c_type(fallible(Ty.Optional(Ty.Str)))

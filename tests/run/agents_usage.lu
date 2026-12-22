@@ -1,13 +1,18 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
-// env: ANTHROPIC_BASE_URL=http://127.0.0.1:18938 ANTHROPIC_API_KEY=test OPENAI_BASE_URL=http://127.0.0.1:18938/openai OPENAI_API_KEY=test OLLAMA_BASE_URL=http://127.0.0.1:18938/ollama
+// env: PORT=$PORT ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT ANTHROPIC_API_KEY=test OPENAI_BASE_URL=http://127.0.0.1:$PORT/openai OPENAI_API_KEY=test OLLAMA_BASE_URL=http://127.0.0.1:$PORT/ollama
 // What a model says it used (SPEC §10, "Budgets", "Usage from models"): the
 // providers' replies are read for their usage, and the limit on the answer goes out
 // in the field each provider knows. A local server plays recorded replies.
 import "std/ai"
 import "std/ai/mock"
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18938"}"
+}
 
 fn handle(req: Request) -> Response {
     let body = req.body
@@ -55,7 +60,7 @@ fn show(label: str, model: Model, limit: int) {
 
 fn wait_for_server() {
     for attempt in 0..500 {
-        http.get("http://127.0.0.1:18938/ready", []) or err {
+        http.get("http://{host()}/ready", []) or err {
             time.sleep(10)
             continue
         }
@@ -65,7 +70,7 @@ fn wait_for_server() {
 
 fn main() -> ! {
     let server = spawn {
-        http.serve_n("127.0.0.1:18938", 9, handle) or err { print("serve failed: {err.message()}") }
+        http.serve_n(host(), 9, handle) or err { print("serve failed: {err.message()}") }
     }
     wait_for_server()
 

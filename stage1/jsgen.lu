@@ -727,8 +727,8 @@ fn js_overrides() -> []str {
 }
 
 fn (g: mut JsGen) function(f: FnDecl) {
+    // Each call of one is refused (see `call`).
     if f.is_extern {
-        g.line("function lu_fn_{f.name}() \{ throw new Error(\"extern \\\"C\\\" FFI is not supported in JavaScript\"); \}")
         return
     }
     let key = reach_fn_key(f)
@@ -1360,17 +1360,17 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
                 return "Number({v})"
             }
             if is_rune(dst) {
-                return "$wrap_bits({v}, 32, false)"
+                if is_rune(src) {
+                    return v
+                }
+                return "$to_rune({v}, {g.site(e.span.start)})"
             }
             if is_any_int(dst) {
                 let bits = int_bits(dst)
-                if bits == 64 && is_signed_int(dst) && is_float(src) {
-                    return "Math.trunc({v})"
+                if is_float(src) {
+                    return "$ftoi({v}, {bits}, {is_signed_int(dst)}, \"{show(dst)}\", {g.site(e.span.start)})"
                 }
-                if bits == 64 && is_signed_int(dst) {
-                    return "$wrap_bits({v}, 64, true)"
-                }
-                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)})"
+                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)}, {g.site(e.span.start)})"
             }
             return v
         }
@@ -1732,6 +1732,11 @@ fn (g: mut JsGen) call(e: Expr, callee: str, args: []Arg, site: str) -> str {
     if callee == "chr" {
         return "$chr({g.expr(args[0].e)}, {site})"
     }
+    if let sig = g.info.fns.get(callee) {
+        if sig.is_extern {
+            g.errors.push(JsUnsupported{ key: g.key, start: e.span.start, end: e.span.end, message: "the extern \"C\" function `{callee}` is not available in JavaScript (FFI needs a native or WebAssembly build)" })
+        }
+    }
     let ops = g.call_operands(js_arg_operands(args))
     let call = g.direct_call(callee, "f_{callee}", ops.values)
     let ret = g.info.ty(e)
@@ -1860,9 +1865,18 @@ fn (g: mut JsGen) binary(op: str, l: Expr, r: Expr, site: str) -> str {
         return res
     }
     let operand_ty = untrusted_inner(g.info.ty(l))
-    let v = g.operands([l.clone(), r.clone()])
+    // As `operands` does, without copying them: a copy of the left one copies
+    // the whole chain below it.
+    var v = [g.expr(l)]
+    g.begin()
+    let right = g.expr(r)
+    let buf = g.end()
+    if buf != "" {
+        g.freeze(mut v)
+        g.emit(buf)
+    }
     let a = v[0]
-    let b = v[1]
+    let b = right
     if op == "+" && is_str(operand_ty) {
         return "({a} + {b})"
     } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
@@ -1891,7 +1905,14 @@ fn (g: mut JsGen) closure(e: Expr, c: Closure) -> str {
             captured.set(name, outer)
         } else {
             let v = outer.value()
-            let value = if info.task { v } else { g.clone_of(info.captures[i].ty, v) }
+            if info.task {
+                // A task owns what it captures, and may change it.
+                let mine = g.fresh("l_{name}_")
+                g.line("let {mine} = {v};")
+                captured.set(name, JsLocal{ js: mine, boxed: false })
+                continue
+            }
+            let value = g.clone_of(info.captures[i].ty, v)
             let duplicate = g.fresh("t")
             g.line("const {duplicate} = {value};")
             captured.set(name, JsLocal{ js: duplicate, boxed: false })
@@ -2151,9 +2172,9 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
         let bits = int_bits(recv_ty)
         let signed = if is_signed_int(recv_ty) { "true" } else { "false" }
         return match method {
-            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed})"
-            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed})"
-            _ => "$wmul({r}, {v[1]}, {bits}, {signed})"
+            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed}, {site})"
+            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed}, {site})"
+            _ => "$wmul({r}, {v[1]}, {bits}, {signed}, {site})"
         }
     }
     match recv_ty {
@@ -3059,7 +3080,7 @@ fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
         return "{p}.int()"
     }
     if is_any_int(t) {
-        return "{p}.intRange({js_min(t)}, {js_max(t)})"
+        return "{p}.intRange({js_min(t)}, {js_max(t)}, \"{show(t)}\")"
     }
     if is_f32(t) {
         return "{p}.float(true)"

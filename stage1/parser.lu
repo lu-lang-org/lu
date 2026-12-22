@@ -25,6 +25,53 @@ struct Parser {
     diag: ?Diagnostic
     /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
     method_type_args: map[int][]TypeExpr
+    /// How deeply the construct being parsed is nested, and the depth of the
+    /// deepest node below it so far (see `MAX_NESTING`).
+    depth: int
+    peak: int
+}
+
+/// How deeply the syntax tree may nest. Every pass after the parser recurses
+/// along it, so past some depth the compiler (and the C compiler, or
+/// JavaScript) would crash instead of reporting an error. An operator of a
+/// chain (`a + b + c`), a `.method()` of a chain and an `else if` each add a
+/// level.
+const MAX_NESTING = 4000
+
+fn (p: mut Parser) too_deep() -> Error {
+    return p.fail_help("this code nests more than {MAX_NESTING} levels deep", p.span(), "split it: build the value step by step in a loop, or use a list or a `match`")
+}
+
+/// One level down, into a nested construct.
+fn (p: mut Parser) descend() -> ! {
+    p.depth += 1
+    if p.depth > p.peak {
+        p.peak = p.depth
+    }
+    if p.depth > MAX_NESTING {
+        return p.too_deep()
+    }
+}
+
+/// The height of a chain after one more link: a level above the taller of the
+/// chain so far and what was just parsed.
+fn (p: mut Parser) link(height: int) -> int! {
+    let below = p.peak - p.depth
+    let grown = if below > height { below } else { height } + 1
+    if p.depth + grown > MAX_NESTING {
+        return p.too_deep()
+    }
+    return grown
+}
+
+/// Ends a chain of height `height`; `saved` is the peak from before it.
+fn (p: mut Parser) end_chain(height: int, saved: int) {
+    if p.depth + height > p.peak {
+        p.peak = p.depth + height
+    }
+    if saved > p.peak {
+        p.peak = saved
+    }
 }
 
 /// Type arguments, `[T, U]`, and the span of the closing `]`.
@@ -735,6 +782,13 @@ fn (p: mut Parser) type_expr() -> TypeExpr! {
 }
 
 fn (p: mut Parser) base_type() -> TypeExpr! {
+    p.descend()?
+    let t = p.base_type_here()?
+    p.depth -= 1
+    return t
+}
+
+fn (p: mut Parser) base_type_here() -> TypeExpr! {
     let k = p.peek()
     if k == Kind.Ident && p.tokens[p.pos].text == "map" && p.peek_at(1) == Kind.LBracket {
         let start = p.bump()
@@ -825,6 +879,13 @@ fn (p: mut Parser) base_type() -> TypeExpr! {
 // --------------------------------------------------------------- statements
 
 fn (p: mut Parser) block() -> Block! {
+    p.descend()?
+    let b = p.block_here()?
+    p.depth -= 1
+    return b
+}
+
+fn (p: mut Parser) block_here() -> Block! {
     let start = p.expect(Kind.LBrace, "to open a block")?
     let saved = p.no_struct_lit
     p.no_struct_lit = false
@@ -880,7 +941,7 @@ fn (p: mut Parser) stmt() -> Stmt! {
         return Stmt.Expr(p.scope_expr()?)
     } else if k == Kind.Select {
         return Stmt.Expr(p.select_expr()?)
-    } else if k == Kind.Ident && p.tokens[p.pos].text == "yield" && !p.at(Kind.Eof) && p.peek_at(1) != Kind.Assign && p.peek_at(1) != Kind.LParen && p.peek_at(1) != Kind.Dot {
+    } else if k == Kind.Ident && p.tokens[p.pos].text == "yield" && !p.at(Kind.Eof) && p.peek_at(1) != Kind.Assign && (p.peek_at(1) != Kind.LParen || p.tokens[p.pos + 1].start > p.tokens[p.pos].end) && p.peek_at(1) != Kind.Dot {
         let start = p.bump()
         let val = p.expr()?
         let end_span = val.span
@@ -1016,10 +1077,14 @@ fn (p: mut Parser) for_stmt() -> Stmt! {
 // -------------------------------------------------------------- expressions
 
 fn (p: mut Parser) expr() -> Expr! {
+    let saved = p.peak
+    p.peak = p.depth
     var value = p.binary(0)?
+    var height = p.peak - p.depth
     // `or` binds loosest: `read() or 0 + 1` is `read() or (0 + 1)`.
     for p.at(Kind.Or) {
         p.bump()
+        p.peak = p.depth
         let is_handler = !p.no_struct_lit && p.at_lower_ident() && p.peek_at(1) == Kind.LBrace
         if is_handler {
             let binding = p.ident("error name")?
@@ -1031,7 +1096,9 @@ fn (p: mut Parser) expr() -> Expr! {
             let span = join(value.span, fallback.span)
             value = p.node(ExprKind.Or(value, none, OrHandler.Value(fallback)), span)
         }
+        height = p.link(height)?
     }
+    p.end_chain(height, saved)
     return value
 }
 
@@ -1057,7 +1124,10 @@ fn precedence(k: Kind) -> int {
 }
 
 fn (p: mut Parser) binary(min_prec: int) -> Expr! {
+    let saved = p.peak
+    p.peak = p.depth
     var left = p.cast()?
+    var height = p.peak - p.depth
     for {
         let k = p.peek()
         let prec = precedence(k)
@@ -1065,24 +1135,40 @@ fn (p: mut Parser) binary(min_prec: int) -> Expr! {
             break
         }
         p.bump()
+        p.peak = p.depth
         let right = p.binary(prec + 1)?
         let span = join(left.span, right.span)
         left = p.node(ExprKind.Binary(k.text(), left, right), span)
+        height = p.link(height)?
     }
+    p.end_chain(height, saved)
     return left
 }
 
 fn (p: mut Parser) cast() -> Expr! {
+    let saved = p.peak
+    p.peak = p.depth
     var e = p.unary()?
+    var height = p.peak - p.depth
     for p.eat(Kind.As) {
+        p.peak = p.depth
         let ty = p.type_expr()?
         let span = join(e.span, ty.span)
         e = p.node(ExprKind.Cast(e, ty), span)
+        height = p.link(height)?
     }
+    p.end_chain(height, saved)
     return e
 }
 
 fn (p: mut Parser) unary() -> Expr! {
+    p.descend()?
+    let e = p.unary_here()?
+    p.depth -= 1
+    return e
+}
+
+fn (p: mut Parser) unary_here() -> Expr! {
     let k = p.peek()
     if k == Kind.ChanArrow {
         let start = p.bump()
@@ -1114,14 +1200,27 @@ fn (p: mut Parser) unary() -> Expr! {
 }
 
 fn (p: mut Parser) postfix() -> Expr! {
+    let saved = p.peak
+    p.peak = p.depth
     let first = p.primary()?
-    return p.postfix_rest(first)
+    let e = p.postfix_rest(first)?
+    if saved > p.peak {
+        p.peak = saved
+    }
+    return e
 }
 
 /// The `.field`, `.method(...)`, `[index]` and `?` that follow `first`.
 fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
     var e = first
+    // The chain's height starts at that of `first` (`postfix` reset the peak).
+    var height = p.peak - p.depth
+    var links = 0
     for {
+        if links > 0 {
+            height = p.link(height)?
+        }
+        links += 1
         let k = p.peek()
         if k == Kind.Dot {
             p.bump()
@@ -1188,6 +1287,7 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
             break
         }
     }
+    p.end_chain(height, 0)
     return e
 }
 
@@ -1475,8 +1575,10 @@ fn (p: mut Parser) type_args() -> TypeArgs! {
 fn (p: mut Parser) speculative_type_args() -> ?TypeArgs {
     let start = p.pos
     p.type_args_start = start
+    let depth = p.depth
     let ta = p.type_args() or err {
         p.pos = start
+        p.depth = depth
         return none
     }
     for t in ta.args {
@@ -1751,6 +1853,13 @@ fn (p: mut Parser) struct_lit(name: str, name_span: Span, type_args: own []TypeE
 }
 
 fn (p: mut Parser) if_expr() -> Expr! {
+    p.descend()?
+    let e = p.if_here()?
+    p.depth -= 1
+    return e
+}
+
+fn (p: mut Parser) if_here() -> Expr! {
     let start = p.expect(Kind.If, "")?
     var binding: ?Binding = none
     if p.eat(Kind.Let) {
@@ -1793,7 +1902,7 @@ fn (p: mut Parser) string(parts: own []StrPart, span: Span) -> Expr! {
                     p.diag = d
                     return error(message)
                 }
-                var sub = Parser{ tokens: lexed.tokens, next_id: p.next_id }
+                var sub = Parser{ tokens: lexed.tokens, next_id: p.next_id, depth: p.depth, peak: p.depth }
                 let e = sub.expr() or err {
                     p.diag = sub.diag
                     return err
@@ -1805,6 +1914,14 @@ fn (p: mut Parser) string(parts: own []StrPart, span: Span) -> Expr! {
                     return failure
                 }
                 p.next_id = sub.next_id
+                for id in sub.method_type_args.keys() {
+                    if let args = sub.method_type_args.get(id) {
+                        p.method_type_args.set(id, args)
+                    }
+                }
+                if sub.peak > p.peak {
+                    p.peak = sub.peak
+                }
                 segments.push(StrSegment.Code(e))
             }
         }

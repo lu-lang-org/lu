@@ -1,0 +1,15 @@
+// js: no, extern "C" FFI is native-only
+// panic: `go` is not allowed to call the C function `puts`: its `uses` clause needs `ffi`
+
+extern "C" fn puts(s: str) -> i32
+
+fn go(f: fn()) uses exit {
+    f()
+}
+
+fn main() {
+    print("before")
+    go(fn() {
+        let r = unsafe { puts("unreachable") }
+    })
+}

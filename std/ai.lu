@@ -158,7 +158,8 @@ struct Agent[T] {
     /// The most tokens of output one model call is asked for under a token limit; 0
     /// (left out) means 4096. A model that thinks at length needs more.
     max_out: int
-    /// Optional per-call timeout while waiting for a person's approval.
+    /// How long a call waits for a person at `approvals` before it is denied.
+    /// Left out or 0, there is no timeout; it cannot be negative.
     approval_timeout: ?Duration
 }
 
@@ -419,6 +420,8 @@ struct Ai__Journal {
     doubt_waits: map[str]bool
     doubt_decisions: map[str]bool
     doubt_decided: map[str]bool
+    /// The calls whose decision is a no because `approval_timeout` passed.
+    timeouts: map[str]bool
     answer: ?Ai__AnswerRec
 }
 
@@ -441,8 +444,9 @@ fn Ai__journal(run: str, ask: str, nonce: str, lines: []str, rec: own Ai__Record
     let doubt_waits: map[str]bool = {}
     let doubt_decisions: map[str]bool = {}
     let doubt_decided: map[str]bool = {}
+    let timeouts: map[str]bool = {}
     let key_prefix = if nonce == "" { "{run}:{ask}:" } else { "{run}:{nonce}:{ask}:" }
-    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", key_prefix: key_prefix, rec: rec, begun: false, start_label: [], turns: turns, turn_ms: turn_ms, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, starts: starts, doubt_waits: doubt_waits, doubt_decisions: doubt_decisions, doubt_decided: doubt_decided, answer: none }
+    var j = Ai__Journal{ run: run, ask: ask, prefix: "{run}:{ask}:", key_prefix: key_prefix, rec: rec, begun: false, start_label: [], turns: turns, turn_ms: turn_ms, results: results, waits: waits, decisions: decisions, fn_decisions: fn_decisions, decided: decided, taints: taints, starts: starts, doubt_waits: doubt_waits, doubt_decisions: doubt_decisions, doubt_decided: doubt_decided, timeouts: timeouts, answer: none }
     for line in lines {
         let head = ai__from_json[Ai__Head](line) or err {
             return error("the journal of run `{run}` has a record that is not valid: {err.message()}")
@@ -503,6 +507,9 @@ fn Ai__journal(run: str, ask: str, nonce: str, lines: []str, rec: own Ai__Record
                 }
             } else if !j.decisions.has(r.id) {
                 j.decisions.set(r.id, r.approve)
+                if (r.by ?? "person") == "timeout" {
+                    j.timeouts.set(r.id, true)
+                }
             }
         } else if kind == "decide" {
             // The inbox is lenient: a line that is not a decision is not one.
@@ -760,6 +767,11 @@ fn Ai__sources(label: []str) -> str {
 }
 
 fn Ai__run[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, journal: ?Ai__Journal) -> T! {
+    if let t = a.approval_timeout {
+        if t < 0ms {
+            return error("`approval_timeout` cannot be negative: `0` means no timeout")
+        }
+    }
     // With `limits`, the ask runs within a budget of its own, inside the caller's.
     if let lim = a.limits {
         if lim.tokens < 0 || lim.micro_usd < 0 || lim.time < 0ms {
@@ -1203,6 +1215,8 @@ fn Ai__loop[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, jour
                         Ai__emit(events, Ai__event("approval", call.input.text(), call.name, call.id, started))
                         if v {
                             denied = ""
+                        } else if j.timeouts.has(call.id) {
+                            denied = Ai__timed_out(call.name)
                         }
                     } else if a.approvals.is_none() && !under && a.approve.is_some() {
                         if let decide = a.approve {
@@ -1220,19 +1234,30 @@ fn Ai__loop[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, jour
                         }
                         if let hub = a.approvals {
                             let ticket = hub.Ai__wait_for(shown)
+                            // However the wait ends (a cancel too), the call stops waiting.
+                            defer ticket.claim.add(1)
+                            hub.Ai__announce(ticket)
                             Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
-                            // When the time of a budget ran out first, nobody decided: the call
-                            // stays undecided (no decision, no result), and the ask fails with the
-                            // budget's error. A resume asks the person again.
-                            if let yes = hub.Ai__answer(ticket, a.approval_timeout) {
-                                Ai__save_decision(j, call.id, yes, "person", 0)?
-                                if yes {
-                                    denied = ""
+                            match hub.Ai__answer(ticket, a.approval_timeout) {
+                                Answered(yes) => {
+                                    Ai__save_decision(j, call.id, yes, "person", 0)?
+                                    if yes {
+                                        denied = ""
+                                    }
                                 }
-                            } else {
-                                park = true
-                                let exp = Ai__expired()
-                                expired = if exp != "" { exp } else { "approval timed out for {call.name}" }
+                                // `approval_timeout` is a denial, written down before anyone
+                                // hears of it: no later answer, and no resume, runs the call.
+                                TimedOut => {
+                                    Ai__save_decision(j, call.id, false, "timeout", 0)?
+                                    denied = Ai__timed_out(call.name)
+                                }
+                                // The time of a budget ran out first: nobody decided. The call
+                                // stays undecided (no decision, no result), and the ask fails
+                                // with the budget's error. A resume asks the person again.
+                                Expired => {
+                                    park = true
+                                    expired = Ai__expired()
+                                }
                             }
                         } else {
                             // Nobody to ask: the run stops, and `durable.decide` answers it later.
@@ -1246,13 +1271,20 @@ fn Ai__loop[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, jour
                     shown.untrusted_from = started.clone()
                     // Waiting first, then said: an answer cannot come too early.
                     let ticket = hub.Ai__wait_for(shown)
+                    defer ticket.claim.add(1)
+                    hub.Ai__announce(ticket)
                     Ai__emit(events, Ai__event("approval", call.input.text(), call.name, ticket.id, started))
-                    if let yes = hub.Ai__answer(ticket, a.approval_timeout) {
-                        if yes {
-                            denied = ""
+                    match hub.Ai__answer(ticket, a.approval_timeout) {
+                        Answered(yes) => {
+                            if yes {
+                                denied = ""
+                            }
                         }
-                    } else if a.approval_timeout.is_some() {
-                        denied = "error: approval timed out for {call.name}"
+                        TimedOut => {
+                            denied = Ai__timed_out(call.name)
+                        }
+                        // The budget's time: the next model call fails with its error.
+                        Expired => {}
                     }
                 } else if under {
                     denied = "error: {call.name} cannot run: this agent read untrusted data (from {Ai__sources(started)}), and a person must approve what it sends out"
@@ -1334,19 +1366,25 @@ fn Ai__loop[T](a: Agent[T], prompt: str, events: ?chan[Event], read: []str, jour
                                 }
                                 if let hub = a.approvals {
                                     let ticket = hub.Ai__wait_for(shown)
+                                    defer ticket.claim.add(1)
+                                    hub.Ai__announce(ticket)
                                     Ai__emit(events, Ai__event("approval", call.input.text(), real, ticket.id, started))
-                                    // As above: when the time ran out first, nothing is recorded.
-                                    if let yes = hub.Ai__answer(ticket, a.approval_timeout) {
-                                        Ai__save_decision(j, call.id, yes, "person", tries)?
-                                        if !yes {
-                                            denied = Ai__not_again(real)
-                                        } else if tool.is_none() {
-                                            denied = Ai__gone(real)
+                                    // A doubt has no `approval_timeout`: the call may have run, and
+                                    // only a person can say what to do. As above, when the time of a
+                                    // budget runs out first, nothing is recorded.
+                                    match hub.Ai__answer(ticket, none) {
+                                        Answered(yes) => {
+                                            Ai__save_decision(j, call.id, yes, "person", tries)?
+                                            if !yes {
+                                                denied = Ai__not_again(real)
+                                            } else if tool.is_none() {
+                                                denied = Ai__gone(real)
+                                            }
                                         }
-                                    } else {
-                                        park = true
-                                        let exp = Ai__expired()
-                                        expired = if exp != "" { exp } else { "approval timed out for {real}" }
+                                        _ => {
+                                            park = true
+                                            expired = Ai__expired()
+                                        }
                                     }
                                 } else {
                                     // Nobody to ask: the run stops, and `durable.decide` answers it later.
@@ -1492,11 +1530,27 @@ copy struct Approvals {
 struct Ai__Waiting {
     call: ToolCall
     answer: chan[bool]
+    /// Who ends the wait: whoever adds the first 1, `decide` or the agent that
+    /// stops waiting. An `Atomic` because the agent may be cancelled: it is the
+    /// one step that no cancel can stop, on every backend.
+    claim: Atomic[int]
 }
 
 struct Ai__Ticket {
     id: str
     answer: chan[bool]
+    claim: Atomic[int]
+    /// The call as `requests` gets it.
+    request: ToolCall
+}
+
+/// How the wait for a person ended.
+enum Ai__Wait {
+    Answered(yes: bool)
+    /// `Agent.approval_timeout` passed: the call is denied.
+    TimedOut
+    /// The time of a budget ran out first: the call is not decided.
+    Expired
 }
 
 fn ai__approvals() -> Approvals {
@@ -1509,6 +1563,7 @@ fn ai__approvals() -> Approvals {
 /// call has (the call's own id, when it is free).
 fn (h: Approvals) Ai__wait_for(call: ToolCall) -> Ai__Ticket {
     let answer = chan[bool](1)
+    let claim = Atomic(0)
     let count = h.count
     let retired = h.retired
     let id = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> str {
@@ -1529,31 +1584,67 @@ fn (h: Approvals) Ai__wait_for(call: ToolCall) -> Ai__Ticket {
         }
         var waiting = call.clone()
         waiting.id = id
-        m.set(id, Ai__Waiting{ call: waiting, answer: answer })
+        m.set(id, Ai__Waiting{ call: waiting, answer: answer, claim: claim })
         return id
     })
     var request = call.clone()
     request.id = id
+    return Ai__Ticket{ id: id, answer: answer, claim: claim, request: request }
+}
+
+/// Puts the call in `requests`, if there is room. Not part of `Ai__wait_for`: a
+/// send is a cancellation point, and the wait must be retired if it unwinds there.
+fn (h: Approvals) Ai__announce(ticket: Ai__Ticket) {
+    let request = ticket.request.clone()
     select {
         h.requests <- request => {}
         after(0) => {}
     }
-    return Ai__Ticket{ id: id, answer: answer }
 }
 
-/// A person's answer to a waiting call. The wait ends when a time limit of the
-/// budgets the task runs inside is up (SPEC §10, "Budgets"): the call is then
-/// not decided (`none`), and no longer waits.
-fn (h: Approvals) Ai__answer(ticket: Ai__Ticket, timeout: ?Duration) -> ?bool {
+/// Removes a call whose wait ended without a decision, and keeps its id from
+/// any later call.
+fn Ai__forget(m: mut map[str]Ai__Waiting, retired: Mutex[map[str]bool], id: str) {
+    if m.remove(id).is_some() {
+        retired.with(fn(r: mut map[str]bool) -> bool {
+            r.set(id, true)
+            return true
+        })
+    }
+}
+
+/// Ends the wait of a call that nobody decided, so that nothing can answer it
+/// any more. `false` if `decide` took it first.
+fn (h: Approvals) Ai__retire(ticket: Ai__Ticket) -> bool {
+    if ticket.claim.add(1) != 1 {
+        return false
+    }
+    let retired = h.retired
+    let id = ticket.id
+    return h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> bool {
+        Ai__forget(mut m, retired, id)
+        return true
+    })
+}
+
+/// A person's answer to a waiting call. The wait ends at the earlier of two
+/// deadlines: `timeout` (the agent's `approval_timeout`; `none` and 0 are no
+/// limit) and the time limit of the budgets the task runs inside (SPEC §10,
+/// "Budgets"). The call then no longer waits.
+fn (h: Approvals) Ai__answer(ticket: Ai__Ticket, timeout: ?Duration) -> Ai__Wait {
     var left = sys.budget_left(2)
+    // Whether the deadline is the agent's own. A tie goes to the budget, which
+    // leaves the call undecided.
+    var by_timeout = false
     if let t = timeout {
         let ms = t.ms()
-        if left < 0 || ms < left {
+        if ms > 0 && (left < 0 || ms < left) {
             left = ms
+            by_timeout = true
         }
     }
     if left < 0 {
-        return (<-ticket.answer) ?? false
+        return Ai__Wait.Answered((<-ticket.answer) ?? false)
     }
     var yes: ?bool = none
     select {
@@ -1562,25 +1653,22 @@ fn (h: Approvals) Ai__answer(ticket: Ai__Ticket, timeout: ?Duration) -> ?bool {
         }
         after(left) => {}
     }
-    if yes.is_none() {
-        let id = ticket.id
-        let retired = h.retired
-        let gone = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> bool {
-            let found = m.remove(id).is_some()
-            if found {
-                retired.with(fn(r: mut map[str]bool) -> bool {
-                    r.set(id, true)
-                    return true
-                })
-            }
-            return found
-        })
-        if !gone {
-            // `decide` took the call just now: its answer is in the channel.
-            return (<-ticket.answer) ?? false
-        }
+    if yes.is_none() && !h.Ai__retire(ticket) {
+        // `decide` took the call just now: its answer is in the channel.
+        yes = (<-ticket.answer) ?? false
     }
-    return yes
+    if let v = yes {
+        return Ai__Wait.Answered(v)
+    }
+    if by_timeout {
+        return Ai__Wait.TimedOut
+    }
+    return Ai__Wait.Expired
+}
+
+/// What the model is told of a call nobody approved within `approval_timeout`.
+fn Ai__timed_out(name: str) -> str {
+    return "error: approval timed out for {name}"
 }
 
 /// The error of the budget whose time ran out while a call waited for a person.
@@ -1594,20 +1682,39 @@ fn Ai__expired() -> str {
 
 /// Approves (or denies) the call `id`; `false` if no call with that id waits.
 fn (h: Approvals) decide(id: str, approve: bool) -> bool {
-    let found = h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> ?Ai__Waiting { return m.remove(id) })
-    if let w = found {
-        w.answer <- approve
-        return true
-    }
-    return false
+    // Taken and answered in one step (the channel has room): a cancel of the
+    // deciding task cannot come between the two and leave the agent waiting.
+    let retired = h.retired
+    return h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> bool {
+        if let w = m.get(id) {
+            if w.claim.add(1) != 1 {
+                // The agent stopped waiting (it was cancelled).
+                Ai__forget(mut m, retired, id)
+                return false
+            }
+            w.answer <- approve
+            m.remove(id)
+            return true
+        }
+        return false
+    })
 }
 
 /// The calls that wait for a decision.
 fn (h: Approvals) pending() -> []ToolCall {
+    let retired = h.retired
     return h.waiting.with(fn(m: mut map[str]Ai__Waiting) -> []ToolCall {
         var calls: []ToolCall = []
+        var gone: []str = []
         for w in m.values() {
-            calls.push(w.call.clone())
+            if w.claim.get() == 0 {
+                calls.push(w.call.clone())
+            } else {
+                gone.push(w.call.id.clone())
+            }
+        }
+        for id in gone {
+            Ai__forget(mut m, retired, id)
         }
         return calls
     })

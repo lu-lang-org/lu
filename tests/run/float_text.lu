@@ -1,0 +1,44 @@
+// `parse_float` accepts the same texts, and floats print the same digits, on
+// every backend (the `%.15g` of C, `%.7g` for `f32`).
+fn p(s: str) {
+    if let v = s.parse_float() {
+        print("[{s}] {v}")
+    } else {
+        print("[{s}] none")
+    }
+}
+
+fn show(x: f64) {
+    let small = x as f32
+    print("{x} {-x} {small}")
+}
+
+fn main() {
+    for s in ["0", "-0", "+1", "1.", ".5", "+.5e1", "2.5E+3", "007", "1e400", "-1e400", "1e-400", "-1e-400", "0e-400", "0.000e99999"] {
+        p(s)
+    }
+    for s in ["", " 1", "1 ", "\n1", "-", "+", ".", "e3", "1e", "1e+", "1_000", "0x10", "0x1p3", "0b1", "inf", "-inf", "nan", "nan(1)", "NaN", "Infinity", "1.5.5", "--1", "١"] {
+        p(s)
+    }
+    // A subnormal is a number; a text past 128 bytes is not read.
+    print("{"1e-320".parse_float().is_some()} {"1".repeat(128).parse_float().is_some()} {"1".repeat(129).parse_float().is_some()}")
+    for x in [1e15, 1e14, 123456789012345.6, 1234567890123456.0, 1e16, 1e21, 1e22, 1e-4, 1e-5, 1.5e-7, 1e100, 1e-100] {
+        show(x)
+    }
+    for x in [0.1, 1.0 / 3.0, 2.0 / 3.0, 100.0, 9999999.0, 10000000.0, 0.0001234567891234, 999999999999999.9, 0.99999999999999999] {
+        show(x)
+    }
+    // Halfway cases round to the even digit.
+    for x in [1000000000000000.5, 100000000000000.5, 100000000000001.5, 1048576.5, 1048577.5, -2.5] {
+        show(x)
+    }
+    let z = 0.0
+    print("{z} {-z} {z / z} {1.0 / z} {-1.0 / z}")
+    print(to_json([1e15, 1e-5, 0.5, -z]))
+    print("{("{0.1 + 0.2}").parse_float() ?? 0.0}")
+    // Rounding to the printed digits leaves a trailing zero, which is dropped.
+    for x in [14732705.0, 13238005.0, 1000000000000005.0, 1234567890123405.0] {
+        show(x)
+        print(to_json([x]))
+    }
+}

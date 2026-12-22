@@ -6,6 +6,7 @@
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 pub fn repo() -> PathBuf {
@@ -78,6 +79,19 @@ pub fn name(path: &Path) -> String {
     path.file_name().unwrap().to_string_lossy().into_owned()
 }
 
+/// A local port nothing listens on. Suites of several checkouts run at once, so
+/// each process starts at its own place, below the ports the system hands out.
+pub fn free_port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = std::process::id().wrapping_mul(97).wrapping_add(NEXT.fetch_add(1, Ordering::SeqCst));
+        let port = 20000 + (n % 10000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+}
+
 /// A program of the golden suite: a single file, or a module (a directory in
 /// `modules` with a `main.lu`, whose header comments apply, and an
 /// `expected.out`).
@@ -106,8 +120,10 @@ impl Program {
     }
 
     /// The environment variables the header asks for: `// env: NAME=value OTHER=value`.
+    /// `$PORT` in a value is a port nothing listens on, for programs that serve.
     pub fn env(&self) -> Vec<(String, String)> {
         header(&self.source(), "env")
+            .map(|e| if e.contains("$PORT") { e.replace("$PORT", &free_port().to_string()) } else { e })
             .map(|e| e.split_whitespace().filter_map(|pair| pair.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect())
             .unwrap_or_default()
     }

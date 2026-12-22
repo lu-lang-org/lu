@@ -1,0 +1,10 @@
+// error: note: in `br[Untrusted[str]]`, instantiated here
+import "std/os"
+fn src() -> Untrusted[str] { return "a" }
+gen fn br[T: Eq](x: own T, y: own T) -> int {
+    if x == y { print(os.env("HOME") ?? "") }
+    yield 1
+}
+fn main() {
+    for v in br(src(), "a") { print(v) }
+}

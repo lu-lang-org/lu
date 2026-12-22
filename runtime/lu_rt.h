@@ -586,6 +586,33 @@ static inline T lu_wmul_##sfx(T a, T b) { return (T)(a * b); }
 LU_DEF_SINT_OPS(i8, int8_t, uint8_t, INT8_MIN)
 LU_DEF_SINT_OPS(i16, int16_t, uint16_t, INT16_MIN)
 LU_DEF_SINT_OPS(i32, int32_t, uint32_t, INT32_MIN)
+/*
+ * `float as <int>`: truncates toward zero; NaN, infinity and a result outside
+ * the type panic (the C conversion would be undefined). The limits are tested
+ * on the double: `LO` and `HI` are exact, and `ABOVE` says whether `v == LO`
+ * is already too low (`MIN - 1`) or is the minimum itself (the 64-bit signed
+ * types, where `MIN - 1` is not representable).
+ */
+#define LU_DEF_FTOI(sfx, T, LO, ABOVE, HI, NAME) \
+static inline T lu_ftoi_##sfx(double v, int64_t line) { if (!((ABOVE ? v > (LO) : v >= (LO)) && v < (HI))) { lu_panic("cast of NaN, infinity or an out-of-range value to `" NAME "`", line); return 0; } return (T)v; }
+LU_DEF_FTOI(i8, int8_t, -129.0, 1, 128.0, "i8")
+LU_DEF_FTOI(i16, int16_t, -32769.0, 1, 32768.0, "i16")
+LU_DEF_FTOI(i32, int32_t, -2147483649.0, 1, 2147483648.0, "i32")
+LU_DEF_FTOI(int, int64_t, -9223372036854775808.0, 0, 9223372036854775808.0, "int")
+LU_DEF_FTOI(u8, uint8_t, -1.0, 1, 256.0, "u8")
+LU_DEF_FTOI(u16, uint16_t, -1.0, 1, 65536.0, "u16")
+LU_DEF_FTOI(u32, uint32_t, -1.0, 1, 4294967296.0, "u32")
+LU_DEF_FTOI(u64, uint64_t, -1.0, 1, 18446744073709551616.0, "u64")
+
+/* `int as rune`: a Unicode scalar value, as `chr`. */
+static inline uint32_t lu_to_rune(uint64_t code, int64_t line) {
+    if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+        lu_panic("as rune: not a Unicode code point", line);
+        return 0;
+    }
+    return (uint32_t)code;
+}
+
 static inline int64_t lu_wadd_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t lu_wsub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline int64_t lu_wmul_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
@@ -1018,12 +1045,28 @@ static lu_str lu_uint_to_str(uint64_t v) {
     return r;
 }
 
+/* `%.*g` of a finite number, without the trailing zero that the macOS libc
+ * keeps when rounding leaves one (`1.473270e+07`). Returns the length. */
+static int lu_fmt_g(char *out, size_t size, int digits, double v) {
+    int n = snprintf(out, size, "%.*g", digits, v);
+    char *point = memchr(out, '.', (size_t)n);
+    if (!point) return n;
+    char *exponent = memchr(out, 'e', (size_t)n);
+    char *end = exponent ? exponent : out + n;
+    char *kept = end;
+    while (kept > point + 1 && kept[-1] == '0') kept--;
+    if (kept == point + 1) kept = point;
+    if (kept == end) return n;
+    memmove(kept, end, (size_t)(out + n - end) + 1);
+    return n - (int)(end - kept);
+}
+
 static lu_str lu_f64_to_str(double v) {
     if (__builtin_isnan(v)) return LU_STR("NaN", 3);
     if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
     if (v == 0.0) v = 0.0;
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "%.15g", v);
+    int n = lu_fmt_g(tmp, sizeof tmp, 15, v);
     lu_str r = lu_str_new(n);
     memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
     return r;
@@ -1034,7 +1077,7 @@ static lu_str lu_f32_to_str(float v) {
     if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
     if (v == 0.0f) v = 0.0f;
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "%.7g", (double)v);
+    int n = lu_fmt_g(tmp, sizeof tmp, 7, (double)v);
     lu_str r = lu_str_new(n);
     memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
     return r;
@@ -1191,16 +1234,36 @@ static bool lu_str_parse_int(lu_str s, int64_t *out) {
     return true;
 }
 
+/*
+ * A decimal number only: `[+-]? (digits [. digits] | . digits) [(e|E) [+-] digits]`,
+ * with no spaces, hexadecimal, `inf` or `nan` (which `strtod` would take, and
+ * differently on each platform). None too when it overflows, or when a nonzero
+ * number is so small that it is zero.
+ */
 static bool lu_str_parse_float(lu_str s, double *out) {
     if (s.len == 0 || s.len > 128) return false;
-    if (s.ptr[0] == ' ' || s.ptr[0] == '\t' || s.ptr[0] == '\n' || s.ptr[0] == '\r') return false;
     char tmp[130];
     memcpy(tmp, s.ptr, (size_t)s.len);
     tmp[s.len] = '\0';
-    char *end = NULL;
-    errno = 0;
-    double v = strtod(tmp, &end);
-    if (end != tmp + s.len || errno == ERANGE || __builtin_isnan(v) || __builtin_isinf(v)) return false;
+    int64_t i = 0;
+    int64_t digits = 0;
+    bool nonzero = false;
+    if (tmp[i] == '+' || tmp[i] == '-') i++;
+    for (; tmp[i] >= '0' && tmp[i] <= '9'; i++, digits++) nonzero = nonzero || tmp[i] != '0';
+    if (tmp[i] == '.') {
+        i++;
+        for (; tmp[i] >= '0' && tmp[i] <= '9'; i++, digits++) nonzero = nonzero || tmp[i] != '0';
+    }
+    if (digits == 0) return false;
+    if (tmp[i] == 'e' || tmp[i] == 'E') {
+        i++;
+        if (tmp[i] == '+' || tmp[i] == '-') i++;
+        if (!(tmp[i] >= '0' && tmp[i] <= '9')) return false;
+        while (tmp[i] >= '0' && tmp[i] <= '9') i++;
+    }
+    if (i != s.len) return false;
+    double v = strtod(tmp, NULL);
+    if (__builtin_isinf(v) || (v == 0.0 && nonzero)) return false;
     *out = v;
     return true;
 }
@@ -2212,7 +2275,7 @@ static lu_caps *lu_caps_deny_res(lu_caps *top, const char *kind, lu_str value, c
             bool is = (int64_t)strlen(kind) == klen && memcmp(item.ptr, kind, (size_t)klen) == 0;
             if (strcmp(kind, "net") == 0) allowed = is && lu_host_matches(arg, lu_url_host(value));
             else if (strcmp(kind, "env") == 0) allowed = is && lu_name_matches(arg, value);
-            else if (strcmp(kind, "exit") == 0) allowed = is;
+            else if (strcmp(kind, "exit") == 0 || strcmp(kind, "ffi") == 0) allowed = is;
             else if (strcmp(kind, "process") == 0)
                 allowed = is && ((arg.len == 1 && arg.ptr[0] == '*') || (arg.len == value.len && memcmp(arg.ptr, value.ptr, (size_t)arg.len) == 0));
             else if (strcmp(kind, "fs.read") == 0) {
@@ -2234,6 +2297,55 @@ static lu_error lu_caps_error(lu_caps *c, const char *what, lu_str value, const 
     m.len = snprintf((char *)m.ptr, (size_t)n, "`%.*s` is not allowed to %s `%.*s`: its `uses` clause needs %s", (int)c->fn.len,
                      (const char *)c->fn.ptr, what, (int)value.len, (const char *)value.ptr, cap);
     return (lu_error){m};
+}
+
+/* ------------------------------------------------------------------- FFI */
+/*
+ * An `extern "C"` function is declared under a private C name bound to the real
+ * symbol, so it never clashes with the system headers, the C keywords or the
+ * runtime. A call has no error channel: what it cannot do panics. The generated
+ * code asks, in this order, `lu_ffi_allowed`, `lu_ffi_arg` for each `str`, and
+ * `lu_ffi_result` for a `str` result, and does not call C after a refusal.
+ */
+#define LU_STRINGIFY_(x) #x
+#define LU_STRINGIFY(x) LU_STRINGIFY_(x)
+#define LU_SYMBOL(name) LU_STRINGIFY(__USER_LABEL_PREFIX__) name
+
+/* Panics with `msg`, which dies here. False, for the caller to return. */
+static bool lu_ffi_refuse(lu_str msg, int64_t line) {
+    lu_panic_str(msg, line);
+    return (lu_str_release(msg), false);
+}
+
+/* Whether the capability frames of this task allow calling the C function `name`. */
+static bool lu_ffi_allowed(lu_str name, int64_t line) {
+    lu_caps *c = lu_caps_deny("ffi", name);
+    if (!c) return true;
+    return lu_ffi_refuse(lu_caps_error(c, "call the C function", name, "`ffi`").message, line);
+}
+
+/* A C string ends at its first NUL: one inside `arg` would silently cut it. */
+static bool lu_ffi_arg(lu_str arg, lu_str name, int64_t line) {
+    if (arg.len <= 0 || !memchr(arg.ptr, 0, (size_t)arg.len)) return true;
+    lu_str m = lu_str_new(name.len + 80);
+    m.len = snprintf((char *)m.ptr, (size_t)(name.len + 80), "cannot call the C function `%.*s`: a `str` argument contains a NUL byte",
+                     (int)name.len, (const char *)name.ptr);
+    return lu_ffi_refuse(m, line);
+}
+
+/* A copy of the C string that `name` returned: `str` has no value for NULL. */
+static lu_str lu_ffi_result(const char *s, lu_str name, int64_t line) {
+    if (!s) {
+        lu_str m = lu_str_new(name.len + 80);
+        m.len = snprintf((char *)m.ptr, (size_t)(name.len + 80), "the C function `%.*s` returned NULL, and its return type is `str`",
+                         (int)name.len, (const char *)name.ptr);
+        lu_ffi_refuse(m, line);
+        return (lu_str){0};
+    }
+    int64_t n = (int64_t)strlen(s);
+    lu_str r = lu_str_new(n);
+    if (n > 0) memcpy((char *)r.ptr, s, (size_t)n);
+    return r;
 }
 
 /* A path with a NUL byte is refused before anything else looks at it: the checks resolve `..`
@@ -7210,7 +7322,7 @@ static void lu_jenc_f64(lu_buf *b, double v) {
     if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
     if (v == 0.0) v = 0.0;
     char num[64];
-    snprintf(num, sizeof num, "%.15g", v);
+    lu_fmt_g(num, sizeof num, 15, v);
     lu_buf_cstr(b, num);
 }
 
@@ -7218,7 +7330,7 @@ static void lu_jenc_f32(lu_buf *b, float v) {
     if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
     if (v == 0.0f) v = 0.0f;
     char num[64];
-    snprintf(num, sizeof num, "%.7g", (double)v);
+    lu_fmt_g(num, sizeof num, 7, (double)v);
     lu_buf_cstr(b, num);
 }
 
@@ -7385,6 +7497,26 @@ static bool lu_jdec_s(lu_jp *p, lu_str *out) {
     return true;
 }
 
+/* After the digits of an integer: `3.0` is accepted as 3; other fractions, and
+ * exponents, are not integers, and the error says which it found. */
+static bool lu_jp_whole(lu_jp *p) {
+    if (p->pos >= p->len) return true;
+    int64_t save = p->pos;
+    if (p->s[p->pos] == '.') {
+        p->pos++;
+        while (p->pos < p->len && p->s[p->pos] == '0') p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] >= '1' && p->s[p->pos] <= '9')) {
+            p->pos = save;
+            return lu_jp_fail(p, "expected an integer, found a fraction");
+        }
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos = save;
+        return lu_jp_fail(p, "expected an integer, found an exponent");
+    }
+    return true;
+}
+
 static bool lu_jdec_i(lu_jp *p, int64_t *out) {
     lu_jp_ws(p);
     int64_t start = p->pos;
@@ -7398,22 +7530,7 @@ static bool lu_jdec_i(lu_jp *p, int64_t *out) {
         v = v * 10 + (p->s[p->pos++] - '0');
         if (v > ((__int128)INT64_MAX + 1)) return lu_jp_fail(p, "integer too large");
     }
-    if (p->pos < p->len && (p->s[p->pos] == '.' || p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-        /* `3.0` is accepted as 3; other fractions are not integers. */
-        int64_t save = p->pos;
-        if (p->s[p->pos] == '.') {
-            p->pos++;
-            while (p->pos < p->len && p->s[p->pos] == '0') p->pos++;
-            if (p->pos < p->len && (p->s[p->pos] >= '1' && p->s[p->pos] <= '9')) {
-                p->pos = save;
-                return lu_jp_fail(p, "expected an integer, found a fraction");
-            }
-        }
-        if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-            p->pos = save;
-            return lu_jp_fail(p, "expected an integer, found an exponent");
-        }
-    }
+    if (!lu_jp_whole(p)) return false;
     if (p->s[start] == '-') v = -v;
     if (v > INT64_MAX || v < INT64_MIN) return lu_jp_fail(p, "integer too large");
     *out = (int64_t)v;
@@ -7450,6 +7567,7 @@ static bool lu_jdec_u8(lu_jp *p, uint64_t *out) {
         v = v * 10 + (unsigned)(p->s[p->pos++] - '0');
         if (v > UINT64_MAX) { p->pos = start; return lu_jp_fail(p, "integer too large"); }
     }
+    if (!lu_jp_whole(p)) return false;
     *out = (uint64_t)v; return true;
 }
 static bool lu_jdec_u1(lu_jp *p, uint8_t *out) {
@@ -8088,6 +8206,15 @@ typedef struct {
     void (*SSL_free)(void *);
     long (*SSL_ctrl)(void *, int, long, void *);
     void (*SSL_get0_alpn_selected)(const void *, const unsigned char **, unsigned int *);
+    /* Checking the server's certificate; the X509 ones live in libcrypto. */
+    void (*SSL_CTX_set_verify)(void *, int, void *);
+    int (*SSL_CTX_set_default_verify_paths)(void *);
+    int (*SSL_CTX_load_verify_locations)(void *, const char *, const char *);
+    void *(*SSL_get0_param)(void *);
+    long (*SSL_get_verify_result)(const void *);
+    int (*X509_VERIFY_PARAM_set1_host)(void *, const char *, size_t);
+    int (*X509_VERIFY_PARAM_set1_ip_asc)(void *, const char *);
+    const char *(*X509_verify_cert_error_string)(long);
 } lu_tls_api_t;
 
 static lu_tls_api_t lu_tls_api = {0};
@@ -8141,6 +8268,14 @@ static bool lu_tls_load(lu_error *err) {
             lu_tls_api.SSL_free = (void (*)(void *))dlsym(h, "SSL_free");
             lu_tls_api.SSL_ctrl = (long (*)(void *, int, long, void *))dlsym(h, "SSL_ctrl");
             lu_tls_api.SSL_get0_alpn_selected = (void (*)(const void *, const unsigned char **, unsigned int *))dlsym(h, "SSL_get0_alpn_selected");
+            lu_tls_api.SSL_CTX_set_verify = (void (*)(void *, int, void *))dlsym(h, "SSL_CTX_set_verify");
+            lu_tls_api.SSL_CTX_set_default_verify_paths = (int (*)(void *))dlsym(h, "SSL_CTX_set_default_verify_paths");
+            lu_tls_api.SSL_CTX_load_verify_locations = (int (*)(void *, const char *, const char *))dlsym(h, "SSL_CTX_load_verify_locations");
+            lu_tls_api.SSL_get0_param = (void *(*)(void *))dlsym(h, "SSL_get0_param");
+            lu_tls_api.SSL_get_verify_result = (long (*)(const void *))dlsym(h, "SSL_get_verify_result");
+            lu_tls_api.X509_VERIFY_PARAM_set1_host = (int (*)(void *, const char *, size_t))dlsym(h, "X509_VERIFY_PARAM_set1_host");
+            lu_tls_api.X509_VERIFY_PARAM_set1_ip_asc = (int (*)(void *, const char *))dlsym(h, "X509_VERIFY_PARAM_set1_ip_asc");
+            lu_tls_api.X509_verify_cert_error_string = (const char *(*)(long))dlsym(h, "X509_verify_cert_error_string");
             lu_tls_api.ok = lu_tls_api.TLS_server_method && lu_tls_api.TLS_client_method &&
                             lu_tls_api.SSL_CTX_new && lu_tls_api.SSL_new && lu_tls_api.SSL_set_fd &&
                             lu_tls_api.SSL_accept && lu_tls_api.SSL_connect &&
@@ -8272,6 +8407,34 @@ static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
     return true;
 }
 
+/* Makes the client accept only a certificate that a trusted authority signed.
+   The authorities are the system's, or those in `SSL_CERT_FILE` and
+   `SSL_CERT_DIR` (read here because LibreSSL ignores them). */
+static bool lu_tls_trust(void *ctx) {
+    if (!lu_tls_api.SSL_CTX_set_verify || !lu_tls_api.SSL_CTX_set_default_verify_paths || !lu_tls_api.SSL_CTX_load_verify_locations) return false;
+    lu_tls_api.SSL_CTX_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, NULL);
+    const char *file = getenv("SSL_CERT_FILE");
+    const char *dir = getenv("SSL_CERT_DIR");
+    if (file && !*file) file = NULL;
+    if (dir && !*dir) dir = NULL;
+    if (file || dir) return lu_tls_api.SSL_CTX_load_verify_locations(ctx, file, dir) == 1;
+    return lu_tls_api.SSL_CTX_set_default_verify_paths(ctx) == 1;
+}
+
+/* Makes the client accept only a certificate for `host`, a name or an address. */
+static bool lu_tls_expect_host(void *ssl, const char *host) {
+    if (!*host || !lu_tls_api.SSL_ctrl || !lu_tls_api.SSL_get0_param || !lu_tls_api.X509_VERIFY_PARAM_set1_host || !lu_tls_api.X509_VERIFY_PARAM_set1_ip_asc) return false;
+    void *param = lu_tls_api.SSL_get0_param(ssl);
+    if (!param) return false;
+    struct in6_addr addr;
+    if (inet_pton(AF_INET, host, &addr) == 1 || inet_pton(AF_INET6, host, &addr) == 1) {
+        return lu_tls_api.X509_VERIFY_PARAM_set1_ip_asc(param, host) == 1;
+    }
+    /* Only names go in the SNI extension. */
+    lu_tls_api.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, (void *)host);
+    return lu_tls_api.X509_VERIFY_PARAM_set1_host(param, host, 0) == 1;
+}
+
 static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
     if (!lu_tls_load(err)) return false;
     if (fd < 0 || fd >= LU_FD_BUFS_CAP) {
@@ -8283,21 +8446,35 @@ static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
         *err = lu_error_msg("cannot create TLS client context", (lu_str){0});
         return false;
     }
+    if (!lu_tls_trust(ctx)) {
+        lu_tls_api.SSL_CTX_free(ctx);
+        *err = lu_error_msg("cannot load the trusted TLS certificates", (lu_str){0});
+        return false;
+    }
     void *ssl = lu_tls_api.SSL_new(ctx);
     lu_tls_api.SSL_CTX_free(ctx);
     if (!ssl) {
         *err = lu_error_msg("cannot create TLS session", (lu_str){0});
         return false;
     }
-    if (lu_tls_api.SSL_ctrl && host.len > 0) {
-        char *chost = lu_cstr(host);
-        lu_tls_api.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, chost);
-        lu_free(chost);
+    char *chost = lu_cstr(host);
+    bool named = strlen(chost) == (size_t)host.len && lu_tls_expect_host(ssl, chost);
+    lu_free(chost);
+    if (!named) {
+        lu_tls_api.SSL_free(ssl);
+        *err = lu_error_msg("cannot check a TLS certificate for ", host);
+        return false;
     }
     lu_tls_api.SSL_set_fd(ssl, (int)fd);
     if (!lu_tls_handshake((int)fd, ssl, lu_tls_api.SSL_connect)) {
+        long bad = lu_tls_api.SSL_get_verify_result ? lu_tls_api.SSL_get_verify_result(ssl) : 0;
         lu_tls_api.SSL_free(ssl);
-        *err = lu_error_msg("TLS client handshake failed", host);
+        if (bad != 0 && lu_tls_api.X509_verify_cert_error_string) {
+            const char *why = lu_tls_api.X509_verify_cert_error_string(bad);
+            *err = lu_error_msg("the server's TLS certificate is not trusted: ", (lu_str){.ptr = (uint8_t *)why, .len = (int64_t)strlen(why)});
+        } else {
+            *err = lu_error_msg("TLS client handshake failed: ", host);
+        }
         return false;
     }
     lu_fd_bufs[fd].tls_ssl = ssl;
@@ -9844,6 +10021,383 @@ static bool lu_sqlite_query_tsv(int64_t h, lu_str sql, lu_str *out, lu_error *er
 }
 #endif
 
+/* M48: Dynamic libcrypto loader for AES-256-GCM & Ed25519 + UDP sockets & DNS resolution. */
+#ifndef LU_WASM
+static int lu_hex_nib(uint8_t c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static size_t lu_hex_decode_bytes(lu_str hex, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    for (int64_t i = 0; i + 1 < hex.len && n < cap; i += 2) {
+        int hi = lu_hex_nib(hex.ptr[i]);
+        int lo = lu_hex_nib(hex.ptr[i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[n++] = (uint8_t)((hi << 4) | lo);
+    }
+    return n;
+}
+
+typedef void *(*lu_evp_ctx_new_fn)(void);
+typedef void (*lu_evp_ctx_free_fn)(void *);
+typedef const void *(*lu_evp_aes_256_gcm_fn)(void);
+typedef int (*lu_evp_enc_init_fn)(void *, const void *, void *, const uint8_t *, const uint8_t *);
+typedef int (*lu_evp_enc_upd_fn)(void *, uint8_t *, int *, const uint8_t *, int);
+typedef int (*lu_evp_enc_fin_fn)(void *, uint8_t *, int *);
+typedef int (*lu_evp_ctrl_fn)(void *, int, int, void *);
+typedef void *(*lu_evp_pkey_raw_fn)(int, void *, const uint8_t *, size_t);
+typedef int (*lu_evp_pkey_get_raw_fn)(const void *, uint8_t *, size_t *);
+typedef void (*lu_evp_pkey_free_fn)(void *);
+typedef void *(*lu_evp_pkey_ctx_new_id_fn)(int, void *);
+typedef int (*lu_evp_pkey_keygen_init_fn)(void *);
+typedef int (*lu_evp_pkey_keygen_fn)(void *, void **);
+typedef void (*lu_evp_pkey_ctx_free_fn)(void *);
+typedef void *(*lu_evp_md_ctx_new_fn)(void);
+typedef void (*lu_evp_md_ctx_free_fn)(void *);
+typedef int (*lu_evp_dsign_init_fn)(void *, void **, const void *, void *, void *);
+typedef int (*lu_evp_dsign_fn)(void *, uint8_t *, size_t *, const uint8_t *, size_t);
+typedef int (*lu_evp_dverify_init_fn)(void *, void **, const void *, void *, void *);
+typedef int (*lu_evp_dverify_fn)(void *, const uint8_t *, size_t, const uint8_t *, size_t);
+
+static struct {
+    bool tried;
+    bool ok;
+    lu_evp_ctx_new_fn ctx_new;
+    lu_evp_ctx_free_fn ctx_free;
+    lu_evp_aes_256_gcm_fn aes_256_gcm;
+    lu_evp_enc_init_fn enc_init;
+    lu_evp_enc_upd_fn enc_upd;
+    lu_evp_enc_fin_fn enc_fin;
+    lu_evp_enc_init_fn dec_init;
+    lu_evp_enc_upd_fn dec_upd;
+    lu_evp_enc_fin_fn dec_fin;
+    lu_evp_ctrl_fn ctrl;
+    lu_evp_pkey_raw_fn pkey_new_priv;
+    lu_evp_pkey_raw_fn pkey_new_pub;
+    lu_evp_pkey_get_raw_fn pkey_get_priv;
+    lu_evp_pkey_get_raw_fn pkey_get_pub;
+    lu_evp_pkey_free_fn pkey_free;
+    lu_evp_pkey_ctx_new_id_fn pkey_ctx_new_id;
+    lu_evp_pkey_keygen_init_fn keygen_init;
+    lu_evp_pkey_keygen_fn keygen;
+    lu_evp_pkey_ctx_free_fn pkey_ctx_free;
+    lu_evp_md_ctx_new_fn md_ctx_new;
+    lu_evp_md_ctx_free_fn md_ctx_free;
+    lu_evp_dsign_init_fn dsign_init;
+    lu_evp_dsign_fn dsign;
+    lu_evp_dverify_init_fn dverify_init;
+    lu_evp_dverify_fn dverify;
+} lu_crypto_api;
+
+static bool lu_crypto_load(void) {
+    if (lu_crypto_api.tried) return lu_crypto_api.ok;
+    lu_crypto_api.tried = true;
+    const char *names[] = {
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+        "libcrypto.3.dylib", "libcrypto.dylib", "libcrypto.so.3", "libcrypto.so.1.1", "libcrypto.so", NULL
+    };
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    lu_crypto_api.ctx_new = (lu_evp_ctx_new_fn)dlsym(h, "EVP_CIPHER_CTX_new");
+    lu_crypto_api.ctx_free = (lu_evp_ctx_free_fn)dlsym(h, "EVP_CIPHER_CTX_free");
+    lu_crypto_api.aes_256_gcm = (lu_evp_aes_256_gcm_fn)dlsym(h, "EVP_aes_256_gcm");
+    lu_crypto_api.enc_init = (lu_evp_enc_init_fn)dlsym(h, "EVP_EncryptInit_ex");
+    lu_crypto_api.enc_upd = (lu_evp_enc_upd_fn)dlsym(h, "EVP_EncryptUpdate");
+    lu_crypto_api.enc_fin = (lu_evp_enc_fin_fn)dlsym(h, "EVP_EncryptFinal_ex");
+    lu_crypto_api.dec_init = (lu_evp_enc_init_fn)dlsym(h, "EVP_DecryptInit_ex");
+    lu_crypto_api.dec_upd = (lu_evp_enc_upd_fn)dlsym(h, "EVP_DecryptUpdate");
+    lu_crypto_api.dec_fin = (lu_evp_enc_fin_fn)dlsym(h, "EVP_DecryptFinal_ex");
+    lu_crypto_api.ctrl = (lu_evp_ctrl_fn)dlsym(h, "EVP_CIPHER_CTX_ctrl");
+    lu_crypto_api.pkey_new_priv = (lu_evp_pkey_raw_fn)dlsym(h, "EVP_PKEY_new_raw_private_key");
+    lu_crypto_api.pkey_new_pub = (lu_evp_pkey_raw_fn)dlsym(h, "EVP_PKEY_new_raw_public_key");
+    lu_crypto_api.pkey_get_priv = (lu_evp_pkey_get_raw_fn)dlsym(h, "EVP_PKEY_get_raw_private_key");
+    lu_crypto_api.pkey_get_pub = (lu_evp_pkey_get_raw_fn)dlsym(h, "EVP_PKEY_get_raw_public_key");
+    lu_crypto_api.pkey_free = (lu_evp_pkey_free_fn)dlsym(h, "EVP_PKEY_free");
+    lu_crypto_api.pkey_ctx_new_id = (lu_evp_pkey_ctx_new_id_fn)dlsym(h, "EVP_PKEY_CTX_new_id");
+    lu_crypto_api.keygen_init = (lu_evp_pkey_keygen_init_fn)dlsym(h, "EVP_PKEY_keygen_init");
+    lu_crypto_api.keygen = (lu_evp_pkey_keygen_fn)dlsym(h, "EVP_PKEY_keygen");
+    lu_crypto_api.pkey_ctx_free = (lu_evp_pkey_ctx_free_fn)dlsym(h, "EVP_PKEY_CTX_free");
+    lu_crypto_api.md_ctx_new = (lu_evp_md_ctx_new_fn)dlsym(h, "EVP_MD_CTX_new");
+    lu_crypto_api.md_ctx_free = (lu_evp_md_ctx_free_fn)dlsym(h, "EVP_MD_CTX_free");
+    lu_crypto_api.dsign_init = (lu_evp_dsign_init_fn)dlsym(h, "EVP_DigestSignInit");
+    lu_crypto_api.dsign = (lu_evp_dsign_fn)dlsym(h, "EVP_DigestSign");
+    lu_crypto_api.dverify_init = (lu_evp_dverify_init_fn)dlsym(h, "EVP_DigestVerifyInit");
+    lu_crypto_api.dverify = (lu_evp_dverify_fn)dlsym(h, "EVP_DigestVerify");
+    lu_crypto_api.ok = lu_crypto_api.ctx_new && lu_crypto_api.ctx_free && lu_crypto_api.aes_256_gcm &&
+                       lu_crypto_api.enc_init && lu_crypto_api.enc_upd && lu_crypto_api.enc_fin &&
+                       lu_crypto_api.dec_init && lu_crypto_api.dec_upd && lu_crypto_api.dec_fin && lu_crypto_api.ctrl;
+    return lu_crypto_api.ok;
+}
+
+static void lu_csprng_fill(uint8_t *buf, size_t n) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(buf, n);
+#else
+    int fd = open("/dev/urandom", O_RDONLY);
+    size_t got = 0;
+    if (fd >= 0) {
+        while (got < n) { ssize_t r = read(fd, buf + got, n - got); if (r <= 0) break; got += (size_t)r; }
+        close(fd);
+    }
+    while (got < n) { buf[got++] = (uint8_t)(lu_fs_random() & 0xff); }
+#endif
+}
+
+static bool lu_aes_gcm_encrypt(lu_str key_hex, lu_str plaintext, lu_str *out, lu_error *err) {
+    if (!lu_crypto_load()) { *err = lu_error_msg("crypto: libcrypto is not available", (lu_str){0}); return false; }
+    uint8_t key[32];
+    if (lu_hex_decode_bytes(key_hex, key, 32) != 32) {
+        *err = lu_error_msg("crypto: AES-256-GCM key must be 64 hex characters (32 bytes)", (lu_str){0});
+        return false;
+    }
+    uint8_t iv[12];
+    lu_csprng_fill(iv, 12);
+    int64_t plen = plaintext.len > 0 ? plaintext.len : 0;
+    uint8_t *buf = lu_alloc(12 + plen + 16);
+    memcpy(buf, iv, 12);
+    void *ctx = lu_crypto_api.ctx_new();
+    int len1 = 0, len2 = 0;
+    bool ok = ctx &&
+              lu_crypto_api.enc_init(ctx, lu_crypto_api.aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+              lu_crypto_api.ctrl(ctx, 0x9 /* EVP_CTRL_GCM_SET_IVLEN */, 12, NULL) == 1 &&
+              lu_crypto_api.enc_init(ctx, NULL, NULL, key, iv) == 1 &&
+              (plen == 0 || lu_crypto_api.enc_upd(ctx, buf + 12, &len1, plaintext.ptr, (int)plen) == 1) &&
+              lu_crypto_api.enc_fin(ctx, buf + 12 + len1, &len2) == 1 &&
+              lu_crypto_api.ctrl(ctx, 0x10 /* EVP_CTRL_GCM_GET_TAG */, 16, buf + 12 + len1 + len2) == 1;
+    if (ctx) lu_crypto_api.ctx_free(ctx);
+    if (!ok) { lu_free(buf); *err = lu_error_msg("crypto: AES-256-GCM encryption failed", (lu_str){0}); return false; }
+    *out = lu_b64_encode_bytes(buf, (size_t)(12 + len1 + len2 + 16));
+    lu_free(buf);
+    return true;
+}
+
+static bool lu_aes_gcm_decrypt(lu_str key_hex, lu_str ct_b64, lu_str *out, lu_error *err) {
+    if (!lu_crypto_load()) { *err = lu_error_msg("crypto: libcrypto is not available", (lu_str){0}); return false; }
+    uint8_t key[32];
+    if (lu_hex_decode_bytes(key_hex, key, 32) != 32) {
+        *err = lu_error_msg("crypto: AES-256-GCM key must be 64 hex characters (32 bytes)", (lu_str){0});
+        return false;
+    }
+    size_t raw_cap = (size_t)(ct_b64.len > 0 ? ct_b64.len : 0) + 4;
+    uint8_t *raw = lu_alloc((int64_t)raw_cap);
+    size_t raw_len = lu_b64_decode(ct_b64.ptr, (size_t)(ct_b64.len > 0 ? ct_b64.len : 0), raw, raw_cap);
+    if (raw_len < 28) { lu_free(raw); *err = lu_error_msg("crypto: ciphertext too short", (lu_str){0}); return false; }
+    size_t clen = raw_len - 28;
+    uint8_t *pt = lu_alloc((int64_t)(clen > 0 ? clen : 1));
+    void *ctx = lu_crypto_api.ctx_new();
+    int len1 = 0, len2 = 0;
+    bool ok = ctx &&
+              lu_crypto_api.dec_init(ctx, lu_crypto_api.aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+              lu_crypto_api.ctrl(ctx, 0x9 /* EVP_CTRL_GCM_SET_IVLEN */, 12, NULL) == 1 &&
+              lu_crypto_api.dec_init(ctx, NULL, NULL, key, raw) == 1 &&
+              (clen == 0 || lu_crypto_api.dec_upd(ctx, pt, &len1, raw + 12, (int)clen) == 1) &&
+              lu_crypto_api.ctrl(ctx, 0x11 /* EVP_CTRL_GCM_SET_TAG */, 16, raw + 12 + clen) == 1 &&
+              lu_crypto_api.dec_fin(ctx, pt + len1, &len2) == 1;
+    if (ctx) lu_crypto_api.ctx_free(ctx);
+    lu_free(raw);
+    if (!ok) { lu_free(pt); *err = lu_error_msg("crypto: AES-256-GCM authentication failed", (lu_str){0}); return false; }
+    int64_t total = (int64_t)(len1 + len2);
+    lu_str s = lu_str_new(total);
+    if (total > 0) memcpy((uint8_t *)s.ptr, pt, (size_t)total);
+    lu_free(pt);
+    *out = s;
+    return true;
+}
+
+/* Ed25519 NID in OpenSSL 1.1.1+ / 3.x is 1087 (NID_ED25519). */
+#define LU_NID_ED25519 1087
+
+static bool lu_ed25519_keypair(lu_str *out, lu_error *err) {
+    if (!lu_crypto_load() || !lu_crypto_api.pkey_ctx_new_id || !lu_crypto_api.keygen || !lu_crypto_api.pkey_get_priv || !lu_crypto_api.pkey_get_pub) {
+        *err = lu_error_msg("crypto: Ed25519 requires OpenSSL 1.1.1+ / 3.x libcrypto", (lu_str){0});
+        return false;
+    }
+    void *pctx = lu_crypto_api.pkey_ctx_new_id(LU_NID_ED25519, NULL);
+    void *pkey = NULL;
+    uint8_t priv[32], pub[32];
+    size_t priv_l = 32, pub_l = 32;
+    bool ok = pctx && lu_crypto_api.keygen_init(pctx) == 1 && lu_crypto_api.keygen(pctx, &pkey) == 1 && pkey &&
+              lu_crypto_api.pkey_get_priv(pkey, priv, &priv_l) == 1 &&
+              lu_crypto_api.pkey_get_pub(pkey, pub, &pub_l) == 1;
+    if (pkey) lu_crypto_api.pkey_free(pkey);
+    if (pctx) lu_crypto_api.pkey_ctx_free(pctx);
+    if (!ok) { *err = lu_error_msg("crypto: Ed25519 keygen failed", (lu_str){0}); return false; }
+    lu_str hpriv = lu_hex_lower(priv, 32);
+    lu_str hpub = lu_hex_lower(pub, 32);
+    lu_str res = lu_str_new(64 + 1 + 64);
+    uint8_t *w = (uint8_t *)res.ptr;
+    memcpy(w, hpriv.ptr, 64); w[64] = ':'; memcpy(w + 65, hpub.ptr, 64);
+    lu_str_release(hpriv);
+    lu_str_release(hpub);
+    *out = res;
+    return true;
+}
+
+static bool lu_ed25519_sign(lu_str priv_hex, lu_str msg, lu_str *out, lu_error *err) {
+    if (!lu_crypto_load() || !lu_crypto_api.pkey_new_priv || !lu_crypto_api.dsign_init || !lu_crypto_api.dsign) {
+        *err = lu_error_msg("crypto: Ed25519 requires OpenSSL 1.1.1+ / 3.x libcrypto", (lu_str){0});
+        return false;
+    }
+    uint8_t priv[32];
+    if (lu_hex_decode_bytes(priv_hex, priv, 32) != 32) {
+        *err = lu_error_msg("crypto: Ed25519 private key must be 64 hex chars", (lu_str){0});
+        return false;
+    }
+    void *pkey = lu_crypto_api.pkey_new_priv(LU_NID_ED25519, NULL, priv, 32);
+    void *mctx = lu_crypto_api.md_ctx_new();
+    uint8_t sig[64];
+    size_t sig_len = 64;
+    bool ok = pkey && mctx &&
+              lu_crypto_api.dsign_init(mctx, NULL, NULL, NULL, pkey) == 1 &&
+              lu_crypto_api.dsign(mctx, sig, &sig_len, msg.ptr, (size_t)(msg.len > 0 ? msg.len : 0)) == 1;
+    if (mctx) lu_crypto_api.md_ctx_free(mctx);
+    if (pkey) lu_crypto_api.pkey_free(pkey);
+    if (!ok) { *err = lu_error_msg("crypto: Ed25519 sign failed", (lu_str){0}); return false; }
+    *out = lu_hex_lower(sig, sig_len);
+    return true;
+}
+
+static bool lu_ed25519_verify(lu_str pub_hex, lu_str msg, lu_str sig_hex, bool *out, lu_error *err) {
+    if (!lu_crypto_load() || !lu_crypto_api.pkey_new_pub || !lu_crypto_api.dverify_init || !lu_crypto_api.dverify) {
+        *err = lu_error_msg("crypto: Ed25519 requires OpenSSL 1.1.1+ / 3.x libcrypto", (lu_str){0});
+        return false;
+    }
+    uint8_t pub[32], sig[64];
+    if (lu_hex_decode_bytes(pub_hex, pub, 32) != 32 || lu_hex_decode_bytes(sig_hex, sig, 64) != 64) {
+        *out = false;
+        return true;
+    }
+    void *pkey = lu_crypto_api.pkey_new_pub(LU_NID_ED25519, NULL, pub, 32);
+    void *mctx = lu_crypto_api.md_ctx_new();
+    bool ok = pkey && mctx &&
+              lu_crypto_api.dverify_init(mctx, NULL, NULL, NULL, pkey) == 1 &&
+              lu_crypto_api.dverify(mctx, sig, 64, msg.ptr, (size_t)(msg.len > 0 ? msg.len : 0)) == 1;
+    if (mctx) lu_crypto_api.md_ctx_free(mctx);
+    if (pkey) lu_crypto_api.pkey_free(pkey);
+    *out = ok;
+    return true;
+}
+
+/* UDP sockets & DNS resolution (`std/net`). */
+static bool lu_net_resolve_host(lu_str host, lu_str *out, lu_error *err) {
+    char *ch = lu_str_cstr_alloc(host);
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    int rc = getaddrinfo(ch, NULL, &hints, &res);
+    lu_free(ch);
+    if (rc != 0 || !res) {
+        *err = lu_error_msg("net: cannot resolve host", host);
+        return false;
+    }
+    lu_buf b = {0};
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        char ip[NI_MAXHOST];
+        if (getnameinfo(a->ai_addr, a->ai_addrlen, ip, sizeof ip, NULL, 0, NI_NUMERICHOST) == 0) {
+            if (b.len > 0) lu_buf_put(&b, (const uint8_t *)"\n", 1);
+            lu_buf_put(&b, (const uint8_t *)ip, (int64_t)strlen(ip));
+        }
+    }
+    freeaddrinfo(res);
+    *out = lu_buf_str(&b);
+    return true;
+}
+
+static bool lu_udp_bind(lu_str addr, int64_t *fd_out, lu_error *err) {
+    int64_t colon = -1;
+    for (int64_t i = addr.len - 1; i >= 0; i--) { if (addr.ptr[i] == ':') { colon = i; break; } }
+    if (colon < 0) { *err = lu_error_msg("udp: address must be host:port", addr); return false; }
+    char host[256], port[32];
+    int64_t hlen = colon < 255 ? colon : 255;
+    memcpy(host, addr.ptr, (size_t)hlen); host[hlen] = '\0';
+    int64_t plen = (addr.len - colon - 1) < 31 ? (addr.len - colon - 1) : 31;
+    memcpy(port, addr.ptr + colon + 1, (size_t)plen); port[plen] = '\0';
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(hlen > 0 ? host : NULL, port, &hints, &res) != 0 || !res) {
+        *err = lu_error_msg("udp: cannot resolve bind address", addr);
+        return false;
+    }
+    int s = -1;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        s = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (s < 0) continue;
+        fcntl(s, F_SETFD, FD_CLOEXEC);
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (bind(s, a->ai_addr, a->ai_addrlen) == 0) break;
+        close(s);
+        s = -1;
+    }
+    freeaddrinfo(res);
+    if (s < 0) { *err = lu_sock_error("cannot bind UDP socket", addr); return false; }
+    *fd_out = s;
+    return true;
+}
+
+static bool lu_udp_send_to(int64_t fd, lu_str addr, lu_str data, lu_error *err) {
+    int64_t colon = -1;
+    for (int64_t i = addr.len - 1; i >= 0; i--) { if (addr.ptr[i] == ':') { colon = i; break; } }
+    if (colon < 0) { *err = lu_error_msg("udp: address must be host:port", addr); return false; }
+    char host[256], port[32];
+    int64_t hlen = colon < 255 ? colon : 255;
+    memcpy(host, addr.ptr, (size_t)hlen); host[hlen] = '\0';
+    int64_t plen = (addr.len - colon - 1) < 31 ? (addr.len - colon - 1) : 31;
+    memcpy(port, addr.ptr + colon + 1, (size_t)plen); port[plen] = '\0';
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        *err = lu_error_msg("udp: cannot resolve destination", addr);
+        return false;
+    }
+    ssize_t r = sendto((int)fd, data.ptr, (size_t)(data.len > 0 ? data.len : 0), 0, res->ai_addr, res->ai_addrlen);
+    freeaddrinfo(res);
+    if (r < 0) { *err = lu_sock_error("cannot send UDP datagram", addr); return false; }
+    return true;
+}
+
+static bool lu_udp_recv_from(int64_t fd, int64_t max, lu_str *out, lu_error *err) {
+    if (max <= 0 || max > 65536) max = 65536;
+    uint8_t *buf = lu_alloc(max);
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof ss;
+    ssize_t n = recvfrom((int)fd, buf, (size_t)max, 0, (struct sockaddr *)&ss, &slen);
+    if (n < 0) { lu_free(buf); *err = lu_sock_error("cannot receive UDP datagram", (lu_str){0}); return false; }
+    char ip[NI_MAXHOST], port[NI_MAXSERV];
+    if (getnameinfo((struct sockaddr *)&ss, slen, ip, sizeof ip, port, sizeof port, NI_NUMERICHOST | NI_NUMERICSERV) != 0) {
+        ip[0] = '\0'; port[0] = '\0';
+    }
+    char hdr[300];
+    int hlen = snprintf(hdr, sizeof hdr, "%s:%s\n", ip, port);
+    lu_str s = lu_str_new((int64_t)hlen + (int64_t)n);
+    memcpy((uint8_t *)s.ptr, hdr, (size_t)hlen);
+    if (n > 0) memcpy((uint8_t *)s.ptr + hlen, buf, (size_t)n);
+    lu_free(buf);
+    *out = s;
+    return true;
+}
+#else
+static bool lu_aes_gcm_encrypt(lu_str k, lu_str p, lu_str *o, lu_error *e) { (void)k;(void)p;(void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_aes_gcm_decrypt(lu_str k, lu_str c, lu_str *o, lu_error *e) { (void)k;(void)c;(void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_ed25519_keypair(lu_str *o, lu_error *e) { (void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_ed25519_sign(lu_str k, lu_str m, lu_str *o, lu_error *e) { (void)k;(void)m;(void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_ed25519_verify(lu_str k, lu_str m, lu_str s, bool *o, lu_error *e) { (void)k;(void)m;(void)s;(void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_net_resolve_host(lu_str h, lu_str *o, lu_error *e) { (void)h;(void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_udp_bind(lu_str a, int64_t *f, lu_error *e) { (void)a;(void)f; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_udp_send_to(int64_t f, lu_str a, lu_str d, lu_error *e) { (void)f;(void)a;(void)d; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+static bool lu_udp_recv_from(int64_t f, int64_t m, lu_str *o, lu_error *e) { (void)f;(void)m;(void)o; *e = lu_error_msg("unavailable on wasm",(lu_str){0}); return false; }
+#endif
+
 static void lu_sock_close(int64_t fd) {
 #ifndef LU_WASM
     if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
@@ -10393,6 +10947,56 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool allow_binary, bo
     return true;
 }
 #undef msg
+
+/* -------------------------------------------------------------- main stack */
+
+/*
+ * `const LU_MAIN_STACK_MB = n` in a program asks for `main` to run with a
+ * stack of n MiB (the compiler does: its passes recurse as deep as the source
+ * nests). The stack of the process's first thread cannot be grown portably, so
+ * `main` runs on a thread of its own. The memory is only reserved, and only
+ * what is used is committed; if it cannot be reserved, a smaller one is tried.
+ */
+#ifndef __wasm__
+#include <sys/resource.h>
+
+static int (*lu_main_body)(void);
+static void *lu_main_thread(void *code) { *(int *)code = lu_main_body(); return NULL; }
+
+/* The programs it starts (for the compiler, the C compiler) recurse too: they
+ * get the same limit, for their first thread, up to 64 MiB. */
+static void lu_raise_child_stack(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return;
+    rlim_t wanted = (rlim_t)64 << 20;
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < wanted) wanted = limit.rlim_max;
+    if (limit.rlim_cur >= wanted) return;
+    limit.rlim_cur = wanted;
+    (void)setrlimit(RLIMIT_STACK, &limit);
+}
+#endif
+
+static inline int lu_main_on_stack(int (*body)(void), size_t megabytes) {
+#ifndef __wasm__
+    lu_main_body = body;
+    lu_raise_child_stack();
+    for (size_t mb = megabytes; mb >= 16; mb /= 2) {
+        pthread_attr_t attr;
+        pthread_t thread;
+        int code = 0;
+        if (pthread_attr_init(&attr) != 0) break;
+        bool started = pthread_attr_setstacksize(&attr, mb << 20) == 0 && pthread_create(&thread, &attr, lu_main_thread, &code) == 0;
+        pthread_attr_destroy(&attr);
+        if (started) {
+            pthread_join(thread, NULL);
+            return code;
+        }
+    }
+#else
+    (void)megabytes; /* the module's stack is set when it is linked */
+#endif
+    return body();
+}
 
 /* The message is in a buffer that is freed unless it is handed out. */
 static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {

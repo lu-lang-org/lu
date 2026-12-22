@@ -138,22 +138,32 @@ function $irem(a, b, site) {
 }
 function $ineg(a, min, max, site) { return $ichk(-a, min, max, site); }
 
-function $wrap_bits(v, bits, signed) {
-    const bv = BigInt(Math.trunc(v));
-    const w = signed ? BigInt.asIntN(bits, bv) : BigInt.asUintN(bits, bv);
-    return Number(w);
+// The exact result `bv` (a BigInt) wrapped to the width of the type; past
+// 2^53 a number would lose digits, so that is an overflow (SPEC §11).
+function $wrapped(bv, bits, signed, site) {
+    const r = Number(signed ? BigInt.asIntN(bits, bv) : BigInt.asUintN(bits, bv));
+    return Number.isSafeInteger(r) ? r : $overflow(site);
 }
-function $wadd(a, b, bits, signed) {
-    const w = signed ? BigInt.asIntN(bits, BigInt(a) + BigInt(b)) : BigInt.asUintN(bits, BigInt(a) + BigInt(b));
-    return Number(w);
+function $wrap_bits(v, bits, signed, site) {
+    return $wrapped(BigInt(v), bits, signed, site);
 }
-function $wsub(a, b, bits, signed) {
-    const w = signed ? BigInt.asIntN(bits, BigInt(a) - BigInt(b)) : BigInt.asUintN(bits, BigInt(a) - BigInt(b));
-    return Number(w);
+function $wadd(a, b, bits, signed, site) { return $wrapped(BigInt(a) + BigInt(b), bits, signed, site); }
+function $wsub(a, b, bits, signed, site) { return $wrapped(BigInt(a) - BigInt(b), bits, signed, site); }
+function $wmul(a, b, bits, signed, site) { return $wrapped(BigInt(a) * BigInt(b), bits, signed, site); }
+
+// `float as <int>`: truncates toward zero; NaN, infinity and a result outside
+// the type panic, as in native code.
+function $ftoi(v, bits, signed, name, site) {
+    const t = Math.trunc(v);
+    const low = signed ? -(2 ** (bits - 1)) : 0;
+    const high = 2 ** (signed ? bits - 1 : bits);
+    if (!(t >= low && t < high)) $panic("cast of NaN, infinity or an out-of-range value to `" + name + "`", site);
+    if (!Number.isSafeInteger(t)) $overflow(site);
+    return t === 0 ? 0 : t;
 }
-function $wmul(a, b, bits, signed) {
-    const w = signed ? BigInt.asIntN(bits, BigInt(a) * BigInt(b)) : BigInt.asUintN(bits, BigInt(a) * BigInt(b));
-    return Number(w);
+function $to_rune(code, site) {
+    if (code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) $panic("as rune: not a Unicode code point", site);
+    return code;
 }
 
 function $fstr(v) {
@@ -161,24 +171,54 @@ function $fstr(v) {
     if (v === Infinity) return "Inf";
     if (v === -Infinity) return "-Inf";
     if (v === 0) return "0";
-    return String(Number(v.toPrecision(15)));
+    return $fmt_g(v, 15);
 }
 function $f32str(v) {
     if (Number.isNaN(v)) return "NaN";
     if (v === Infinity) return "Inf";
     if (v === -Infinity) return "-Inf";
     if (v === 0) return "0";
-    return String(Number(Math.fround(v).toPrecision(7)));
+    return $fmt_g(Math.fround(v), 7);
+}
+// `%.<precision>g` of C, for a finite nonzero number: JavaScript's own
+// formats switch to an exponent elsewhere and round halves away from zero.
+function $fmt_g(v, precision) {
+    const parts = Math.abs(v).toExponential(100).split("e");
+    const all = parts[0].replace(".", "");
+    let exp = Number(parts[1]);
+    let head = BigInt(all.slice(0, precision));
+    const rest = all.slice(precision);
+    // Round half to even, on the exact digits of the binary value.
+    if (rest[0] > "5" || (rest[0] === "5" && (/[1-9]/.test(rest.slice(1)) || head % 2n === 1n))) head += 1n;
+    let digits = head.toString();
+    if (digits.length > precision) {
+        exp += 1;
+        digits = digits.slice(0, precision);
+    }
+    const sign = v < 0 ? "-" : "";
+    const dot = (int, frac) => {
+        const kept = frac.replace(/0+$/, "");
+        return kept ? int + "." + kept : int;
+    };
+    if (exp < -4 || exp >= precision) {
+        const e = String(Math.abs(exp)).padStart(2, "0");
+        return sign + dot(digits[0], digits.slice(1)) + "e" + (exp < 0 ? "-" : "+") + e;
+    }
+    if (exp >= 0) return sign + dot(digits.slice(0, exp + 1), digits.slice(exp + 1));
+    return sign + dot("0", "0".repeat(-exp - 1) + digits);
 }
 function $jenc_f(v, f32) {
     if (!Number.isFinite(v)) return "null";
     return f32 ? $f32str(v) : $fstr(v);
 }
 
+// A decimal number only, as `lu_str_parse_float`: none for spaces, hexadecimal,
+// `inf`, `nan`, an overflow, or a nonzero number that is zero as a float.
 function $parse_float(s) {
-    if (s.length === 0 || s.length > 128 || /\s/.test(s[0]) || /\s/.test(s[s.length - 1])) return null;
+    if (s.length > 128 || !/^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/.test(s)) return null;
     const v = Number(s);
-    return Number.isFinite(v) ? v : null;
+    if (!Number.isFinite(v) || (v === 0 && /^[^eE]*[1-9]/.test(s))) return null;
+    return v;
 }
 function $str_bytes(s) {
     return Array.from($enc.encode(s));
@@ -1927,7 +1967,7 @@ class $JP {
         return out.join("");
     }
     // An integer, or undefined.
-    int() {
+    int(unsigned) {
         this.ws();
         const s = this.s;
         const start = this.pos;
@@ -1954,13 +1994,23 @@ class $JP {
             }
         }
         const v = Number((s[start] === 45 ? "-" : "") + digits);
-        if (!Number.isSafeInteger(v)) return this.fail("integer too large") || undefined;
+        if (!Number.isSafeInteger(v)) {
+            if (unsigned) this.pos = start;
+            return this.fail("integer too large") || undefined;
+        }
         return v === 0 ? 0 : v;
     }
-    intRange(min, max) {
-        const v = this.int();
+    // A sized integer; `name` is the type, for the message.
+    intRange(min, max, name) {
+        this.ws();
+        const unsigned = min === 0;
+        if (unsigned && !(this.s[this.pos] >= 48 && this.s[this.pos] <= 57)) {
+            return this.fail("expected an unsigned integer") || undefined;
+        }
+        const v = this.int(unsigned);
         if (v === undefined) return undefined;
-        if (v < min || v > max) return this.fail("integer out of range") || undefined;
+        // A `u64` has no range of its own to report: past 2^53 is too large.
+        if (v < min || v > max) return this.fail("integer out of range for " + name) || undefined;
         return v;
     }
     float(f32) {

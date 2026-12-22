@@ -1,0 +1,40 @@
+// js: no, reads the environment
+// The `uses` clause of a `gen fn` limits its body, each time `next()` runs it
+// and when a pending `defer` runs; what surrounds it is limited as usual.
+import "std/os"
+
+gen fn read(names: own []str) -> str uses env("PATH") {
+    defer { print("defer sees PATH: {(os.env("PATH") ?? "").len() > 0}, HOME: {(os.env("HOME") ?? "").len() > 0}") }
+    for name in names {
+        yield "{name} {(os.env(name) ?? "").len() > 0}"
+    }
+}
+
+// Without a clause, the body runs with the limits of whoever calls `next()`.
+gen fn free() -> bool {
+    yield (os.env("PATH") ?? "").len() > 0
+    yield (os.env("HOME") ?? "").len() > 0
+}
+
+fn limited() uses env("HOME") {
+    for x in free() {
+        print("limited: {x}")
+    }
+    // Neither: the limits of the caller and of the generator both hold.
+    for x in read(["PATH", "HOME"]) {
+        print("both: {x}")
+    }
+}
+
+fn main() {
+    for x in read(["PATH", "HOME"]) {
+        print(x)
+    }
+    print("early")
+    for x in read(["PATH", "HOME"]) {
+        print(x)
+        break
+    }
+    print((os.env("HOME") ?? "").len() > 0)
+    limited()
+}

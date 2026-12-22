@@ -128,6 +128,9 @@ fn same_tokens(a: str, b: str) -> bool {
 
 fn (f: Fmt) ender(i: int) -> bool {
     let k = f.kinds[i]
+    if k == Kind.Ident && f.is_yield(i) {
+        return false
+    }
     if k == Kind.Ident || k == Kind.Int || k == Kind.Float || k == Kind.Rune || k == Kind.Duration || k == Kind.Str || k == Kind.True || k == Kind.False || k == Kind.None {
         return true
     }
@@ -135,6 +138,19 @@ fn (f: Fmt) ender(i: int) -> bool {
         return true
     }
     return k == Kind.Question && f.after_operand[i]
+}
+
+/// Whether the name at token `i` starts a `yield` statement (`yield` is not a
+/// reserved word): it starts a statement, and a space follows it.
+fn (f: Fmt) is_yield(i: int) -> bool {
+    if f.src.slice(f.starts[i], f.ends[i]) != "yield" || i + 1 >= f.starts.len() || f.starts[i + 1] == f.ends[i] {
+        return false
+    }
+    if i == 0 {
+        return false
+    }
+    let before = f.kinds[i - 1]
+    return before == Kind.LBrace || before == Kind.Semi || f.src.slice(f.ends[i - 1], f.starts[i]).contains("\n")
 }
 
 /// Whether token `i` is an operator written before its operand: `-x`, `!x`,

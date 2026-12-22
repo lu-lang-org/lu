@@ -1021,6 +1021,9 @@ fn (g: mut LGen) raw(e: Expr) -> str {
             let bad = g.val("or i1 {bad1}, {big}")
             g.guard(bad, "slice out of bounds", site)
             let out = g.new_slot(bt)
+            // The list is built by pushing: in a loop, the slot still has the
+            // header of the last pass, whose items are gone.
+            g.clear(out, bt)
             let idx = g.alloca("i64", 8)
             g.store(idx, "i64", s)
             let head = g.label("slh")

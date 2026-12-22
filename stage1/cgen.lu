@@ -2163,7 +2163,8 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 }
                 _ => {}
             }
-            if arr_len >= 0 {
+            // An array the loop owns moves into it, like a list below.
+            if arr_len >= 0 && !(owned && needs_drop(g.info, item)) {
                 let iter_c = if mutable { g.place(iter) } else { g.borrowed(iter) }
                 let t_arr = g.fresh("t_arr")
                 let t_i = g.fresh("t_i")
@@ -2207,16 +2208,18 @@ fn (g: mut Gen) for_stmt(kind: ForKind, body: Block) {
                 // ends, early or not, is dropped, and then the buffer is freed.
                 g.line("int64_t {t_i} = 0;")
                 g.cleanups.push(Cleanup{ key: -1, c_name: t_list, ty: list_ty.clone(), rest: "{t_i} + 1" })
-                g.line("for (; {t_i} < {t_list}.len; {t_i}++) \{")
+                let count = if arr_len >= 0 { "{arr_len}" } else { "{t_list}.len" }
+                g.line("for (; {t_i} < {count}; {t_i}++) \{")
             } else {
                 g.line("for (int64_t {t_i} = 0; {t_i} < {t_list}.len; {t_i}++) \{")
             }
             g.scopes.push({})
             let x = g.declare(name, mutable)
+            let items = if arr_len >= 0 { "items" } else { "ptr" }
             if mutable {
-                g.line("    {c_type(item)} *{x} = &{t_list}.ptr[{t_i}];")
+                g.line("    {c_type(item)} *{x} = &{t_list}.{items}[{t_i}];")
             } else {
-                g.line("    {c_type(item)} {x} = {t_list}.ptr[{t_i}];")
+                g.line("    {c_type(item)} {x} = {t_list}.{items}[{t_i}];")
             }
             let mark = g.cleanups.len()
             g.loops.push(mark)

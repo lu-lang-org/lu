@@ -1,0 +1,13 @@
+// error: cannot move `s`, because a `defer` uses `s` when the block ends
+fn make() -> []str {
+    let s = ["a{1}"]
+    if true {
+        defer print("{s.len()}")
+        return s
+    }
+    return []
+}
+
+fn main() {
+    print("{make().len()}")
+}

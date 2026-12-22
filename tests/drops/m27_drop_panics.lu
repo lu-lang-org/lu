@@ -1,0 +1,39 @@
+// A `drop` that panics while an array or a tuple dies ends the task there.
+
+struct D {
+    n: int
+}
+
+fn (d: mut D) drop() {
+    print("drop {d.n}")
+    if d.n == 1 {
+        panic("drop {d.n} failed")
+    }
+}
+
+fn in_array() {
+    if true {
+        let a: [2]D = [D{ n: 1 }, D{ n: 2 }]
+        print("made {a[0].n}")
+    }
+    print("not reached")
+}
+
+fn in_tuple() {
+    if true {
+        let t = (D{ n: 1 }, 2)
+        print("made {t.1}")
+    }
+    print("not reached")
+}
+
+fn main() {
+    let a = spawn in_array()
+    a.join() or err {
+        print("array task failed")
+    }
+    let t = spawn in_tuple()
+    t.join() or err {
+        print("tuple task failed")
+    }
+}

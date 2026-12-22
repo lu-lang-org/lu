@@ -367,6 +367,13 @@ fn is_json(t: Ty) -> bool {
     return is_kind(t, 8)
 }
 
+fn is_array(t: Ty) -> bool {
+    return match t {
+        Array(len, item) => true
+        _ => false
+    }
+}
+
 fn is_optional(t: Ty) -> bool {
     return match t {
         Optional(inner) => true

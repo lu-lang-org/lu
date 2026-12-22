@@ -1,0 +1,25 @@
+// panic: index out of bounds
+// A panic in `main` ends the program without running deferred statements; a
+// panic in a task unwinds the task, running them.
+
+fn work(x: int) -> int {
+    let xs = [1]
+    defer print("task defer {x}")
+    return xs[x]
+}
+
+fn main() {
+    let t = spawn work(3)
+    let r = t.join() or err {
+        print("task failed")
+        0
+    }
+    print("{r}")
+    if true {
+        defer print("block defer")
+        print("body")
+    }
+    defer print("not run")
+    let xs = [1]
+    print("{xs[r + 1]}")
+}

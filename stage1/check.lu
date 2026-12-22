@@ -2399,6 +2399,8 @@ fn (c: Checker) resolve_vars(t: Ty) -> Ty {
             }
         }
         List(item) => Ty.List(c.resolve_vars(item))
+        Array(len, item) => Ty.Array(len, c.resolve_vars(item))
+        Tuple(items) => Ty.Tuple(c.resolve_list(items))
         Optional(inner) => Ty.Optional(c.resolve_vars(inner))
         Untrusted(inner) => make_untrusted(c.resolve_vars(inner))
         Result(value, err) => Ty.Result(c.resolve_vars(value), c.resolve_vars(err))
@@ -2600,6 +2602,22 @@ fn (c: mut Checker) unify_types(a: Ty, b: Ty) -> bool {
                 _ => {}
             }
         }
+        Array(n1, p) => {
+            match y {
+                Array(n2, q) => {
+                    return n1 == n2 && c.unify_types(p, q)
+                }
+                _ => {}
+            }
+        }
+        Tuple(a1) => {
+            match y {
+                Tuple(a2) => {
+                    return c.unify_lists(a1, a2)
+                }
+                _ => {}
+            }
+        }
         Optional(p) => {
             match y {
                 Optional(q) => {
@@ -2774,7 +2792,7 @@ fn (c: mut Checker) place_error(span: Span, help: str) {
 /// Whether `base` (of `base.Variant`) names an enum type rather than a value.
 fn (c: Checker) is_variant_ref(base: Expr) -> bool {
     return match base.kind {
-        Ident(name) => c.lookup(name).is_none() && c.info.enums.has(name)
+        Ident(name) => c.lookup(name).is_none() && c.info.enums.has(c.info.aliased(name))
         TypePath(name, args) => c.info.enums.has(name)
         _ => false
     }
@@ -3058,6 +3076,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                 }
                 return target.clone()
             }
+            c.check_boxed(ty, e.span)
             c.set_coercion(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
             return target.clone()
         }
@@ -3067,6 +3086,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     if let reason = c.meets(ty, err) {
                         c.error("`{show(ty)}` cannot be used as `{show(err)}`: {reason}", e.span)
                     } else {
+                        c.check_boxed(ty, e.span)
                         c.set_coercion(e.id, Coercion.DynErr(target.clone()))
                     }
                     return target.clone()
@@ -3253,7 +3273,14 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Tuple(items) => {
             var exp_items: []Ty = []
             if let exp = lit_expected {
-                match untrusted_inner(exp) {
+                var want = untrusted_inner(exp)
+                match want {
+                    Optional(inner) => {
+                        want = inner.clone()
+                    }
+                    _ => {}
+                }
+                match want {
                     Tuple(xs) => {
                         if xs.len() == items.len() {
                             exp_items = xs.clone()
@@ -3293,6 +3320,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             if is_str(base_ty) {
                 ty = if tainted { lift(Ty.Str) } else { Ty.Str }
             } else if is_list(base_ty) {
+                c.check_sliced(base_ty, e.span)
                 ty = if tainted { lift(base_ty.clone()) } else { base_ty.clone() }
             } else if !is_bad(base_ty) {
                 c.error("cannot slice a value of type `{show(base_full)}`", e.span)
@@ -3482,13 +3510,21 @@ fn (c: mut Checker) check_list(items: []Expr, expected: ?Ty, span: Span) -> Ty {
         if arr_len >= 0 && items.len() != arr_len {
             c.error("expected {arr_len} elements for `[{arr_len}]{show(known)}`, found {items.len()}", span)
         }
-        for item in items {
-            c.check_against(item, known)
+        var want = known.clone()
+        var rest = 0
+        // A type parameter still unsolved: the first item solves it, keeping
+        // the shape of the context (an array inside stays an array).
+        if has_vars(known) && items.len() > 0 {
+            want = c.check_value(items[0], known.clone())
+            rest = 1
+        }
+        for i in rest..items.len() {
+            c.check_against(items[i], want)
         }
         if arr_len >= 0 {
-            return Ty.Array(arr_len, known)
+            return Ty.Array(arr_len, want)
         }
-        return Ty.List(known)
+        return Ty.List(want)
     }
     if items.len() == 0 {
         c.error_help("cannot infer the type of `[]`", span, "give it a type: `let xs: []int = []`")
@@ -4561,8 +4597,15 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
         }
         _ => {}
     }
+    // Through an alias, with the alias's type arguments.
+    let written = enum_name
+    enum_name = c.info.aliased(written)
+    var given: []Ty = []
+    if enum_name != written {
+        given = alias_args(c.info.aliases.get(written) ?? Ty.Bad)
+    }
     var info = c.info.enums.get(enum_name) ?? EnumInfo{}
-    if info.params.len() == 0 && explicit.len() > 0 {
+    if (info.params.len() == 0 || enum_name != written) && explicit.len() > 0 {
         c.error_help("`{enum_name}` is not generic", base.span, "write `{enum_name}.{variant}`")
     }
     // A generic enum: the variant's field types use fresh variables (or the
@@ -4575,6 +4618,9 @@ fn (c: mut Checker) check_variant(e: Expr, base: Expr, variant: str, span: Span,
             return Ty.Bad
         }
         env = started ?? {}
+        for i in 0..given.len() {
+            c.unify_types(env.get(info.params[i]) ?? Ty.Bad, given[i])
+        }
         for layer in layers(expected) {
             var matched = false
             match layer {
@@ -5218,6 +5264,140 @@ fn (c: mut Checker) check_run_method(e: Expr, receiver: Expr, method: str, span:
     return ty
 }
 
+/// Whether a value of type `t` holds a `Task` (with `task`) or else a value
+/// with a `drop` method. A task is waited for once, so it is never
+/// duplicated; what a handle holds is shared, not duplicated. A type parameter
+/// says nothing: the expansion of generics is checked again.
+fn (c: Checker) duplicate_holds(t: Ty, task: bool, seen: mut map[str]bool) -> bool {
+    var parts: []Ty = []
+    match t {
+        Handle(kind, inner) => {
+            return task && kind == HandleKind.Task
+        }
+        List(item) => {
+            parts = [item.clone()]
+        }
+        Array(len, item) => {
+            parts = [item.clone()]
+        }
+        Optional(inner) => {
+            parts = [inner.clone()]
+        }
+        Untrusted(inner) => {
+            parts = [inner.clone()]
+        }
+        Map(key, value) => {
+            parts = [key.clone(), value.clone()]
+        }
+        Result(value, err) => {
+            parts = [value.clone(), err.clone()]
+        }
+        Tuple(items) => {
+            parts = items.clone()
+        }
+        Struct(name, args) => {
+            if !task && c.info.method(name, "drop").is_some() {
+                return true
+            }
+            if let s = c.info.structs.get(name) {
+                for f in s.fields {
+                    parts.push(subst(f.ty, param_map(s.params, args)))
+                }
+            }
+        }
+        Enum(name, args) => {
+            if !task && c.info.method(name, "drop").is_some() {
+                return true
+            }
+            if let en = c.info.enums.get(name) {
+                for v in en.variants {
+                    for f in v.fields {
+                        parts.push(subst(f.ty, param_map(en.params, args)))
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    let key = show(t)
+    if seen.has(key) {
+        return false
+    }
+    seen.set(key, true)
+    for p in parts {
+        if c.duplicate_holds(p, task, mut seen) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (c: Checker) holds_task(t: Ty) -> bool {
+    var seen: map[str]bool = {}
+    return c.duplicate_holds(t, true, mut seen)
+}
+
+/// Rejects a built-in method that would duplicate a `Task`.
+fn (c: mut Checker) check_duplicated(recv: Ty, method: str, span: Span) {
+    var copied: ?Ty = none
+    if method == "clone" {
+        // A `Task` itself has no `clone` method, which is reported as such.
+        if !is_handle(recv, HandleKind.Task) {
+            copied = recv.clone()
+        }
+    } else {
+        match recv {
+            List(item) => {
+                if method == "filter" || method == "find" {
+                    copied = item.clone()
+                }
+            }
+            Map(key, value) => {
+                if method == "get" || method == "values" {
+                    copied = value.clone()
+                }
+            }
+            Handle(kind, inner) => {
+                if method == "get" && (kind == HandleKind.Shared || kind == HandleKind.Mutex) {
+                    copied = inner.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    if let t = copied {
+        if c.holds_task(t) {
+            c.error_help("`{show(t)}` cannot be cloned: it holds a `Task`, which is waited for once", span, "move the value instead, or keep what `wait()` gives and copy that")
+        }
+    }
+}
+
+/// Rejects a slice of a list whose items cannot be duplicated on the spot: the
+/// slice is a new list of clones of them.
+fn (c: mut Checker) check_sliced(list: Ty, span: Span) {
+    var item = Ty.Bad
+    match c.resolve_vars(list) {
+        List(x) => {
+            item = x.clone()
+        }
+        _ => {}
+    }
+    var seen: map[str]bool = {}
+    if c.holds_task(item) {
+        c.error_help("`{show(item)}` cannot be cloned: it holds a `Task`, which is waited for once, and a slice clones the items", span, "move the items with `for x in own xs`")
+    } else if c.duplicate_holds(item, false, mut seen) {
+        c.error_help("`{show(item)}` cannot be cloned by a slice: it has a `drop` method, which would run again for the copy", span, "borrow the items with a loop over indices, or move them with `for x in own xs`")
+    }
+}
+
+/// Rejects a value that holds a `Task` as an interface value, which `clone`
+/// duplicates without knowing what is inside.
+fn (c: mut Checker) check_boxed(t: Ty, span: Span) {
+    if c.holds_task(t) {
+        c.error_help("`{show(t)}` cannot be an interface value: it holds a `Task`, which cannot be cloned, and an interface value can be", span, "keep the task outside the value, and give it what `wait()` returns")
+    }
+}
+
 fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span: Span, args: []Arg) -> Ty {
     let given_ty = c.check_value(receiver, none)
     if is_bad(given_ty) {
@@ -5282,6 +5462,7 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     let resolved_ty = c.resolve_vars(given_ty)
     let untrusted_recv = is_untrusted(resolved_ty)
     let recv_ty = if untrusted_recv { untrusted_inner(resolved_ty) } else { given_ty.clone() }
+    c.check_duplicated(c.resolve_vars(recv_ty), method, span)
     if untrusted_recv && (method == "one_of" || method == "validate") {
         return c.check_vouch(receiver, recv_ty, method, span, args)
     }
@@ -5877,8 +6058,14 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
         }
         if has_vars(pty) {
             // A parameter still unsolved: the argument's type solves it. A
-            // closure takes what is already known (its parameter types).
-            let hint: ?Ty = if is_closure { pty.clone() } else { none }
+            // closure takes what is already known (its parameter types), and
+            // a tuple or array literal what shape it has.
+            let shaped = match args[i].e.kind {
+                List(items) => holds_array(pty)
+                Tuple(items) => holds_array(pty)
+                _ => false
+            }
+            let hint: ?Ty = if is_closure || shaped { pty.clone() } else { none }
             let t = c.check_value(args[i].e, hint)
             // A value for an interface with arguments to solve (`Iter[T]`): its methods solve them.
             var boxed = false
@@ -5886,6 +6073,7 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
                 c.infer_iface_args(t, pty)
                 let solved = c.resolve_vars(pty)
                 if !has_vars(solved) && c.meets(t, solved).is_none() {
+                    c.check_boxed(t, args[i].e.span)
                     c.set_coercion(args[i].e.id, Coercion.Dyn(solved.clone()))
                     boxed = true
                 }
@@ -5992,8 +6180,18 @@ fn (c: mut Checker) check_limits_literal(fields: []FieldInit) {
     }
 }
 
-fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, fields: []FieldInit, expected: ?Ty) -> Ty {
+fn (c: mut Checker) check_struct_lit(e: Expr, written: str, type_args: []TypeExpr, fields: []FieldInit, expected: ?Ty) -> Ty {
     let span = e.span
+    // Through an alias, the value is built as what it stands for, with the
+    // alias's type arguments.
+    let name = c.info.aliased(written)
+    var given: []Ty = []
+    if name != written {
+        given = alias_args(c.info.aliases.get(written) ?? Ty.Bad)
+        if type_args.len() > 0 {
+            c.error_help("`{written}` is not generic", span, "write `{written}\{ ... \}`")
+        }
+    }
     if name == "Limits" {
         c.check_limits_literal(fields)
     }
@@ -6028,6 +6226,9 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
             return Ty.Bad
         }
         env = started ?? {}
+        for i in 0..given.len() {
+            c.unify_types(env.get(info.params[i]) ?? Ty.Bad, given[i])
+        }
         for layer in layers(expected) {
             var matched = false
             match layer {
@@ -6142,6 +6343,30 @@ fn (c: mut Checker) check_condition(binding: ?Binding, cond: Expr) -> Ty {
             c.error_help("`if let` needs an optional value, found `{show(t)}`", cond.span, "use a plain `if` for booleans")
             return Ty.Bad
         }
+    }
+}
+
+/// Whether a value of `t` is, or has as a tuple field, a fixed-size array.
+fn holds_array(t: Ty) -> bool {
+    return match t {
+        Array(n, item) => true
+        Tuple(items) => {
+            var found = false
+            for item in items {
+                found = found || holds_array(item)
+            }
+            found
+        }
+        _ => false
+    }
+}
+
+/// The type arguments of the struct or enum an alias stands for.
+fn alias_args(t: Ty) -> []Ty {
+    return match t {
+        Struct(name, args) => args.clone()
+        Enum(name, args) => args.clone()
+        _ => []
     }
 }
 

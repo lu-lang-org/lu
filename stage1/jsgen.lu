@@ -39,14 +39,22 @@ struct JsTry {
     ty: Ty
 }
 
-/// A step of a place: a field (`name`; `copy` when its struct is a copy
-/// struct, changed by copying it) or a list item (`name` is its index, a
-/// stable expression, and `site` is for panics).
+/// A step of a place: a field (`name`) or an item of a list, a fixed-size
+/// array or a tuple (`name` is its index, a stable expression, and `site` is
+/// for panics). With `by_copy` (a copy struct, an array, a tuple) the value
+/// is changed by copying it.
 struct JsStep {
     is_index: bool
     name: str
-    copy_struct: bool
+    by_copy: bool
     site: str
+}
+
+/// A `defer` of an open block, and the variable that says the program is
+/// ending without running it.
+struct JsDefer {
+    body: Block
+    failed: str
 }
 
 /// A place: a variable, then fields and list items.
@@ -632,6 +640,17 @@ fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
         Optional(inner) => {
             m = g.mutable_in(inner, mut visiting)
         }
+        // Changed by copying, so only what they hold can be shared.
+        Array(len, item) => {
+            m = g.mutable_in(item, mut visiting)
+        }
+        Tuple(items) => {
+            for it in items {
+                if !m && g.mutable_in(it, mut visiting) {
+                    m = true
+                }
+            }
+        }
         Untrusted(inner) => {
             m = g.mutable_in(inner, mut visiting)
         }
@@ -825,24 +844,48 @@ fn (g: mut JsGen) block(b: Block) {
 }
 
 fn (g: mut JsGen) stmts(stmts: []Stmt) {
-    var defers: []Block = []
+    var defers: []JsDefer = []
     for s in stmts {
         match s {
             Defer(body, span) => {
-                g.line("try \{")
-                g.indent += 1
-                defers.push(body.clone())
+                g.open_defer(body, mut defers)
             }
             _ => {
                 g.stmt(s)
             }
         }
     }
+    g.close_defers(defers)
+}
+
+fn (g: mut JsGen) open_defer(body: Block, defers: mut []JsDefer) {
+    let failed = g.fresh("t")
+    g.line("let {failed} = null;")
+    g.line("try \{")
+    g.indent += 1
+    defers.push(JsDefer{ body: body.clone(), failed: failed })
+}
+
+/// Runs the deferred statements, newest first, unless the program is ending
+/// without them (a panic in `main`, `os.exit`), as in the native backends.
+fn (g: mut JsGen) close_defers(defers: []JsDefer) {
     var i = defers.len() - 1
     for i >= 0 {
+        let failed = defers[i].failed
         g.indent -= 1
+        g.line("\} catch (e) \{")
+        g.line("    {failed} = e;")
+        g.line("    throw e;")
         g.line("\} finally \{")
-        g.block(defers[i])
+        g.indent += 1
+        g.line("if (!$aborts({failed})) \{")
+        g.line("try \{")
+        g.block(defers[i].body)
+        g.line("\} catch (e) \{")
+        g.line("    throw $double(e, {failed});")
+        g.line("\}")
+        g.line("\}")
+        g.indent -= 1
         g.line("\}")
         i -= 1
     }
@@ -993,17 +1036,22 @@ fn (g: mut JsGen) place(e: Expr) -> JsPlace {
         }
         Field(base, field, field_span) => {
             if !g.info.variant_refs.has(e.id) {
-                var is_copy = false
-                match g.info.ty(base) {
+                var by_copy = false
+                var is_item = false
+                match untrusted_inner(g.info.ty(base)) {
                     Struct(name, args) => {
                         if let s = g.info.structs.get(name) {
-                            is_copy = s.is_copy
+                            by_copy = s.is_copy
                         }
+                    }
+                    Tuple(items) => {
+                        by_copy = true
+                        is_item = true
                     }
                     _ => {}
                 }
                 var p = g.place(base)
-                p.steps.push(JsStep{ name: field, copy_struct: is_copy })
+                p.steps.push(JsStep{ is_index: is_item, name: field, by_copy: by_copy, site: "\"\"" })
                 return p
             }
         }
@@ -1012,7 +1060,8 @@ fn (g: mut JsGen) place(e: Expr) -> JsPlace {
             let i0 = g.expr(index)
             let i = g.temp(i0)
             let site = g.site(e.span.start)
-            p.steps.push(JsStep{ is_index: true, name: i, site: site })
+            let by_copy = is_array(untrusted_inner(g.info.ty(base)))
+            p.steps.push(JsStep{ is_index: true, name: i, by_copy: by_copy, site: site })
             return p
         }
         _ => {}
@@ -1037,25 +1086,24 @@ fn (g: JsGen) read_place(p: JsPlace) -> str {
     return js_read_steps(p.root, p.steps, p.steps.len())
 }
 
-/// Stores a value in a place. A copy struct gets a new object with the
-/// field changed, stored in its own place.
+/// Stores a value in a place. A copy struct, an array or a tuple gets a new
+/// value with that part changed, stored in its own place.
 fn (g: mut JsGen) write_place(p: JsPlace, value: str) {
     var v = value
     var n = p.steps.len()
     for n > 0 {
         let base = js_read_steps(p.root, p.steps, n - 1)
         let step = p.steps[n - 1].clone()
-        if step.is_index {
-            g.line("$set_at({base}, {step.name}, {v}, {step.site});")
+        if !step.by_copy {
+            if step.is_index {
+                g.line("$set_at({base}, {step.name}, {v}, {step.site});")
+            } else {
+                g.line("{base}.{step.name} = {v};")
+            }
             return
         }
-        if step.copy_struct {
-            v = "(\{ ...{base}, {step.name}: {v} \})"
-            n -= 1
-        } else {
-            g.line("{base}.{step.name} = {v};")
-            return
-        }
+        v = if step.is_index { "$with({base}, {step.name}, {v}, {step.site})" } else { "(\{ ...{base}, {step.name}: {v} \})" }
+        n -= 1
     }
     g.line("{p.root} = {v};")
 }
@@ -1149,9 +1197,33 @@ fn (g: mut JsGen) for_stmt(kind: ForKind, body: Block) {
                 g.line("\}")
                 return
             }
+            let i = g.fresh("t")
+            if mutable && is_array(untrusted_inner(g.info.ty(iter))) {
+                // An array is changed by copying it, so its item is written
+                // back into the place, not into the value the loop reads.
+                var item = g.place(iter)
+                let array = g.read_place(item)
+                item.steps.push(JsStep{ is_index: true, name: i, by_copy: true, site: "\"\"" })
+                g.line("for (let {i} = 0; {i} < {array}.length; {i}++) \{")
+                g.scopes.push({})
+                let x = g.declare(name, false)
+                let read = g.read_place(item)
+                g.line("    let {x} = {read};")
+                g.line("    try \{")
+                g.indent += 1
+                g.block(body)
+                g.indent -= 1
+                g.line("    \} finally \{")
+                g.indent += 1
+                g.write_place(item, x)
+                g.indent -= 1
+                g.line("    \}")
+                g.scopes.pop()
+                g.line("\}")
+                return
+            }
             let l0 = g.expr(iter)
             let list = g.temp(l0)
-            let i = g.fresh("t")
             g.line("for (let {i} = 0; {i} < {list}.length; {i}++) \{")
             g.scopes.push({})
             let x = g.declare(name, false)
@@ -2514,15 +2586,13 @@ fn (g: mut JsGen) if_chain(e: Expr, tmp: str) {
 fn (g: mut JsGen) value_block(b: Block, tmp: str) {
     g.scopes.push({})
     g.indent += 1
-    var defers: []Block = []
+    var defers: []JsDefer = []
     if b.stmts.len() > 0 {
         let last = b.stmts.len() - 1
         for i in 0..last {
             match b.stmts[i] {
                 Defer(body, span) => {
-                    g.line("try \{")
-                    g.indent += 1
-                    defers.push(body.clone())
+                    g.open_defer(body, mut defers)
                 }
                 _ => {
                     g.stmt(b.stmts[i])
@@ -2542,9 +2612,7 @@ fn (g: mut JsGen) value_block(b: Block, tmp: str) {
         if !done {
             match b.stmts[last] {
                 Defer(body, span) => {
-                    g.line("try \{")
-                    g.indent += 1
-                    defers.push(body.clone())
+                    g.open_defer(body, mut defers)
                 }
                 _ => {
                     g.stmt(b.stmts[last])
@@ -2552,14 +2620,7 @@ fn (g: mut JsGen) value_block(b: Block, tmp: str) {
             }
         }
     }
-    var di = defers.len() - 1
-    for di >= 0 {
-        g.indent -= 1
-        g.line("\} finally \{")
-        g.block(defers[di])
-        g.line("\}")
-        di -= 1
-    }
+    g.close_defers(defers)
     g.indent -= 1
     g.scopes.pop()
 }
@@ -3185,6 +3246,16 @@ fn (g: mut JsGen) clone_fn(key: str, t: Ty) {
         }
         Iface(name, args) => {
             body = "return \{ d: v.vt.clone(v.d), vt: v.vt \};"
+        }
+        Array(len, item) => {
+            body = "return v.map((x) => {g.clone_of(item, "x")});"
+        }
+        Tuple(items) => {
+            var parts: []str = []
+            for i in 0..items.len() {
+                parts.push(g.clone_of(items[i], "v[{i}]"))
+            }
+            body = "return [{parts.join(", ")}];"
         }
         _ => {}
     }

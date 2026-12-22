@@ -211,7 +211,12 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
                 m.items.push(Item.Import(path, span))
             }
             TypeAlias(a) => {
-                m.items.push(Item.TypeAlias(a.clone()))
+                // The generic declarations are gone: name the instance.
+                var ty = a.ty.clone()
+                if let t = m.info.aliases.get(a.name) {
+                    ty = m.type_expr_of(t, a.ty.span)
+                }
+                m.items.push(Item.TypeAlias(TypeAliasDecl{ name: a.name, name_span: a.name_span, ty: ty, span: a.span }))
             }
             Interface(i) => {
                 if i.type_params.len() == 0 {
@@ -1077,9 +1082,9 @@ fn (m: mut Mono) variant_base(e: Expr, base: Expr, env: map[str]Ty) -> Expr {
         TypePath(n, args) => n
         _ => ""
     }
-    var concrete = name
-    if m.generic_enums.has(name) {
-        concrete = m.request(name, m.args_of(e.id, env), false)
+    var concrete = m.info.aliased(name)
+    if m.generic_enums.has(concrete) {
+        concrete = m.request(concrete, m.args_of(e.id, env), false)
     }
     return Expr{ id: m.fresh_id(), kind: ExprKind.Ident(concrete), span: base.span }
 }
@@ -1221,9 +1226,9 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             }
         }
         StructLit(name, type_args, fields) => {
-            var concrete = name
-            if m.generic_structs.has(name) {
-                concrete = m.request(name, m.args_of(e.id, env), false)
+            var concrete = m.info.aliased(name)
+            if m.generic_structs.has(concrete) {
+                concrete = m.request(concrete, m.args_of(e.id, env), false)
             }
             var out: []FieldInit = []
             for f in fields {

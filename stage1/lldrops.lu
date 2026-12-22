@@ -33,6 +33,14 @@ fn (g: LGen) holds_drop(t: Ty) -> bool {
     return match erase_untrusted(t) {
         Struct(name, args) => g.struct_holds_drop(name)
         Enum(name, args) => true
+        Array(len, item) => g.holds_drop(item)
+        Tuple(items) => {
+            var any = false
+            for it in items {
+                any = any || g.holds_drop(it)
+            }
+            any
+        }
         _ => false
     }
 }
@@ -88,6 +96,18 @@ fn (g: mut LGen) set_alive(addr: str, t: Ty) {
                     let p = g.variant_slot(name, vi, addr, k)
                     g.set_alive(p, vi.fields[k].ty)
                 }
+            }
+        }
+        Array(len, item) => {
+            for i in 0..len {
+                let p = g.val("getelementptr inbounds [{len} x {ll_mem(item)}], ptr {addr}, i64 0, i64 {i}")
+                g.set_alive(p, item)
+            }
+        }
+        Tuple(items) => {
+            for i in 0..items.len() {
+                let p = g.gep_at(erase_untrusted(t), addr, i)
+                g.set_alive(p, items[i])
             }
         }
         _ => {}
@@ -187,8 +207,9 @@ fn (g: mut LGen) clone_into(dst: str, src: str, t: Ty) {
         g.ins("call void {name}(ptr {dst}, ptr {src})")
         return
     }
-    // An enum, an optional or a result that owns nothing is copied as it is.
-    if (is_enum_ty(u) || is_optional(u) || is_result(u)) && needs_drop(g.info, u) {
+    // Any other value that owns something (an enum, an optional, a result, a
+    // tuple, an array) has a helper; one that owns nothing is copied as it is.
+    if needs_drop(g.info, u) {
         let name = g.request("clone", u)
         g.ins("call void {name}(ptr {dst}, ptr {src})")
         return
@@ -203,17 +224,30 @@ fn is_map(t: Ty) -> bool {
     }
 }
 
-/// Destroys the unreached items of the list a `for` loop owns, and then its buffer.
+/// Destroys the unreached items of the list or array a `for` loop owns, and
+/// then the buffer of a list.
 fn (g: mut LGen) drop_rest(c: LCleanup) {
     var item = Ty.Bad
+    var arr_len = -1
     match c.ty {
         List(x) => {
+            item = x.clone()
+        }
+        Array(n, x) => {
+            arr_len = n
             item = x.clone()
         }
         _ => {}
     }
     let at = g.load(c.rest, "i64")
     let from = g.val("add i64 {at}, 1")
+    if arr_len >= 0 {
+        let n = g.counter_begin(from, "{arr_len}")
+        let slot = g.val("getelementptr inbounds [{arr_len} x {ll_mem(item)}], ptr {c.addr}, i64 0, i64 {n.i}")
+        g.drop_at(slot, item)
+        g.counter_end(n)
+        return
+    }
     let len_p = g.gep_list(c.addr, 1)
     let len = g.load(len_p, "i64")
     let data_p = g.gep_list(c.addr, 0)
@@ -246,7 +280,7 @@ fn (g: mut LGen) drop_lines(mark: int) {
             }
         }
         if let db = c.defer_body {
-            g.block(db)
+            g.run_defer(db, c.seen, i)
         } else if c.rest != "" {
             g.drop_rest(c)
         } else {
@@ -260,6 +294,18 @@ fn (g: mut LGen) drop_lines(mark: int) {
         }
         i -= 1
     }
+}
+
+/// The block of the `defer` at height `i`. Only what is below it is in scope:
+/// a panic inside it must not run it again, nor drop what already died.
+fn (g: mut LGen) run_defer(body: Block, seen: []map[str]LLocal, i: int) {
+    let cleanups = g.cleanups.clone()
+    let scopes = g.scopes.clone()
+    g.truncate_cleanups(i)
+    g.scopes = seen.clone()
+    g.block(body)
+    g.scopes = scopes
+    g.cleanups = cleanups
 }
 
 /// The drops of a jump out to `mark`.

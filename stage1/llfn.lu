@@ -165,7 +165,8 @@ fn (g: mut LGen) stmt(s: Stmt) {
         }
         Defer(body, span) => {
             g.end_temps()
-            g.cleanups.push(LCleanup{ addr: "", ty: Ty.Unit, defer_body: body.clone() })
+            // `addr` tells one `defer` from another (see `unwind_exit`).
+            g.cleanups.push(LCleanup{ addr: "defer{span.start}", ty: Ty.Unit, defer_body: body.clone(), seen: g.scopes.clone() })
         }
     }
     if g.temp_frames.len() == depth {
@@ -462,10 +463,16 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         return
     }
     if arr_len >= 0 {
-        let arr = g.place_of(iter)
+        // An array the loop owns moves into it, like a list below.
+        let takes = owned && g.owns(item)
+        let arr = if takes { g.ev(iter) } else { g.place_of(iter) }
         let idx = g.alloca("i64", 8)
         g.at = name_span.start
         g.store(idx, "i64", "0")
+        let arr_mark = g.cleanups.len()
+        if takes {
+            g.cleanups.push(LCleanup{ addr: arr, ty: Ty.Array(arr_len, item.clone()), rest: idx })
+        }
         let head = g.label("each")
         let inside = g.label("do")
         let step = g.label("step")
@@ -480,6 +487,9 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         g.declare(name, LLocal{ addr: cell, ty: item.clone() })
         let mark = g.cleanups.len()
         g.loops.push(LoopCtx{ brk: done, cont: step, mark: mark })
+        if takes {
+            g.own_local(cell, item)
+        }
         g.block(body)
         g.end_scope(mark)
         g.loops.pop()
@@ -490,6 +500,9 @@ fn (g: mut LGen) each_stmt(name: str, name_span: Span, owned: bool, iter: Expr, 
         g.store(idx, "i64", next)
         g.term("br label %{head}")
         g.open(done)
+        if takes {
+            g.end_scope(arr_mark)
+        }
         return
     }
     let list_ty = Ty.List(item.clone())

@@ -425,6 +425,22 @@ fn (i: Info) is_plain(name: str) -> bool {
     return true
 }
 
+/// The struct or enum that `name` is an alias of, for building a value through
+/// the alias; `name` itself otherwise. The types the compiler reads by name in
+/// a literal are built by their own name only.
+fn (i: Info) aliased(name: str) -> str {
+    if let t = i.aliases.get(name) {
+        if let real = type_name(t) {
+            if real != "Tool" && real != "Agent" && real != "Budget" && real != "Limits" {
+                if i.structs.has(real) || i.enums.has(real) {
+                    return real
+                }
+            }
+        }
+    }
+    return name
+}
+
 /// Copy types are duplicated instead of moved: `int`, `bool`, `str`,
 /// `Error`, plain enums, copy structs, and optionals and results of those.
 fn (i: Info) is_copy(t: Ty) -> bool {

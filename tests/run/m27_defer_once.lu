@@ -1,0 +1,115 @@
+// A deferred statement runs at most once, on every way out: one that panics is
+// not run again while the task unwinds, the earlier ones still run, and each
+// sees the variables of its own line.
+
+fn boom(tag: str) {
+    let a = [1]
+    print("boom {tag}")
+    print("{a[5]}")
+}
+
+fn normal_end() {
+    defer print("outer end")
+    if true {
+        defer boom("end")
+        print("body")
+    }
+    print("not reached")
+}
+
+fn by_return() -> int {
+    defer print("outer return")
+    defer boom("return")
+    return 1
+}
+
+fn fail() -> ! {
+    return error("no")
+}
+
+fn by_propagation() -> ! {
+    defer print("outer ?")
+    defer boom("?")
+    fail()?
+}
+
+fn inline_panic() {
+    let a = [1]
+    defer print("outer inline")
+    defer {
+        print("first {a[5]}")
+        print("not reached")
+    }
+    print("body")
+}
+
+fn two_blocks(n: int) {
+    if n == 0 {
+        defer print("first block")
+        boom("one")
+    } else {
+        defer print("second block")
+        boom("two")
+    }
+}
+
+fn sequential() {
+    if true {
+        defer print("a")
+        print("in a")
+    }
+    if true {
+        defer print("b")
+        boom("b")
+    }
+}
+
+fn shadow(c: bool) {
+    let x = 1
+    defer print("x is {x}")
+    if c {
+        let x = 2
+        print("inner {x}")
+        return
+    }
+}
+
+fn loops() {
+    for i in 0..3 {
+        defer print("iter {i}")
+        if i == 1 {
+            defer boom("loop")
+            continue
+        }
+    }
+}
+
+fn run(n: int) {
+    match n {
+        0 => normal_end()
+        1 => {
+            print("{by_return()}")
+        }
+        2 => inline_panic()
+        3 => {
+            by_propagation() or err {
+                print(err.message())
+            }
+        }
+        4 => two_blocks(0)
+        5 => two_blocks(1)
+        6 => sequential()
+        7 => shadow(true)
+        _ => loops()
+    }
+}
+
+fn main() {
+    for n in 0..9 {
+        print("--{n}")
+        let t = spawn run(n)
+        t.join() or err {
+            print("caught")
+        }
+    }
+}

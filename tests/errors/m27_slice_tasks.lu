@@ -1,0 +1,10 @@
+// error: cannot be cloned
+fn give() -> int {
+    return 1
+}
+
+fn main() {
+    let ts = [(spawn give(), 1), (spawn give(), 2)]
+    let some = ts[0..1]
+    print("{some.len()}")
+}

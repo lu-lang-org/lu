@@ -450,10 +450,11 @@ fn compile(f: own Front) -> Checked {
 }
 
 /// The instantiation whose code an error of the expansion is in, when the
-/// error is about untrusted data, or about a type that has no JSON form (the
-/// errors an instantiation can add: `Run.step[T]` keeps `T` in a journal).
+/// error is about untrusted data, a type that has no JSON form
+/// (`Run.step[T]` keeps `T` in a journal) or one that cannot be cloned (the
+/// errors an instantiation can add).
 fn instantiation_of(origins: map[str]Origin, d: Diagnostic) -> ?Origin {
-    if !d.message.contains("ntrusted") && !d.message.contains("must have a JSON form") {
+    if !d.message.contains("ntrusted") && !d.message.contains("must have a JSON form") && !d.message.contains("cannot be cloned") && !d.message.contains("has no method `clone`") {
         return none
     }
     // The checker says which function (instance) the error is in.

@@ -48,6 +48,8 @@ struct Purity {
 /// Walks the syntax tree of one function, closure or expression.
 struct PureWalker {
     imports: map[str]bool
+    /// The structs that aliases build, by alias.
+    aliases: map[str]str
     /// The plain functions, by name.
     fns: map[str]bool
     /// The methods, as `Type.method`, by method name.
@@ -96,6 +98,9 @@ fn new_walker(imports: map[str]bool, info: Info) -> PureWalker {
     for name in info.fns.keys() {
         w.fns.set(name, true)
     }
+    for name in info.aliases.keys() {
+        w.aliases.set(name, info.aliased(name))
+    }
     for key in info.methods.keys() {
         let dot = key.find(".") ?? -1
         if dot < 0 {
@@ -116,7 +121,7 @@ fn new_walker(imports: map[str]bool, info: Info) -> PureWalker {
 
 /// A walker for a unit inside a function, with the names it can see.
 fn (w: PureWalker) unit(visible: []str, no_jumps: bool) -> PureWalker {
-    var out = PureWalker{ imports: w.imports.clone(), fns: w.fns.clone(), methods: w.methods.clone(), mut_methods: w.mut_methods.clone(), no_jumps: no_jumps }
+    var out = PureWalker{ imports: w.imports.clone(), aliases: w.aliases.clone(), fns: w.fns.clone(), methods: w.methods.clone(), mut_methods: w.mut_methods.clone(), no_jumps: no_jumps }
     for name in visible {
         out.outer.set(name, true)
     }
@@ -550,7 +555,7 @@ fn (w: mut PureWalker) expr(e: Expr) {
         }
         StructLit(name, type_args, fields) => {
             // The value dies somewhere, and its `drop` runs there.
-            w.built(name, e.span.start)
+            w.built(w.aliases.get(name) ?? name, e.span.start)
             for f in fields {
                 w.expr(f.value)
             }

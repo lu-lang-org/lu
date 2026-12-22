@@ -1,0 +1,257 @@
+// Tuples and fixed-size arrays are values: every copy and clone owns its own
+// strings and lists, wherever the value is kept, on every backend.
+
+struct C {
+    n: int
+}
+
+fn (c: mut C) inc() {
+    c.n += 1
+}
+
+struct S {
+    a: [3]int
+}
+
+struct Pair {
+    t: (str, int)
+    a: [2]str
+}
+
+copy struct K {
+    a: [2]str
+    t: (str, int)
+}
+
+enum E {
+    V(p: (int, str))
+    W(a: [2]str)
+}
+
+interface Sh {
+    fn show() -> str
+}
+
+fn (p: Pair) show() -> str {
+    return "{p.t.0} {p.a[1]}"
+}
+
+fn tup() -> (str, int) {
+    let t = ("a{1}", 2)
+    let u = t
+    print(t.0)
+    return u
+}
+
+fn arr() -> [2]str {
+    let xs: [2]str = ["a{1}", "b{2}"]
+    return xs.clone()
+}
+
+fn id[T](x: own T) -> T {
+    return x
+}
+
+fn twice[T](x: T) -> (T, T) {
+    return (x.clone(), x.clone())
+}
+
+fn give() -> (int, str) {
+    return (3, "task{1}")
+}
+
+fn bump(a: mut [3]int) {
+    a[0] += 100
+}
+
+fn take(a: own [3]int) {
+    var b = a
+    b[1] = 55
+    print("take {b[1]}")
+}
+
+fn set_first(t: mut (int, str)) {
+    t.0 = 90
+}
+
+fn heap_copies() {
+    let r = tup()
+    let ys = arr()
+    let junk = "zz{3}"
+    print("{r.0} {ys[0]} {ys[1]} {junk}")
+    var keep: [][2]str = []
+    for i in 0..2 {
+        let a: [2]str = ["a{i}", "b{i}"]
+        keep.push(a)
+        print(a[0])
+    }
+    print("{keep[0][0]} {keep[1][1]}")
+    let x: [2][]int = [[1], [2]]
+    var y = x.clone()
+    y[0].push(7)
+    let t = ([1], "s{1}")
+    var u = t.clone()
+    u.0.push(2)
+    print("{x[0].len()} {y[0].len()} {t.0.len()} {u.0.len()}")
+}
+
+fn generics_and_containers() {
+    let t = id((1, "g{1}"))
+    let a: [2]str = ["b{2}", "c{3}"]
+    let b = id(a)
+    let (p, q) = twice((b, t))
+    print("{(p.1).1} {q.0[1]}")
+    let l = [(1, "x{1}"), (2, "y{2}")]
+    let l2 = l.clone()
+    print(l2[1].1)
+    let m = {1: (1, "m{1}")}
+    if let v = m.get(1) {
+        print(v.1)
+    }
+    for v in m.values() {
+        print(v.1)
+    }
+    let am = {"k": a}
+    if let v = am.get("k") {
+        print(v[0])
+    }
+    for p2 in l {
+        let (n, s) = p2
+        print("{n} {s}")
+    }
+    let c = chan[[2](int, str)](1)
+    let pairs: [2](int, str) = [(1, "ch{1}"), (2, "ch{2}")]
+    c <- pairs
+    c.close()
+    for got in c {
+        print("{got[0].1} {pairs[1].1}")
+    }
+    let shared = Shared(("sh{1}", a))
+    let got = shared.get()
+    print("{got.0} {got.1[0]}")
+}
+
+fn wrapped() {
+    let e = E.V((1, "en{1}"))
+    let e2 = e.clone()
+    match e2 {
+        V(p) => print(p.1)
+        W(a) => print(a[0])
+    }
+    let f = E.W(["m{1}", "n{2}"])
+    let f2 = f.clone()
+    match f2 {
+        V(p) => print(p.1)
+        W(a) => print(a[1])
+    }
+    let s: Sh = Pair{ t: ("if{1}", 2), a: ["ia{1}", "ib{2}"] }
+    let s2 = s.clone()
+    print(s2.show())
+    let o: ?(int, [2]str) = (1, ["op{1}", "op{2}"])
+    let o2 = o.clone()
+    if let v = o2 {
+        print(v.1[0])
+    }
+    let k = K{ a: ["k{1}", "k{2}"], t: ("kt{1}", 1) }
+    let k2 = k
+    print("{k2.a[1]} {k.t.0}")
+    let base = (5, "cap{1}")
+    let arr2: [2]str = ["q{1}", "r{2}"]
+    let h = fn() -> str {
+        return base.1 + arr2[1]
+    }
+    print(h())
+    let task = spawn give()
+    let r = task.join() or (0, "no")
+    print("{r.0} {r.1}")
+    let seen = spawn {
+        print("{base.1} {arr2[0]}")
+    }
+    seen.wait()
+}
+
+fn value_semantics() {
+    var a: [3]int = [1, 2, 3]
+    var b = a
+    b[0] = 9
+    print("assign {a[0]} {b[0]}")
+    bump(mut a)
+    print("mut {a[0]}")
+    take(a)
+    print("after take {a[1]}")
+    let s = S{ a: a }
+    a[2] = 77
+    print("struct {s.a[2]} {a[2]}")
+    var grid: [2][2]int = [[1, 2], [3, 4]]
+    var g2 = grid
+    grid[1][0] = 30
+    print("grid {grid[1][0]} {g2[1][0]}")
+    var row = grid[0]
+    row[0] = 50
+    print("row {grid[0][0]} {row[0]}")
+    var l: [][2]int = []
+    var p: [2]int = [1, 1]
+    l.push(p)
+    p[0] = 8
+    l.push(p)
+    l[0][1] = 6
+    print("list {l[0][0]} {l[0][1]} {l[1][0]} {p[1]}")
+    for mut r in grid {
+        r[0] += 1
+    }
+    print("formut {grid[0][0]} {grid[1][0]} {g2[0][0]}")
+    for mut r in grid {
+        for mut v in r {
+            v *= 10
+        }
+    }
+    print("nested {grid[0][0]} {grid[1][1]} {g2[1][1]}")
+}
+
+fn tuple_writes() {
+    var t = (1, "t{1}")
+    var u = t.clone()
+    t.0 = 5
+    t.1 += "x"
+    print("{t.0} {t.1} {u.0} {u.1}")
+    set_first(mut u)
+    print("{u.0} {t.0}")
+    var n = ((1, 2), [3, 4])
+    var n2 = n.clone()
+    (n.0).1 = 20
+    n.1.push(5)
+    print("{(n.0).1} {(n2.0).1} {n.1.len()}")
+    var list = [(1, "a{1}")]
+    for mut p in list {
+        p.0 += 1
+    }
+    list[0].1 = "b{2}"
+    print("{list[0].0} {list[0].1}")
+    var cs: [2]C = [C{ n: 1 }, C{ n: 2 }]
+    for mut c in cs {
+        c.inc()
+    }
+    cs[0].inc()
+    print("{cs[0].n} {cs[1].n}")
+    var z: [2]int = [1, 2]
+    let f = fn() -> int {
+        return z[0]
+    }
+    z[0] = 40
+    print("{f()}")
+    let o: ?[2]int = z
+    let pair = (z, z)
+    let m = {"k": z}
+    z[0] = 43
+    if let v = o {
+        print("{v[0]} {pair.0[0]} {pair.1[0]} {(m.get("k") ?? z)[0]}")
+    }
+}
+
+fn main() {
+    heap_copies()
+    generics_and_containers()
+    wrapped()
+    value_semantics()
+    tuple_writes()
+}

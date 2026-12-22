@@ -1,0 +1,14 @@
+// error: cannot be cloned
+struct Jobs {
+    list: []Task[int]
+}
+
+fn give() -> int {
+    return 1
+}
+
+fn main() {
+    let jobs = Jobs{ list: [spawn give()] }
+    let again = jobs.clone()
+    print("{again.list.len()}")
+}

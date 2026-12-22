@@ -93,6 +93,9 @@ struct Checker {
     /// checks on constant operands.
     const_ints: map[str]int
     const_floats: map[str]f64
+    /// The values of the constant arithmetic already folded, by expression id,
+    /// so that a long chain of literals is computed once.
+    folded: map[int]int
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -1437,10 +1440,25 @@ fn int_fits(value: int, t: Ty) -> bool {
     }
 }
 
+/// `const LU_MAIN_STACK_MB` sizes the stack of `main`: a value the program
+/// could not use is refused, not ignored.
+fn (c: mut Checker) check_main_stack(value: Expr) {
+    var usable = false
+    match value.kind {
+        Int(mb) => {
+            usable = mb >= 16 && mb <= 65536
+        }
+        _ => {}
+    }
+    if !usable {
+        c.error("`LU_MAIN_STACK_MB` must be a number from 16 to 65536", value.span)
+    }
+}
+
 /// The casts that would panic, when the checker can see the value.
 fn (c: mut Checker) check_const_cast(value: Expr, src: Ty, target: Ty, span: Span) {
     if is_float(src) && is_any_int(target) {
-        if let v = c.const_float(value) {
+        if let v = c.const_float(value, is_f32(src)) {
             if !float_in_range(v, target) {
                 c.error("this value is out of the range of `{show(target)}`, so the cast would panic", span)
             }
@@ -1455,14 +1473,37 @@ fn (c: mut Checker) check_const_cast(value: Expr, src: Ty, target: Ty, span: Spa
     }
 }
 
-/// The value of a float constant: a literal, a constant, or one of them negated.
-fn (c: Checker) const_float(e: Expr) -> ?f64 {
-    return match e.kind {
+/// The value of a float constant: a literal, a constant, or `+ - * /` of
+/// them. With `single` it is computed in `f32`, rounding at every step.
+fn (c: Checker) const_float(e: Expr, single: bool) -> ?f64 {
+    let value = match e.kind {
         Float(text) => text.parse_float()
-        Unary(op, inner) => if op == "-" { negated(c.const_float(inner)) } else { none }
+        Unary(op, inner) => if op == "-" { negated(c.const_float(inner, single)) } else { none }
         Ident(name) => if c.lookup(name).is_none() { c.const_floats.get(name) } else { none }
+        Binary(op, left, right) => fold_float(op, c.const_float(left, single), c.const_float(right, single))
         _ => none
     }
+    if let v = value {
+        let rounded = if single { (v as f32) as f64 } else { v }
+        return rounded
+    }
+    return none
+}
+
+fn fold_float(op: str, left: ?f64, right: ?f64) -> ?f64 {
+    if let a = left {
+        if let b = right {
+            if op == "+" || op == "-" {
+                let sum = if op == "+" { a + b } else { a - b }
+                return sum
+            }
+            if op == "*" || op == "/" {
+                let product = if op == "*" { a * b } else { a / b }
+                return product
+            }
+        }
+    }
+    return none
 }
 
 fn negated(v: ?f64) -> ?f64 {
@@ -1476,6 +1517,9 @@ fn negated(v: ?f64) -> ?f64 {
 /// The value of a constant integer expression, or none when it is not one or
 /// computing it would overflow or divide by zero.
 fn (c: Checker) const_int(e: Expr) -> ?int {
+    if let known = c.folded.get(e.id) {
+        return known
+    }
     return match e.kind {
         Int(v) => v
         Ident(name) => if c.lookup(name).is_none() { c.const_ints.get(name) } else { none }
@@ -1622,6 +1666,7 @@ fn (c: mut Checker) check_constant_arithmetic(e: Expr, left: Expr, right: Expr, 
     c.check_against(right, target.clone())
     if is_any_int(target) {
         if let v = c.const_int(e) {
+            c.folded.set(e.id, v)
             if !int_fits(v, target) {
                 c.error("this constant is `{v}`, which does not fit in `{show(target)}`", e.span)
             }
@@ -1844,6 +1889,9 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
 }
 
 fn (c: mut Checker) check_const(decl: ConstDecl) {
+    if decl.name == "LU_MAIN_STACK_MB" {
+        c.check_main_stack(decl.value)
+    }
     let is_literal = match decl.value.kind {
         Int(value) => true
         Float(text) => true
@@ -1882,7 +1930,7 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
             c.const_ints.set(decl.name, cp)
         }
         _ => {
-            if let value = c.const_float(decl.value) {
+            if let value = c.const_float(decl.value, false) {
                 c.const_floats.set(decl.name, value)
             }
         }

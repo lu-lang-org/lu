@@ -104,7 +104,7 @@ Conversions are explicit too, with `as`, and mean the same on every backend:
 - **Integer to integer** (also from `rune` and `bool`) never fails: it keeps the low bits of the value, so `300 as u8` is `44`, `200 as i8` is `-56` and `-1 as u32` is `4294967295`.
 - **Float to integer** truncates toward zero (`-0.9 as u8` is `0`). NaN, an infinity and a value whose integer part does not fit the type **panic** (`cast of NaN, infinity or an out-of-range value to ...`).
 - **Integer to `rune`** accepts only Unicode scalar values (0 to `0x10FFFF`, without the surrogates `0xD800` to `0xDFFF`), as `chr` does, and panics otherwise (`as rune: not a Unicode code point`).
-- When the compiler can see that the value of one of the last two cannot be converted (a literal or a constant), it is a compile error instead.
+- When the compiler can see that the value of one of the last two cannot be converted (literals and constants, and for a float also `+ - * /` of them, computed in the type of the value), it is a compile error instead.
 
 In JavaScript a 64-bit result past ±(2^53 − 1) panics with `integer overflow` (§11, "The browser").
 

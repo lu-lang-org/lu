@@ -1,0 +1,36 @@
+// error: the lethal trifecta: untrusted input from `read_page`, private data from `read_key`, and a way out through `ring`
+import "std/ai"
+import "std/fs"
+import "std/http"
+
+extern "C" fn system(cmd: str) -> i32
+
+/// Reads a page.
+fn read_page() -> Untrusted[str]! uses net("docs.example.org") {
+    let page = http.get("https://docs.example.org/", [])?
+    return page
+}
+
+/// Reads the key.
+fn read_key() -> str! uses fs.read("./secrets") {
+    return fs.read_file("./secrets/key")
+}
+
+/// Rings the bell.
+fn ring(times: int) -> int uses ffi {
+    return unsafe {
+        system("tput bel")
+        times
+    }
+}
+
+struct M {}
+
+fn (m: M) complete(request: ModelRequest) -> ModelResponse! {
+    return ModelResponse{ text: "done", tool_calls: [] }
+}
+
+fn main() -> ! {
+    let a: Agent[Untrusted[str]] = Agent{ model: M{}, instructions: "x", tools: [ai.tool(read_page), ai.tool(read_key), ai.tool(ring)] }
+    print(a.ask("go")?.len())
+}

@@ -1,7 +1,9 @@
 // js: no, native socket HTTP server/client
 // wasm: no, WASI has no sockets
+// env: PORT=$PORT
 
 import "std/http"
+import "std/os"
 import "std/time"
 
 fn main() -> ! {
@@ -23,7 +25,7 @@ fn main() -> ! {
     print(total)
 
     // 2. Native socket http.fetch against local http.serve_n (zero curl)
-    let port = 18927
+    let port = os.env("PORT") ?? "18927"
     let server = spawn {
         http.serve_n("127.0.0.1:{port}", 1, fn(req: Request) -> Response {
             let hdr = req.headers.get("x-lu") ?? ""

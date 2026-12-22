@@ -1,0 +1,111 @@
+// Every place a tuple or fixed-size array is copied gives a value of its own,
+// also where JavaScript writes arrays in place.
+
+copy struct K {
+    a: [2]int
+}
+
+struct S {
+    a: [2]int
+    k: K
+    l: [][2]int
+}
+
+interface Show {
+    fn first() -> int
+}
+
+fn (k: K) first() -> int {
+    return k.a[0]
+}
+
+fn pass(a: [2]int) -> [2]int {
+    return a
+}
+
+fn keep(a: [2]int) -> S {
+    return S{ a: a, k: K{ a: a }, l: [a, a] }
+}
+
+fn set(a: mut [2]int) {
+    a[1] = 70
+}
+
+fn main() {
+    var a: [2]int = [1, 2]
+    let s = keep(a)
+    var p = pass(a)
+    p[0] = 9
+    var q = if a[0] > 0 { a } else { p }
+    q[0] = 8
+    let o: ?[2]int = a
+    var r = o ?? [0, 0]
+    r[0] = 7
+    var k = K{ a: a }
+    var k2 = k
+    k.a[0] = 6
+    let boxed: Show = k
+    k.a[0] = 5
+    a[0] = 4
+    set(mut a)
+    print("{a[0]} {a[1]} {s.a[0]} {s.k.a[0]} {s.l[0][0]} {p[0]} {q[0]} {r[0]}")
+    print("{k.a[0]} {k2.a[0]} {boxed.first()}")
+    k2.a[1] = 3
+    print("{k.a[1]} {k2.a[1]}")
+
+    var l: [][2]int = [a, a]
+    l[0][0] = 100
+    var sliced = l[0..2]
+    sliced[0][0] = 101
+    var cloned = l.clone()
+    cloned[0][0] = 102
+    var kept = l.filter(fn(x: [2]int) -> bool {
+        return x[0] > 0
+    })
+    kept[0][0] = 103
+    var found = l.find(fn(x: [2]int) -> bool {
+        return x[0] > 0
+    }) ?? [0, 0]
+    found[0] = 104
+    var m: map[int][2]int = {1: a}
+    var got = m.get(1) ?? [0, 0]
+    got[0] = 105
+    var vs = m.values()
+    vs[0][0] = 106
+    var item = l[1]
+    item[0] = 107
+    for x in l {
+        var y = x
+        y[0] = 108
+    }
+    print("{l[0][0]} {l[1][0]} {a[0]} {(m.get(1) ?? a)[0]} {sliced[0][0]} {cloned[0][0]} {kept[0][0]} {found[0]}")
+
+    let shared = Shared((a, 1))
+    var seen = shared.get()
+    seen.0[0] = 200
+    let c = chan[[2]int](1)
+    c <- a
+    var sent = (<-c) ?? [0, 0]
+    sent[0] = 201
+    let f = fn() -> int {
+        return a[0]
+    }
+    let done = chan[bool](0)
+    let out = chan[int](1)
+    let t = spawn {
+        <-done
+        out <- a[0]
+    }
+    a[0] = 300
+    done <- true
+    t.wait()
+    let task_saw = (<-out) ?? -1
+    print("{shared.get().0[0]} {f()} {task_saw} {a[0]} {sent[0]}")
+
+    var pair = (a, "x{1}")
+    let (inner, name) = pair.clone()
+    var mine = inner
+    mine[0] = 400
+    pair.0[0] = 500
+    print("{pair.0[0]} {inner[0]} {mine[0]} {name} {a[0]}")
+}

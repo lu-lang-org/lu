@@ -1,0 +1,64 @@
+// `std/mem` handles (SPEC §11, "Allocators"): a freed slot is never freed again,
+// a handle means nothing to another arena or pool, and clones keep the handles
+// made before them and no later ones.
+import "std/mem"
+
+fn show(found: ?str) {
+    print(found ?? "none")
+}
+
+fn main() {
+    // A second `free` of a handle, and a handle of another pool on a slot that
+    // is already free.
+    var names: Pool[str] = mem.pool()
+    var other: Pool[str] = mem.pool()
+    let o = other.alloc("o")
+    other.free(o)
+    let o2 = other.alloc("o2")
+    let n = names.alloc("n")
+    print(names.free(n))
+    print(names.free(n))
+    print(names.free(o2))
+    print(names.live())
+    let alice = names.alloc("alice")
+    let bob = names.alloc("bob")
+    print("{alice.index()} {bob.index()}")
+    show(names.cloned(alice))
+    // `n` had the position that `alice` has now.
+    show(names.cloned(n))
+
+    // Foreign handles.
+    var a: Arena[str] = mem.arena()
+    var b: Arena[str] = mem.arena()
+    let sa = a.alloc("from-a")
+    let sb = b.alloc("from-b")
+    show(b.cloned(sa))
+    print(b.set(sa, "intruder"))
+    show(b.cloned(sb))
+    print(other.free(alice))
+    show(other.cloned(alice))
+    print(other.live())
+
+    // A clone holds the same values; what each allocates later is its own.
+    let snapshot = a.clone()
+    var forked = a.clone()
+    let mine = a.alloc("mine")
+    let theirs = forked.alloc("theirs")
+    show(a.cloned(theirs))
+    show(forked.cloned(mine))
+    a.reset()
+    show(a.cloned(sa))
+    show(snapshot.cloned(sa))
+    let again = a.alloc("again")
+    show(a.cloned(sa))
+    show(a.cloned(again))
+    show(forked.cloned(again))
+    print(a.len())
+
+    // `with` lends, `take` moves out.
+    print(names.with(bob, fn(s: str) -> int { return s.len() }) ?? -1)
+    show(names.take(bob))
+    show(names.take(bob))
+    print(names.with(bob, fn(s: str) -> int { return s.len() }) ?? -1)
+    print(names.live())
+}

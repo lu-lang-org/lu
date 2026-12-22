@@ -1,0 +1,14 @@
+// error: cannot be cloned by a slice: it has a `drop` method
+struct D {
+    n: int
+}
+
+fn (d: mut D) drop() {
+    print("{d.n}")
+}
+
+fn main() {
+    let xs = [D{ n: 1 }, D{ n: 2 }]
+    let some = xs[0..1]
+    print("{some.len()}")
+}

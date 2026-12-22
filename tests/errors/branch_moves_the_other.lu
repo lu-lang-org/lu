@@ -1,0 +1,14 @@
+// error: a branch gives a local of its own block, so the value is moved out of every branch
+
+fn count(xs: []int) -> int {
+    return xs.len()
+}
+
+fn main() {
+    let outer = [1]
+    print(count(if outer.len() > 0 {
+        let v = [2]
+        v
+    } else { outer }))
+    print(outer.len())
+}

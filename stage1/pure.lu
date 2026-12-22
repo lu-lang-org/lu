@@ -48,6 +48,8 @@ struct Purity {
 /// Walks the syntax tree of one function, closure or expression.
 struct PureWalker {
     imports: map[str]bool
+    /// The structs that aliases build, by alias.
+    aliases: map[str]str
     /// The plain functions, by name.
     fns: map[str]bool
     /// The methods, as `Type.method`, by method name.
@@ -96,6 +98,9 @@ fn new_walker(imports: map[str]bool, info: Info) -> PureWalker {
     for name in info.fns.keys() {
         w.fns.set(name, true)
     }
+    for name in info.aliases.keys() {
+        w.aliases.set(name, info.aliased(name))
+    }
     for key in info.methods.keys() {
         let dot = key.find(".") ?? -1
         if dot < 0 {
@@ -116,7 +121,7 @@ fn new_walker(imports: map[str]bool, info: Info) -> PureWalker {
 
 /// A walker for a unit inside a function, with the names it can see.
 fn (w: PureWalker) unit(visible: []str, no_jumps: bool) -> PureWalker {
-    var out = PureWalker{ imports: w.imports.clone(), fns: w.fns.clone(), methods: w.methods.clone(), mut_methods: w.mut_methods.clone(), no_jumps: no_jumps }
+    var out = PureWalker{ imports: w.imports.clone(), aliases: w.aliases.clone(), fns: w.fns.clone(), methods: w.methods.clone(), mut_methods: w.mut_methods.clone(), no_jumps: no_jumps }
     for name in visible {
         out.outer.set(name, true)
     }
@@ -553,7 +558,7 @@ fn (w: mut PureWalker) expr(e: Expr) {
         }
         StructLit(name, type_args, fields) => {
             // The value dies somewhere, and its `drop` runs there.
-            w.built(name, e.span.start)
+            w.built(w.aliases.get(name) ?? name, e.span.start)
             for f in fields {
                 w.expr(f.value)
             }
@@ -789,8 +794,14 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
                 if let r = f.receiver {
                     names.push(r.name)
                 }
+                for p in f.gen_params {
+                    names.push(p.name)
+                }
                 w.enter(names)
                 for p in f.params {
+                    w.heads.set(p.name, type_head(p.ty))
+                }
+                for p in f.gen_params {
                     w.heads.set(p.name, type_head(p.ty))
                 }
                 if let r = f.receiver {
@@ -806,6 +817,10 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
                         note = "`uses {caps[0].kind}` is declared here"
                     }
                     w.fail("may {effect_doing(effect)}", note, at)
+                }
+                // C can do anything: a call leaves the program.
+                if f.is_extern {
+                    w.fail("may {effect_doing(FFI)}", "`{f.name}` is an `extern \"C\"` function", f.name_span.start)
                 }
                 w.block(f.body)
                 var params: []ParamSig = []
@@ -850,7 +865,7 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
             }
             for d in wk.deps {
                 if let why = bad.get(d.key) {
-                    var note = "`{d.shown}` is called here"
+                    var note = "`{shown_gen(d.shown)}` is called here"
                     if d.key.ends_with(".drop") {
                         note = "a `{d.key.slice(0, d.key.len() - 5)}` is built here, and `{d.key}` runs when it dies"
                     }
@@ -863,6 +878,19 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
     }
     // A `drop` method that reaches something may run anywhere a value dies.
     var dropper: ?Impurity = none
+    // So may the `defer`s of a generator that is dropped half-way.
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_gen && dropper.is_none() && gen_defers(f.body) {
+                    if let why = bad.get(caps_fn_key(f)) {
+                        dropper = Impurity{ tail: why.tail, note: "a `{shown_gen(gen_type_of(f))}` runs its `defer`s when it is dropped", at: why.at }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for wk in walks {
         if wk.key.ends_with(".drop") && dropper.is_none() {
             if let why = bad.get(wk.key) {

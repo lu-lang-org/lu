@@ -1,10 +1,14 @@
 // js: no, native crypto/udp/sync
+// wasm: no, uses libcrypto and sockets
+// env: PORT=$PORT
 import "std/crypto"
 import "std/metrics"
 import "std/net"
+import "std/os"
 import "std/sync"
 
 fn main() -> ! {
+    let port = (os.env("PORT") ?? "19481").parse_int() ?? 19481
     // 1. AES-256-GCM encrypt, decrypt, and wrong-key rejection
     let key = crypto.random_hex(32)
     let bad_key = crypto.random_hex(32)
@@ -23,13 +27,13 @@ fn main() -> ! {
     // 3. DNS + UDP loopback
     let ips = net.resolve_host("localhost")?
     let has_ip = ips.len() > 0
-    let s1 = net.udp_bind("127.0.0.1:19481")?
-    let s2 = net.udp_bind("127.0.0.1:19482")?
+    let s1 = net.udp_bind("127.0.0.1:{port}")?
+    let s2 = net.udp_bind("127.0.0.1:{port + 10000}")?
     defer {
         net.close(s1)
         net.close(s2)
     }
-    net.udp_send_to(s2, "127.0.0.1:19481", "ping-udp")?
+    net.udp_send_to(s2, "127.0.0.1:{port}", "ping-udp")?
     let pkt = net.udp_recv_from(s1, 1024)?
     print("net: dns={has_ip} udp={pkt.data}")
 

@@ -1,0 +1,26 @@
+// error: cannot move `c`: this branch moves `a` out of it
+struct D {
+    n: str
+}
+
+fn (d: mut D) drop() {
+    print("drop {d.n}")
+}
+
+fn sink(x: own ?D) {}
+
+fn f(k: bool) {
+    let c: ?D = D{ n: "c{1}" }
+    if let a = c {
+        if k {
+            sink(c)
+            return
+        }
+        let y = a
+        print(y.n)
+    }
+}
+
+fn main() {
+    f(true)
+}

@@ -1,0 +1,10 @@
+// error: `yield` cannot be used inside a `select`
+gen fn g(c: chan[int]) -> int {
+    select {
+        v = <-c => {
+            yield v ?? 0
+        }
+        after(5ms) => {}
+    }
+}
+fn main() {}

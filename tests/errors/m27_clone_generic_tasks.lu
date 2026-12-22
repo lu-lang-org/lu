@@ -1,0 +1,13 @@
+// error: cannot be cloned
+fn double[T](xs: []T) -> [][]T {
+    return [xs.clone(), xs.clone()]
+}
+
+fn give() -> int {
+    return 1
+}
+
+fn main() {
+    let ts = [spawn give()]
+    print("{double(ts).len()}")
+}

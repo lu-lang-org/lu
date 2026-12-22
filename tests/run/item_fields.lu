@@ -1,0 +1,60 @@
+// A field of an item of a temporary list: only the field is copied, and the
+// list dies with the statement.
+struct S {
+    l: []str
+    n: str
+}
+
+struct W {
+    s: S
+}
+
+fn mk(k: int) -> str {
+    return "n{k}"
+}
+
+fn ms(k: int) -> []S {
+    return [S{ l: [mk(k)], n: mk(k) }]
+}
+
+fn mw(k: int) -> []W {
+    return [W{ s: S{ l: [mk(k)], n: mk(k) } }]
+}
+
+fn count(a: []str) -> int {
+    return a.len()
+}
+
+fn keep(a: own []str) {
+    print(a[0])
+}
+
+fn main() {
+    let c = mk(0) != ""
+    let n = ms(1)[0].n
+    print(n)
+    print(ms(2)[0].n)
+    let a = ms(3)[0].l
+    print(a[0])
+    keep(ms(4)[0].l)
+    print(count(ms(5)[0].l))
+    let deep = mw(6)[0].s.n
+    print(deep + mw(7)[0].s.n)
+    print(count(mw(8)[0].s.l))
+    // As the value of a branch.
+    print(count(if c { ms(9)[0].l } else { [] }))
+    print(if c { ms(10)[0].n } else { "" })
+    print((if c { ms(11)[0] } else { S{ l: [], n: "" } }).n)
+    print((if c { ms(12)[0].l } else { [] })[0])
+    // As a side of `??`.
+    let none_str: ?str = none
+    print(none_str ?? ms(13)[0].n)
+    let none_list: ?[]str = none
+    print(count(none_list ?? ms(14)[0].l))
+    for x in ms(15)[0].l {
+        print(x)
+    }
+    let both = [ms(16)[0].l, mw(17)[0].s.l]
+    print(both[1][0])
+    print(ms(18)[0].l[0])
+}

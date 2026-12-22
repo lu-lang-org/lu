@@ -1,0 +1,20 @@
+// error: cannot modify `e`, because a `defer` uses `name`, which points into it
+enum E {
+    A(name: str)
+    B
+}
+
+fn clear(e: mut E) {
+    e = E.B
+}
+
+fn main() {
+    var e = E.A("a{1}")
+    match e {
+        A(name) => {
+            defer print(name)
+            clear(mut e)
+        }
+        B => {}
+    }
+}

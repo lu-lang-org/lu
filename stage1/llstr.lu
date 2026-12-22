@@ -25,6 +25,11 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         tys.push(sig.params[i].ty.clone())
         exprs.push(args[i].e.clone())
     }
+    if key == "io.flush" {
+        g.at = e.span.start
+        g.call_rt("io_flush", "")
+        return ""
+    }
     if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "time.unix_ms" || key == "time.now_ns" || key == "time.format_iso" || key == "os.exit" || key == "os.args" || key == "os.wait_signal" || key == "os.signal_received" {
         let ops = g.operands(modes, tys, exprs)
         g.at = e.span.start
@@ -119,7 +124,7 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         return out
     }
     // The natives of M25 (`std/fs`) that are not above go the way of the `sys` ones.
-    if module == "sys" || module == "fs" || key == "http.get" || key == "http.post" {
+    if module == "sys" || module == "fs" || key == "http.get" || key == "http.post" || key == "time.parse_iso" {
         return g.sys_call(e, key, name, sig, modes, tys, exprs)
     }
     g.fail("`{key}`")
@@ -219,31 +224,32 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                 } else if name == "read_n" {
                     rt = "sock_read_n"
                     tail = ", ptr {vp}"
+                } else if name == "read_some" {
+                    rt = "sock_read_some"
+                    tail = ", ptr {vp}"
                 } else if name == "read_bytes" {
                     rt = "sock_read_bytes"
                     tail = ", ptr {vp}"
-                } else if name == "durable_open" || name == "tls_server_ctx" {
+                } else if name == "durable_open" || name == "http_fake" || name == "tls_server_ctx" {
                     tail = ", ptr {vp}"
                 } else if key == "time.parse_iso" {
                     rt = "time_parse_iso"
                     tail = ", ptr {vp}"
-                } else if name == "regex_is_match" || name == "regex_replace_all" || name == "gzip_compress" || name == "sqlite_open" || name == "sqlite_exec" || name == "sqlite_query_tsv" || name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" || name == "ed25519_keypair" || name == "ed25519_sign" || name == "ed25519_verify" || name == "net_resolve_host" || name == "udp_bind" || name == "udp_recv_from" {
-                    tail = ", ptr {vp}"
-                } else if name == "gzip_decompress" {
-                    let lp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 0)
-                    let dp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 2)
-                    let len = g.val("load i64, ptr {lp}")
-                    let data = g.val("load ptr, ptr {dp}")
-                    args = ["ptr {data}", "i64 {len}"]
+                } else if name == "regex_is_match" || name == "regex_replace_all" || name == "gzip_compress" || name == "gzip_decompress" || name == "sqlite_open" || name == "sqlite_exec" || name == "sqlite_query_tsv" || name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" || name == "ed25519_keypair" || name == "ed25519_sign" || name == "ed25519_verify" || name == "net_resolve_host" || name == "udp_bind" || name == "udp_recv_from" {
                     tail = ", ptr {vp}"
                 }
-                ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
+                var all = "{args.join(", ")}{tail}, ptr {ep}"
+                // `ed25519_keypair` takes nothing: the list starts at what it gives.
+                if args.is_empty() {
+                    all = all.slice(2, all.len())
+                }
+                ok = g.call_rt_val(rt, "i64", all)
             }
             let flag = g.val("icmp ne i64 {ok}, 0")
             let fp = g.gep_at(sig.ret, out, 0)
             g.store(fp, "i8", flag)
             // Blocking I/O is a cancellation point: a cancelled task leaves here.
-            if key == "http.get" || key == "http.post" || name == "accept" || name == "write" || name == "write_bytes" || name == "read_until" || name == "read_n" || name == "read_bytes" {
+            if key == "http.get" || key == "http.post" || name == "accept" || name == "write" || name == "write_bytes" || name == "read_until" || name == "read_n" || name == "read_bytes" || name == "read_some" || name == "http_fake" {
                 g.pan_check()
             }
             return out
@@ -261,9 +267,11 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" || name == "sqlite_close" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "deadline" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" || name == "sqlite_close" {
         var rt = name
-        if name == "close" {
+        if name == "deadline" {
+            rt = "sock_deadline"
+        } else if name == "close" {
             rt = "sock_close"
         } else if name == "shutdown" {
             rt = "sock_shutdown"

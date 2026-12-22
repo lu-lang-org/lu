@@ -1,0 +1,8 @@
+// error: cannot modify `o`, because a `defer` uses `v`, which points into it
+fn main() {
+    var o: ?[]str = ["a{1}"]
+    if let v = o {
+        defer print(v[0])
+        o = none
+    }
+}

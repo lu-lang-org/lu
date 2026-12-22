@@ -1,0 +1,17 @@
+// error: `gen waits` cannot be cloned: it holds a `Task`, which is waited for once
+fn job() -> int {
+    return 1
+}
+
+gen fn waits() -> int {
+    let t = spawn job()
+    yield 0
+    yield t.wait()
+}
+
+fn main() {
+    var a = waits()
+    a.next()
+    let b = a.clone()
+    print(a.next() ?? 0)
+}

@@ -1,0 +1,10 @@
+// error: cannot move a part of `p` in a `gen fn`, because `p` may be in parts at a `yield`
+struct P {
+    a: []int
+    b: []int
+}
+gen fn g(p: own P) -> []int {
+    yield p.a
+    yield p.b
+}
+fn main() {}

@@ -1,0 +1,91 @@
+// Type parameters are inferred inside tuples and arrays, and an alias of a
+// generic instance builds values as well as naming them.
+
+struct Box[T] {
+    v: T
+}
+
+struct P {
+    n: int
+    s: str
+}
+
+enum Opt[T] {
+    Some(v: T)
+    No
+}
+
+enum Color {
+    Red
+    Green
+}
+
+type IB = Box[int]
+type TB = Box[(str, [2]str)]
+type L = []IB
+type F = fn(int) -> int
+type O = ?L
+type Q = P
+type OI = Opt[str]
+type C = Color
+type II = IB
+
+fn first[A, B](p: own (A, B)) -> A {
+    let (a, b) = p
+    return a
+}
+
+fn get[T](b: Box[T]) -> T {
+    return b.v.clone()
+}
+
+fn second[T](p: (int, T)) -> T {
+    return p.1.clone()
+}
+
+fn head[T](a: [2]T) -> T {
+    return a[0].clone()
+}
+
+fn deep[T](x: ([2](T, int), []T)) -> int {
+    return x.1.len()
+}
+
+fn show(b: IB) {
+    print("{b.v}")
+}
+
+fn main() {
+    print("{first((1, 2))}")
+    let b = Box[(int, str)]{ v: (1, "a{1}") }
+    print(get(b).1)
+    print(second((1, "s{2}")))
+    let a: [2]str = ["h{1}", "h{2}"]
+    print(head(a))
+    print("{head([7, 8])}")
+    print("{deep(([(1, 2), (3, 4)], [5]))}")
+    let ib = IB{ v: 1 }
+    let l: L = [ib]
+    print("{l[0].v}")
+    let o: O = none
+    print("{o.is_some()}")
+    show(IB{ v: 2 })
+    show(II{ v: 3 })
+    let t = TB{ v: ("a{1}", ["b{2}", "c{3}"]) }
+    print("{t.v.0} {t.v.1[1]}")
+    let p = Q{ n: 4, s: "s{1}" }
+    print("{p.n} {p.s}")
+    match OI.Some("x{1}") {
+        Some(v) => print(v)
+        No => print("no")
+    }
+    match OI.No {
+        Some(v) => print(v)
+        No => print("no")
+    }
+    print("{C.Green == C.Red}")
+    let x: ?(int, [2]str) = (1, ["op{1}", "op{2}"])
+    if let v = x {
+        print(v.1[1])
+    }
+}

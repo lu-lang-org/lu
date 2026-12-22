@@ -1,0 +1,19 @@
+// `wrapping_*` wraps at the width of each type, computing the exact result
+// first: the same on every backend while it stays within 2^53.
+fn n(x: int) -> int {
+    return x
+}
+
+fn main() {
+    let a: i8 = 127
+    let b: u8 = 255
+    let c: i16 = -32768
+    let d: u16 = 65535
+    let e: i32 = 2147483647
+    let f: u32 = 4294967295
+    print("{a.wrapping_add(1)} {b.wrapping_add(1)} {c.wrapping_sub(1)} {d.wrapping_mul(d)}")
+    print("{e.wrapping_add(1)} {e.wrapping_mul(e)} {f.wrapping_mul(f)} {f.wrapping_add(f)}")
+    // 2^64 + 2^33 + 1 wraps to 2^33 + 1.
+    let g = n(4294967297)
+    print("{g.wrapping_mul(g)} {n(4294967296).wrapping_mul(n(4294967296))}")
+}

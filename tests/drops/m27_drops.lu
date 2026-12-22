@@ -1,0 +1,112 @@
+// Values with `drop` inside tuples and arrays die exactly once, in order.
+
+struct D {
+    n: str
+}
+
+fn (d: mut D) drop() {
+    if d.n == "" {
+        print("drop default")
+    } else {
+        print("drop {d.n}")
+    }
+}
+
+struct H {
+    a: [2]D
+    t: (D, int)
+    n: int
+}
+
+struct G {
+    h: H
+}
+
+enum E {
+    One(t: (D, str))
+    Two(a: [2]D)
+}
+
+fn mk(n: str) -> D {
+    return D{ n: "{n}" }
+}
+
+fn three() -> [3]D {
+    return [mk("a"), mk("b"), mk("c")]
+}
+
+fn take(d: own D) {
+    print("take {d.n}")
+}
+
+fn loop_break() {
+    for x in own three() {
+        if x.n == "b" {
+            break
+        }
+        take(x)
+    }
+    print("after break")
+}
+
+fn loop_return() -> str {
+    let xs = three()
+    for x in own xs {
+        print("see {x.n}")
+        if x.n == "b" {
+            return "found"
+        }
+    }
+    return ""
+}
+
+fn loop_all() {
+    var xs: [2]D = [mk("x1"), mk("x2")]
+    xs[1] = mk("x3")
+    for x in own xs {
+        print(x.n)
+    }
+    print("end of loop")
+}
+
+fn cloned() {
+    let a: [2]D = [mk("c1"), mk("c2")]
+    let b = a.clone()
+    print("cloned {b[0].n}")
+    let t = (mk("c3"), 1)
+    let u = t.clone()
+    print("cloned {u.0.n}")
+}
+
+fn omitted() {
+    let h = H{ n: 1 }
+    let g = G{}
+    print("made {h.n} {g.h.n}")
+}
+
+fn inside() {
+    let e = E.One((mk("e1"), "s{1}"))
+    let f = E.Two([mk("e2"), mk("e3")])
+    let o: ?(D, int) = (mk("o1"), 1)
+    var m: map[int][2]D = {}
+    m.set(1, [mk("m1"), mk("m2")])
+    m.set(1, [mk("m3"), mk("m4")])
+    let c = chan[(D, int)](2)
+    c <- (mk("ch1"), 1)
+    print("built")
+}
+
+fn main() {
+    loop_break()
+    print("--")
+    print(loop_return())
+    print("--")
+    loop_all()
+    print("--")
+    cloned()
+    print("--")
+    omitted()
+    print("--")
+    inside()
+    print("end")
+}

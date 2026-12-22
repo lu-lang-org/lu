@@ -1,0 +1,102 @@
+// A `defer` runs after the value of the `return` or of the block is computed,
+// and a `defer` that only borrows leaves the local to be used and modified.
+
+fn number() -> int {
+    var x = 1
+    defer {
+        x = 99
+    }
+    return x
+}
+
+fn text() -> str {
+    var s = "a{1}"
+    defer {
+        s += "zz"
+        print("in defer {s}")
+    }
+    return s
+}
+
+fn array() -> [2]str {
+    var a: [2]str = ["a{1}", "b{2}"]
+    defer {
+        a[0] = "changed{0}"
+        print("defer {a[0]}")
+    }
+    return a
+}
+
+fn tuple() -> (str, int) {
+    var t = ("t{1}", 2)
+    defer {
+        t.1 = 50
+        t.0 = "u{1}"
+    }
+    return t
+}
+
+fn through_mut(a: mut [2]int) -> [2]int {
+    defer {
+        a[0] = 7
+    }
+    return a
+}
+
+fn list_copy(xs: mut []int) -> []int {
+    defer xs.push(9)
+    return xs.clone()
+}
+
+fn borrowed() -> int {
+    var xs = [1, 2]
+    defer print("at exit {xs.len()}")
+    xs.push(3)
+    let dup = xs.clone()
+    return dup.len()
+}
+
+fn main() {
+    print("{number()}")
+    print(text())
+    let a = array()
+    print("{a[0]} {a[1]}")
+    let t = tuple()
+    print("{t.0} {t.1}")
+    var m: [2]int = [1, 2]
+    let r = through_mut(mut m)
+    print("{r[0]} {m[0]}")
+    var xs = [1]
+    let ys = list_copy(mut xs)
+    print("{xs.len()} {ys.len()}")
+    print("{borrowed()}")
+    var n = 1
+    let z = if n > 0 {
+        defer {
+            n = 5
+        }
+        n
+    } else {
+        0
+    }
+    print("{z} {n}")
+    var q: [2]int = [1, 2]
+    let w = match n > 0 {
+        true => {
+            defer {
+                q[0] = 9
+            }
+            q
+        }
+        false => [0, 0]
+    }
+    print("{w[0]} {q[0]}")
+    for i in 0..2 {
+        let item = [i]
+        defer print("end of {item[0]}")
+        if i == 0 {
+            continue
+        }
+        break
+    }
+}

@@ -1,0 +1,10 @@
+// error: cannot change `held` in a block that borrows a part of it across a `yield`
+gen fn g(first: own []int) -> int {
+    var held: ?[]int = first
+    if let xs = held {
+        yield xs.len()
+        held = none
+        yield 0
+    }
+}
+fn main() {}

@@ -1,0 +1,11 @@
+// error: cannot move `s`, because a `defer` uses `s` when the block ends
+fn main() {
+    let x = if true {
+        let s = ([1], 2)
+        defer print("{s.1}")
+        s
+    } else {
+        ([2], 3)
+    }
+    print("{x.1}")
+}

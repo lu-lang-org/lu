@@ -125,6 +125,14 @@ struct PartOf {
     path: []str
 }
 
+/// A variable that a `defer` of an open block uses: it cannot move until the
+/// block ends, where the deferred statement runs (SPEC §4, "`defer`").
+struct Deferred {
+    key: int
+    /// The `defer` statement.
+    span: Span
+}
+
 struct OwnBinding {
     ty: Ty
     access: Access
@@ -160,8 +168,17 @@ struct FieldPath {
     path: []str
 }
 
+/// A last expression of a branch that is taken although what reads the value
+/// only borrows it, because a branch gives a variable of its own block.
+copy struct GivenTail {
+    tail: Span
+    /// The `if`, `match`, `try`, `unsafe` or `or` whose branch it is.
+    whole: Span
+}
+
 struct Owner {
     info: Info
+    given: []GivenTail
     diags: []Diagnostic
     /// (use offset, variable) pairs already reported.
     reported: map[str]bool
@@ -175,6 +192,11 @@ struct Owner {
     tries: []State
     /// The places that enclosing `for x in place` loops iterate over.
     iterating: []PartOf
+    /// The places that enclosing `for mut` loops iterate over: an item is
+    /// borrowed with `mut`, so the body cannot use them at all.
+    exclusive: []PartOf
+    /// What the `defer`s of the open blocks use.
+    deferred: []Deferred
     /// Scopes below this index belong to the functions around a closure.
     barrier: int
     /// Type parameters whose bounds make them copy types (`Eq`, `Ordered`, `Hash`).
@@ -189,6 +211,10 @@ struct Owner {
     sites: map[int]MoveSite
     /// The name of each variable, by key.
     names: map[int]str
+    /// The bindings something was moved out of, and those whose whole moved
+    /// while they were in scope (where): one binding cannot be both.
+    taken: map[int]bool
+    moved_under: map[int]Span
 }
 
 fn check_ownership(program: Program, info: own Info) -> []Diagnostic {
@@ -340,6 +366,11 @@ fn (o: Owner) find_move(key: int, path: []str, overlap: bool) -> ?Move {
 /// A use of `name` (the variable `key`) at `path`: nothing overlapping it
 /// may have been moved, nor the value a match binding is part of.
 fn (o: mut Owner) check_not_moved(key: int, name: str, path: []str, span: Span) {
+    if let it = o.mutably_iterated(key, path) {
+        let looped = show_moved(o.name_of(it.key), it.path)
+        o.error(span.start, key, Diagnostic{ message: "cannot use `{show_moved(name, path)}` while `for mut` borrows the items of `{looped}`", help: "the loop variable is a `mut` borrow of an item: use it, or take what the body needs out of `{looped}` before the loop", start: span.start, end: span.end })
+        return
+    }
     if let b = o.bindings.get(key) {
         if b.depth < o.barrier {
             // Reported where the closure is created.
@@ -366,6 +397,76 @@ fn (o: mut Owner) check_not_moved(key: int, name: str, path: []str, span: Span) 
     }
 }
 
+/// The `for mut` loop whose list `key` at `path` is in, or is a part of.
+fn (o: Owner) mutably_iterated(key: int, path: []str) -> ?PartOf {
+    for it in o.exclusive {
+        if it.key == key && paths_overlap(it.path, path) {
+            return it.clone()
+        }
+    }
+    if let b = o.bindings.get(key) {
+        if let p = b.parent {
+            return o.mutably_iterated(p.key, p.path)
+        }
+    }
+    return none
+}
+
+/// The `defer` that uses `key`, or a value `key` is a part of.
+fn (o: Owner) deferred_use(key: int) -> ?Deferred {
+    for d in o.deferred {
+        if d.key == key {
+            return d.clone()
+        }
+    }
+    if let b = o.bindings.get(key) {
+        if let p = b.parent {
+            return o.deferred_use(p.key)
+        }
+    }
+    return none
+}
+
+/// Reports the move of `text`, of the variable `key`, if a `defer` uses it.
+fn (o: mut Owner) check_not_deferred(key: int, text: str, span: Span) -> bool {
+    if let d = o.deferred_use(key) {
+        let used = o.name_of(d.key)
+        o.error(span.start, key, Diagnostic{ message: "cannot move `{text}`, because a `defer` uses `{used}` when the block ends", help: "move a copy instead (`{text}.clone()`), or use `{used}` here rather than in a `defer`", start: span.start, end: span.end, note: "the `defer` is here", note_at: d.span.start })
+        return false
+    }
+    return true
+}
+
+/// The variables that the deferred statement `body` mentions, and the values
+/// they are parts of, cannot move from here to the end of the block.
+fn (o: mut Owner) defer_uses(body: Block, span: Span) {
+    var used: []int = []
+    for names in o.scopes {
+        for name in names.keys() {
+            let key = names.get(name) ?? 0
+            if (o.lookup(name) ?? -1) == key && block_mentions(body, name) {
+                used.push(key)
+            }
+        }
+    }
+    for key in used {
+        o.deferred.push(Deferred{ key: key, span: span })
+        var cur = key
+        for {
+            var up: ?PartOf = none
+            if let b = o.bindings.get(cur) {
+                up = b.parent
+            }
+            if let p = up {
+                o.deferred.push(Deferred{ key: p.key, span: span })
+                cur = p.key
+            } else {
+                break
+            }
+        }
+    }
+}
+
 /// `marker` is the last element of the moved path, which tells how it moved.
 fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span, span: Span) {
     // A move after the use in the source happened in an earlier iteration.
@@ -373,6 +474,9 @@ fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span,
     var message = "use of moved value `{what}`"
     var note = "`{what}` moved here{earlier}"
     var help = "use `{what}.clone()` where it is moved, if both places need it"
+    if o.given_at(moved_at).is_some() {
+        help = "a branch gives a local of its own block, so the value is moved out of every branch: use `{what}.clone()` there, if both places need it"
+    }
     if marker == PART {
         message = "use of `{what}` after a part of it was moved"
         note = "a part of `{what}` moved here{earlier}"
@@ -387,6 +491,78 @@ fn (o: mut Owner) report_moved(key: int, what: str, marker: str, moved_at: Span,
         }
     }
     o.error(span.start, key, Diagnostic{ message: message, help: help, start: span.start, end: span.end, note: note, note_at: moved_at.start })
+}
+
+/// Notes the last expressions of `e` when they are taken only because a branch
+/// gives a local (`gives_local`), for the messages about moves.
+fn (o: mut Owner) note_given(e: Expr, consume: bool) {
+    if consume || !gives_local(o.info, e) {
+        return
+    }
+    var tails: []Span = []
+    tail_spans(e, mut tails)
+    for tail in tails {
+        o.given.push(GivenTail{ tail: tail, whole: e.span })
+    }
+}
+
+/// The note about the last expression that starts where `at` does.
+fn (o: Owner) given_at(at: Span) -> ?GivenTail {
+    for g in o.given {
+        if g.tail.start == at.start {
+            return g
+        }
+    }
+    return none
+}
+
+/// Where the values a branch expression can give are written.
+fn tail_spans(e: Expr, out: mut []Span) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            block_tail_spans(then, mut out)
+            if let o = otherwise {
+                match o {
+                    Block(b) => block_tail_spans(b, mut out)
+                    If(x) => tail_spans(x, mut out)
+                }
+            }
+        }
+        Match(scrutinee, arms) => {
+            for arm in arms {
+                match arm.body {
+                    Expr(x) => tail_spans(x, mut out)
+                    Block(b) => block_tail_spans(b, mut out)
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            block_tail_spans(body, mut out)
+            block_tail_spans(handler, mut out)
+        }
+        Unsafe(body) => block_tail_spans(body, mut out)
+        Or(value, binding, handler) => match handler {
+            Value(x) => tail_spans(x, mut out)
+            Block(b) => block_tail_spans(b, mut out)
+        }
+        Binary(op, left, right) => {
+            if op == "??" {
+                tail_spans(left, mut out)
+                tail_spans(right, mut out)
+            }
+        }
+        _ => out.push(e.span)
+    }
+}
+
+fn block_tail_spans(b: Block, out: mut []Span) {
+    if b.stmts.len() == 0 {
+        return
+    }
+    match b.stmts[b.stmts.len() - 1] {
+        Expr(x) => tail_spans(x, mut out)
+        _ => {}
+    }
 }
 
 // ------------------------------------------------------------- functions
@@ -405,6 +581,12 @@ fn (o: mut Owner) function(f: FnDecl) {
             type_params = m.type_params
         } else {
             return
+        }
+        if f.is_gen {
+            if let sig = o.info.fns.get(gen_fn_name(f)) {
+                params = sig.params
+                type_params = sig.type_params
+            }
         }
     } else if let sig = o.info.fns.get(f.name) {
         params = sig.params
@@ -434,6 +616,12 @@ fn (o: mut Owner) function(f: FnDecl) {
     for i in 0..f.params.len() {
         if i < params.len() {
             o.declare(f.params[i].name, f.params[i].span.start, params[i].ty, param_access(params[i].mode))
+        }
+    }
+    // The body of a `gen fn` owns the parameters of the `gen fn`.
+    for i in 0..f.gen_params.len() {
+        if i < params.len() {
+            o.declare(f.gen_params[i].name, f.gen_params[i].span.start, params[i].ty, Access.Owned)
         }
     }
     o.block(f.body)
@@ -466,6 +654,7 @@ fn (o: mut Owner) block(b: Block) {
 /// A block whose last expression is its value, moved out with `consume`.
 fn (o: mut Owner) value_block(b: Block, consume: bool) {
     o.scopes.push({})
+    let deferred = o.deferred.len()
     for i in 0..b.stmts.len() {
         var done = false
         if consume && i + 1 == b.stmts.len() {
@@ -480,6 +669,9 @@ fn (o: mut Owner) value_block(b: Block, consume: bool) {
         if !done {
             o.stmt(b.stmts[i])
         }
+    }
+    for o.deferred.len() > deferred {
+        o.deferred.pop()
     }
     o.scopes.pop()
 }
@@ -557,9 +749,21 @@ fn (o: mut Owner) stmt(s: Stmt) {
         }
         Defer(body, span) => {
             o.block(body)
+            o.defer_uses(body, span)
         }
         Yield(value, span) => {
-            o.expr(value, false)
+            o.expr(value, true)
+            // What may have been moved where the body stops (see `gen.lu`).
+            if o.recording && o.state.live {
+                let site = -1 - span.start
+                var gone = o.sites.get(site) ?? MoveSite{ at: span.start }
+                for k in o.state.moves.keys() {
+                    if let m = o.state.moves.get(k) {
+                        gone.moved.push(Place{ key: m.key, name: o.name_of(m.key), path: m.path.clone() })
+                    }
+                }
+                o.sites.set(site, gone)
+            }
         }
     }
 }
@@ -574,6 +778,7 @@ fn (o: mut Owner) take_state() -> State {
 fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
     o.scopes.push({})
     var iterated = false
+    var exclusive = false
     // The header runs once, before the first iteration (a condition runs
     // before each one, so it belongs to the body).
     match kind {
@@ -593,6 +798,19 @@ fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
                     if let key = o.lookup(fp.root) {
                         o.iterating.push(PartOf{ key: key, path: fp.path })
                         iterated = true
+                    }
+                }
+            }
+            if mutable {
+                let place = place_path(iter)
+                if place.len() > 0 {
+                    if let key = o.lookup(place[0]) {
+                        var path: []str = []
+                        for i in 1..place.len() {
+                            path.push(place[i])
+                        }
+                        o.exclusive.push(PartOf{ key: key, path: path })
+                        exclusive = true
                     }
                 }
             }
@@ -625,6 +843,9 @@ fn (o: mut Owner) for_loop(kind: ForKind, body: Block) {
     }
     if iterated {
         o.iterating.pop()
+    }
+    if exclusive {
+        o.exclusive.pop()
     }
     o.scopes.pop()
 }
@@ -747,9 +968,11 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         Or(value, binding, handler) => {
             o.expr(value, true)
             let before = o.state.clone()
+            o.note_given(e, consume)
+            let taken = consume || gives_local(o.info, e)
             match handler {
                 Value(fallback) => {
-                    o.expr(fallback, consume)
+                    o.expr(fallback, taken)
                 }
                 Block(block) => {
                     o.scopes.push({})
@@ -758,22 +981,24 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                             o.declare(b.name, b.span.start, o.local_ty(b.span), Access.Owned)
                         }
                     }
-                    o.value_block(block, consume)
+                    o.value_block(block, taken)
                     o.scopes.pop()
                 }
             }
             o.state = join_states(before, o.take_state())
         }
         TryCatch(body, binding, handler) => {
+            o.note_given(e, consume)
+            let taken = consume || takes_tails(o.info, e)
             o.tries.push(dead_state())
-            o.value_block(body, consume)
+            o.value_block(body, taken)
             let body_end = o.take_state()
             o.state = o.tries.pop() ?? dead_state()
             o.scopes.push({})
             if binding.name != "_" {
                 o.declare(binding.name, binding.span.start, o.local_ty(binding.span), Access.Owned)
             }
-            o.value_block(handler, consume)
+            o.value_block(handler, taken)
             o.scopes.pop()
             o.state = join_states(body_end, o.take_state())
         }
@@ -817,17 +1042,19 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                 o.check_destructure(cond, scrutinee, b.name, b.span)
                 o.declare_binding(b.name, b.span, scrutinee)
             }
-            o.value_block(then, consume)
+            o.note_given(e, consume)
+            let taken = consume || takes_tails(o.info, e)
+            o.value_block(then, taken)
             o.scopes.pop()
             let then_end = o.take_state()
             o.state = after_cond
             if let other = otherwise {
                 match other {
                     Block(b) => {
-                        o.value_block(b, consume)
+                        o.value_block(b, taken)
                     }
                     If(x) => {
-                        o.expr(x, consume)
+                        o.expr(x, taken)
                     }
                 }
             }
@@ -856,12 +1083,14 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                     }
                     _ => {}
                 }
+                o.note_given(e, consume)
+                let taken = consume || takes_tails(o.info, e)
                 match arm.body {
                     Expr(x) => {
-                        o.expr(x, consume)
+                        o.expr(x, taken)
                     }
                     Block(b) => {
-                        o.value_block(b, consume)
+                        o.value_block(b, taken)
                     }
                 }
                 o.scopes.pop()
@@ -892,8 +1121,10 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             o.block(body)
             o.scope_borrows.pop()
         }
+        // Its value is the last expression's, taken like a branch's.
         Unsafe(body) => {
-            o.block(body)
+            o.note_given(e, consume)
+            o.value_block(body, consume || takes_tails(o.info, e))
         }
         Select(arms) => {
             // Every channel and value is evaluated first; a value to send may
@@ -963,11 +1194,7 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
             // A task owns what it does not borrow: the variable moves into it.
             if info.task && !info.by_ref[i] && !o.is_copy(cap.ty) {
                 o.move_into_task(key, cap.name, e.span)
-                if let b = o.bindings.get(key) {
-                    if let parent = b.parent {
-                        o.record_parts(parent, e.span, mut parts)
-                    }
-                }
+                o.take_from_parent(key, e.span, mut parts)
             }
             // What a task of a `scope` borrows cannot move until the scope ends.
             if info.task && info.by_ref[i] && o.scope_borrows.len() > 0 {
@@ -981,6 +1208,9 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
     let saved_loops = o.loops.clone()
     let saved_tries = o.tries.clone()
     let saved_iterating = o.iterating.clone()
+    // A capture of an iterated list was reported above, not again inside.
+    let saved_exclusive = o.exclusive.clone()
+    o.exclusive = []
     o.state = live_state()
     o.barrier = o.scopes.len()
     o.loops = []
@@ -1012,6 +1242,7 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
     o.loops = saved_loops
     o.tries = saved_tries
     o.iterating = saved_iterating
+    o.exclusive = saved_exclusive
 }
 
 /// Whether the checker boxes `e` as an interface value, and `e` is a copy type that
@@ -1133,6 +1364,46 @@ fn (o: mut Owner) declare_binding(name: str, span: Span, scrutinee: Scrutinee) {
     }
 }
 
+/// Whether a value of type `t` has a tuple or a fixed-size array in it.
+fn holds_fixed(info: Info, t: Ty, seen: mut map[str]bool) -> bool {
+    var parts: []Ty = []
+    match t {
+        Array(len, item) => {
+            return true
+        }
+        Tuple(items) => {
+            return true
+        }
+        Optional(inner) => {
+            parts = [inner.clone()]
+        }
+        Untrusted(inner) => {
+            parts = [inner.clone()]
+        }
+        Result(value, err) => {
+            parts = [value.clone(), err.clone()]
+        }
+        Struct(name, args) => {
+            if seen.has(name) {
+                return false
+            }
+            seen.set(name, true)
+            if let s = info.structs.get(name) {
+                for f in s.fields {
+                    parts.push(f.ty.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    for part in parts {
+        if holds_fixed(info, part, mut seen) {
+            return true
+        }
+    }
+    return false
+}
+
 fn access_is(a: Access, b: Access) -> bool {
     return access_code(a) == access_code(b)
 }
@@ -1211,8 +1482,15 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     if o.is_copy(ty) {
         // A copy of a value with heap data is owned by its new place: it
         // needs a duplicate.
-        if o.recording && needs_dup(o.info, ty) {
-            o.sites.set(e.id, MoveSite{ at: e.span.start, dups: [Place{ key: key, name: root, path: path.clone() }] })
+        if o.recording {
+            var seen: map[str]bool = {}
+            var site = MoveSite{ at: e.span.start, copied: holds_fixed(o.info, ty, mut seen) }
+            if needs_dup(o.info, ty) {
+                site.dups = [Place{ key: key, name: root, path: path.clone() }]
+            }
+            if site.copied || site.dups.len() > 0 {
+                o.sites.set(e.id, site)
+            }
         }
         return
     }
@@ -1222,7 +1500,14 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     // Which item would move is only known at run time.
     for p in path {
         if p == "[]" {
-            o.error(e.span.start, key, Diagnostic{ message: "cannot move an item out of `{root}`: `{text}`", help: "clone it: `{text}.clone()`, or pass it where a borrow is enough", start: e.span.start, end: e.span.end })
+            var help = "clone it: `{text}.clone()`, or pass it where a borrow is enough"
+            if let g = o.given_at(e.span) {
+                // The list is a variable of the branch itself.
+                if key >= g.whole.start && key < g.whole.end {
+                    help = "`{root}` dies with its block, so clone the item: `{text}.clone()`"
+                }
+            }
+            o.error(e.span.start, key, Diagnostic{ message: "cannot move an item out of `{root}`: `{text}`", help: help, start: e.span.start, end: e.span.end })
             return
         }
     }
@@ -1249,11 +1534,13 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
                     return
                 }
                 if !iterated && !task_borrowed {
+                    if !o.check_not_deferred(key, text, e.span) {
+                        return
+                    }
                     o.record(key, path, e.span)
                     var moved = [Place{ key: key, name: root, path: path.clone() }]
-                    if let parent = binding.parent {
-                        o.record_parts(parent, e.span, mut moved)
-                    }
+                    o.take_from_parent(key, e.span, mut moved)
+                    o.note_moved_under(key, path, e.span)
                     if o.recording {
                         o.sites.set(e.id, MoveSite{ at: e.span.start, moved: moved })
                     }
@@ -1292,6 +1579,60 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     o.error(e.span.start, key, Diagnostic{ message: message, help: help, start: e.span.start, end: e.span.end })
 }
 
+/// The binding `key` moved: what it is a part of is taken apart.
+fn (o: mut Owner) take_from_parent(key: int, span: Span, moved: mut []Place) {
+    if let b = o.bindings.get(key) {
+        if let parent = b.parent {
+            o.note_taken(key)
+            o.record_parts(parent, span, mut moved)
+        }
+    }
+}
+
+fn (o: mut Owner) note_taken(key: int) {
+    o.taken.set(key, true)
+    if let at = o.moved_under.get(key) {
+        o.taken_and_moved(key, at)
+    }
+}
+
+/// `key` at `path` moved while bindings that are parts of it are in scope.
+/// A branch that takes it apart owns it through them, so both cannot happen.
+fn (o: mut Owner) note_moved_under(key: int, path: []str, span: Span) {
+    var visible: []int = []
+    for s in o.scopes {
+        for name in s.keys() {
+            visible.push(s.get(name) ?? 0)
+        }
+    }
+    for b in visible {
+        var under = false
+        if let binding = o.bindings.get(b) {
+            if let parent = binding.parent {
+                under = parent.key == key && starts_with_path(parent.path, path)
+            }
+        }
+        // After an assignment the place holds another value.
+        if under && o.find_move(b, [REPLACED], false).is_none() {
+            o.moved_under.set(b, span)
+            if o.taken.has(b) {
+                o.taken_and_moved(b, span)
+            }
+        }
+    }
+}
+
+fn (o: mut Owner) taken_and_moved(binding: int, span: Span) {
+    var whole = ""
+    if let b = o.bindings.get(binding) {
+        if let parent = b.parent {
+            whole = o.name_of(parent.key)
+        }
+    }
+    let name = o.name_of(binding)
+    o.error(span.start, binding, Diagnostic{ message: "cannot move `{whole}`: this branch moves `{name}` out of it", help: "move `{name}` instead, or clone what one of the two needs", start: span.start, end: span.end })
+}
+
 /// A part of `parent` moved: so did a part of every value `parent` is itself
 /// a part of (`if let t = s { match t { A(g) => eat(g) } }` takes `s` apart).
 fn (o: mut Owner) record_parts(parent: PartOf, span: Span, moved: mut []Place) {
@@ -1299,18 +1640,18 @@ fn (o: mut Owner) record_parts(parent: PartOf, span: Span, moved: mut []Place) {
     parent_path.push(PART)
     o.record(parent.key, parent_path, span)
     moved.push(Place{ key: parent.key, name: o.name_of(parent.key), path: parent_path })
-    if let b = o.bindings.get(parent.key) {
-        if let up = b.parent {
-            o.record_parts(up, span, mut moved)
-        }
-    }
+    o.take_from_parent(parent.key, span, mut moved)
 }
 
 /// Moves a variable into a spawned task.
 fn (o: mut Owner) move_into_task(key: int, name: str, span: Span) {
     let binding = o.bindings.get(key) ?? OwnBinding{ ty: Ty.Bad, access: Access.Owned, depth: 0 }
     if access_is(binding.access, Access.Owned) && binding.depth >= o.barrier {
+        if !o.check_not_deferred(key, name, span) {
+            return
+        }
         o.record(key, [], span)
+        o.note_moved_under(key, [], span)
         return
     }
     var help = "a task owns what it uses; clone it first (`let copy = {name}.clone()`) and use the copy, or use a `scope` to borrow it"

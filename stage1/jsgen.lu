@@ -39,14 +39,22 @@ struct JsTry {
     ty: Ty
 }
 
-/// A step of a place: a field (`name`; `copy` when its struct is a copy
-/// struct, changed by copying it) or a list item (`name` is its index, a
-/// stable expression, and `site` is for panics).
+/// A step of a place: a field (`name`) or an item of a list, a fixed-size
+/// array or a tuple (`name` is its index, a stable expression, and `site` is
+/// for panics). With `by_copy` (a copy struct) the value is changed by
+/// copying it.
 struct JsStep {
     is_index: bool
     name: str
-    copy_struct: bool
+    by_copy: bool
     site: str
+}
+
+/// A `defer` of an open block, and the variable that says the program is
+/// ending without running it.
+struct JsDefer {
+    body: Block
+    failed: str
 }
 
 /// A place: a variable, then fields and list items.
@@ -616,6 +624,11 @@ fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
         Struct(name, args) => {
             if let s = g.info.structs.get(name) {
                 m = !s.is_copy
+                for f in s.fields {
+                    if !m && g.mutable_in(f.ty, mut visiting) {
+                        m = true
+                    }
+                }
             }
         }
         Enum(name, args) => {
@@ -631,6 +644,13 @@ fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
         }
         Optional(inner) => {
             m = g.mutable_in(inner, mut visiting)
+        }
+        // Values in Lu, references here: copied where the language copies.
+        Array(len, item) => {
+            m = true
+        }
+        Tuple(items) => {
+            m = true
         }
         Untrusted(inner) => {
             m = g.mutable_in(inner, mut visiting)
@@ -727,8 +747,8 @@ fn js_overrides() -> []str {
 }
 
 fn (g: mut JsGen) function(f: FnDecl) {
+    // Each call of one is refused (see `call`).
     if f.is_extern {
-        g.line("function lu_fn_{f.name}() \{ throw new Error(\"extern \\\"C\\\" FFI is not supported in JavaScript\"); \}")
         return
     }
     let key = reach_fn_key(f)
@@ -825,24 +845,48 @@ fn (g: mut JsGen) block(b: Block) {
 }
 
 fn (g: mut JsGen) stmts(stmts: []Stmt) {
-    var defers: []Block = []
+    var defers: []JsDefer = []
     for s in stmts {
         match s {
             Defer(body, span) => {
-                g.line("try \{")
-                g.indent += 1
-                defers.push(body.clone())
+                g.open_defer(body, mut defers)
             }
             _ => {
                 g.stmt(s)
             }
         }
     }
+    g.close_defers(defers)
+}
+
+fn (g: mut JsGen) open_defer(body: Block, defers: mut []JsDefer) {
+    let failed = g.fresh("t")
+    g.line("let {failed} = null;")
+    g.line("try \{")
+    g.indent += 1
+    defers.push(JsDefer{ body: body.clone(), failed: failed })
+}
+
+/// Runs the deferred statements, newest first, unless the program is ending
+/// without them (a panic in `main`, `os.exit`), as in the native backends.
+fn (g: mut JsGen) close_defers(defers: []JsDefer) {
     var i = defers.len() - 1
     for i >= 0 {
+        let failed = defers[i].failed
         g.indent -= 1
+        g.line("\} catch (e) \{")
+        g.line("    {failed} = e;")
+        g.line("    throw e;")
         g.line("\} finally \{")
-        g.block(defers[i])
+        g.indent += 1
+        g.line("if (!$aborts({failed})) \{")
+        g.line("try \{")
+        g.block(defers[i].body)
+        g.line("\} catch (e) \{")
+        g.line("    throw $double(e, {failed});")
+        g.line("\}")
+        g.line("\}")
+        g.indent -= 1
         g.line("\}")
         i -= 1
     }
@@ -994,17 +1038,21 @@ fn (g: mut JsGen) place(e: Expr) -> JsPlace {
         }
         Field(base, field, field_span) => {
             if !g.info.variant_refs.has(e.id) {
-                var is_copy = false
-                match g.info.ty(base) {
+                var by_copy = false
+                var is_item = false
+                match untrusted_inner(g.info.ty(base)) {
                     Struct(name, args) => {
                         if let s = g.info.structs.get(name) {
-                            is_copy = s.is_copy
+                            by_copy = s.is_copy
                         }
+                    }
+                    Tuple(items) => {
+                        is_item = true
                     }
                     _ => {}
                 }
                 var p = g.place(base)
-                p.steps.push(JsStep{ name: field, copy_struct: is_copy })
+                p.steps.push(JsStep{ is_index: is_item, name: field, by_copy: by_copy, site: "\"\"" })
                 return p
             }
         }
@@ -1046,17 +1094,16 @@ fn (g: mut JsGen) write_place(p: JsPlace, value: str) {
     for n > 0 {
         let base = js_read_steps(p.root, p.steps, n - 1)
         let step = p.steps[n - 1].clone()
-        if step.is_index {
-            g.line("$set_at({base}, {step.name}, {v}, {step.site});")
+        if !step.by_copy {
+            if step.is_index {
+                g.line("$set_at({base}, {step.name}, {v}, {step.site});")
+            } else {
+                g.line("{base}.{step.name} = {v};")
+            }
             return
         }
-        if step.copy_struct {
-            v = "(\{ ...{base}, {step.name}: {v} \})"
-            n -= 1
-        } else {
-            g.line("{base}.{step.name} = {v};")
-            return
-        }
+        v = "(\{ ...{base}, {step.name}: {v} \})"
+        n -= 1
     }
     g.line("{p.root} = {v};")
 }
@@ -1207,6 +1254,12 @@ fn (g: mut JsGen) freeze(values: mut []str) {
 fn (g: mut JsGen) call_operands(operands: []Operand) -> JsOperands {
     var values: []str = []
     var writes: []JsWrite = []
+    // Whether the call can change a place another operand reads: a `mut` one,
+    // or a function that may capture it.
+    var changes = false
+    for o in operands {
+        changes = changes || o.is_mut || is_fn(g.info.ty(o.e))
+    }
     for o in operands {
         if o.is_mut {
             var done = false
@@ -1233,7 +1286,13 @@ fn (g: mut JsGen) call_operands(operands: []Operand) -> JsOperands {
             writes.push(JsWrite{ place: place, value: "{b}.v" })
         } else {
             g.begin()
-            let v = g.expr(o.e)
+            var v = g.expr(o.e)
+            // A copy type is passed by value.
+            let ty = g.info.ty(o.e)
+            if changes && g.info.is_copy(ty) {
+                let value = g.clone_of(ty, v)
+                v = value
+            }
             let buf = g.end()
             if buf != "" {
                 g.freeze(mut values)
@@ -1273,7 +1332,13 @@ fn (g: mut JsGen) after_call(call: str, writes: []JsWrite, ret: Ty) -> str {
 }
 
 fn (g: mut JsGen) expr(e: Expr) -> str {
-    let js = g.raw_expr(e)
+    var js = g.raw_expr(e)
+    if let site = g.info.moves.get(e.id) {
+        if site.copied {
+            let value = g.clone_of(g.info.ty(e), js)
+            js = value
+        }
+    }
     if let coercion = g.info.coercions.get(e.id) {
         match coercion {
             Untrusted(target) => {
@@ -1321,7 +1386,9 @@ fn (g: mut JsGen) expr(e: Expr) -> str {
         let source = g.info.ty(e)
         let vt = js_vtable_name(name, source)
         g.vtables.set(vt, JsVtable{ iface: name, source: source.clone() })
-        let boxed = "(\{ d: {js}, vt: {vt} \})"
+        // The box owns its value: a copy type is a copy of what was given.
+        let held = if g.info.is_copy(source) { g.clone_of(source, js) } else { js }
+        let boxed = "(\{ d: {held}, vt: {vt} \})"
         return match coercion {
             DynOk(t) => "$ok({boxed})"
             DynErr(t) => "$fail({boxed})"
@@ -1360,17 +1427,17 @@ fn (g: mut JsGen) raw_expr(e: Expr) -> str {
                 return "Number({v})"
             }
             if is_rune(dst) {
-                return "$wrap_bits({v}, 32, false)"
+                if is_rune(src) {
+                    return v
+                }
+                return "$to_rune({v}, {g.site(e.span.start)})"
             }
             if is_any_int(dst) {
                 let bits = int_bits(dst)
-                if bits == 64 && is_signed_int(dst) && is_float(src) {
-                    return "Math.trunc({v})"
+                if is_float(src) {
+                    return "$ftoi({v}, {bits}, {is_signed_int(dst)}, \"{show(dst)}\", {g.site(e.span.start)})"
                 }
-                if bits == 64 && is_signed_int(dst) {
-                    return "$wrap_bits({v}, 64, true)"
-                }
-                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)})"
+                return "$wrap_bits({v}, {bits}, {is_signed_int(dst)}, {g.site(e.span.start)})"
             }
             return v
         }
@@ -1732,6 +1799,11 @@ fn (g: mut JsGen) call(e: Expr, callee: str, args: []Arg, site: str) -> str {
     if callee == "chr" {
         return "$chr({g.expr(args[0].e)}, {site})"
     }
+    if let sig = g.info.fns.get(callee) {
+        if sig.is_extern {
+            g.errors.push(JsUnsupported{ key: g.key, start: e.span.start, end: e.span.end, message: "the extern \"C\" function `{callee}` is not available in JavaScript (FFI needs a native or WebAssembly build)" })
+        }
+    }
     let ops = g.call_operands(js_arg_operands(args))
     let call = g.direct_call(callee, "f_{callee}", ops.values)
     let ret = g.info.ty(e)
@@ -1860,9 +1932,18 @@ fn (g: mut JsGen) binary(op: str, l: Expr, r: Expr, site: str) -> str {
         return res
     }
     let operand_ty = untrusted_inner(g.info.ty(l))
-    let v = g.operands([l.clone(), r.clone()])
+    // As `operands` does, without copying them: a copy of the left one copies
+    // the whole chain below it.
+    var v = [g.expr(l)]
+    g.begin()
+    let right = g.expr(r)
+    let buf = g.end()
+    if buf != "" {
+        g.freeze(mut v)
+        g.emit(buf)
+    }
     let a = v[0]
-    let b = v[1]
+    let b = right
     if op == "+" && is_str(operand_ty) {
         return "({a} + {b})"
     } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {
@@ -1891,7 +1972,16 @@ fn (g: mut JsGen) closure(e: Expr, c: Closure) -> str {
             captured.set(name, outer)
         } else {
             let v = outer.value()
-            let value = if info.task { v } else { g.clone_of(info.captures[i].ty, v) }
+            // A task takes what moves; a copy type it gets its own copy of.
+            let cap_ty = info.captures[i].ty.clone()
+            let value = if info.task && !g.info.is_copy(cap_ty) { v } else { g.clone_of(cap_ty, v) }
+            if info.task {
+                // A task owns what it captures, and may change it.
+                let mine = g.fresh("l_{name}_")
+                g.line("let {mine} = {value};")
+                captured.set(name, JsLocal{ js: mine, boxed: false })
+                continue
+            }
             let duplicate = g.fresh("t")
             g.line("const {duplicate} = {value};")
             captured.set(name, JsLocal{ js: duplicate, boxed: false })
@@ -2151,9 +2241,9 @@ fn (g: mut JsGen) builtin_method(recv_ty: Ty, method: str, v: []str, site: str) 
         let bits = int_bits(recv_ty)
         let signed = if is_signed_int(recv_ty) { "true" } else { "false" }
         return match method {
-            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed})"
-            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed})"
-            _ => "$wmul({r}, {v[1]}, {bits}, {signed})"
+            "wrapping_add" => "$wadd({r}, {v[1]}, {bits}, {signed}, {site})"
+            "wrapping_sub" => "$wsub({r}, {v[1]}, {bits}, {signed}, {site})"
+            _ => "$wmul({r}, {v[1]}, {bits}, {signed}, {site})"
         }
     }
     match recv_ty {
@@ -2344,7 +2434,7 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
         return "new Date(Number({v[0]})).toISOString()"
     }
     if key == "time.parse_iso" {
-        return "(() => \{ const t = Date.parse({v[0]}); return Number.isNaN(t) ? \{ ok: false, err: \"invalid ISO-8601 timestamp\" \} : \{ ok: true, value: BigInt(t) \}; \})()"
+        return "(() => \{ const t = Date.parse({v[0]}); return Number.isNaN(t) ? $fail($error(\"invalid ISO-8601 timestamp\")) : $ok(BigInt(t)); \})()"
     }
     if key == "os.args" {
         return "$args()"
@@ -2366,6 +2456,10 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     }
     if key == "io.eprint" {
         return "$eprint({v[0]})"
+    }
+    // What JavaScript writes is not buffered by the program.
+    if key == "io.flush" {
+        return "undefined"
     }
     if key == "sys.lower" {
         return "$lower({v[0]})"
@@ -2461,13 +2555,13 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.math_ceil" { return "Math.ceil({v[0]})" }
     if key == "sys.math_round" { return "Math.round({v[0]})" }
     if key == "sys.regex_is_match" {
-        return "(() => \{ try \{ return \{ ok: true, value: new RegExp({v[0]}).test({v[1]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+        return "(() => \{ try \{ return $ok(new RegExp({v[0]}).test({v[1]})); \} catch (e) \{ return $fail($error(String(e))); \} \})()"
     }
     if key == "sys.regex_find" {
-        return "(() => \{ try \{ const m = {v[1]}.match(new RegExp({v[0]})); return \{ ok: true, value: m ? m[0] : null \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+        return "(() => \{ try \{ const m = {v[1]}.match(new RegExp({v[0]})); return $ok(m ? m[0] : null); \} catch (e) \{ return $fail($error(String(e))); \} \})()"
     }
     if key == "sys.regex_replace_all" {
-        return "(() => \{ try \{ return \{ ok: true, value: {v[1]}.replace(new RegExp({v[0]}, \"g\"), {v[2]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+        return "(() => \{ try \{ return $ok({v[1]}.replace(new RegExp({v[0]}, \"g\"), {v[2]})); \} catch (e) \{ return $fail($error(String(e))); \} \})()"
     }
     if key == "sys.task_cancelled" {
         return "$cancelled()"
@@ -2581,15 +2675,13 @@ fn (g: mut JsGen) if_chain(e: Expr, tmp: str) {
 fn (g: mut JsGen) value_block(b: Block, tmp: str) {
     g.scopes.push({})
     g.indent += 1
-    var defers: []Block = []
+    var defers: []JsDefer = []
     if b.stmts.len() > 0 {
         let last = b.stmts.len() - 1
         for i in 0..last {
             match b.stmts[i] {
                 Defer(body, span) => {
-                    g.line("try \{")
-                    g.indent += 1
-                    defers.push(body.clone())
+                    g.open_defer(body, mut defers)
                 }
                 _ => {
                     g.stmt(b.stmts[i])
@@ -2609,9 +2701,7 @@ fn (g: mut JsGen) value_block(b: Block, tmp: str) {
         if !done {
             match b.stmts[last] {
                 Defer(body, span) => {
-                    g.line("try \{")
-                    g.indent += 1
-                    defers.push(body.clone())
+                    g.open_defer(body, mut defers)
                 }
                 _ => {
                     g.stmt(b.stmts[last])
@@ -2619,14 +2709,7 @@ fn (g: mut JsGen) value_block(b: Block, tmp: str) {
             }
         }
     }
-    var di = defers.len() - 1
-    for di >= 0 {
-        g.indent -= 1
-        g.line("\} finally \{")
-        g.block(defers[di])
-        g.line("\}")
-        di -= 1
-    }
+    g.close_defers(defers)
     g.indent -= 1
     g.scopes.pop()
 }
@@ -3055,7 +3138,7 @@ fn (g: mut JsGen) json_dec(t: Ty, p: str) -> str {
         return "{p}.int()"
     }
     if is_any_int(t) {
-        return "{p}.intRange({js_min(t)}, {js_max(t)})"
+        return "{p}.intRange({js_min(t)}, {js_max(t)}, \"{show(t)}\")"
     }
     if is_f32(t) {
         return "{p}.float(true)"
@@ -3252,6 +3335,16 @@ fn (g: mut JsGen) clone_fn(key: str, t: Ty) {
         }
         Iface(name, args) => {
             body = "return \{ d: v.vt.clone(v.d), vt: v.vt \};"
+        }
+        Array(len, item) => {
+            body = "return v.map((x) => {g.clone_of(item, "x")});"
+        }
+        Tuple(items) => {
+            var parts: []str = []
+            for i in 0..items.len() {
+                parts.push(g.clone_of(items[i], "v[{i}]"))
+            }
+            body = "return [{parts.join(", ")}];"
         }
         _ => {}
     }

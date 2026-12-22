@@ -1,0 +1,13 @@
+// error: `store` is called with untrusted data, so it must be pure, but it may write files
+import "std/sqlite"
+
+// It opens the database itself, so no `mut` parameter gives it away.
+fn store(sql: str) -> int {
+    var db = sqlite.open("/tmp/lu-never.db") or err { return -1 }
+    return db.exec(sql) or err { -2 }
+}
+
+fn main() {
+    let text: Untrusted[str] = "drop table t"
+    let n = store(text)
+}

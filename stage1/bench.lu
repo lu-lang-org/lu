@@ -49,21 +49,8 @@ fn bench_command(path: str) -> ! {
         runner += "    \}\n"
     }
     runner += "\}\n"
-    let tmp_lu = "/tmp/lu_bench_runner.lu"
-    let tmp_c = "/tmp/lu_bench_runner.c"
-    let tmp_bin = "/tmp/lu_bench_runner"
-    fs.write_file(tmp_lu, runner)?
-    let f = front(tmp_lu, false)?
-    let checked = compile(f)
-    let c_code = generate_c(checked.program, checked.info.clone(), checked.map, RUNTIME_C, "", false)
-    fs.write_file(tmp_c, c_code)?
-    let cc = os.env("CC") ?? "cc"
-    let code = os.run(cc, ["-std=gnu11", "-O2", "-pthread", "-w", tmp_c, "-lm", "-o", tmp_bin])?
+    let code = run_bench(runner)?
     if code != 0 {
-        return error("C compiler failed while building benchmarks (exit {code})")
-    }
-    let rcode = os.run(tmp_bin, [])?
-    if rcode != 0 {
-        return error("benchmark runner exited with {rcode}")
+        return error("benchmark runner exited with {code}")
     }
 }

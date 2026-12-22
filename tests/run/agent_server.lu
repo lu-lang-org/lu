@@ -1,12 +1,18 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
+// env: PORT=$PORT
 // An agent behind an HTTP server: its events go to the client as
 // server-sent events, and a tool that needs approval waits until someone
 // approves (or denies) the call through `/approve`.
 import "std/ai"
 import "std/ai/mock"
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18932"}"
+}
 
 /// Deletes a file (in this test, only pretends to).
 fn delete_file(
@@ -45,7 +51,7 @@ fn person(approvals: Approvals, yes: bool) -> str! {
     for _ in 0..200 {
         let waiting = approvals.pending()
         if waiting.len() > 0 {
-            return http.post("http://127.0.0.1:18932/approve?id={waiting[0].id}&yes={yes}", [], "")
+            return http.post("http://{host()}/approve?id={waiting[0].id}&yes={yes}", [], "")
         }
         time.sleep(10)
     }
@@ -53,14 +59,14 @@ fn person(approvals: Approvals, yes: bool) -> str! {
 }
 
 fn chat(prompt: str) -> str! {
-    return http.get("http://127.0.0.1:18932/chat?prompt={prompt}", [])
+    return http.get("http://{host()}/chat?prompt={prompt}", [])
 }
 
 fn main() -> ! {
     let approvals = ai.approvals()
     let server = approvals
     spawn {
-        http.serve("127.0.0.1:18932", fn(req: Request) -> Response { return route(req, server) }) or err { print(err.message()) }
+        http.serve(host(), fn(req: Request) -> Response { return route(req, server) }) or err { print(err.message()) }
     }
     time.sleep(100)
     for yes in [true, false] {
@@ -68,5 +74,5 @@ fn main() -> ! {
         print(person(approvals, yes)?)
         print(client.wait()?)
     }
-    print(http.get("http://127.0.0.1:18932/approve?id=nope", []) or err { err.message() })
+    print(http.get("http://{host()}/approve?id=nope", []) or err { err.message().split(host()).join("HOST") })
 }

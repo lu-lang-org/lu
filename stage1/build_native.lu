@@ -307,7 +307,9 @@ fn run_js(module: str, program_args: []str) -> int! {
         remove_dir(work)
         return error("cannot write JavaScript file: {err.message()}")
     }
-    var node_args: []str = [script]
+    // Node parses and runs long expressions recursively, and its own stack
+    // limit (under 1 MiB) is far below the main thread's 8 MiB.
+    var node_args: []str = ["--stack-size=6000", script]
     for a in program_args {
         node_args.push(a)
     }

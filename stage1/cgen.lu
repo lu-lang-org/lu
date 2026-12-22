@@ -879,9 +879,15 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         }
     }
 
-    g.line("int main(int argc, char **argv) \{")
-    g.line("    lu_argc = argc;")
-    g.line("    lu_argv = argv;")
+    // With `LU_MAIN_STACK_MB`, the body of `main` runs on a stack of that size.
+    let stack_mb = main_stack_mb(program)
+    if stack_mb > 0 {
+        g.line("static int lu_program(void) \{")
+    } else {
+        g.line("int main(int argc, char **argv) \{")
+        g.line("    lu_argc = argc;")
+        g.line("    lu_argv = argv;")
+    }
     // A `main` with a `uses` clause runs within its capabilities.
     let main_fn = "lu_fn_{g.info.main_entry()}"
     if g.info.main_fallible {
@@ -903,6 +909,34 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         g.line("    return 0;")
     }
     g.line("\}")
+    if stack_mb > 0 {
+        g.line("int main(int argc, char **argv) \{")
+        g.line("    lu_argc = argc;")
+        g.line("    lu_argv = argv;")
+        g.line("    return lu_main_on_stack(lu_program, {stack_mb});")
+        g.line("\}")
+    }
+}
+
+/// The value of the program's `const LU_MAIN_STACK_MB`, or 0.
+fn main_stack_mb(program: Program) -> int {
+    var mb = 0
+    for item in program.items {
+        match item {
+            Const(decl) => {
+                if decl.name == "LU_MAIN_STACK_MB" {
+                    match decl.value.kind {
+                        Int(value) => {
+                            mb = value
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return mb
 }
 
 /// The values behind task, mutex and shared handles, and the thread entry of
@@ -3555,6 +3589,11 @@ fn (g: mut Gen) handle_with(recv_ty: Ty, result: Ty, cs: []str, line: int) -> st
 }
 
 fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
+    if chain_length(op, left) >= FLAT_CHAIN {
+        if let flat = g.flat_chain(op, left, right, line) {
+            return flat
+        }
+    }
     if op == "&&" || op == "||" {
         // Short-circuit: the right operand must stay unevaluated.
         let lc = g.expr(left)
@@ -3594,6 +3633,106 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
         body = "({a} {op} {b})"
     }
     return wrap(seq.prelude, body)
+}
+
+/// From this many links on, a chain of operators is written as a list of
+/// statements: nested C that deep is more than the C compiler takes.
+const FLAT_CHAIN = 32
+
+/// Whether a chain of `op` goes on through a left operand with operator `other`.
+fn chains_with(op: str, other: str) -> bool {
+    if op == "&&" || op == "||" {
+        return other == op
+    }
+    return is_arithmetic(op) && is_arithmetic(other)
+}
+
+/// How many operators of the same chain are below on the left.
+fn chain_length(op: str, left: Expr) -> int {
+    var n = 0
+    var at = left.clone()
+    for {
+        var next: ?Expr = none
+        match at.kind {
+            Binary(other, l, r) => {
+                if chains_with(op, other) {
+                    next = l.clone()
+                }
+            }
+            _ => {}
+        }
+        if let l = next {
+            at = l
+            n += 1
+        } else {
+            return n
+        }
+    }
+}
+
+/// `a + b + c + ...` (or a long `&&` or `||`) as one statement per operator,
+/// in the order the nested form evaluates. None when it has to stay nested: a
+/// chain of strings whose operands may change one another.
+fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> ?str {
+    let ty = untrusted_inner(g.info.ty(left))
+    var ops: []str = [op]
+    var operands: []Expr = [right.clone()]
+    var first = left.clone()
+    for {
+        var next: ?Expr = none
+        match first.kind {
+            Binary(other, l, r) => {
+                if chains_with(op, other) {
+                    ops.push(other)
+                    operands.push(r.clone())
+                    next = l.clone()
+                }
+            }
+            _ => {}
+        }
+        if let l = next {
+            first = l
+        } else {
+            break
+        }
+    }
+    let n = operands.len()
+    let acc = g.fresh("t_chain")
+    var parts: []str = []
+    if is_str(ty) {
+        if has_effects(first) {
+            return none
+        }
+        for x in operands {
+            if has_effects(x) {
+                return none
+            }
+        }
+        parts.push("lu_str {acc}[{n + 1}];")
+        parts.push("{acc}[0] = {g.borrowed(first)};")
+        for i in 0..n {
+            let c = g.borrowed(operands[n - 1 - i])
+            parts.push("{acc}[{i + 1}] = {c};")
+        }
+        parts.push("lu_str_join({n + 1}, {acc});")
+    } else {
+        let start = g.expr(first)
+        parts.push("{c_type(ty)} {acc} = {start};")
+        for i in 0..n {
+            let o = ops[n - 1 - i]
+            let c = g.expr(operands[n - 1 - i])
+            if o == "&&" || o == "||" {
+                parts.push("{acc} = {acc} {o} ({c});")
+            } else {
+                parts.push("{acc} = {c_arith(o, ty, acc, c, line)};")
+                if g.unwinds() && !is_float(ty) {
+                    parts.push(g.leave_if_panicking())
+                }
+            }
+        }
+        parts.push("{acc};")
+    }
+    return "(\{ {parts.join(" ")} \})"
 }
 
 fn (g: Gen) as_str(e: Expr, c: str) -> str {

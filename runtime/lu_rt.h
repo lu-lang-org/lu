@@ -8195,6 +8195,56 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
 }
 #undef msg
 
+/* -------------------------------------------------------------- main stack */
+
+/*
+ * `const LU_MAIN_STACK_MB = n` in a program asks for `main` to run with a
+ * stack of n MiB (the compiler does: its passes recurse as deep as the source
+ * nests). The stack of the process's first thread cannot be grown portably, so
+ * `main` runs on a thread of its own. The memory is only reserved, and only
+ * what is used is committed; if it cannot be reserved, a smaller one is tried.
+ */
+#ifndef __wasm__
+#include <sys/resource.h>
+
+static int (*lu_main_body)(void);
+static void *lu_main_thread(void *code) { *(int *)code = lu_main_body(); return NULL; }
+
+/* The programs it starts (for the compiler, the C compiler) recurse too: they
+ * get the same limit, for their first thread, up to 64 MiB. */
+static void lu_raise_child_stack(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return;
+    rlim_t wanted = (rlim_t)64 << 20;
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < wanted) wanted = limit.rlim_max;
+    if (limit.rlim_cur >= wanted) return;
+    limit.rlim_cur = wanted;
+    (void)setrlimit(RLIMIT_STACK, &limit);
+}
+#endif
+
+static inline int lu_main_on_stack(int (*body)(void), size_t megabytes) {
+#ifndef __wasm__
+    lu_main_body = body;
+    lu_raise_child_stack();
+    for (size_t mb = megabytes; mb >= 16; mb /= 2) {
+        pthread_attr_t attr;
+        pthread_t thread;
+        int code = 0;
+        if (pthread_attr_init(&attr) != 0) break;
+        bool started = pthread_attr_setstacksize(&attr, mb << 20) == 0 && pthread_create(&thread, &attr, lu_main_thread, &code) == 0;
+        pthread_attr_destroy(&attr);
+        if (started) {
+            pthread_join(thread, NULL);
+            return code;
+        }
+    }
+#else
+    (void)megabytes; /* the module's stack is set when it is linked */
+#endif
+    return body();
+}
+
 /* The message is in a buffer that is freed unless it is handed out. */
 static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {
     lu_buf msg = {0};

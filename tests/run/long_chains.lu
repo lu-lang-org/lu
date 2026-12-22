@@ -1,0 +1,38 @@
+// Long chains of operators (past what stays nested in the C) evaluate in the
+// same order and give the same results, also when an operand has effects.
+fn say(x: int) -> int {
+    print("say {x}")
+    return x
+}
+
+fn yes(n: int) -> bool {
+    print("yes {n}")
+    return true
+}
+
+fn main() {
+    let one = 1
+    let s = "ab"
+    let t = true
+    let sum = one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + say(2) * 3 - one + one + one % 2 + one + one + one + one + say(5)
+    print("{sum}")
+    let joined = s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + s + "c"
+    print("{joined.len()} {joined.ends_with("abc")}")
+    let all = t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && t && yes(1) && !t && yes(2)
+    print("{all}")
+    let any = !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || !t || yes(3) || yes(4)
+    print("{any}")
+    let half = 0.5
+    let f = half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half + half
+    print("{f}")
+    let over = spawn {
+        var zero = 0
+        return one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one + one / zero + say(9)
+    }
+    let v = over.join() or e {
+        let parts = e.message().split(" (at ")
+        print(parts[0])
+        0
+    }
+    print("{v}")
+}

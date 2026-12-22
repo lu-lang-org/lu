@@ -2672,6 +2672,9 @@ Built today: `run`, `build`, `check`, `test`, `fmt`, `caps`, `emit-c`, `emit-js`
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
 
+- **Nesting.** Code may nest at most 4000 levels deep (parentheses, blocks, types; each operator of a chain, `.method()` of a chain and `else if` adds one). Deeper is a compile error, not a crash of the compiler.
+- **The stack of `main`.** A program may declare `const LU_MAIN_STACK_MB = n` to run `main` with a stack of `n` MiB (native builds; on a thread of its own, with a smaller stack if that much cannot be reserved). The compiler does, since its passes recurse along the source.
+
 #### Testing
 
 A test is a function marked `test fn`. It takes no parameters and returns nothing or `!`; it may have a `uses` clause, which limits what the test can touch like any other function's. It cannot be named `main`, and only `lu test` can call it or name it (anywhere else the compiler reports "is a test function").

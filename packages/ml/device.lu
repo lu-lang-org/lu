@@ -1,0 +1,113 @@
+// packages/ml/device.lu: compute device and data-type abstractions for Lu ML.
+// Supports CPU (Accelerate / OpenBLAS via dlopen + pure-Lu fallback),
+// NVIDIA CUDA (libcuda + libcublas + libnvrtc via dlopen), and Apple Metal.
+
+import "std/ffi"
+
+/// Target compute device kind.
+enum DeviceKind {
+    Cpu
+    Cuda
+    Metal
+}
+
+/// Element precision / storage representation.
+enum DType {
+    F32
+    F16
+    Bf16
+}
+
+/// A live compute device handle. Cloning shares the underlying BLAS/CUDA/Metal context
+/// via `Shared[...]` with deterministic RAII cleanup on `drop`.
+struct Device {
+    kind: DeviceKind
+    name: str
+    blas_lib: ?Shared[Library]
+    blas_sgemm: u64
+    cuda: ?Shared[CudaContext]
+    metal: ?Shared[MetalContext]
+}
+
+/// Returns a CPU device, auto-detecting Accelerate (macOS) or OpenBLAS (Linux) via `dlopen`.
+/// Falls back cleanly to pure-Lu tiled matmul when no system BLAS is present.
+pub fn device_cpu() -> Device {
+    let blas = cpu_probe_blas()
+    return Device{
+        kind: DeviceKind.Cpu,
+        name: blas.label,
+        blas_lib: blas.lib,
+        blas_sgemm: blas.sgemm,
+        cuda: none,
+        metal: none
+    }
+}
+
+/// Initializes an NVIDIA CUDA device (`ordinal` = 0, 1, ...) via dynamic loading of
+/// `libcuda`, `libcublas`, and `libnvrtc` (zero build-time CUDA link flags).
+pub fn device_cuda(ordinal: int) -> Device! {
+    let ctx = cuda_init_device(ordinal)?
+    let name = ctx.name
+    let blas = cpu_probe_blas()
+    return Device{
+        kind: DeviceKind.Cuda,
+        name: name,
+        blas_lib: blas.lib,
+        blas_sgemm: blas.sgemm,
+        cuda: Shared(ctx),
+        metal: none
+    }
+}
+
+/// Initializes an Apple Silicon Metal device via dynamic loading of `Metal.framework`
+/// and `libobjc.A.dylib`, paired with Accelerate AMX BLAS on unified memory.
+pub fn device_metal() -> Device! {
+    let ctx = metal_init_device()?
+    let name = ctx.name
+    let blas = cpu_probe_blas()
+    return Device{
+        kind: DeviceKind.Metal,
+        name: name,
+        blas_lib: blas.lib,
+        blas_sgemm: blas.sgemm,
+        cuda: none,
+        metal: Shared(ctx)
+    }
+}
+
+/// Selects the fastest available compute device: CUDA -> Metal -> CPU (BLAS/pure Lu).
+pub fn device_auto() -> Device {
+    let cu = device_cuda(0) or err {
+        let mt = device_metal() or err {
+            return device_cpu()
+        }
+        return mt
+    }
+    return cu
+}
+
+/// Human-readable device description.
+fn (d: Device) description() -> str {
+    return d.name
+}
+
+/// Whether this device uses hardware BLAS acceleration on CPU/unified memory.
+fn (d: Device) has_blas() -> bool {
+    return d.blas_sgemm != 0
+}
+
+/// Whether this device is backed by an active NVIDIA CUDA context.
+fn (d: Device) is_cuda() -> bool {
+    return match d.kind {
+        Cuda => true
+        _ => false
+    }
+}
+
+/// Whether this device is backed by an active Apple Metal GPU context.
+fn (d: Device) is_metal() -> bool {
+    return match d.kind {
+        Metal => true
+        _ => false
+    }
+}

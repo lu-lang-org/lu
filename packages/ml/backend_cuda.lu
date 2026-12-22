@@ -1,0 +1,298 @@
+// packages/ml/backend_cuda.lu: pure-Lu NVIDIA CUDA Driver API + cuBLAS + NVRTC backend.
+// Loaded dynamically via `std/ffi` (`dlopen`), requiring ZERO build-time CUDA headers or
+// `-lcuda`/`-lcublas` linker flags. Compiles minimal PTX kernels at runtime via NVRTC.
+
+import "std/ffi"
+
+const CUDA_ELEMENTWISE_SRC = "extern \"C\" \{\n__global__ void lu_add(const float* a, const float* b, float* c, int n) \{\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < n) c[i] = a[i] + b[i];\n\}\n__global__ void lu_mul(const float* a, const float* b, float* c, int n) \{\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < n) c[i] = a[i] * b[i];\n\}\n__global__ void lu_scale(const float* a, float s, float* c, int n) \{\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < n) c[i] = a[i] * s;\n\}\n__global__ void lu_silu(const float* a, float* c, int n) \{\n    int i = blockIdx.x * blockDim.x + threadIdx.x;\n    if (i < n) \{ float x = a[i]; c[i] = x / (1.0f + expf(-x)); \}\n\}\n\}\n"
+
+/// Live NVIDIA CUDA Driver + cuBLAS + NVRTC handles with deterministic RAII `drop`.
+struct CudaContext {
+    name: str
+    ordinal: int
+    cuda_lib: Library
+    cublas_lib: ?Library
+    nvrtc_lib: ?Library
+    ctx: u64
+    cublas_handle: u64
+    module_handle: u64
+    // Resolved CUDA Driver API symbols
+    cu_ctx_destroy: u64
+    cu_mem_alloc: u64
+    cu_mem_free: u64
+    cu_memcpy_htod: u64
+    cu_memcpy_dtoh: u64
+    cu_ctx_sync: u64
+    cu_module_unload: u64
+    cu_launch_kernel: u64
+    // Resolved cuBLAS symbols
+    cublas_destroy: u64
+    cublas_sgemm: u64
+    // Compiled PTX kernel functions
+    fn_add: u64
+    fn_mul: u64
+    fn_scale: u64
+    fn_silu: u64
+}
+
+fn (c: mut CudaContext) drop() {
+    if c.cublas_handle != 0 && c.cublas_destroy != 0 {
+        let _ = ffi.call(c.cublas_destroy, [c.cublas_handle]) or err { 0 }
+        c.cublas_handle = 0
+    }
+    if c.module_handle != 0 && c.cu_module_unload != 0 {
+        let _ = ffi.call(c.cu_module_unload, [c.module_handle]) or err { 0 }
+        c.module_handle = 0
+    }
+    if c.ctx != 0 && c.cu_ctx_destroy != 0 {
+        let _ = ffi.call(c.cu_ctx_destroy, [c.ctx]) or err { 0 }
+        c.ctx = 0
+    }
+}
+
+fn cuda_open_any(candidates: []str) -> Library! {
+    for p in candidates {
+        let lib = ffi.open(p) or err {
+            continue
+        }
+        return lib
+    }
+    return error("CUDA shared library not found")
+}
+
+/// Dynamically initializes NVIDIA CUDA Driver API, cuBLAS, and NVRTC PTX kernels.
+fn cuda_init_device(ordinal: int) -> CudaContext! {
+    let cuda_lib = cuda_open_any(["libcuda.so.1", "libcuda.so", "/usr/lib/x86_64-linux-gnu/libcuda.so.1", "/usr/lib/aarch64-linux-gnu/libcuda.so.1"]) or err {
+        return error("CUDA driver (libcuda) not available on this host")
+    }
+    let cu_init = cuda_lib.sym("cuInit")?
+    let cu_dev_get = cuda_lib.sym("cuDeviceGet")?
+    let cu_dev_name = cuda_lib.sym("cuDeviceGetName")?
+    let cu_ctx_create = cuda_lib.sym("cuCtxCreate_v2")?
+    let cu_ctx_destroy = cuda_lib.sym("cuCtxDestroy_v2")?
+    let cu_mem_alloc = cuda_lib.sym("cuMemAlloc_v2")?
+    let cu_mem_free = cuda_lib.sym("cuMemFree_v2")?
+    let cu_memcpy_htod = cuda_lib.sym("cuMemcpyHtoD_v2")?
+    let cu_memcpy_dtoh = cuda_lib.sym("cuMemcpyDtoH_v2")?
+    let cu_ctx_sync = cuda_lib.sym("cuCtxSynchronize")?
+    let cu_mod_load = cuda_lib.sym("cuModuleLoadData")?
+    let cu_mod_unload = cuda_lib.sym("cuModuleUnload")?
+    let cu_mod_fn = cuda_lib.sym("cuModuleGetFunction")?
+    let cu_launch = cuda_lib.sym("cuLaunchKernel")?
+
+    let rc_init = ffi.call(cu_init, [0])?
+    if rc_init != 0 {
+        return error("cuInit failed with code {rc_init}")
+    }
+
+    let dev_out = ffi.alloc(16)?
+    let rc_dev = ffi.call(cu_dev_get, [dev_out.addr(), ordinal as u64])?
+    if rc_dev != 0 {
+        return error("cuDeviceGet({ordinal}) failed with code {rc_dev}")
+    }
+    let dev_id = ffi.read_u64(dev_out.addr()) % 4294967296
+
+    let name_buf = ffi.alloc(256)?
+    let _ = ffi.call(cu_dev_name, [name_buf.addr(), 255, dev_id])?
+    let dev_name = ffi.read_cstr(name_buf.addr())
+
+    let ctx_out = ffi.alloc(16)?
+    let rc_ctx = ffi.call(cu_ctx_create, [ctx_out.addr(), 0, dev_id])?
+    if rc_ctx != 0 {
+        return error("cuCtxCreate_v2 failed with code {rc_ctx}")
+    }
+    let ctx_handle = ffi.read_u64(ctx_out.addr())
+
+    // Optional cuBLAS for hardware-accelerated GPU GEMM
+    var cublas_lib: ?Library = none
+    var cublas_handle: u64 = 0
+    var cublas_destroy: u64 = 0
+    var cublas_sgemm: u64 = 0
+    let cb = cuda_open_any(["libcublas.so.12", "libcublas.so.11", "libcublas.so"]) or err {
+        Library{ handle: 0 }
+    }
+    if cb.raw() != 0 {
+        let cb_create = cb.sym("cublasCreate_v2") or err { 0 }
+        let cb_dest = cb.sym("cublasDestroy_v2") or err { 0 }
+        let cb_sg = cb.sym("cublasSgemm_v2") or err { 0 }
+        if cb_create != 0 && cb_dest != 0 && cb_sg != 0 {
+            let hbuf = ffi.alloc(16)?
+            let rc_cb = ffi.call(cb_create, [hbuf.addr()]) or err { 1 }
+            if rc_cb == 0 {
+                cublas_handle = ffi.read_u64(hbuf.addr())
+                cublas_destroy = cb_dest
+                cublas_sgemm = cb_sg
+            }
+        }
+        cublas_lib = cb
+    }
+
+    // Optional NVRTC for runtime PTX kernel compilation (zero nvcc build dependency)
+    var nvrtc_lib: ?Library = none
+    var module_handle: u64 = 0
+    var fn_add: u64 = 0
+    var fn_mul: u64 = 0
+    var fn_scale: u64 = 0
+    var fn_silu: u64 = 0
+    let nv = cuda_open_any(["libnvrtc.so.12", "libnvrtc.so.11.2", "libnvrtc.so"]) or err {
+        Library{ handle: 0 }
+    }
+    if nv.raw() != 0 {
+        let mk = nv.sym("nvrtcCreateProgram") or err { 0 }
+        let comp = nv.sym("nvrtcCompileProgram") or err { 0 }
+        let ptx_sz = nv.sym("nvrtcGetPTXSize") or err { 0 }
+        let ptx_get = nv.sym("nvrtcGetPTX") or err { 0 }
+        let dest = nv.sym("nvrtcDestroyProgram") or err { 0 }
+        if mk != 0 && comp != 0 && ptx_sz != 0 && ptx_get != 0 {
+            let prog_out = ffi.alloc(16)?
+            let src_b = ml_cstr_bytes(CUDA_ELEMENTWISE_SRC)
+            let fname_b = ml_cstr_bytes("lu_kernels.cu")
+            let rc_mk = ffi.call(mk, [prog_out.addr(), ffi.bytes_ptr(src_b), ffi.bytes_ptr(fname_b), 0, 0, 0]) or err { 1 }
+            if rc_mk == 0 {
+                let prog = ffi.read_u64(prog_out.addr())
+                let rc_c = ffi.call(comp, [prog, 0, 0]) or err { 1 }
+                if rc_c == 0 {
+                    let sz_buf = ffi.alloc(16)?
+                    let rc_sz = ffi.call(ptx_sz, [prog, sz_buf.addr()]) or err { 1 }
+                    if rc_sz == 0 {
+                        let plen = ffi.read_u64(sz_buf.addr()) as int
+                        if plen > 0 {
+                            let ptx_buf = ffi.alloc(plen + 1)?
+                            let rc_g = ffi.call(ptx_get, [prog, ptx_buf.addr()]) or err { 1 }
+                            if rc_g == 0 {
+                                let mod_out = ffi.alloc(16)?
+                                let rc_m = ffi.call(cu_mod_load, [mod_out.addr(), ptx_buf.addr()]) or err { 1 }
+                                if rc_m == 0 {
+                                    module_handle = ffi.read_u64(mod_out.addr())
+                                    let f_out = ffi.alloc(16)?
+                                    let n_add = ml_cstr_bytes("lu_add")
+                                    if (ffi.call(cu_mod_fn, [f_out.addr(), module_handle, ffi.bytes_ptr(n_add)]) or err { 1 }) == 0 {
+                                        fn_add = ffi.read_u64(f_out.addr())
+                                    }
+                                    let n_mul = ml_cstr_bytes("lu_mul")
+                                    if (ffi.call(cu_mod_fn, [f_out.addr(), module_handle, ffi.bytes_ptr(n_mul)]) or err { 1 }) == 0 {
+                                        fn_mul = ffi.read_u64(f_out.addr())
+                                    }
+                                    let n_sc = ml_cstr_bytes("lu_scale")
+                                    if (ffi.call(cu_mod_fn, [f_out.addr(), module_handle, ffi.bytes_ptr(n_sc)]) or err { 1 }) == 0 {
+                                        fn_scale = ffi.read_u64(f_out.addr())
+                                    }
+                                    let n_si = ml_cstr_bytes("lu_silu")
+                                    if (ffi.call(cu_mod_fn, [f_out.addr(), module_handle, ffi.bytes_ptr(n_si)]) or err { 1 }) == 0 {
+                                        fn_silu = ffi.read_u64(f_out.addr())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if dest != 0 {
+                    let _ = ffi.call(dest, [prog_out.addr()]) or err { 0 }
+                }
+            }
+        }
+        nvrtc_lib = nv
+    }
+
+    return CudaContext{
+        name: "CUDA:{ordinal} ({dev_name})",
+        ordinal: ordinal,
+        cuda_lib: cuda_lib,
+        cublas_lib: cublas_lib,
+        nvrtc_lib: nvrtc_lib,
+        ctx: ctx_handle,
+        cublas_handle: cublas_handle,
+        module_handle: module_handle,
+        cu_ctx_destroy: cu_ctx_destroy,
+        cu_mem_alloc: cu_mem_alloc,
+        cu_mem_free: cu_mem_free,
+        cu_memcpy_htod: cu_memcpy_htod,
+        cu_memcpy_dtoh: cu_memcpy_dtoh,
+        cu_ctx_sync: cu_ctx_sync,
+        cu_module_unload: cu_mod_unload,
+        cu_launch_kernel: cu_launch,
+        cublas_destroy: cublas_destroy,
+        cublas_sgemm: cublas_sgemm,
+        fn_add: fn_add,
+        fn_mul: fn_mul,
+        fn_scale: fn_scale,
+        fn_silu: fn_silu
+    }
+}
+
+/// Allocates `bytes` of VRAM on the CUDA device and uploads `host_ptr`.
+fn cuda_upload_f32(ctx: CudaContext, data: []f32) -> u64! {
+    let bytes = (data.len() * 4) as u64
+    if bytes == 0 {
+        return 0
+    }
+    let ptr_out = ffi.alloc(16)?
+    let rc_a = ffi.call(ctx.cu_mem_alloc, [ptr_out.addr(), bytes])?
+    if rc_a != 0 {
+        return error("cuMemAlloc_v2 failed with code {rc_a}")
+    }
+    let dptr = ffi.read_u64(ptr_out.addr())
+    let rc_c = ffi.call(ctx.cu_memcpy_htod, [dptr, ffi.f32_ptr(data), bytes])?
+    if rc_c != 0 {
+        let _ = ffi.call(ctx.cu_mem_free, [dptr]) or err { 0 }
+        return error("cuMemcpyHtoD_v2 failed with code {rc_c}")
+    }
+    return dptr
+}
+
+/// Downloads `count` FP32 elements from CUDA VRAM back to host `[]f32`.
+fn cuda_download_f32(ctx: CudaContext, dptr: u64, count: int) -> []f32! {
+    var out: []f32 = []
+    for _ in 0..count {
+        out.push(0.0)
+    }
+    if count == 0 || dptr == 0 {
+        return out
+    }
+    let rc = ffi.call(ctx.cu_memcpy_dtoh, [ffi.f32_ptr(out), dptr, (count * 4) as u64])?
+    if rc != 0 {
+        return error("cuMemcpyDtoH_v2 failed with code {rc}")
+    }
+    return out
+}
+
+/// Executes row-major C(m, n) = A(m, k) @ B(k, n) on NVIDIA GPU via `cublasSgemm_v2`.
+/// Uses the standard column-major identity: C^T(n, m) = B^T(n, k) @ A^T(k, m).
+fn cuda_matmul_2d(ctx: CudaContext, a_dptr: u64, b_dptr: u64, m: int, n: int, k: int) -> u64! {
+    if ctx.cublas_handle == 0 || ctx.cublas_sgemm == 0 {
+        return error("cuBLAS not available on this CUDA host")
+    }
+    let c_bytes = (m * n * 4) as u64
+    let ptr_out = ffi.alloc(16)?
+    let rc_a = ffi.call(ctx.cu_mem_alloc, [ptr_out.addr(), c_bytes])?
+    if rc_a != 0 {
+        return error("cuMemAlloc_v2 for matmul output failed: {rc_a}")
+    }
+    let c_dptr = ffi.read_u64(ptr_out.addr())
+    let scalars = ffi.alloc(16)?
+    ffi.write_f32(scalars.addr(), 1.0)
+    ffi.write_f32(scalars.addr() + 4, 0.0)
+    // cublasSgemm_v2(handle, CUBLAS_OP_N=0, CUBLAS_OP_N=0, n, m, k, &alpha, B, n, A, k, &beta, C, n)
+    let rc_g = ffi.call(ctx.cublas_sgemm, [
+        ctx.cublas_handle,
+        0,
+        0,
+        n as u64,
+        m as u64,
+        k as u64,
+        scalars.addr(),
+        b_dptr,
+        n as u64,
+        a_dptr,
+        k as u64,
+        scalars.addr() + 4,
+        c_dptr,
+        n as u64
+    ])?
+    if rc_g != 0 {
+        let _ = ffi.call(ctx.cu_mem_free, [c_dptr]) or err { 0 }
+        return error("cublasSgemm_v2 failed with code {rc_g}")
+    }
+    let _ = ffi.call(ctx.cu_ctx_sync, [])?
+    return c_dptr
+}

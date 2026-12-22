@@ -1,0 +1,953 @@
+// packages/ml/tensor.lu: core Tensor with Shared[TensorStorage] RAII, strides,
+// O(1) zero-copy views (reshape, transpose, narrow, squeeze, unsqueeze),
+// NumPy-style broadcasting, and ~15 minimal compute primitives.
+
+import "std/ffi"
+import "std/mem"
+
+/// Reference-counted backing storage for a `Tensor`. When the last view drops,
+/// any owned CUDA VRAM or Metal `MTLBuffer` is released deterministically via `drop`.
+struct TensorStorage {
+    data: []f32
+    cuda_ptr: u64
+    cuda_free_sym: u64
+    metal_buf: u64
+    objc_msg_send: u64
+    sel_release: u64
+}
+
+fn (s: mut TensorStorage) drop() {
+    if s.cuda_ptr != 0 && s.cuda_free_sym != 0 {
+        let _ = ffi.call(s.cuda_free_sym, [s.cuda_ptr]) or err { 0 }
+        s.cuda_ptr = 0
+    }
+    if s.metal_buf != 0 && s.objc_msg_send != 0 && s.sel_release != 0 {
+        let _ = ffi.call(s.objc_msg_send, [s.metal_buf, s.sel_release]) or err { 0 }
+        s.metal_buf = 0
+    }
+}
+
+/// An N-dimensional tensor backed by shared RAII storage with explicit shape, strides,
+/// byte/element offset, dtype, and compute device.
+struct Tensor {
+    storage: Shared[TensorStorage]
+    shape: []int
+    strides: []int
+    offset: int
+    dtype: DType
+    dev: Device
+}
+
+// ------------------------------------------------------------------ shape & stride helpers
+
+fn shape_numel(shape: []int) -> int! {
+    var total = 1
+    for d in shape {
+        if d < 0 {
+            return error("tensor dimension cannot be negative: {d}")
+        }
+        total = total * d
+    }
+    return total
+}
+
+fn contiguous_strides(shape: []int) -> []int {
+    let n = shape.len()
+    var st: []int = []
+    for _ in 0..n {
+        st.push(1)
+    }
+    var stride = 1
+    var i = n - 1
+    for i >= 0 {
+        st[i] = stride
+        stride = stride * shape[i]
+        i -= 1
+    }
+    return st
+}
+
+fn tensor_from_storage(data: own []f32, shape: []int, dtype: DType, dev: Device) -> Tensor! {
+    var cuda_ptr: u64 = 0
+    var cuda_free: u64 = 0
+    var metal_buf: u64 = 0
+    var objc_send: u64 = 0
+    var sel_rel: u64 = 0
+
+    if dev.is_cuda() {
+        if let cshared = dev.cuda {
+            let uploaded = cshared.with(fn(c: CudaContext) -> u64! {
+                return cuda_upload_f32(c, data)
+            })?
+            cuda_ptr = uploaded
+            cuda_free = cshared.with(fn(c: CudaContext) -> u64 { return c.cu_mem_free })
+        }
+    } else if dev.is_metal() {
+        if let mshared = dev.metal {
+            let mbuf = mshared.with(fn(m: MetalContext) -> u64! {
+                return metal_alloc_buffer_f32(m, data)
+            })?
+            metal_buf = mbuf
+            objc_send = mshared.with(fn(m: MetalContext) -> u64 { return m.objc_msg_send })
+            sel_rel = mshared.with(fn(m: MetalContext) -> u64 { return m.sel_release })
+        }
+    }
+
+    let st = TensorStorage{
+        data: data,
+        cuda_ptr: cuda_ptr,
+        cuda_free_sym: cuda_free,
+        metal_buf: metal_buf,
+        objc_msg_send: objc_send,
+        sel_release: sel_rel
+    }
+    return Tensor{
+        storage: Shared(st),
+        shape: shape.clone(),
+        strides: contiguous_strides(shape),
+        offset: 0,
+        dtype: dtype,
+        dev: dev.clone()
+    }
+}
+
+// ------------------------------------------------------------------ constructors
+
+/// Creates a tensor filled with `val` of the given `shape` on `dev`.
+pub fn full(shape: []int, val: f32, dev: Device) -> Tensor! {
+    let n = shape_numel(shape)?
+    var data: []f32 = []
+    for _ in 0..n {
+        data.push(val)
+    }
+    return tensor_from_storage(data, shape, DType.F32, dev)
+}
+
+/// Creates a zero-initialized FP32 tensor of `shape` on `dev`.
+pub fn zeros(shape: []int, dev: Device) -> Tensor! {
+    return full(shape, 0.0, dev)
+}
+
+/// Creates a ones-initialized FP32 tensor of `shape` on `dev`.
+pub fn ones(shape: []int, dev: Device) -> Tensor! {
+    return full(shape, 1.0, dev)
+}
+
+/// Creates a tensor from dense row-major FP32 `data` and `shape`.
+pub fn from_f32(data: []f32, shape: []int, dev: Device) -> Tensor! {
+    let n = shape_numel(shape)?
+    if data.len() != n {
+        return error("from_f32: data length {data.len()} does not match shape elements {n}")
+    }
+    return tensor_from_storage(data.clone(), shape, DType.F32, dev)
+}
+
+/// Creates a tensor by bulk-decoding IEEE-754 `f16` bits (`[]u16`) into compute storage.
+pub fn from_f16_bits(bits: []u16, shape: []int, dev: Device) -> Tensor! {
+    let n = shape_numel(shape)?
+    if bits.len() != n {
+        return error("from_f16_bits: length {bits.len()} does not match shape elements {n}")
+    }
+    let data = mem.f16_slice_to_f32(bits)
+    return tensor_from_storage(data, shape, DType.F16, dev)
+}
+
+/// Creates a tensor by bulk-decoding `bf16` bits (`[]u16`) into compute storage.
+pub fn from_bf16_bits(bits: []u16, shape: []int, dev: Device) -> Tensor! {
+    let n = shape_numel(shape)?
+    if bits.len() != n {
+        return error("from_bf16_bits: length {bits.len()} does not match shape elements {n}")
+    }
+    let data = mem.bf16_slice_to_f32(bits)
+    return tensor_from_storage(data, shape, DType.Bf16, dev)
+}
+
+/// Creates a 1D tensor `[0, 1, ..., n-1]` as `f32`.
+pub fn arange(n: int, dev: Device) -> Tensor! {
+    if n < 0 {
+        return error("arange: negative length {n}")
+    }
+    var data: []f32 = []
+    for i in 0..n {
+        data.push(i as f32)
+    }
+    return tensor_from_storage(data, [n], DType.F32, dev)
+}
+
+// ------------------------------------------------------------------ metadata & O(1) views
+
+fn (t: Tensor) ndim() -> int {
+    return t.shape.len()
+}
+
+fn (t: Tensor) numel() -> int {
+    var total = 1
+    for d in t.shape {
+        total = total * d
+    }
+    return total
+}
+
+fn (t: Tensor) dim(idx: int) -> int! {
+    let r = t.shape.len()
+    let d = if idx < 0 { r + idx } else { idx }
+    if d < 0 || d >= r {
+        return error("dim {idx} out of range for rank {r}")
+    }
+    return t.shape[d]
+}
+
+fn (t: Tensor) is_contiguous() -> bool {
+    var expected = 1
+    var i = t.shape.len() - 1
+    for i >= 0 {
+        if t.shape[i] != 1 {
+            if t.strides[i] != expected {
+                return false
+            }
+            expected = expected * t.shape[i]
+        }
+        i -= 1
+    }
+    return true
+}
+
+/// Converts any strided/offset view into a dense row-major contiguous tensor.
+fn (t: Tensor) contiguous() -> Tensor! {
+    if t.is_contiguous() && t.offset == 0 {
+        return t.clone()
+    }
+    let flat = t.to_vec_f32()?
+    return tensor_from_storage(flat, t.shape, t.dtype, t.dev)
+}
+
+/// Extracts all tensor elements in dense row-major `[]f32` order.
+fn (t: Tensor) to_vec_f32() -> []f32! {
+    let n = t.numel()
+    if n == 0 {
+        return []
+    }
+    // Fast path: contiguous view at offset 0 on CPU/Metal
+    if t.is_contiguous() && t.offset == 0 && !t.dev.is_cuda() {
+        return t.storage.with(fn(s: TensorStorage) -> []f32 {
+            if s.data.len() == n {
+                return s.data.clone()
+            }
+            return s.data[0..n]
+        })
+    }
+    // Pull flat host backing slice (downloading from CUDA if needed)
+    let base_data = if t.dev.is_cuda() {
+        let cptr = t.storage.with(fn(s: TensorStorage) -> u64 { return s.cuda_ptr })
+        let full_len = t.storage.with(fn(s: TensorStorage) -> int { return s.data.len() })
+        if let cshared = t.dev.cuda {
+            cshared.with(fn(c: CudaContext) -> []f32! {
+                return cuda_download_f32(c, cptr, full_len)
+            })?
+        } else {
+            t.storage.with(fn(s: TensorStorage) -> []f32 { return s.data.clone() })
+        }
+    } else {
+        t.storage.with(fn(s: TensorStorage) -> []f32 { return s.data.clone() })
+    }
+
+    if t.is_contiguous() {
+        return base_data[t.offset..t.offset + n]
+    }
+    let rank = t.shape.len()
+    var coords: []int = []
+    for _ in 0..rank {
+        coords.push(0)
+    }
+    var out: []f32 = []
+    var idx = t.offset
+    for _ in 0..n {
+        out.push(base_data[idx])
+        var d = rank - 1
+        for d >= 0 {
+            coords[d] = coords[d] + 1
+            idx = idx + t.strides[d]
+            if coords[d] < t.shape[d] {
+                break
+            }
+            idx = idx - coords[d] * t.strides[d]
+            coords[d] = 0
+            d -= 1
+        }
+    }
+    return out
+}
+
+/// Transfers this tensor to `target` device (CPU, Metal, or CUDA).
+fn (t: Tensor) to_device(target: Device) -> Tensor! {
+    let data = t.to_vec_f32()?
+    return tensor_from_storage(data, t.shape, t.dtype, target)
+}
+
+/// O(1) zero-copy reshape when contiguous (supports one `-1` inferred dimension).
+fn (t: Tensor) reshape(new_shape: []int) -> Tensor! {
+    let total = t.numel()
+    var inferred = -1
+    var known = 1
+    var resolved: []int = []
+    for i in 0..new_shape.len() {
+        let d = new_shape[i]
+        if d == -1 {
+            if inferred >= 0 {
+                return error("reshape: at most one dimension may be -1")
+            }
+            inferred = i
+            resolved.push(1)
+        } else if d < 0 {
+            return error("reshape: invalid dimension {d}")
+        } else {
+            known = known * d
+            resolved.push(d)
+        }
+    }
+    if inferred >= 0 {
+        if known == 0 || total % known != 0 {
+            return error("reshape: cannot infer dimension for {total} elements")
+        }
+        resolved[inferred] = total / known
+    } else if known != total {
+        return error("reshape: cannot reshape {total} elements into {known}")
+    }
+    if t.is_contiguous() {
+        return Tensor{
+            storage: t.storage.clone(),
+            shape: resolved.clone(),
+            strides: contiguous_strides(resolved),
+            offset: t.offset,
+            dtype: t.dtype,
+            dev: t.dev.clone()
+        }
+    }
+    let dense = t.contiguous()?
+    return Tensor{
+        storage: dense.storage.clone(),
+        shape: resolved.clone(),
+        strides: contiguous_strides(resolved),
+        offset: 0,
+        dtype: dense.dtype,
+        dev: dense.dev.clone()
+    }
+}
+
+/// O(1) zero-copy swap of two axes `dim0` and `dim1`.
+fn (t: Tensor) transpose(dim0: int, dim1: int) -> Tensor! {
+    let r = t.shape.len()
+    let a = if dim0 < 0 { r + dim0 } else { dim0 }
+    let b = if dim1 < 0 { r + dim1 } else { dim1 }
+    if a < 0 || a >= r || b < 0 || b >= r {
+        return error("transpose: dims ({dim0}, {dim1}) out of range for rank {r}")
+    }
+    var ns = t.shape.clone()
+    var nst = t.strides.clone()
+    let tmp_s = ns[a]
+    ns[a] = ns[b]
+    ns[b] = tmp_s
+    let tmp_st = nst[a]
+    nst[a] = nst[b]
+    nst[b] = tmp_st
+    return Tensor{
+        storage: t.storage.clone(),
+        shape: ns,
+        strides: nst,
+        offset: t.offset,
+        dtype: t.dtype,
+        dev: t.dev.clone()
+    }
+}
+
+/// O(1) zero-copy 2D transpose shorthand.
+fn (t: Tensor) t() -> Tensor! {
+    if t.shape.len() < 2 {
+        return error("t(): requires rank >= 2, got {t.shape.len()}")
+    }
+    return t.transpose(t.shape.len() - 2, t.shape.len() - 1)
+}
+
+/// O(1) zero-copy slice along `dim` starting at `start` with length `len`.
+fn (t: Tensor) narrow(dim: int, start: int, len: int) -> Tensor! {
+    let r = t.shape.len()
+    let d = if dim < 0 { r + dim } else { dim }
+    if d < 0 || d >= r {
+        return error("narrow: dim {dim} out of range for rank {r}")
+    }
+    if start < 0 || len < 0 || start + len > t.shape[d] {
+        return error("narrow: [{start}..{start + len}] out of bounds for dim size {t.shape[d]}")
+    }
+    var ns = t.shape.clone()
+    ns[d] = len
+    return Tensor{
+        storage: t.storage.clone(),
+        shape: ns,
+        strides: t.strides.clone(),
+        offset: t.offset + start * t.strides[d],
+        dtype: t.dtype,
+        dev: t.dev.clone()
+    }
+}
+
+/// O(1) zero-copy insertion of a size-1 axis at `dim`.
+fn (t: Tensor) unsqueeze(dim: int) -> Tensor! {
+    let r = t.shape.len()
+    let d = if dim < 0 { r + 1 + dim } else { dim }
+    if d < 0 || d > r {
+        return error("unsqueeze: dim {dim} out of range for rank {r}")
+    }
+    var ns: []int = []
+    var nst: []int = []
+    let new_stride = if d < r { t.shape[d] * t.strides[d] } else { 1 }
+    for i in 0..d {
+        ns.push(t.shape[i])
+        nst.push(t.strides[i])
+    }
+    ns.push(1)
+    nst.push(new_stride)
+    for i in d..r {
+        ns.push(t.shape[i])
+        nst.push(t.strides[i])
+    }
+    return Tensor{
+        storage: t.storage.clone(),
+        shape: ns,
+        strides: nst,
+        offset: t.offset,
+        dtype: t.dtype,
+        dev: t.dev.clone()
+    }
+}
+
+/// O(1) zero-copy removal of a size-1 axis at `dim`.
+fn (t: Tensor) squeeze(dim: int) -> Tensor! {
+    let r = t.shape.len()
+    let d = if dim < 0 { r + dim } else { dim }
+    if d < 0 || d >= r {
+        return error("squeeze: dim {dim} out of range for rank {r}")
+    }
+    if t.shape[d] != 1 {
+        return error("squeeze: dim {dim} has size {t.shape[d]}, expected 1")
+    }
+    var ns: []int = []
+    var nst: []int = []
+    for i in 0..r {
+        if i != d {
+            ns.push(t.shape[i])
+            nst.push(t.strides[i])
+        }
+    }
+    return Tensor{
+        storage: t.storage.clone(),
+        shape: ns,
+        strides: nst,
+        offset: t.offset,
+        dtype: t.dtype,
+        dev: t.dev.clone()
+    }
+}
+
+// ------------------------------------------------------------------ broadcasting binary ops
+
+struct BroadcastPlan {
+    out_shape: []int
+    a_strides: []int
+    b_strides: []int
+}
+
+fn plan_broadcast(a_shape: []int, a_strides: []int, b_shape: []int, b_strides: []int) -> BroadcastPlan! {
+    let ra = a_shape.len()
+    let rb = b_shape.len()
+    let r = if ra > rb { ra } else { rb }
+    var out_s: []int = []
+    var as_out: []int = []
+    var bs_out: []int = []
+    for _ in 0..r {
+        out_s.push(1)
+        as_out.push(0)
+        bs_out.push(0)
+    }
+    for i in 0..r {
+        let ia = ra - 1 - i
+        let ib = rb - 1 - i
+        let io = r - 1 - i
+        let da = if ia >= 0 { a_shape[ia] } else { 1 }
+        let db = if ib >= 0 { b_shape[ib] } else { 1 }
+        let sa = if ia >= 0 { a_strides[ia] } else { 0 }
+        let sb = if ib >= 0 { b_strides[ib] } else { 0 }
+        if da == db {
+            out_s[io] = da
+            as_out[io] = sa
+            bs_out[io] = sb
+        } else if da == 1 {
+            out_s[io] = db
+            as_out[io] = 0
+            bs_out[io] = sb
+        } else if db == 1 {
+            out_s[io] = da
+            as_out[io] = sa
+            bs_out[io] = 0
+        } else {
+            return error("broadcast error: incompatible dimensions {da} and {db}")
+        }
+    }
+    return BroadcastPlan{ out_shape: out_s, a_strides: as_out, b_strides: bs_out }
+}
+
+// op: 0=add, 1=sub, 2=mul, 3=div
+fn binary_op(a: Tensor, b: Tensor, op: int) -> Tensor! {
+    let ac = a.contiguous()?
+    let bc = b.contiguous()?
+    let plan = plan_broadcast(ac.shape, ac.strides, bc.shape, bc.strides)?
+    let total = shape_numel(plan.out_shape)?
+    let adata = ac.to_vec_f32()?
+    let bdata = bc.to_vec_f32()?
+    var out: []f32 = []
+
+    // Fast path: identical contiguous shapes
+    if adata.len() == total && bdata.len() == total {
+        for i in 0..total {
+            let x = adata[i]
+            let y = bdata[i]
+            if op == 0 {
+                out.push(x + y)
+            } else if op == 1 {
+                out.push(x - y)
+            } else if op == 2 {
+                out.push(x * y)
+            } else {
+                out.push(x / y)
+            }
+        }
+        return tensor_from_storage(out, plan.out_shape, a.dtype, a.dev)
+    }
+
+    let rank = plan.out_shape.len()
+    var coords: []int = []
+    for _ in 0..rank {
+        coords.push(0)
+    }
+    var ia = 0
+    var ib = 0
+    for _ in 0..total {
+        let x = adata[ia]
+        let y = bdata[ib]
+        if op == 0 {
+            out.push(x + y)
+        } else if op == 1 {
+            out.push(x - y)
+        } else if op == 2 {
+            out.push(x * y)
+        } else {
+            out.push(x / y)
+        }
+        var d = rank - 1
+        for d >= 0 {
+            coords[d] = coords[d] + 1
+            ia = ia + plan.a_strides[d]
+            ib = ib + plan.b_strides[d]
+            if coords[d] < plan.out_shape[d] {
+                break
+            }
+            ia = ia - coords[d] * plan.a_strides[d]
+            ib = ib - coords[d] * plan.b_strides[d]
+            coords[d] = 0
+            d -= 1
+        }
+    }
+    return tensor_from_storage(out, plan.out_shape, a.dtype, a.dev)
+}
+
+fn (t: Tensor) add(other: Tensor) -> Tensor! {
+    return binary_op(t, other, 0)
+}
+
+fn (t: Tensor) sub(other: Tensor) -> Tensor! {
+    return binary_op(t, other, 1)
+}
+
+fn (t: Tensor) mul(other: Tensor) -> Tensor! {
+    return binary_op(t, other, 2)
+}
+
+fn (t: Tensor) div(other: Tensor) -> Tensor! {
+    return binary_op(t, other, 3)
+}
+
+// ------------------------------------------------------------------ scalar & unary primitives
+
+fn (t: Tensor) scale(s: f32) -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(x * s)
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) add_scalar(s: f32) -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(x + s)
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) neg() -> Tensor! {
+    return t.scale(-1.0)
+}
+
+fn (t: Tensor) exp() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_exp_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) log() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_log_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) sqrt() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_sqrt_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) rsqrt(eps: f32) -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(1.0 / ml_sqrt_f32(x + eps))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) tanh() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_tanh_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) sin() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_sin_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) cos() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_cos_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+fn (t: Tensor) abs() -> Tensor! {
+    let src = t.to_vec_f32()?
+    var out: []f32 = []
+    for x in src {
+        out.push(ml_abs_f32(x))
+    }
+    return tensor_from_storage(out, t.shape, t.dtype, t.dev)
+}
+
+// ------------------------------------------------------------------ last-dim reductions
+
+/// Sums over the last dimension, preserving rank with trailing size `1`.
+fn (t: Tensor) sum_last() -> Tensor! {
+    let r = t.shape.len()
+    if r == 0 {
+        return error("sum_last: tensor has rank 0")
+    }
+    let last = t.shape[r - 1]
+    let src = t.to_vec_f32()?
+    let rows = if last > 0 { src.len() / last } else { 0 }
+    var out: []f32 = []
+    for row in 0..rows {
+        let base = row * last
+        var acc: f32 = 0.0
+        for j in 0..last {
+            acc = acc + src[base + j]
+        }
+        out.push(acc)
+    }
+    var ns = t.shape.clone()
+    ns[r - 1] = 1
+    return tensor_from_storage(out, ns, t.dtype, t.dev)
+}
+
+/// Mean over the last dimension, preserving rank with trailing size `1`.
+fn (t: Tensor) mean_last() -> Tensor! {
+    let r = t.shape.len()
+    if r == 0 || t.shape[r - 1] == 0 {
+        return error("mean_last: empty last dimension")
+    }
+    let inv = 1.0 / (t.shape[r - 1] as f32)
+    let s = t.sum_last()?
+    return s.scale(inv)
+}
+
+/// Maximum over the last dimension, preserving rank with trailing size `1`.
+fn (t: Tensor) max_last() -> Tensor! {
+    let r = t.shape.len()
+    if r == 0 || t.shape[r - 1] == 0 {
+        return error("max_last: empty last dimension")
+    }
+    let last = t.shape[r - 1]
+    let src = t.to_vec_f32()?
+    let rows = src.len() / last
+    var out: []f32 = []
+    for row in 0..rows {
+        let base = row * last
+        var mx = src[base]
+        for j in 1..last {
+            let v = src[base + j]
+            if v > mx {
+                mx = v
+            }
+        }
+        out.push(mx)
+    }
+    var ns = t.shape.clone()
+    ns[r - 1] = 1
+    return tensor_from_storage(out, ns, t.dtype, t.dev)
+}
+
+/// Argmax over the last dimension for each leading row.
+fn (t: Tensor) argmax_last() -> []int! {
+    let r = t.shape.len()
+    if r == 0 || t.shape[r - 1] == 0 {
+        return error("argmax_last: empty last dimension")
+    }
+    let last = t.shape[r - 1]
+    let src = t.to_vec_f32()?
+    let rows = src.len() / last
+    var out: []int = []
+    for row in 0..rows {
+        let base = row * last
+        var best_idx = 0
+        var best_val = src[base]
+        for j in 1..last {
+            let v = src[base + j]
+            if v > best_val {
+                best_val = v
+                best_idx = j
+            }
+        }
+        out.push(best_idx)
+    }
+    return out
+}
+
+// ------------------------------------------------------------------ matmul (2D & batched 3D/4D)
+
+/// Matrix multiplication supporting 2D `(M, K) @ (K, N)` and batched 3D/4D `(..., M, K) @ (..., K, N)`
+/// with batch broadcasting. Dispatches to CUDA `cublasSgemm_v2`, Accelerate/OpenBLAS `cblas_sgemm`,
+/// or pure-Lu ikj fallback.
+fn (t: Tensor) matmul(other: Tensor) -> Tensor! {
+    let ra = t.shape.len()
+    let rb = other.shape.len()
+    if ra < 2 || rb < 2 {
+        return error("matmul: requires rank >= 2, got {ra} and {rb}")
+    }
+    let m = t.shape[ra - 2]
+    let k = t.shape[ra - 1]
+    let kb = other.shape[rb - 2]
+    let n = other.shape[rb - 1]
+    if k != kb {
+        return error("matmul: inner dimensions mismatch ({m}x{k} vs {kb}x{n})")
+    }
+
+    // Fast path: 2D on NVIDIA CUDA via cublasSgemm_v2
+    if ra == 2 && rb == 2 && t.dev.is_cuda() && other.dev.is_cuda() {
+        let ac = t.contiguous()?
+        let bc = other.contiguous()?
+        if let cshared = t.dev.cuda {
+            let a_dptr = ac.storage.with(fn(s: TensorStorage) -> u64 { return s.cuda_ptr })
+            let b_dptr = bc.storage.with(fn(s: TensorStorage) -> u64 { return s.cuda_ptr })
+            if a_dptr != 0 && b_dptr != 0 {
+                let c_dptr = cshared.with(fn(c: CudaContext) -> u64! {
+                    return cuda_matmul_2d(c, a_dptr, b_dptr, m, n, k)
+                })?
+                let c_free = cshared.with(fn(c: CudaContext) -> u64 { return c.cu_mem_free })
+                var dummy: []f32 = []
+                for _ in 0..(m * n) {
+                    dummy.push(0.0)
+                }
+                let st = TensorStorage{
+                    data: dummy,
+                    cuda_ptr: c_dptr,
+                    cuda_free_sym: c_free,
+                    metal_buf: 0,
+                    objc_msg_send: 0,
+                    sel_release: 0
+                }
+                return Tensor{
+                    storage: Shared(st),
+                    shape: [m, n],
+                    strides: [n, 1],
+                    offset: 0,
+                    dtype: t.dtype,
+                    dev: t.dev.clone()
+                }
+            }
+        }
+    }
+
+    let adata = t.to_vec_f32()?
+    let bdata = other.to_vec_f32()?
+    let blas = t.dev.blas_sgemm
+
+    if ra == 2 && rb == 2 {
+        let out = cpu_matmul_2d(blas, adata, 0, bdata, 0, m, n, k)?
+        return tensor_from_storage(out, [m, n], t.dtype, t.dev)
+    }
+
+    // Batched matmul: broadcast leading batch dimensions
+    var a_batch_shape: []int = []
+    for i in 0..(ra - 2) {
+        a_batch_shape.push(t.shape[i])
+    }
+    var b_batch_shape: []int = []
+    for i in 0..(rb - 2) {
+        b_batch_shape.push(other.shape[i])
+    }
+    let a_batch_strides = contiguous_strides(a_batch_shape)
+    let b_batch_strides = contiguous_strides(b_batch_shape)
+    let plan = plan_broadcast(a_batch_shape, a_batch_strides, b_batch_shape, b_batch_strides)?
+    let n_batches = shape_numel(plan.out_shape)?
+    let a_mat_size = m * k
+    let b_mat_size = k * n
+    let c_mat_size = m * n
+
+    var out: []f32 = []
+    let brank = plan.out_shape.len()
+    var coords: []int = []
+    for _ in 0..brank {
+        coords.push(0)
+    }
+    var ba = 0
+    var bb = 0
+    for _ in 0..n_batches {
+        let block = cpu_matmul_2d(blas, adata, ba * a_mat_size, bdata, bb * b_mat_size, m, n, k)?
+        for v in block {
+            out.push(v)
+        }
+        var d = brank - 1
+        for d >= 0 {
+            coords[d] = coords[d] + 1
+            ba = ba + plan.a_strides[d]
+            bb = bb + plan.b_strides[d]
+            if coords[d] < plan.out_shape[d] {
+                break
+            }
+            ba = ba - coords[d] * plan.a_strides[d]
+            bb = bb - coords[d] * plan.b_strides[d]
+            coords[d] = 0
+            d -= 1
+        }
+    }
+    var out_shape = plan.out_shape.clone()
+    out_shape.push(m)
+    out_shape.push(n)
+    return tensor_from_storage(out, out_shape, t.dtype, t.dev)
+}
+
+// ------------------------------------------------------------------ gather (embedding) & cat
+
+/// Looks up rows `indices` in a 2D embedding `table` of shape `(vocab, hidden)`,
+/// returning a tensor of shape `(indices.len(), hidden)`.
+pub fn embedding(table: Tensor, indices: []int) -> Tensor! {
+    if table.shape.len() != 2 {
+        return error("embedding: table must be 2D (vocab, hidden), got rank {table.shape.len()}")
+    }
+    let vocab = table.shape[0]
+    let hidden = table.shape[1]
+    let w = table.to_vec_f32()?
+    var out: []f32 = []
+    for idx in indices {
+        if idx < 0 || idx >= vocab {
+            return error("embedding: token id {idx} out of range [0, {vocab})")
+        }
+        let base = idx * hidden
+        for j in 0..hidden {
+            out.push(w[base + j])
+        }
+    }
+    return tensor_from_storage(out, [indices.len(), hidden], table.dtype, table.dev)
+}
+
+/// Concatenates a non-empty list of tensors along axis `dim`.
+pub fn cat(tensors: []Tensor, dim: int) -> Tensor! {
+    if tensors.len() == 0 {
+        return error("cat: empty tensor list")
+    }
+    let first = tensors[0].clone()
+    let r = first.shape.len()
+    let d = if dim < 0 { r + dim } else { dim }
+    if d < 0 || d >= r {
+        return error("cat: dim {dim} out of range for rank {r}")
+    }
+    var total_d = 0
+    for ti in 0..tensors.len() {
+        let cur = tensors[ti].clone()
+        if cur.shape.len() != r {
+            return error("cat: tensor {ti} has rank {cur.shape.len()}, expected {r}")
+        }
+        for ax in 0..r {
+            if ax != d && cur.shape[ax] != first.shape[ax] {
+                return error("cat: shape mismatch on axis {ax}: {cur.shape[ax]} vs {first.shape[ax]}")
+            }
+        }
+        total_d = total_d + cur.shape[d]
+    }
+    var out_shape = first.shape.clone()
+    out_shape[d] = total_d
+
+    var outer = 1
+    for i in 0..d {
+        outer = outer * first.shape[i]
+    }
+    var inner = 1
+    for i in (d + 1)..r {
+        inner = inner * first.shape[i]
+    }
+
+    var flat_list: [][]f32 = []
+    for ti in 0..tensors.len() {
+        flat_list.push(tensors[ti].to_vec_f32()?)
+    }
+
+    var out: []f32 = []
+    for o in 0..outer {
+        for ti in 0..tensors.len() {
+            let chunk = tensors[ti].shape[d] * inner
+            let base = o * chunk
+            let src = flat_list[ti].clone()
+            for j in 0..chunk {
+                out.push(src[base + j])
+            }
+        }
+    }
+    return tensor_from_storage(out, out_shape, first.dtype, first.dev)
+}

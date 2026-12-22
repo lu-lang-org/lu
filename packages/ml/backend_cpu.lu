@@ -1,0 +1,90 @@
+// packages/ml/backend_cpu.lu: CPU compute backend with zero-link-flag dynamic BLAS
+// (`Accelerate.framework` on macOS, `libopenblas.so` on Linux) and cache-friendly
+// pure-Lu tiled fallback.
+
+import "std/ffi"
+
+struct BlasProbe {
+    lib: ?Shared[Library]
+    sgemm: u64
+    label: str
+}
+
+/// Probes system BLAS libraries via `dlopen` without hardcoding linker flags.
+fn cpu_probe_blas() -> BlasProbe {
+    let paths: []str = [
+        "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+        "libopenblas.so.0",
+        "libopenblas.so",
+        "/usr/lib/x86_64-linux-gnu/libopenblas.so.0",
+        "/usr/lib/aarch64-linux-gnu/libopenblas.so.0"
+    ]
+    let labels: []str = [
+        "CPU (Apple Accelerate BLAS)",
+        "CPU (OpenBLAS)",
+        "CPU (OpenBLAS)",
+        "CPU (OpenBLAS)",
+        "CPU (OpenBLAS)"
+    ]
+    for i in 0..paths.len() {
+        let opened = ffi.open(paths[i]) or err {
+            continue
+        }
+        let sym = opened.sym("cblas_sgemm") or err {
+            continue
+        }
+        return BlasProbe{
+            lib: Shared(opened),
+            sgemm: sym,
+            label: labels[i]
+        }
+    }
+    return BlasProbe{ lib: none, sgemm: 0, label: "CPU (pure Lu)" }
+}
+
+/// Computes C = A @ B for contiguous row-major slices starting at `a_off` and `b_off`.
+/// A has shape (m, k), B has shape (k, n), C has shape (m, n).
+/// Dispatches to `cblas_sgemm` via `std/ffi` when BLAS is available, else pure-Lu ikj matmul.
+fn cpu_matmul_2d(
+    blas_sgemm: u64,
+    a: []f32,
+    a_off: int,
+    b: []f32,
+    b_off: int,
+    m: int,
+    n: int,
+    k: int
+) -> []f32! {
+    let total = m * n
+    var out: []f32 = []
+    for _ in 0..total {
+        out.push(0.0)
+    }
+    if total == 0 || k == 0 {
+        return out
+    }
+    if blas_sgemm != 0 {
+        let a_ptr = ffi.f32_ptr(a) + ((a_off * 4) as u64)
+        let b_ptr = ffi.f32_ptr(b) + ((b_off * 4) as u64)
+        let c_ptr = ffi.f32_ptr(out)
+        // CblasRowMajor = 101, CblasNoTrans = 111
+        ffi.call_sgemm(blas_sgemm, 101, 111, 111, m, n, k, 1.0, a_ptr, k, b_ptr, n, 0.0, c_ptr, n)?
+        return out
+    }
+    // Pure-Lu ikj loop order: inner loop streams contiguously over B and C.
+    for i in 0..m {
+        let a_row = a_off + i * k
+        let c_row = i * n
+        for kk in 0..k {
+            let aik = a[a_row + kk]
+            if aik == 0.0 {
+                continue
+            }
+            let b_row = b_off + kk * n
+            for j in 0..n {
+                out[c_row + j] = out[c_row + j] + aik * b[b_row + j]
+            }
+        }
+    }
+    return out
+}

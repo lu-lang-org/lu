@@ -1,0 +1,101 @@
+// packages/ml/backend_metal.lu: pure-Lu Apple Silicon Metal GPU backend loaded dynamically
+// via `std/ffi` (`Metal.framework` + `libobjc.A.dylib`), with zero Objective-C build dependencies.
+
+import "std/ffi"
+
+/// Live Apple Silicon Metal GPU device + command queue handles with RAII `drop`.
+struct MetalContext {
+    name: str
+    metal_lib: Library
+    objc_lib: Library
+    device: u64
+    queue: u64
+    objc_msg_send: u64
+    sel_release: u64
+    sel_new_buf_len_opts: u64
+    sel_contents: u64
+}
+
+fn (m: mut MetalContext) drop() {
+    if m.objc_msg_send != 0 && m.sel_release != 0 {
+        if m.queue != 0 {
+            let _ = ffi.call(m.objc_msg_send, [m.queue, m.sel_release]) or err { 0 }
+            m.queue = 0
+        }
+        if m.device != 0 {
+            let _ = ffi.call(m.objc_msg_send, [m.device, m.sel_release]) or err { 0 }
+            m.device = 0
+        }
+    }
+}
+
+fn metal_sel(sel_reg: u64, name: str) -> u64! {
+    let b = ml_cstr_bytes(name)
+    return ffi.call(sel_reg, [ffi.bytes_ptr(b)])
+}
+
+/// Dynamically initializes the default Apple Silicon Metal GPU via `MTLCreateSystemDefaultDevice`.
+fn metal_init_device() -> MetalContext! {
+    let metal_lib = ffi.open("/System/Library/Frameworks/Metal.framework/Metal") or err {
+        return error("Metal.framework not available on this host")
+    }
+    let objc_lib = ffi.open("/usr/lib/libobjc.A.dylib") or err {
+        return error("libobjc.A.dylib not available on this host")
+    }
+    let create_dev = metal_lib.sym("MTLCreateSystemDefaultDevice")?
+    let objc_msg_send = objc_lib.sym("objc_msgSend")?
+    let sel_reg = objc_lib.sym("sel_registerName")?
+
+    let dev = ffi.call(create_dev, [])?
+    if dev == 0 {
+        return error("no Metal GPU device available")
+    }
+    let sel_name = metal_sel(sel_reg, "name")?
+    let sel_utf8 = metal_sel(sel_reg, "UTF8String")?
+    let sel_new_queue = metal_sel(sel_reg, "newCommandQueue")?
+    let sel_release = metal_sel(sel_reg, "release")?
+    let sel_new_buf = metal_sel(sel_reg, "newBufferWithLength:options:")?
+    let sel_contents = metal_sel(sel_reg, "contents")?
+
+    let ns_name = ffi.call(objc_msg_send, [dev, sel_name])?
+    let c_name = if ns_name != 0 {
+        let p = ffi.call(objc_msg_send, [ns_name, sel_utf8]) or err { 0 }
+        ffi.read_cstr(p)
+    } else {
+        "Metal GPU"
+    }
+    let queue = ffi.call(objc_msg_send, [dev, sel_new_queue])?
+    if queue == 0 {
+        let _ = ffi.call(objc_msg_send, [dev, sel_release]) or err { 0 }
+        return error("Metal newCommandQueue failed")
+    }
+    return MetalContext{
+        name: "Metal ({c_name})",
+        metal_lib: metal_lib,
+        objc_lib: objc_lib,
+        device: dev,
+        queue: queue,
+        objc_msg_send: objc_msg_send,
+        sel_release: sel_release,
+        sel_new_buf_len_opts: sel_new_buf,
+        sel_contents: sel_contents
+    }
+}
+
+/// Allocates a unified-memory `MTLBuffer` (`MTLResourceStorageModeShared = 0`) and copies
+/// `data` into it, returning the `MTLBuffer` handle (released automatically by `TensorStorage.drop`).
+fn metal_alloc_buffer_f32(ctx: MetalContext, data: []f32) -> u64! {
+    let bytes = (data.len() * 4) as u64
+    if bytes == 0 {
+        return 0
+    }
+    let buf = ffi.call(ctx.objc_msg_send, [ctx.device, ctx.sel_new_buf_len_opts, bytes, 0])?
+    if buf == 0 {
+        return error("Metal newBufferWithLength failed")
+    }
+    let dst = ffi.call(ctx.objc_msg_send, [buf, ctx.sel_contents])?
+    if dst != 0 {
+        ffi.memcpy(dst, ffi.f32_ptr(data), data.len() * 4)
+    }
+    return buf
+}

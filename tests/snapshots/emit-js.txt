@@ -100376,6 +100376,18 @@ error: `1114112` is not a Unicode code point, so the cast would panic
   --> tests/errors/cast_constant.lu:11:14
 
 6 errors found
+=== tests/errors/cast_constant_arithmetic.lu (exit 1)
+--- stderr
+error: this value is out of the range of `u8`, so the cast would panic
+  --> tests/errors/cast_constant_arithmetic.lu:3:12
+
+1 error found
+=== tests/errors/cast_constant_f32.lu (exit 1)
+--- stderr
+error: this value is out of the range of `u8`, so the cast would panic
+  --> tests/errors/cast_constant_f32.lu:6:11
+
+1 error found
 === tests/errors/clone_defined.lu (exit 1)
 --- stderr
 error: `clone` is built in for every type and cannot be redefined
@@ -101541,6 +101553,12 @@ error: calling extern "C" function `abs` requires an `unsafe` block
 error: `main` must take no parameters and return nothing or `!`
   --> tests/errors/main_bad_return.lu:2:4
   = help: write `fn main()` or `fn main() -> !`
+
+1 error found
+=== tests/errors/main_stack_size.lu (exit 1)
+--- stderr
+error: `LU_MAIN_STACK_MB` must be a number from 16 to 65536
+  --> tests/errors/main_stack_size.lu:2:26
 
 1 error found
 === tests/errors/map_key_positions.lu (exit 1)
@@ -129233,21 +129251,27 @@ function f_main() {
     $print(je_Lf8([1e15, 1e-5, 0.5, (-(l_z_16))]));
     const t17 = $parse_float(($fstr((0.1 + 0.2))));
     $print(($fstr((t17 !== null ? t17 : 0.0))));
-}
-
-function f_p(l_s_18) {
-    const t19 = $parse_float(l_s_18);
-    if (t19 !== null) {
-        const l_v_20 = t19;
-        $print(("[" + l_s_18 + "] " + $fstr(l_v_20)));
-    } else {
-        $print(("[" + l_s_18 + "] none"));
+    const t18 = [14732705.0, 13238005.0, 1000000000000005.0, 1234567890123405.0];
+    for (let t19 = 0; t19 < t18.length; t19++) {
+        const l_x_20 = t18[t19];
+        f_show(l_x_20);
+        $print(je_Lf8([l_x_20]));
     }
 }
 
-function f_show(l_x_21) {
-    const l_small_22 = Math.fround(l_x_21);
-    $print(($fstr(l_x_21) + " " + $fstr((-(l_x_21))) + " " + $f32str(l_small_22)));
+function f_p(l_s_21) {
+    const t22 = $parse_float(l_s_21);
+    if (t22 !== null) {
+        const l_v_23 = t22;
+        $print(("[" + l_s_21 + "] " + $fstr(l_v_23)));
+    } else {
+        $print(("[" + l_s_21 + "] none"));
+    }
+}
+
+function f_show(l_x_24) {
+    const l_small_25 = Math.fround(l_x_24);
+    $print(($fstr(l_x_24) + " " + $fstr((-(l_x_24))) + " " + $f32str(l_small_25)));
 }
 
 function je_Lf8(v) { return "[" + v.map((x) => $jenc_f(x, false)).join(",") + "]"; }
@@ -149006,10 +149030,11 @@ $main(function* () { return (yield* f_main()); }, false);
 
 
 function* f_main() {
+    (yield* f_texts());
     const l_one_1 = 1;
     const l_s_2 = "ab";
     const l_t_3 = true;
-    const l_sum_4 = $add($add($add($add($add($add($add($sub($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add(l_one_1, l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), $mul(f_say(2), 3, "tests/run/long_chains.lu:17"), "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), $rem(l_one_1, 2, "tests/run/long_chains.lu:17"), "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), l_one_1, "tests/run/long_chains.lu:17"), f_say(5), "tests/run/long_chains.lu:17");
+    const l_sum_4 = $add($add($add($add($add($add($add($sub($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add(l_one_1, l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), $mul(f_say(2), 3, "tests/run/long_chains.lu:49"), "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), $rem(l_one_1, 2, "tests/run/long_chains.lu:49"), "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), l_one_1, "tests/run/long_chains.lu:49"), f_say(5), "tests/run/long_chains.lu:49");
     $print((String(l_sum_4)));
     const l_joined_5 = ((((((((((((((((((((((((((((((((((((l_s_2 + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + l_s_2) + "c");
     $print((String($len(l_joined_5)) + " " + String(l_joined_5.endsWith("abc"))));
@@ -149023,7 +149048,7 @@ function* f_main() {
     const t10 = l_one_1;
     const l_over_12 = $spawn($closure(function* () {
         let l_zero_11 = 0;
-        return $add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add(t10, t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), t10, "tests/run/long_chains.lu:30"), $div(t10, l_zero_11, "tests/run/long_chains.lu:30"), "tests/run/long_chains.lu:30"), f_say(9), "tests/run/long_chains.lu:30");
+        return $add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add($add(t10, t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), t10, "tests/run/long_chains.lu:62"), $div(t10, l_zero_11, "tests/run/long_chains.lu:62"), "tests/run/long_chains.lu:62"), f_say(9), "tests/run/long_chains.lu:62");
     }), null);
     let t13;
     const t14 = (yield* $join(l_over_12));
@@ -149031,22 +149056,70 @@ function* f_main() {
         t13 = t14.v;
     } else {
         const l_e_15 = t14.e;
-        const l_parts_16 = $split(l_e_15.message, " (at ", "tests/run/long_chains.lu:33");
-        $print($at(l_parts_16, 0, "tests/run/long_chains.lu:34"));
+        const l_parts_16 = $split(l_e_15.message, " (at ", "tests/run/long_chains.lu:65");
+        $print($at(l_parts_16, 0, "tests/run/long_chains.lu:66"));
         t13 = 0;
     }
     const l_v_17 = t13;
     $print((String(l_v_17)));
 }
 
-function f_say(l_x_18) {
-    $print(("say " + String(l_x_18)));
-    return l_x_18;
+function* f_texts() {
+    let l_a_18 = ("old" + String(1));
+    const t21 = (((((((((((((((((((((((((((((((((((l_a_18 + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".") + ".");
+    const t19 = { v: l_a_18 };
+    const t20 = f_renew(t19);
+    l_a_18 = t19.v;
+    const l_changed_22 = ((t21 + t20) + l_a_18);
+    $print(l_changed_22);
+    const t25 = ((((((((((((((((((((((((((((((((((((f_piece(7) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + f_piece(7)) + l_a_18);
+    const t23 = { v: l_a_18 };
+    const t24 = f_renew(t23);
+    l_a_18 = t23.v;
+    const l_made_26 = ((t25 + t24) + l_a_18);
+    $print((String($len(l_made_26)) + " " + l_made_26));
+    const l_failed_31 = $spawn($closure(function* () {
+        let l_b_27 = ("kept" + String(3));
+        const t30 = ((((((((((((((((((((((((((((((((((l_b_27 + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1)) + f_piece(1));
+        const t28 = { v: l_b_27 };
+        const t29 = f_renew(t28);
+        l_b_27 = t28.v;
+        return (((t30 + t29) + f_boom(0)) + l_b_27);
+    }), null);
+    let t32;
+    const t33 = (yield* $join(l_failed_31));
+    if (t33.ok) {
+        t32 = t33.v;
+    } else {
+        const l_e_34 = t33.e;
+        $print($at($split(l_e_34.message, " (at ", "tests/run/long_chains.lu:38"), 0, "tests/run/long_chains.lu:38"));
+        t32 = "-";
+    }
+    const l_text_35 = t32;
+    $print(l_text_35);
 }
 
-function f_yes(l_n_19) {
-    $print(("yes " + String(l_n_19)));
+function f_say(l_x_36) {
+    $print(("say " + String(l_x_36)));
+    return l_x_36;
+}
+
+function f_yes(l_n_37) {
+    $print(("yes " + String(l_n_37)));
     return true;
+}
+
+function f_renew(l_s_38) {
+    l_s_38.v = ("new" + String(2));
+    return "!";
+}
+
+function f_piece(l_n_39) {
+    return ("<" + String(l_n_39) + ">");
+}
+
+function f_boom(l_n_40) {
+    return (String($div(1, l_n_40, "tests/run/long_chains.lu:24")));
 }
 
 

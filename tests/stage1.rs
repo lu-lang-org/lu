@@ -741,7 +741,7 @@ fn render_stdlib() -> String {
     let mut out = String::from(
         "// Generated from `std/*.lu` by `cargo test stdlib_is_current` with\n// `LU_UPDATE_STDLIB=1`. Do not edit.\n\n",
     );
-    let modules = ["http", "ai", "ui", "durable", "budget", "task", "assert", "testing", "log", "filepath", "iter", "fs", "fake", "mem", "net", "crypto", "math", "regex", "url", "cli", "collections", "csv", "compress", "sqlite"];
+    let modules = ["http", "ai", "ui", "durable", "budget", "task", "assert", "testing", "log", "filepath", "iter", "fs", "fake", "mem", "net", "crypto", "math", "regex", "url", "cli", "collections", "csv", "compress", "sqlite", "sync", "metrics"];
     for m in modules {
         let src = std::fs::read_to_string(repo().join("std").join(format!("{m}.lu"))).unwrap();
         out.push_str(&format!("const STD_{} = {}\n\n", m.to_uppercase(), lu_literal(&src)));

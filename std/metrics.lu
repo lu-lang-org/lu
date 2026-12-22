@@ -1,0 +1,114 @@
+// std/metrics: thread-safe Prometheus exposition format 0.0.4 metrics
+// (Counter, Gauge, Histogram, and Registry ready for `/metrics` HTTP endpoints).
+
+struct Counter {
+    name: str
+    help: str
+    val: Atomic[int]
+}
+
+fn metrics__counter(name: str, help: str) -> Counter {
+    return Counter{ name: name, help: help, val: Atomic(0) }
+}
+
+fn (c: Counter) inc() {
+    let _ = c.val.add(1)
+}
+
+fn (c: Counter) add(n: int) {
+    if n > 0 {
+        let _ = c.val.add(n)
+    }
+}
+
+fn (c: Counter) get() -> int {
+    return c.val.get()
+}
+
+fn (c: Counter) render() -> str {
+    let v = c.val.get()
+    return "# HELP {c.name} {c.help}\n# TYPE {c.name} counter\n{c.name} {v}\n"
+}
+
+struct Gauge {
+    name: str
+    help: str
+    val: Atomic[int]
+}
+
+fn metrics__gauge(name: str, help: str) -> Gauge {
+    return Gauge{ name: name, help: help, val: Atomic(0) }
+}
+
+fn (g: Gauge) set(v: int) {
+    g.val.set(v)
+}
+
+fn (g: Gauge) inc() {
+    let _ = g.val.add(1)
+}
+
+fn (g: Gauge) dec() {
+    let _ = g.val.add(-1)
+}
+
+fn (g: Gauge) get() -> int {
+    return g.val.get()
+}
+
+fn (g: Gauge) render() -> str {
+    let v = g.val.get()
+    return "# HELP {g.name} {g.help}\n# TYPE {g.name} gauge\n{g.name} {v}\n"
+}
+
+struct HistState {
+    bounds: []int
+    counts: []int
+    total: int
+    sum: int
+}
+
+struct Histogram {
+    name: str
+    help: str
+    state: Mutex[HistState]
+}
+
+/// Creates a Prometheus histogram with upper-bound integer buckets (e.g. latency in ms).
+fn metrics__histogram(name: str, help: str, bounds: []int) -> Histogram {
+    var counts: []int = []
+    for _b in bounds {
+        counts.push(0)
+    }
+    return Histogram{
+        name: name,
+        help: help,
+        state: Mutex(HistState{ bounds: bounds.clone(), counts: counts, total: 0, sum: 0 })
+    }
+}
+
+fn (h: Histogram) observe(v: int) {
+    h.state.with(fn(st: mut HistState) {
+        st.total += 1
+        st.sum += v
+        for i in 0..st.bounds.len() {
+            if v <= st.bounds[i] {
+                st.counts[i] += 1
+            }
+        }
+    })
+}
+
+fn (h: Histogram) render() -> str {
+    let st = h.state.get()
+    var out = "# HELP {h.name} {h.help}\n# TYPE {h.name} histogram\n"
+    for i in 0..st.bounds.len() {
+        let le = st.bounds[i]
+        let cnt = st.counts[i]
+        out += "{h.name}_bucket\{le=\"{le}\"\} {cnt}\n"
+    }
+    out += "{h.name}_bucket\{le=\"+Inf\"\} {st.total}\n"
+    out += "{h.name}_sum {st.sum}\n"
+    out += "{h.name}_count {st.total}\n"
+    return out
+}

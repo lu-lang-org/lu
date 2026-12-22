@@ -227,7 +227,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                 } else if key == "time.parse_iso" {
                     rt = "time_parse_iso"
                     tail = ", ptr {vp}"
-                } else if name == "regex_is_match" || name == "regex_replace_all" || name == "gzip_compress" || name == "sqlite_open" || name == "sqlite_exec" || name == "sqlite_query_tsv" {
+                } else if name == "regex_is_match" || name == "regex_replace_all" || name == "gzip_compress" || name == "sqlite_open" || name == "sqlite_exec" || name == "sqlite_query_tsv" || name == "aes_gcm_encrypt" || name == "aes_gcm_decrypt" || name == "ed25519_keypair" || name == "ed25519_sign" || name == "ed25519_verify" || name == "net_resolve_host" || name == "udp_bind" || name == "udp_recv_from" {
                     tail = ", ptr {vp}"
                 } else if name == "gzip_decompress" {
                     let lp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 0)

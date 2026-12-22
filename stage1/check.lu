@@ -23,6 +23,10 @@ struct Local {
     kind: LocalKind
     /// For a parameter: how it is passed.
     mode: Mode
+    /// For a `match` or `if let` binding: the place it points into (empty for
+    /// a temporary), and the scope that declares its root.
+    source: []str
+    source_scope: int
 }
 
 /// A place borrowed by an enclosing `for x in place` loop, with the index of
@@ -30,6 +34,8 @@ struct Local {
 struct IterBorrow {
     path: []str
     scope_index: int
+    /// For a place a `defer` reads through a binding: that binding's name.
+    deferred: str
 }
 
 struct Checker {
@@ -1785,11 +1791,68 @@ fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
     c.scopes[last].set(name, local)
 }
 
+/// The bindings just declared in the innermost scope point into the place
+/// `path`, whose root is declared in scope `index`.
+fn (c: mut Checker) point_bindings(path: []str, index: int) {
+    if path.len() == 0 {
+        return
+    }
+    var place = path.clone()
+    var scope_index = index
+    // A part of a binding is a part of what that binding points into.
+    if let root = c.lookup(path[0]) {
+        if root.source.len() > 0 {
+            place = root.source.clone()
+            scope_index = root.source_scope
+            for i in 1..path.len() {
+                place.push(path[i])
+            }
+        }
+    }
+    let last = c.scopes.len() - 1
+    for name in c.scopes[last].keys() {
+        if let local = c.scopes[last].get(name) {
+            var pointing = local
+            pointing.source = place.clone()
+            pointing.source_scope = scope_index
+            c.scopes[last].set(name, pointing)
+        }
+    }
+}
+
+/// A `defer` borrows what it reads through a binding until its block ends.
+fn (c: mut Checker) defer_borrows(body: Block) {
+    var seen: map[str]bool = {}
+    var i = c.scopes.len() - 1
+    for i >= 0 {
+        for name in c.scopes[i].keys() {
+            if !seen.has(name) {
+                seen.set(name, true)
+                if let local = c.scopes[i].get(name) {
+                    if local.source.len() > 0 && block_mentions(body, name) {
+                        c.iter_borrows.push(IterBorrow{ path: local.source.clone(), scope_index: local.source_scope, deferred: name })
+                    }
+                }
+            }
+        }
+        i -= 1
+    }
+}
+
+/// The borrows of the `defer`s of a block end with it.
+fn (c: mut Checker) end_borrows(mark: int) {
+    for c.iter_borrows.len() > mark {
+        c.iter_borrows.pop()
+    }
+}
+
 fn (c: mut Checker) check_block(block: Block) {
     c.scopes.push({})
+    let borrows = c.iter_borrows.len()
     for s in block.stmts {
         c.check_stmt(s)
     }
+    c.end_borrows(borrows)
     c.scopes.pop()
 }
 
@@ -1800,6 +1863,7 @@ fn (c: mut Checker) check_value_block(block: Block, expected: ?Ty) -> Ty {
         return Ty.Bad
     }
     c.scopes.push({})
+    let borrows = c.iter_borrows.len()
     let last = block.stmts.len() - 1
     for i in 0..last {
         c.check_stmt(block.stmts[i])
@@ -1826,6 +1890,7 @@ fn (c: mut Checker) check_value_block(block: Block, expected: ?Ty) -> Ty {
             c.error("this block must end with a value", block.span)
         }
     }
+    c.end_borrows(borrows)
     c.scopes.pop()
     return ty
 }
@@ -1956,6 +2021,7 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.check_block(body)
             c.in_defer -= 1
             c.loop_depth = saved_loop
+            c.defer_borrows(body)
         }
     }
 }
@@ -2254,10 +2320,16 @@ fn (c: mut Checker) check_place_help(e: Expr, help: str) -> bool {
     let path = place_path(e)
     if path.len() > 0 {
         var borrowed = ""
+        var deferred = ""
         for b in c.iter_borrows {
             if borrowed == "" && overlaps(path, b.path) && c.binding_scope(path[0]) == b.scope_index {
                 borrowed = show_path(b.path)
+                deferred = b.deferred
             }
+        }
+        if deferred != "" {
+            c.error_help("cannot modify `{borrowed}`, because a `defer` uses `{deferred}`, which points into it", e.span, "copy what the `defer` needs first, and use the copy there")
+            return false
         }
         if borrowed != "" {
             c.error_help("cannot modify `{borrowed}` while iterating over it", e.span, "collect the changes in another list and apply them after the loop")
@@ -6371,11 +6443,17 @@ fn alias_args(t: Ty) -> []Ty {
 }
 
 /// Checks the `then` block of an `if`, with the `if let` binding in scope.
-fn (c: mut Checker) check_then(binding: ?Binding, bound: Ty, then: Block, want_value: bool, expected: ?Ty) -> Ty {
+fn (c: mut Checker) check_then(binding: ?Binding, cond: Expr, bound: Ty, then: Block, want_value: bool, expected: ?Ty) -> Ty {
+    let path = place_path(cond)
+    var root = -1
+    if path.len() > 0 {
+        root = c.binding_scope(path[0])
+    }
     c.scopes.push({})
     if let b = binding {
         if b.name != "_" {
             c.declare_local(b.name, b.span, Local{ ty: bound.clone(), kind: LocalKind.MatchBinding, mode: Mode.Read })
+            c.point_bindings(path, root)
         }
     }
     var ty = Ty.Unit
@@ -6395,7 +6473,7 @@ fn (c: mut Checker) check_if(e: Expr, want_value: bool, expected: ?Ty) -> Ty {
         If(binding, cond, then, otherwise) => {
             let bound = c.check_condition(binding, cond)
             if !want_value {
-                c.check_then(binding, bound, then, false, none)
+                c.check_then(binding, cond, bound, then, false, none)
                 if let o = otherwise {
                     match o {
                         Block(b) => {
@@ -6407,7 +6485,7 @@ fn (c: mut Checker) check_if(e: Expr, want_value: bool, expected: ?Ty) -> Ty {
                     }
                 }
             } else {
-                let then_ty = c.check_then(binding, bound, then, true, expected.clone())
+                let then_ty = c.check_then(binding, cond, bound, then, true, expected.clone())
                 // Without a type from the context, the `then` branch types the `else`.
                 var hint = expected.clone()
                 if hint.is_none() && has_value(then_ty) && !is_bad(then_ty) {
@@ -6487,8 +6565,14 @@ fn (c: mut Checker) check_match(e: Expr, want_value: bool, expected: ?Ty) -> Ty 
                 if exhausted {
                     c.error_help("this arm is unreachable", arm.pattern.span, "the arms above already cover every case")
                 }
+                let path = place_path(scrutinee)
+                var root = -1
+                if path.len() > 0 {
+                    root = c.binding_scope(path[0])
+                }
                 c.scopes.push({})
                 c.check_pattern(arm.pattern, scrut_ty, enum_name, variants, matchable, mut cover)
+                c.point_bindings(path, root)
                 // Without a type from the context, earlier arms type later ones.
                 var arm_expected = expected.clone()
                 if arm_expected.is_none() {

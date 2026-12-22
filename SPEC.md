@@ -263,6 +263,7 @@ for path in paths {
 - A block's deferred statements run **before** the locals declared before them are dropped, so they can use them.
 - The value of a `return`, or of a block, is computed **before** the deferred statements run: a `defer` that changes a copy-type variable does not change the value already given.
 - From the `defer` line to the end of its block, a local that the deferred statement mentions and that is not a copy type **cannot be moved**: not by assignment, to an `own` parameter, by `return`, as the value of the block, or into a task. It can still be borrowed and modified. To give the value away, clone it.
+- A pending `defer` **borrows** what it mentions, until the block ends. For a `match` or `if let` binding that is the place the binding points into: reassigning it, changing it through `mut`, or moving it is an error. A local that owns its value can be reassigned or changed (but not moved), and the deferred statement sees what it holds when the block ends.
 - A deferred statement runs **at most once**. One that panics is not run again: in a task, the panic unwinds it like any other, running the statements deferred before it. If it panics while the task is already unwinding, the program ends with both messages, as for a `drop`.
 - A panic in `main` and `os.exit` end the program without running deferred statements, on every backend.
 

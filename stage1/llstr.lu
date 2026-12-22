@@ -195,11 +195,6 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                 } else if name == "write" {
                     rt = "sock_write"
                 } else if name == "write_bytes" {
-                    let lp = g.gep_at(Ty.List(Ty.U8), ops[1].v, 0)
-                    let dp = g.gep_at(Ty.List(Ty.U8), ops[1].v, 2)
-                    let len = g.val("load i64, ptr {lp}")
-                    let data = g.val("load ptr, ptr {dp}")
-                    args = ["i64 {ops[0].v}", "ptr {data}", "i64 {len}"]
                     rt = "sock_write_bytes"
                 } else if name == "read_until" {
                     rt = "sock_read_until"

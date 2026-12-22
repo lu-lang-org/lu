@@ -13,6 +13,7 @@ description: Complete reference for every `lu` compiler and toolchain subcommand
 | `lu fmt [--check\|--stdout] [path...]` | Format `.lu` source files in place |
 | `lu doc [--html] [-o out] <file\|dir\|std/*>` | Generate Markdown or self-contained HTML documentation from `///` comments |
 | `lu lint [--json] <file\|dir>` | Run fast AST static lint checks (`L001`–`L006`) |
+| `lu watch [--test] [--interval ms] <module> [args...]` | Watch `.lu` and `lu.pkg` files and automatically rebuild & restart on save |
 | `lu bench <path>` | Run native `-O2` adaptive microbenchmarks |
 | `lu caps <module>` | Audit capabilities and taint flow for limited functions and AI tools |
 | `lu pkg init\|add\|replace\|install\|lock\|verify\|audit` | Manage `lu.pkg` dependencies, local `replace` overrides, and `lu.lock` integrity |

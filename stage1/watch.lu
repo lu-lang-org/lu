@@ -1,0 +1,145 @@
+// lu watch: native hot-reload development runner (M53).
+// Watches `.lu` and `lu.pkg` files for changes, stops the running process cleanly
+// via `SIGTERM`, recompiles, and restarts automatically.
+
+fn watch_command(args: []str) -> ! {
+    var interval_ms = 300
+    var run_tests = false
+    var target = ""
+    var pass_args: []str = []
+    var i = 1
+    for i < args.len() {
+        let a = args[i]
+        if target == "" && a == "--interval" {
+            if i + 1 >= args.len() {
+                return error("lu watch: `--interval` expects milliseconds")
+            }
+            i += 1
+            let parsed = args[i].parse_int() ?? 0
+            if parsed < 50 {
+                return error("lu watch: `--interval` must be at least 50 ms")
+            }
+            interval_ms = parsed
+        } else if target == "" && a == "--test" {
+            run_tests = true
+        } else if target == "" {
+            target = a
+        } else {
+            pass_args.push(a)
+        }
+        i += 1
+    }
+    if target == "" {
+        return error("usage: lu watch [--test] [--interval <ms>] <module> [args...]")
+    }
+
+    let watch_root = if is_dir(target) { target } else { dir_of(target) }
+    let lu_bin = os.env("LU_BIN") ?? "lu"
+    let work = make_work_dir()?
+    defer remove_dir(work)
+    let exe = "{work}/lu-watch-app"
+    let pid_file = "{work}/child.pid"
+
+    var last_snap = watch_snapshot(watch_root)
+
+    for {
+        watch_stop_child(pid_file)
+
+        if run_tests {
+            print("[lu watch] running tests for {target}...")
+            var targs: []str = ["test", target]
+            for pa in pass_args {
+                targs.push(pa)
+            }
+            let code = os.run(lu_bin, targs) or _err { 1 }
+            if code == 0 {
+                print("[lu watch] tests passed; watching {watch_root} (Ctrl-C to stop)")
+            } else {
+                print("[lu watch] tests failed (exit {code}); waiting for changes...")
+            }
+        } else {
+            print("[lu watch] building {target}...")
+            let build_code = os.run(lu_bin, ["build", target, "-o", exe]) or _err { 1 }
+            if build_code == 0 {
+                print("[lu watch] running {target} (Ctrl-C to stop)")
+                watch_start_child(pid_file, exe, pass_args)
+            } else {
+                print("[lu watch] build failed; waiting for changes...")
+            }
+        }
+
+        // Poll for file modifications or SIGINT/SIGTERM.
+        for {
+            if os.signal_received() != "" {
+                watch_stop_child(pid_file)
+                print("\n[lu watch] stopped")
+                return
+            }
+            time.sleep(interval_ms)
+            let snap = watch_snapshot(watch_root)
+            if snap != last_snap {
+                last_snap = snap
+                print("[lu watch] change detected, reloading...")
+                break
+            }
+        }
+    }
+}
+
+fn watch_start_child(pid_file: str, exe: str, args: []str) {
+    var sh_args: []str = [
+        "-c",
+        "pf=\"$1\"; shift; \"$@\" & echo $! > \"$pf\"",
+        "_",
+        pid_file,
+        exe,
+    ]
+    for a in args {
+        sh_args.push(a)
+    }
+    let _ = os.run("sh", sh_args) or _err { 1 }
+}
+
+fn watch_stop_child(pid_file: str) {
+    if !fs.exists(pid_file) {
+        return
+    }
+    let _ = os.run("sh", ["-c", "if [ -f \"$1\" ]; then p=$(cat \"$1\"); kill -TERM \"$p\" 2>/dev/null || true; rm -f \"$1\"; fi", "_", pid_file]) or _err { 0 }
+}
+
+fn watch_skip_dir(name: str) -> bool {
+    return name == ".git" || name == ".lu_pkgs" || name == "node_modules" || name == "target" || name == "dist" || name == ".astro"
+}
+
+fn watch_collect(dir: str, out: mut []str) {
+    let entries = fs.list_dir(dir) or _err {
+        return
+    }
+    for name in entries {
+        if watch_skip_dir(name) {
+            continue
+        }
+        let full = join_path(dir, name)
+        if is_dir(full) {
+            watch_collect(full, mut out)
+        } else if name.ends_with(".lu") || name == "lu.pkg" {
+            let meta = fs.metadata(full) or _err {
+                continue
+            }
+            out.push("{full}:{meta.modified_ms}:{meta.size}")
+        }
+    }
+}
+
+fn watch_snapshot(root: str) -> str {
+    var items: []str = []
+    if is_dir(root) {
+        watch_collect(root, mut items)
+    } else {
+        let meta = fs.metadata(root) or _err {
+            return ""
+        }
+        items.push("{root}:{meta.modified_ms}:{meta.size}")
+    }
+    return items.join("\n")
+}

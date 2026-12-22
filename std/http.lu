@@ -342,6 +342,39 @@ fn Http__reactor_worker(reactor: int, active: Atomic[int], handler: own fn(Reque
     }
 }
 
+/// Serves HTTPS (TLS 1.2/1.3) on `addr` using PEM certificate and private key files.
+fn http__serve_tls(addr: str, cert_path: str, key_path: str, handler: own fn(Request) -> Response) -> ! {
+    let ctx = sys.tls_server_ctx(cert_path, key_path)?
+    defer { sys.tls_ctx_free(ctx) }
+    let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
+    let active = Atomic(0)
+    for {
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
+        if active.add(1) > Http__max_connections() {
+            active.add(-1)
+            sys.close(socket)
+            continue
+        }
+        let h = handler.clone()
+        let act = active.clone()
+        spawn {
+            defer { act.add(-1) }
+            sys.timeout(socket, 30000)
+            sys.tls_accept(socket, ctx) or err {
+                sys.close(socket)
+                return
+            }
+            Http__connection(socket, h)
+        }
+    }
+}
+
 /// Serves `count` connections on `addr`, waits for them to finish, and returns
 /// (closing the listener): a server that ends, for tests and one-shot tools.
 fn http__serve_n(addr: str, count: int, handler: own fn(Request) -> Response) -> ! {
@@ -672,8 +705,9 @@ fn http__script() -> Response {
 /// `sse` sent them (a named event as `event` makes it), until the server
 /// ends the stream.
 fn http__events(url: str) -> chan[str]! {
-    if !url.starts_with("http://") {
-        return error("only http:// addresses are supported: `{url}`")
+    let is_tls = url.starts_with("https://")
+    if !url.starts_with("http://") && !is_tls {
+        return error("only http:// and https:// addresses are supported: `{url}`")
     }
     // A budget that has run out stops the request before it starts, and the time it
     // has left ends the wait for the server (SPEC §10, "Budgets").
@@ -682,14 +716,21 @@ fn http__events(url: str) -> chan[str]! {
         return error(spent)
     }
     let left = sys.budget_left(2)
-    let rest = url.slice(7, url.len())
+    let rest = url.slice(if is_tls { 8 } else { 7 }, url.len())
     let slash = rest.find("/") ?? rest.len()
     let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
+    let sni = if let c = host.find(":") { host.slice(0, c) } else { host }
+    let addr = if host.contains(":") { host } else if is_tls { "{host}:443" } else { "{host}:80" }
     let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
     let socket = sys.connect(addr)?
     if left >= 0 {
         sys.timeout(socket, if left < 1 { 1 } else { left })
+    }
+    if is_tls {
+        sys.tls_connect(socket, sni) or err {
+            sys.close(socket)
+            return err
+        }
     }
     let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
     sys.write(socket, request) or err {
@@ -860,18 +901,25 @@ fn Http__hex(text: str) -> ?int {
     return n
 }
 
-/// Connects to a WebSocket server: "ws://host:port/path" (`wss://` needs TLS,
-/// which it does not have).
+/// Connects to a WebSocket server: "ws://host:port/path" or "wss://host:port/path".
 fn http__connect_ws(url: str) -> WebSocket! {
-    if !url.starts_with("ws://") {
-        return error("only ws:// addresses are supported: `{url}`")
+    let is_tls = url.starts_with("wss://")
+    if !url.starts_with("ws://") && !is_tls {
+        return error("only ws:// and wss:// addresses are supported: `{url}`")
     }
-    let rest = url.slice(5, url.len())
+    let rest = url.slice(if is_tls { 6 } else { 5 }, url.len())
     let slash = rest.find("/") ?? rest.len()
     let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
+    let sni = if let c = host.find(":") { host.slice(0, c) } else { host }
+    let addr = if host.contains(":") { host } else if is_tls { "{host}:443" } else { "{host}:80" }
     let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
     let socket = sys.connect(addr)?
+    if is_tls {
+        sys.tls_connect(socket, sni) or err {
+            sys.close(socket)
+            return err
+        }
+    }
     let key = sys.ws_new_key()
     let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
     sys.write(socket, request) or err {
@@ -891,25 +939,30 @@ fn http__connect_ws(url: str) -> WebSocket! {
 }
 
 /// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports
-/// `http://host[:port]/path`, custom headers, Content-Length and chunked bodies.
+/// `http://` and `https://` URLs, custom headers, Content-Length and chunked bodies.
 fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Response! {
-    if !url.starts_with("http://") {
-        return error("http.fetch supports http:// URLs: `{url}`")
+    let is_tls = url.starts_with("https://")
+    if !url.starts_with("http://") && !is_tls {
+        return error("http.fetch supports http:// and https:// URLs: `{url}`")
     }
     let spent = sys.budget_check()
     if !spent.is_empty() {
         return error(spent)
     }
     let left = sys.budget_left(2)
-    let rest = url.slice(7, url.len())
+    let rest = url.slice(if is_tls { 8 } else { 7 }, url.len())
     let slash = rest.find("/") ?? rest.len()
     let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
+    let sni = if let c = host.find(":") { host.slice(0, c) } else { host }
+    let addr = if host.contains(":") { host } else if is_tls { "{host}:443" } else { "{host}:80" }
     let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
     let socket = sys.connect(addr)?
     defer sys.close(socket)
     if left >= 0 {
         sys.timeout(socket, if left < 1 { 1 } else { left })
+    }
+    if is_tls {
+        sys.tls_connect(socket, sni)?
     }
     var req = "{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n"
     if body.len() > 0 {

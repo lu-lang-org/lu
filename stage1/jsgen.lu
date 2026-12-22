@@ -2436,10 +2436,10 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.reactor_add" || key == "sys.http_write_fast" {
         return "false"
     }
-    if key == "sys.reactor_del" {
+    if key == "sys.reactor_del" || key == "sys.tls_ctx_free" {
         return "undefined"
     }
-    if key == "sys.md5_hex" || key == "sys.scram_sha256_proof" || key == "sys.sha256_hex" || key == "sys.hmac_sha256_hex" || key == "sys.hmac_sha256_b64url" || key == "sys.random_hex" || key == "sys.b64_encode" || key == "sys.b64url_encode" || key == "sys.b64_decode" {
+    if key == "sys.tls_alpn" || key == "sys.md5_hex" || key == "sys.scram_sha256_proof" || key == "sys.sha256_hex" || key == "sys.hmac_sha256_hex" || key == "sys.hmac_sha256_b64url" || key == "sys.random_hex" || key == "sys.b64_encode" || key == "sys.b64url_encode" || key == "sys.b64_decode" {
         return "\"\""
     }
     if key == "sys.ct_eq" {

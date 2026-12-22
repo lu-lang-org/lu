@@ -89,6 +89,8 @@ struct Checker {
     /// User-imported module aliases and their private functions.
     user_modules: map[str]bool
     private_fns: map[str]bool
+    /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
+    method_type_args: map[int][]TypeExpr
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -182,7 +184,7 @@ fn check_expanded(program: Program, hints: own Hints) -> CheckResult {
 }
 
 fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> CheckResult {
-    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }
+    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), method_type_args: program.method_type_args.clone() }
     c.collect(program)
     c.purity = compute_purity(program, c.info, c.imports)
     // Constants first, so functions can use constants declared after them.
@@ -5362,6 +5364,9 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
         }
     }
     // `xs.map(f)`: the result type comes from `f`.
+    if c.method_type_args.has(e.id) {
+        c.error("method `{show(recv_ty)}.{method}` does not take type arguments", span)
+    }
     var mapped = false
     var found: ?MethodSig = none
     match recv_ty {
@@ -5601,6 +5606,17 @@ fn (c: mut Checker) check_generic_method(e: Expr, receiver: Expr, recv_ty: Ty, r
     for i in 0..given.len() {
         if i < names.len() {
             c.unify_types(env.get(names[i]) ?? Ty.Bad, given[i])
+        }
+    }
+    if let explicit = c.method_type_args.get(e.id) {
+        let need = names.len() - given.len()
+        if explicit.len() != need {
+            c.error("{what} takes {need} type argument(s), but {explicit.len()} were given", span)
+        } else {
+            for i in 0..explicit.len() {
+                let resolved = c.resolve_type(explicit[i])
+                c.unify_types(env.get(names[given.len() + i]) ?? Ty.Bad, resolved)
+            }
         }
     }
     var params: []ParamSig = []

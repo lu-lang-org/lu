@@ -2093,6 +2093,12 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
         }
         return g.yield_call("$wait({r}, {site})")
     }
+    if kind == HandleKind.Mutex && method == "is_poisoned" {
+        return "false"
+    }
+    if kind == HandleKind.Mutex && method == "clear_poison" {
+        return "undefined"
+    }
     if kind == HandleKind.Mutex && method == "get" {
         let m = g.temp(r)
         let lock = g.yield_call("$lock({m}, {site})")

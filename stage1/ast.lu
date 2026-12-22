@@ -59,6 +59,8 @@ struct Program {
     user_modules: map[str]bool
     /// Non-`pub` functions in user-imported modules (prefixed `mod__fn`).
     private_fns: map[str]bool
+    /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
+    method_type_args: map[int][]TypeExpr
 }
 
 struct StdFile {

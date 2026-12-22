@@ -527,6 +527,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "fs.remove_dir" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.remove_all" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.rename" => FnSig{ params: [param("from", Ty.Str), param("to", Ty.Str)], ret: fallible(Ty.Unit) }
+        "fs.chmod" => FnSig{ params: [param("path", Ty.Str), param("mode", Ty.Int)], ret: fallible(Ty.Unit) }
+        "fs.replace_file" => FnSig{ params: [param("path", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.copy_file" => FnSig{ params: [param("from", Ty.Str), param("to", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.temp_dir" => FnSig{ params: [], ret: Ty.Str }
         "fs.make_temp" => FnSig{ params: [param("dir", Ty.Str), param("prefix", Ty.Str)], ret: fallible(Ty.Str) }
@@ -555,6 +557,7 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.file_write_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.file_flush" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.file_sync" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.file_seek" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("offset", Ty.Int), param("whence", Ty.Int)], ret: fallible(Ty.Int) }
         "sys.file_close" => FnSig{ params: [param("file", Ty.Int)], ret: fallible(Ty.Unit) }
         "sys.listen" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
         "sys.connect" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
@@ -781,6 +784,12 @@ fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
             }
             if name == "set" {
                 return MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "value", mode: Mode.Own, ty: inner.clone() }], ret: Ty.Unit }
+            }
+            if name == "is_poisoned" {
+                return read_method([], Ty.Bool)
+            }
+            if name == "clear_poison" {
+                return read_method([], Ty.Unit)
             }
         }
         Shared => {

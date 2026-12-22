@@ -3576,6 +3576,115 @@ static bool lu_fs_rename(lu_str from, lu_str to, lu_error *err) {
     return true;
 }
 
+/* Changes file permission bits (POSIX chmod). */
+static bool lu_fs_chmod(lu_str path, int64_t mode, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot chmod ", path, err)) return false;
+#ifdef LU_WASM
+    (void)mode;
+    lu_unavailable("fs.chmod");
+    return false;
+#else
+    char *p = lu_cstr(path);
+    int r = chmod(p, (mode_t)mode);
+    int saved = errno;
+    lu_free(p);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot chmod", path);
+        return false;
+    }
+    return true;
+#endif
+}
+
+static uint64_t lu_fs_random(void);
+
+/* Atomic file replacement: writes to a temp file in the same directory, fsyncs it,
+ * renames it over `path`, and fsyncs the parent directory. */
+static bool lu_fs_replace_file(lu_str path, lu_str text, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot replace ", path, err)) return false;
+    char *dst = lu_cstr(path);
+    const char *slash = strrchr(dst, '/');
+    size_t dlen = slash ? (size_t)(slash - dst) : 0;
+    char *dir = lu_alloc((int64_t)(dlen > 0 ? dlen + 1 : 2));
+    if (dlen > 0) {
+        memcpy(dir, dst, dlen);
+        dir[dlen] = '\0';
+    } else {
+        dir[0] = '.';
+        dir[1] = '\0';
+    }
+    char *tmp = lu_alloc((int64_t)(strlen(dir) + 64));
+    int fd = -1;
+    for (int tries = 0; tries < 64; tries++) {
+        uint64_t rnd = lu_fs_random();
+        snprintf(tmp, strlen(dir) + 64, "%s/.lu-tmp-%llx", dir, (unsigned long long)rnd);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        int saved = errno;
+        lu_free(tmp);
+        lu_free(dir);
+        lu_free(dst);
+        errno = saved;
+        *err = lu_error_from_errno("cannot replace", path);
+        return false;
+    }
+    int64_t done = 0;
+    while (done < text.len) {
+        ssize_t n = write(fd, text.ptr + done, (size_t)(text.len - done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            close(fd);
+            unlink(tmp);
+            lu_free(tmp);
+            lu_free(dir);
+            lu_free(dst);
+            errno = saved;
+            *err = lu_error_from_errno("cannot replace", path);
+            return false;
+        }
+        done += n;
+    }
+    bool synced = lu_durable_sync(fd);
+    int c = close(fd);
+    if (!synced || c != 0) {
+        int saved = errno;
+        unlink(tmp);
+        lu_free(tmp);
+        lu_free(dir);
+        lu_free(dst);
+        errno = saved;
+        *err = lu_error_from_errno("cannot sync", path);
+        return false;
+    }
+    if (rename(tmp, dst) != 0) {
+        int saved = errno;
+        unlink(tmp);
+        lu_free(tmp);
+        lu_free(dir);
+        lu_free(dst);
+        errno = saved;
+        *err = lu_error_from_errno("cannot replace", path);
+        return false;
+    }
+#ifndef LU_WASM
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        lu_durable_sync(dfd);
+        close(dfd);
+    }
+#endif
+    lu_free(tmp);
+    lu_free(dir);
+    lu_free(dst);
+    return true;
+}
+
 /* Copies the bytes and, where the system has it, the permission bits. `to` is created or truncated. */
 static bool lu_fs_copy_file(lu_str from, lu_str to, lu_error *err) {
     if (lu_fs_denied("fs.read", from, err)) return false;
@@ -4027,6 +4136,32 @@ static bool lu_file_sync(int64_t h, lu_str path, lu_error *err) {
         *err = lu_error_from_errno("cannot sync", path);
         return LU_FILE_DONE(f, false);
     }
+    return LU_FILE_DONE(f, true);
+}
+
+/* Moves the file offset (`whence`: 0 = start, 1 = current, 2 = end) and returns the new offset. */
+static bool lu_file_seek(int64_t h, lu_str path, int64_t offset, int64_t whence, int64_t *pos, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    if (f->writing && !lu_file_flush_buf(f, err)) return LU_FILE_DONE(f, false);
+    int w = whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : whence == 2 ? SEEK_END : -1;
+    if (w < 0) {
+        errno = EINVAL;
+        *err = lu_error_from_errno("cannot seek", path);
+        return LU_FILE_DONE(f, false);
+    }
+    if (w == SEEK_CUR && f->rend > f->rpos) {
+        offset -= (f->rend - f->rpos);
+    }
+    f->rpos = 0;
+    f->rend = 0;
+    f->eof = false;
+    off_t r = lseek(f->fd, (off_t)offset, w);
+    if (r == (off_t)-1) {
+        *err = lu_error_from_errno("cannot seek", path);
+        return LU_FILE_DONE(f, false);
+    }
+    *pos = (int64_t)r;
     return LU_FILE_DONE(f, true);
 }
 
@@ -6749,6 +6884,9 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_notify();
     lu_unlock();
 }
+
+static bool lu_mutex_is_poisoned(lu_lock_t *l) { return l->poisoned; }
+static void lu_mutex_clear_poison(lu_lock_t *l) { l->poisoned = false; }
 #else
 typedef struct {
     pthread_mutex_t mu;
@@ -6810,6 +6948,19 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_lock();
     lu_notify();
     lu_unlock();
+}
+
+static bool lu_mutex_is_poisoned(lu_lock_t *l) {
+    pthread_mutex_lock(&l->mu);
+    bool p = l->poisoned;
+    pthread_mutex_unlock(&l->mu);
+    return p;
+}
+
+static void lu_mutex_clear_poison(lu_lock_t *l) {
+    pthread_mutex_lock(&l->mu);
+    l->poisoned = false;
+    pthread_mutex_unlock(&l->mu);
 }
 #endif
 

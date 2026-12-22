@@ -1253,6 +1253,12 @@ fn (g: mut JsGen) freeze(values: mut []str) {
 fn (g: mut JsGen) call_operands(operands: []Operand) -> JsOperands {
     var values: []str = []
     var writes: []JsWrite = []
+    // Whether the call can change a place another operand reads: a `mut` one,
+    // or a function that may capture it.
+    var changes = false
+    for o in operands {
+        changes = changes || o.is_mut || is_fn(g.info.ty(o.e))
+    }
     for o in operands {
         if o.is_mut {
             var done = false
@@ -1279,7 +1285,13 @@ fn (g: mut JsGen) call_operands(operands: []Operand) -> JsOperands {
             writes.push(JsWrite{ place: place, value: "{b}.v" })
         } else {
             g.begin()
-            let v = g.expr(o.e)
+            var v = g.expr(o.e)
+            // A copy type is passed by value.
+            let ty = g.info.ty(o.e)
+            if changes && g.info.is_copy(ty) {
+                let value = g.clone_of(ty, v)
+                v = value
+            }
             let buf = g.end()
             if buf != "" {
                 g.freeze(mut values)

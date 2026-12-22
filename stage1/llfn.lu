@@ -1570,6 +1570,12 @@ fn ops_text(ops: []Op) -> str {
 fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
     var out: []Op = []
     var held: []str = []
+    // Whether the call can change a place another operand reads: a `mut` one,
+    // or a function that may capture it.
+    var writes = false
+    for i in 0..exprs.len() {
+        writes = writes || modes[i] == Mode.Mut || is_fn(tys[i])
+    }
     for i in 0..exprs.len() {
         let e = exprs[i].clone()
         let t = erase_untrusted(tys[i])
@@ -1590,7 +1596,8 @@ fn (g: mut LGen) operands(modes: []Mode, tys: []Ty, exprs: []Expr) -> []Op {
         } else {
             v = g.borrow(e)
             // A later operand may change the place: keep what it held now.
-            if later && ll_scalar(t) == "" && is_place_expr(g.info, e) {
+            // The callee may too, and a copy type is passed by value.
+            if (later || (writes && g.info.is_copy(t))) && ll_scalar(t) == "" && is_place_expr(g.info, e) {
                 v = g.snapshot(v, t)
             }
         }

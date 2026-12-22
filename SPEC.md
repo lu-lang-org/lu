@@ -1279,6 +1279,15 @@ fn route(req: Request, approvals: Approvals) -> Response {
 
 The id to decide is the one in the `approval` event, in `pending` and in `requests`: the loop's own id for the call (`call-1`, `call-2`...: numbered in each run, never the model's id), or `"<id>-<n>"` when another call already has it, waiting or ended without a decision (two agents sharing one `Approvals` both have a `call-1`, and the call that comes after a timed-out one never gets its id: an old request cannot be taken for a new call). The `input` of the calls `Approvals` gives is `Untrusted[Json]`: a person's UI can show it, and code that acts on it has to vouch for it. `Approvals` is a copy type: every copy shares the same waits.
 
+**Timeouts.** `Agent.approval_timeout: ?Duration` is how long a call waits for a person at `approvals`. Left out or `0`, there is none; a negative one makes the `ask` fail with `` `approval_timeout` cannot be negative: `0` means no timeout ``. The calls of a turn are asked about one at a time, and each has its own time, from when it starts to wait. The wait ends at the earlier of this deadline and the time limit of the budgets the ask runs inside:
+
+- **`approval_timeout` first:** the call is denied. The model gets `error: approval timed out for <tool>` as its result, and the agent goes on. The call no longer waits: `decide` answers `false`, and the tool does not run. An answer that `decide` accepted (it returned `true`) is used, even if it came as the time ran out.
+- **The budget first** (or both at once): nobody decided (see "Budgets").
+
+In a durable run the denial is written as a `decision` (`"approve":false`, `"by":"timeout"`) before anything else happens, so the call is no longer in `durable.pending`, `durable.decide` answers `false`, and a resume gives the model the same denial without asking and without running the tool, also when an approval arrived late. While a run waits it hears only its `approvals`: a `durable.decide` from elsewhere, though it returns `true`, is read by the next process that opens the run, and counts only if no decision was written first. The deadline is not kept: a process that stops while a call waits starts it again when the call is asked again. A doubt ("A way out that was running when the process stopped") has no `approval_timeout`, and neither does an `approve` function.
+
+A task that is cancelled while it asks takes its call with it: it leaves `pending`, and `decide` answers `false`.
+
 ### Capabilities
 
 Any function can declare what it is allowed to touch with `uses`. The compiler checks that the function only reaches standard library operations covered by its capabilities, and the runtime enforces the same limits:
@@ -1725,7 +1734,7 @@ Names are plain `str` (`"send-{i}"` in a loop) and unique in the run. A second s
 | `begin` | when the ask starts, with the label it starts with (`["ask_about"]` for `ask_about`) | |
 | `turn` | after each answer of the model, with its `usage` (when the model reports it) and `ms`, how long the call took (see "Budgets") | the model is not asked again, and the usage and time are charged to the budgets again |
 | `wait` | when a call starts to wait for a person, before its `approval` event, with the call's `name` and `input` and the `untrusted_from` | the call waits again, under the same id |
-| `decision` | when a person (or the agent's `approve` function) decides, before the call runs | the person is not asked again |
+| `decision` | when a person (or the agent's `approve` function) decides, or `approval_timeout` passes, before the call runs | the person is not asked again |
 | `start` | before a way out runs | a start with no result is **in doubt** (below) |
 | `result` | when a tool returns, with what it adds to the label and `ms`, how long it ran | the tool is not run again, and its time is charged to the budgets again |
 | `answer` | when the ask ends | `run.ask` returns it |
@@ -1858,7 +1867,7 @@ The journal of the first example below, shortened:
 | `begin` | `label`: the label the ask started with |
 | `turn` | `n` (the number of the turn: each call of the model, a retry after an invalid answer too), `response` (the `ModelResponse` as JSON: its text and its calls, with the arguments as the model wrote them: each call has `id`, `name`, `input` and `untrusted_from` only, as format v1 has always had them, so a journal written before `in_doubt` existed still resumes) |
 | `wait` | `id`, `name`, `input`, `untrusted_from`; and, for a call in doubt, `in_doubt: true` and `n` |
-| `decision` | `id`, `approve`, `by` (`"person"`, or `"fn"` for the agent's `approve` function); for the answer to "run it again?" of a call in doubt, `in_doubt: true` and `n` |
+| `decision` | `id`, `approve`, `by` (`"person"`, `"fn"` for the agent's `approve` function, or `"timeout"` for the denial of an `approval_timeout`); for the answer to "run it again?" of a call in doubt, `in_doubt: true` and `n` |
 | `start` | `id`, `name`, `way_out` (`true`: the tool was a way out; a record without it counts as one), `idempotent` (the tool was `.idempotent()`; a record without it counts as not). Written, and synced, right before a way out runs, by the loop that is about to run it, and not for a tool that is not a way out |
 | `taint` | `id`, `label`: the entry that replay added to a recorded result because its tool is a source today |
 | `result` | `id`, `output` (the text the model gets, a failed tool's `error: ...` too), `label` (`[]`, or the one entry the call adds when its tool is a source). Every call has one: a call that was denied has the denial, an unknown tool has its error |
@@ -2070,7 +2079,7 @@ What a durable run does not do, so that nobody counts on it:
 #### Not yet
 
 - `durable fn`: checkpoints of a function's own locals, with the compiler checking that the code between them is deterministic (no clock, no `select`, no receive outside a step).
-- Timers in a run (`run.sleep_until(...)`) and timeouts for unanswered approvals.
+- Timers in a run (`run.sleep_until(...)`), and an `approval_timeout` that lasts across restarts.
 - Compacting the journals of long runs, and runs that move between stores.
 - `Conversation` in a run, when `chat()` exists.
 
@@ -2309,7 +2318,7 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 ### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, and streaming token by token. (`test fn` is available: see "Testing" in §13. A timeout for an `ask` or an approval is a time limit of a budget.)
+- **Not yet:** `chat()` and `Conversation`, and streaming token by token. (`test fn` is available: see "Testing" in §13. A timeout for an `ask` is a time limit of a budget; an approval also has `Agent.approval_timeout`.)
 - `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu

@@ -1,0 +1,18 @@
+// std/regex: POSIX Extended Regular Expressions (`REG_EXTENDED`), zero external dependencies.
+
+import "std/sys"
+
+/// Returns `true` if `pattern` matches anywhere in `text`. Fails if `pattern` is invalid.
+fn regex__is_match(pattern: str, text: str) -> bool! {
+    return sys.regex_is_match(pattern, text)
+}
+
+/// Returns the first substring matching `pattern` in `text`, or `none`.
+fn regex__find(pattern: str, text: str) -> ?str! {
+    return sys.regex_find(pattern, text)
+}
+
+/// Replaces every non-overlapping match of `pattern` in `text` with `replacement`.
+fn regex__replace_all(pattern: str, text: str, replacement: str) -> str! {
+    return sys.regex_replace_all(pattern, text, replacement)
+}

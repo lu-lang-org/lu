@@ -842,6 +842,14 @@ fn (g: mut LGen) handle_method(e: Expr, recv_ty: Ty, method: str, ops: []Op, ret
     if kind == HandleKind.Mutex {
         let lock = g.blk_field(recv_ty, blk, 1)
         let value = g.blk_field(recv_ty, blk, 2)
+        if method == "is_poisoned" {
+            let p = g.call_rt_val("mutex_is_poisoned", "i64", "ptr {lock}")
+            return g.val("icmp ne i64 {p}, 0")
+        }
+        if method == "clear_poison" {
+            g.call_rt("mutex_clear_poison", "ptr {lock}")
+            return ""
+        }
         if method == "get" {
             if g.unwind {
                 // Taking the lock can panic (the task holds it already, or it is poisoned).

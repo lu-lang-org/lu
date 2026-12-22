@@ -919,6 +919,7 @@ fn (g: mut JsGen) stmt(s: Stmt) {
             g.for_stmt(kind, body)
         }
         Defer(body, span) => {}
+        Yield(value, span) => {}
     }
 }
 
@@ -2092,6 +2093,12 @@ fn (g: mut JsGen) handle_method(kind: HandleKind, inner: Ty, method: str, v: []s
         }
         return g.yield_call("$wait({r}, {site})")
     }
+    if kind == HandleKind.Mutex && method == "is_poisoned" {
+        return "false"
+    }
+    if kind == HandleKind.Mutex && method == "clear_poison" {
+        return "undefined"
+    }
     if kind == HandleKind.Mutex && method == "get" {
         let m = g.temp(r)
         let lock = g.yield_call("$lock({m}, {site})")
@@ -2327,8 +2334,23 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "time.now_ms" {
         return "$now()"
     }
+    if key == "time.unix_ms" {
+        return "BigInt(Date.now())"
+    }
+    if key == "time.now_ns" {
+        return "BigInt(Date.now()) * 1000000n"
+    }
+    if key == "time.format_iso" {
+        return "new Date(Number({v[0]})).toISOString()"
+    }
+    if key == "time.parse_iso" {
+        return "(() => \{ const t = Date.parse({v[0]}); return Number.isNaN(t) ? \{ ok: false, err: \"invalid ISO-8601 timestamp\" \} : \{ ok: true, value: BigInt(t) \}; \})()"
+    }
     if key == "os.args" {
         return "$args()"
+    }
+    if key == "os.wait_signal" || key == "os.signal_received" {
+        return "\"\""
     }
     if key == "os.env" {
         return "$env({v[0]})"
@@ -2412,6 +2434,45 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.hung_up" {
         return "false"
     }
+    if key == "sys.reactor_new" || key == "sys.reactor_next" {
+        return "-1n"
+    }
+    if key == "sys.reactor_workers" {
+        return "1n"
+    }
+    if key == "sys.reactor_add" || key == "sys.http_write_fast" {
+        return "false"
+    }
+    if key == "sys.reactor_del" || key == "sys.tls_ctx_free" || key == "sys.sqlite_close" {
+        return "undefined"
+    }
+    if key == "sys.tls_alpn" || key == "sys.md5_hex" || key == "sys.scram_sha256_proof" || key == "sys.sha256_hex" || key == "sys.hmac_sha256_hex" || key == "sys.hmac_sha256_b64url" || key == "sys.random_hex" || key == "sys.b64_encode" || key == "sys.b64url_encode" || key == "sys.b64_decode" || key == "sys.aws_sigv4_sign" {
+        return "\"\""
+    }
+    if key == "sys.ct_eq" {
+        return "({v[0]} === {v[1]})"
+    }
+    if key == "sys.math_sqrt" { return "Math.sqrt({v[0]})" }
+    if key == "sys.math_pow" { return "Math.pow({v[0]}, {v[1]})" }
+    if key == "sys.math_sin" { return "Math.sin({v[0]})" }
+    if key == "sys.math_cos" { return "Math.cos({v[0]})" }
+    if key == "sys.math_tan" { return "Math.tan({v[0]})" }
+    if key == "sys.math_atan2" { return "Math.atan2({v[0]}, {v[1]})" }
+    if key == "sys.math_exp" { return "Math.exp({v[0]})" }
+    if key == "sys.math_log" { return "Math.log({v[0]})" }
+    if key == "sys.math_log10" { return "Math.log10({v[0]})" }
+    if key == "sys.math_floor" { return "Math.floor({v[0]})" }
+    if key == "sys.math_ceil" { return "Math.ceil({v[0]})" }
+    if key == "sys.math_round" { return "Math.round({v[0]})" }
+    if key == "sys.regex_is_match" {
+        return "(() => \{ try \{ return \{ ok: true, value: new RegExp({v[0]}).test({v[1]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+    }
+    if key == "sys.regex_find" {
+        return "(() => \{ try \{ const m = {v[1]}.match(new RegExp({v[0]})); return \{ ok: true, value: m ? m[0] : null \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+    }
+    if key == "sys.regex_replace_all" {
+        return "(() => \{ try \{ return \{ ok: true, value: {v[1]}.replace(new RegExp({v[0]}, \"g\"), {v[2]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+    }
     if key == "sys.task_cancelled" {
         return "$cancelled()"
     }
@@ -2449,6 +2510,12 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
         return "$ws_send({v[0]}, {v[1]})"
     }
     if key == "sys.ws_recv" {
+        return g.yield_call("$ws_recv({v[0]})")
+    }
+    if key == "sys.ws_send_bytes" {
+        return "$ws_send({v[0]}, {v[1]})"
+    }
+    if key == "sys.ws_recv_bytes" {
         return g.yield_call("$ws_recv({v[0]})")
     }
     if key == "sys.ws_close" || key == "sys.close" || key == "sys.shutdown" {

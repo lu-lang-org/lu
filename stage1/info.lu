@@ -107,7 +107,7 @@ fn instantiate_method(m: own MethodSig, recv_ty: Ty) -> MethodSig {
     for p in m.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
     }
-    return MethodSig{ recv_mode: m.recv_mode, params: params, ret: subst(m.ret, env) }
+    return MethodSig{ recv_mode: m.recv_mode, type_params: m.type_params.clone(), params: params, ret: subst(m.ret, env) }
 }
 
 /// A method signature with type parameters replaced.
@@ -116,7 +116,7 @@ fn instantiate_sig(m: MethodSig, env: map[str]Ty) -> MethodSig {
     for p in m.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
     }
-    return MethodSig{ recv_mode: m.recv_mode, params: params, ret: subst(m.ret, env) }
+    return MethodSig{ recv_mode: m.recv_mode, type_params: m.type_params.clone(), params: params, ret: subst(m.ret, env) }
 }
 
 /// Whether two method signatures match, as an interface requires: same
@@ -527,11 +527,15 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "fs.remove_dir" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.remove_all" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.rename" => FnSig{ params: [param("from", Ty.Str), param("to", Ty.Str)], ret: fallible(Ty.Unit) }
+        "fs.chmod" => FnSig{ params: [param("path", Ty.Str), param("mode", Ty.Int)], ret: fallible(Ty.Unit) }
+        "fs.replace_file" => FnSig{ params: [param("path", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.copy_file" => FnSig{ params: [param("from", Ty.Str), param("to", Ty.Str)], ret: fallible(Ty.Unit) }
         "fs.temp_dir" => FnSig{ params: [], ret: Ty.Str }
         "fs.make_temp" => FnSig{ params: [param("dir", Ty.Str), param("prefix", Ty.Str)], ret: fallible(Ty.Str) }
         "fs.make_temp_dir" => FnSig{ params: [param("dir", Ty.Str), param("prefix", Ty.Str)], ret: fallible(Ty.Str) }
         "os.args" => FnSig{ params: [], ret: Ty.List(Ty.Str) }
+        "os.wait_signal" => FnSig{ params: [], ret: Ty.Str }
+        "os.signal_received" => FnSig{ params: [], ret: Ty.Str }
         "os.env" => FnSig{ params: [param("name", Ty.Str)], ret: Ty.Optional(Ty.Str) }
         "os.exit" => FnSig{ params: [param("code", Ty.Int)], ret: Ty.Never }
         "os.run" => FnSig{ params: [param("program", Ty.Str), param("args", Ty.List(Ty.Str))], ret: fallible(Ty.Int) }
@@ -542,6 +546,10 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "io.flush" => FnSig{ params: [], ret: Ty.Unit }
         "time.sleep" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
         "time.now_ms" => FnSig{ params: [], ret: Ty.Int }
+        "time.unix_ms" => FnSig{ params: [], ret: Ty.Int }
+        "time.now_ns" => FnSig{ params: [], ret: Ty.Int }
+        "time.format_iso" => FnSig{ params: [param("unix_ms", Ty.Int)], ret: Ty.Str }
+        "time.parse_iso" => FnSig{ params: [param("iso", Ty.Str)], ret: fallible(Ty.Int) }
         "http.get" => FnSig{ params: [param("url", Ty.Str), param("headers", Ty.List(Ty.Str))], ret: fallible(Ty.Str) }
         "http.post" => FnSig{ params: [param("url", Ty.Str), param("headers", Ty.List(Ty.Str)), param("body", Ty.Str)], ret: fallible(Ty.Str) }
         // std/fs (M25): what the Lu part of the module is built on. `fs_stat` gives [kind (0-3), size, modified_ms].
@@ -556,11 +564,13 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.file_write_bytes" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.file_flush" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
         "sys.file_sync" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.file_seek" => FnSig{ params: [param("file", Ty.Int), param("path", Ty.Str), param("offset", Ty.Int), param("whence", Ty.Int)], ret: fallible(Ty.Int) }
         "sys.file_close" => FnSig{ params: [param("file", Ty.Int)], ret: fallible(Ty.Unit) }
         "sys.listen" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
         "sys.connect" => FnSig{ params: [param("addr", Ty.Str)], ret: fallible(Ty.Int) }
         "sys.accept" => FnSig{ params: [param("socket", Ty.Int)], ret: fallible(Ty.Int) }
         "sys.write" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.write_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Unit) }
         "sys.read_until" => FnSig{ params: [param("socket", Ty.Int), param("end", Ty.Str), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.read_n" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.Str) }
         // What one receive gives ("" at the end), and the time all the socket operations of
@@ -569,10 +579,54 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.read_some" => FnSig{ params: [param("socket", Ty.Int), param("max", Ty.Int)], ret: fallible(Ty.Str) }
         "sys.deadline" => FnSig{ params: [param("ms", Ty.Int)], ret: Ty.Unit }
         "sys.http_fake" => FnSig{ params: [param("method", Ty.Str), param("url", Ty.Str), param("body", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.read_bytes" => FnSig{ params: [param("socket", Ty.Int), param("n", Ty.Int)], ret: fallible(Ty.List(Ty.U8)) }
+        "sys.md5_hex" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.scram_sha256_proof" => FnSig{ params: [param("password", Ty.Str), param("salt_b64", Ty.Str), param("iterations", Ty.Int), param("auth_msg", Ty.Str)], ret: Ty.Str }
+        "sys.sha256_hex" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.hmac_sha256_hex" => FnSig{ params: [param("key", Ty.Str), param("data", Ty.Str)], ret: Ty.Str }
+        "sys.hmac_sha256_b64url" => FnSig{ params: [param("key", Ty.Str), param("data", Ty.Str)], ret: Ty.Str }
+        "sys.random_hex" => FnSig{ params: [param("nbytes", Ty.Int)], ret: Ty.Str }
+        "sys.b64_encode" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.b64url_encode" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.b64_decode" => FnSig{ params: [param("data", Ty.Str)], ret: Ty.Str }
+        "sys.ct_eq" => FnSig{ params: [param("a", Ty.Str), param("b", Ty.Str)], ret: Ty.Bool }
+        "sys.math_sqrt" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_pow" => FnSig{ params: [param("x", Ty.F64), param("y", Ty.F64)], ret: Ty.F64 }
+        "sys.math_sin" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_cos" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_tan" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_atan2" => FnSig{ params: [param("y", Ty.F64), param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_exp" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_log" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_log10" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_floor" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_ceil" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.math_round" => FnSig{ params: [param("x", Ty.F64)], ret: Ty.F64 }
+        "sys.regex_is_match" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Bool) }
+        "sys.regex_find" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Optional(Ty.Str)) }
+        "sys.regex_replace_all" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str), param("repl", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aws_sigv4_sign" => FnSig{ params: [param("secret", Ty.Str), param("date8", Ty.Str), param("region", Ty.Str), param("service", Ty.Str), param("sts", Ty.Str)], ret: Ty.Str }
+        "sys.gzip_compress" => FnSig{ params: [param("data", Ty.Str)], ret: fallible(Ty.List(Ty.U8)) }
+        "sys.gzip_decompress" => FnSig{ params: [param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Str) }
+        "sys.sqlite_open" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.sqlite_close" => FnSig{ params: [param("db", Ty.Int)], ret: Ty.Unit }
+        "sys.sqlite_exec" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.sqlite_query_tsv" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Str) }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }
         "sys.hung_up" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Bool }
+        "sys.reactor_new" => FnSig{ params: [], ret: Ty.Int }
+        "sys.reactor_add" => FnSig{ params: [param("reactor", Ty.Int), param("socket", Ty.Int)], ret: Ty.Bool }
+        "sys.reactor_del" => FnSig{ params: [param("reactor", Ty.Int), param("socket", Ty.Int)], ret: Ty.Unit }
+        "sys.reactor_next" => FnSig{ params: [param("reactor", Ty.Int), param("rearm_fd", Ty.Int)], ret: Ty.Int }
+        "sys.reactor_workers" => FnSig{ params: [], ret: Ty.Int }
+        "sys.http_write_fast" => FnSig{ params: [param("socket", Ty.Int), param("status", Ty.Int), param("reason", Ty.Str), param("ct", Ty.Str), param("body", Ty.Str), param("keep_alive", Ty.Bool)], ret: Ty.Bool }
+        "sys.tls_server_ctx" => FnSig{ params: [param("cert", Ty.Str), param("key", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.tls_ctx_free" => FnSig{ params: [param("ctx", Ty.Int)], ret: Ty.Unit }
+        "sys.tls_accept" => FnSig{ params: [param("socket", Ty.Int), param("ctx", Ty.Int)], ret: fallible(Ty.Unit) }
+        "sys.tls_connect" => FnSig{ params: [param("socket", Ty.Int), param("host", Ty.Str)], ret: fallible(Ty.Unit) }
+        "sys.tls_alpn" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Str }
         "sys.lower" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Str }
         "sys.script" => FnSig{ params: [], ret: Ty.Str }
         "sys.utf8_valid" => FnSig{ params: [param("text", Ty.Str)], ret: Ty.Bool }
@@ -581,6 +635,8 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.ws_new_key" => FnSig{ params: [], ret: Ty.Str }
         "sys.ws_send" => FnSig{ params: [param("socket", Ty.Int), param("text", Ty.Str), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
         "sys.ws_recv" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.Str)) }
+        "sys.ws_send_bytes" => FnSig{ params: [param("socket", Ty.Int), param("data", Ty.List(Ty.U8)), param("mask", Ty.Bool)], ret: fallible(Ty.Unit) }
+        "sys.ws_recv_bytes" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: fallible(Ty.Optional(Ty.List(Ty.U8))) }
         "sys.ws_close" => FnSig{ params: [param("socket", Ty.Int), param("mask", Ty.Bool)], ret: Ty.Unit }
         // The journals of durable runs (`std/durable`).
         "sys.durable_open" => FnSig{ params: [param("path", Ty.Str), param("name", Ty.Str)], ret: fallible(Ty.Str) }
@@ -782,6 +838,12 @@ fn handle_method(kind: HandleKind, inner: Ty, name: str) -> ?MethodSig {
             }
             if name == "set" {
                 return MethodSig{ recv_mode: Mode.Read, params: [ParamSig{ name: "value", mode: Mode.Own, ty: inner.clone() }], ret: Ty.Unit }
+            }
+            if name == "is_poisoned" {
+                return read_method([], Ty.Bool)
+            }
+            if name == "clear_poison" {
+                return read_method([], Ty.Unit)
             }
         }
         Shared => {

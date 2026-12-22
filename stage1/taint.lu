@@ -965,6 +965,9 @@ fn (w: mut TaintWalker) block(b: Block) {
             Defer(body, span) => {
                 w.block(body)
             }
+            Yield(value, span) => {
+                w.expr(value)
+            }
         }
     }
 }

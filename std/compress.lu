@@ -1,0 +1,13 @@
+// std/compress: native gzip compression and decompression via dynamic libz (zero link flags).
+
+import "std/sys"
+
+/// Compresses `data` into gzip format (`[]byte`).
+fn compress__gzip(data: str) -> []byte! {
+    return sys.gzip_compress(data)
+}
+
+/// Decompresses gzip/zlib bytes into a UTF-8 string.
+fn compress__gunzip(data: []byte) -> str! {
+    return sys.gzip_decompress(data)
+}

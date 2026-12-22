@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #ifndef LU_WASM
 #include <signal.h>
+#include <regex.h>
 #endif
 #include <limits.h>
 #include <math.h>
@@ -46,8 +47,17 @@
 #include <stddef.h>
 #include <string.h>
 #ifndef LU_WASM
+#include <dlfcn.h>
 #include <spawn.h>
 #include <poll.h>
+#include <sys/uio.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+#include <sys/event.h>
+#define LU_HAVE_KQUEUE 1
+#elif defined(__linux__)
+#include <sys/epoll.h>
+#define LU_HAVE_EPOLL 1
+#endif
 #endif
 #include <sys/stat.h>
 #ifndef LU_WASM
@@ -327,10 +337,31 @@ typedef struct {
     int64_t size;
 } lu_block;
 
-static int64_t lu_live = 0;
+typedef struct {
+    int64_t v;
+    char pad[56];
+} lu_live_shard_t;
+static lu_live_shard_t lu_live_shards[64];
+static uint32_t lu_live_next_shard = 0;
+static __thread int lu_live_my_shard = -1;
 static int lu_poison = 0; /* LU_POISON=1: see above; set before main */
 
-static int64_t lu_live_count(void) { return __atomic_load_n(&lu_live, __ATOMIC_SEQ_CST); }
+static inline int lu_get_shard(void) {
+    int s = lu_live_my_shard;
+    if (__builtin_expect(s < 0, 0)) {
+        s = (int)(__atomic_fetch_add(&lu_live_next_shard, 1, __ATOMIC_RELAXED) & 63U);
+        lu_live_my_shard = s;
+    }
+    return s;
+}
+
+static int64_t lu_live_count(void) {
+    int64_t sum = 0;
+    for (int i = 0; i < 64; i++) {
+        sum += __atomic_load_n(&lu_live_shards[i].v, __ATOMIC_SEQ_CST);
+    }
+    return sum;
+}
 
 /* LU_LEAKS=2: besides the count, remember the call stack of every live block
  * (a side table, plain malloc) and print the leaked ones grouped by stack at
@@ -407,7 +438,7 @@ static void *lu_alloc(int64_t size) {
     }
     b->magic = LU_BLOCK_MAGIC;
     b->size = (int64_t)n;
-    __atomic_add_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&lu_live_shards[lu_get_shard()].v, 1, __ATOMIC_RELAXED);
     if (lu_track) lu_site_put(b + 1, (int64_t)n);
     return b + 1;
 }
@@ -428,7 +459,7 @@ static void lu_free(void *p) {
     lu_block *b = lu_block_of(p);
     if (lu_track) lu_site_del(p);
     b->magic = LU_BLOCK_FREED;
-    __atomic_sub_fetch(&lu_live, 1, __ATOMIC_RELAXED);
+    __atomic_sub_fetch(&lu_live_shards[lu_get_shard()].v, 1, __ATOMIC_RELAXED);
     if (lu_poison) {
         memset(b + 1, 0xDD, (size_t)b->size);
         return;
@@ -1293,6 +1324,12 @@ static char *lu_cstr(lu_str s) {
 /* Whether bytes are well-formed UTF-8 (no overlongs, surrogates or values above U+10FFFF). */
 static bool lu_utf8_valid(const uint8_t *s, int64_t len) {
     int64_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, s + i, 8);
+        if ((w & 0x8080808080808080ULL) != 0) break;
+        i += 8;
+    }
     while (i < len) {
         uint8_t c = s[i];
         int64_t n;
@@ -2109,6 +2146,7 @@ static char *lu_path_abs(lu_str path) {
     return out;
 }
 
+
 /* The absolute path of a directory entry: the directory of `path` is resolved
  * like `lu_path_abs` does, and the last name is appended as it is, without
  * following it when it is a symbolic link (SPEC §10: removing `ws/link` removes
@@ -2133,6 +2171,7 @@ static char *lu_path_abs_entry(lu_str path) {
     lu_free(d);
     return out;
 }
+
 
 /* `target` is absolute and resolved already (a name from `lu_path_abs` or `lu_path_abs_entry`). */
 static bool lu_path_within_abs(lu_str root, const char *t) {
@@ -2668,6 +2707,7 @@ static lu_str lu_fake_get(int64_t kind, int64_t index, int64_t field, lu_str key
     lu_str_release(want);
     return out;
 }
+
 
 static bool lu_fs_read_file(lu_str path, lu_str *out, lu_error *err) {
     if (lu_fs_denied("fs.read", path, err)) return false;
@@ -3589,6 +3629,115 @@ static bool lu_fs_rename(lu_str from, lu_str to, lu_error *err) {
     return true;
 }
 
+/* Changes file permission bits (POSIX chmod). */
+static bool lu_fs_chmod(lu_str path, int64_t mode, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot chmod ", path, err)) return false;
+#ifdef LU_WASM
+    (void)mode;
+    lu_unavailable("fs.chmod");
+    return false;
+#else
+    char *p = lu_cstr(path);
+    int r = chmod(p, (mode_t)mode);
+    int saved = errno;
+    lu_free(p);
+    if (r != 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot chmod", path);
+        return false;
+    }
+    return true;
+#endif
+}
+
+static uint64_t lu_fs_random(void);
+
+/* Atomic file replacement: writes to a temp file in the same directory, fsyncs it,
+ * renames it over `path`, and fsyncs the parent directory. */
+static bool lu_fs_replace_file(lu_str path, lu_str text, lu_error *err) {
+    if (lu_fs_denied("fs.write", path, err)) return false;
+    if (lu_fs_nul("cannot replace ", path, err)) return false;
+    char *dst = lu_cstr(path);
+    const char *slash = strrchr(dst, '/');
+    size_t dlen = slash ? (size_t)(slash - dst) : 0;
+    char *dir = lu_alloc((int64_t)(dlen > 0 ? dlen + 1 : 2));
+    if (dlen > 0) {
+        memcpy(dir, dst, dlen);
+        dir[dlen] = '\0';
+    } else {
+        dir[0] = '.';
+        dir[1] = '\0';
+    }
+    char *tmp = lu_alloc((int64_t)(strlen(dir) + 64));
+    int fd = -1;
+    for (int tries = 0; tries < 64; tries++) {
+        uint64_t rnd = lu_fs_random();
+        snprintf(tmp, strlen(dir) + 64, "%s/.lu-tmp-%llx", dir, (unsigned long long)rnd);
+        fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) {
+        int saved = errno;
+        lu_free(tmp);
+        lu_free(dir);
+        lu_free(dst);
+        errno = saved;
+        *err = lu_error_from_errno("cannot replace", path);
+        return false;
+    }
+    int64_t done = 0;
+    while (done < text.len) {
+        ssize_t n = write(fd, text.ptr + done, (size_t)(text.len - done));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            int saved = errno;
+            close(fd);
+            unlink(tmp);
+            lu_free(tmp);
+            lu_free(dir);
+            lu_free(dst);
+            errno = saved;
+            *err = lu_error_from_errno("cannot replace", path);
+            return false;
+        }
+        done += n;
+    }
+    bool synced = lu_durable_sync(fd);
+    int c = close(fd);
+    if (!synced || c != 0) {
+        int saved = errno;
+        unlink(tmp);
+        lu_free(tmp);
+        lu_free(dir);
+        lu_free(dst);
+        errno = saved;
+        *err = lu_error_from_errno("cannot sync", path);
+        return false;
+    }
+    if (rename(tmp, dst) != 0) {
+        int saved = errno;
+        unlink(tmp);
+        lu_free(tmp);
+        lu_free(dir);
+        lu_free(dst);
+        errno = saved;
+        *err = lu_error_from_errno("cannot replace", path);
+        return false;
+    }
+#ifndef LU_WASM
+    int dfd = open(dir, O_RDONLY);
+    if (dfd >= 0) {
+        lu_durable_sync(dfd);
+        close(dfd);
+    }
+#endif
+    lu_free(tmp);
+    lu_free(dir);
+    lu_free(dst);
+    return true;
+}
+
 /* Copies the bytes and, where the system has it, the permission bits. `to` is created or truncated. */
 static bool lu_fs_copy_file(lu_str from, lu_str to, lu_error *err) {
     if (lu_fs_denied("fs.read", from, err)) return false;
@@ -4040,6 +4189,32 @@ static bool lu_file_sync(int64_t h, lu_str path, lu_error *err) {
         *err = lu_error_from_errno("cannot sync", path);
         return LU_FILE_DONE(f, false);
     }
+    return LU_FILE_DONE(f, true);
+}
+
+/* Moves the file offset (`whence`: 0 = start, 1 = current, 2 = end) and returns the new offset. */
+static bool lu_file_seek(int64_t h, lu_str path, int64_t offset, int64_t whence, int64_t *pos, lu_error *err) {
+    lu_file *f = lu_file_use(h, path, false, err);
+    if (!f) return false;
+    if (f->writing && !lu_file_flush_buf(f, err)) return LU_FILE_DONE(f, false);
+    int w = whence == 0 ? SEEK_SET : whence == 1 ? SEEK_CUR : whence == 2 ? SEEK_END : -1;
+    if (w < 0) {
+        errno = EINVAL;
+        *err = lu_error_from_errno("cannot seek", path);
+        return LU_FILE_DONE(f, false);
+    }
+    if (w == SEEK_CUR && f->rend > f->rpos) {
+        offset -= (f->rend - f->rpos);
+    }
+    f->rpos = 0;
+    f->rend = 0;
+    f->eof = false;
+    off_t r = lseek(f->fd, (off_t)offset, w);
+    if (r == (off_t)-1) {
+        *err = lu_error_from_errno("cannot seek", path);
+        return LU_FILE_DONE(f, false);
+    }
+    *pos = (int64_t)r;
     return LU_FILE_DONE(f, true);
 }
 
@@ -6133,7 +6308,7 @@ __attribute__((constructor)) static void lu_guard_init(void) {
 /* Elastic worker thread pool. A task's stack is reserved address space: only the
  * pages it touches take memory. */
 #define LU_POOL_CAP 1024
-#define LU_POOL_MAX_IDLE 64
+#define LU_POOL_MAX_IDLE 256
 
 static pthread_mutex_t lu_pool_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t lu_pool_cv = PTHREAD_COND_INITIALIZER;
@@ -6877,6 +7052,9 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_notify();
     lu_unlock();
 }
+
+static bool lu_mutex_is_poisoned(lu_lock_t *l) { return l->poisoned; }
+static void lu_mutex_clear_poison(lu_lock_t *l) { l->poisoned = false; }
 #else
 typedef struct {
     pthread_mutex_t mu;
@@ -6938,6 +7116,19 @@ static void lu_mutex_unlock(lu_lock_t *l) {
     lu_lock();
     lu_notify();
     lu_unlock();
+}
+
+static bool lu_mutex_is_poisoned(lu_lock_t *l) {
+    pthread_mutex_lock(&l->mu);
+    bool p = l->poisoned;
+    pthread_mutex_unlock(&l->mu);
+    return p;
+}
+
+static void lu_mutex_clear_poison(lu_lock_t *l) {
+    pthread_mutex_lock(&l->mu);
+    l->poisoned = false;
+    pthread_mutex_unlock(&l->mu);
 }
 #endif
 
@@ -7832,7 +8023,7 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 #endif
         if (listening) {
             setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-            if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 128) == 0) break;
+            if (bind(s, a->ai_addr, a->ai_addrlen) == 0 && listen(s, 1024) == 0) break;
         } else {
             if (lu_sock_connect(s, a->ai_addr, a->ai_addrlen) == 0) {
                 setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
@@ -7856,16 +8047,361 @@ static bool lu_sock_open(lu_str addr, bool listening, int64_t *fd, lu_error *err
 
 #ifndef LU_WASM
 /* A task under a token or a deadline waits for a socket in slices of 100 ms or less, so a
- * cancel or the deadline ends the wait. 1: ready (or something the call itself reports),
- * 0: cancelled (the cancel is recorded), 2: the read timeout of the socket (`sys.timeout`)
- * or the deadline (`sys.deadline`) went by. */
+ * cancel or the deadline ends the wait. `lu_sock_ready` gives 1: ready (or something the call
+ * itself reports), 0: cancelled (the cancel is recorded), 2: the read timeout of the socket
+ * (`sys.timeout`) or the deadline (`sys.deadline`) went by. */
+#define LU_FD_BUFS_CAP 2048
+typedef struct {
+    uint8_t *ptr;
+    int64_t pos;
+    int64_t len;
+    int64_t timeout_ms;
+    bool slice_timeo;
+    bool is_server_conn;
+    void *tls_ssl;           /* optional OpenSSL/LibreSSL SSL* for TLS sockets */
+#ifdef LU_UNWIND
+    int64_t watch_state;     /* atomic: 1 while HTTP handler is running */
+    lu_cancel *watch_cancel; /* protected by lu_hangup_mu */
+#endif
+} lu_fd_buf_t;
+static lu_fd_buf_t lu_fd_bufs[LU_FD_BUFS_CAP];
+
+/* --- Native TLS 1.2/1.3 (M40) via lazy dlopen of OpenSSL 3 / LibreSSL --- */
+typedef struct {
+    bool tried;
+    bool ok;
+    void *lib;
+    const void *(*TLS_server_method)(void);
+    const void *(*TLS_client_method)(void);
+    void *(*SSL_CTX_new)(const void *);
+    void (*SSL_CTX_free)(void *);
+    int (*SSL_CTX_use_certificate_chain_file)(void *, const char *);
+    int (*SSL_CTX_use_PrivateKey_file)(void *, const char *, int);
+    void (*SSL_CTX_set_alpn_select_cb)(void *, int (*)(void *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *), void *);
+    void *(*SSL_new)(void *);
+    int (*SSL_set_fd)(void *, int);
+    int (*SSL_accept)(void *);
+    int (*SSL_connect)(void *);
+    int (*SSL_read)(void *, void *, int);
+    int (*SSL_write)(void *, const void *, int);
+    int (*SSL_shutdown)(void *);
+    void (*SSL_free)(void *);
+    long (*SSL_ctrl)(void *, int, long, void *);
+    void (*SSL_get0_alpn_selected)(const void *, const unsigned char **, unsigned int *);
+} lu_tls_api_t;
+
+static lu_tls_api_t lu_tls_api = {0};
+static pthread_mutex_t lu_tls_mu = PTHREAD_MUTEX_INITIALIZER;
+#define LU_TLS_CTXS_CAP 64
+static void *lu_tls_ctxs[LU_TLS_CTXS_CAP] = {0};
+
+static bool lu_tls_load(lu_error *err) {
+    if (__atomic_load_n(&lu_tls_api.tried, __ATOMIC_ACQUIRE)) {
+        if (!lu_tls_api.ok && err) *err = lu_error_msg("TLS library (libssl) is not available on this system", (lu_str){0});
+        return lu_tls_api.ok;
+    }
+    pthread_mutex_lock(&lu_tls_mu);
+    if (!lu_tls_api.tried) {
+        static const char *candidates[] = {
+#if defined(__APPLE__)
+            "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib",
+            "/usr/local/opt/openssl@3/lib/libssl.3.dylib",
+            "/usr/lib/libssl.48.dylib",
+            "/usr/lib/libssl.46.dylib",
+            "libssl.3.dylib",
+            "libssl.dylib",
+#else
+            "libssl.so.3",
+            "libssl.so.1.1",
+            "libssl.so",
+#endif
+            NULL
+        };
+        void *h = NULL;
+        for (int i = 0; candidates[i]; i++) {
+            h = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+            if (h) break;
+        }
+        if (h) {
+            lu_tls_api.lib = h;
+            lu_tls_api.TLS_server_method = (const void *(*)(void))dlsym(h, "TLS_server_method");
+            lu_tls_api.TLS_client_method = (const void *(*)(void))dlsym(h, "TLS_client_method");
+            lu_tls_api.SSL_CTX_new = (void *(*)(const void *))dlsym(h, "SSL_CTX_new");
+            lu_tls_api.SSL_CTX_free = (void (*)(void *))dlsym(h, "SSL_CTX_free");
+            lu_tls_api.SSL_CTX_use_certificate_chain_file = (int (*)(void *, const char *))dlsym(h, "SSL_CTX_use_certificate_chain_file");
+            lu_tls_api.SSL_CTX_use_PrivateKey_file = (int (*)(void *, const char *, int))dlsym(h, "SSL_CTX_use_PrivateKey_file");
+            lu_tls_api.SSL_CTX_set_alpn_select_cb = (void (*)(void *, int (*)(void *, const unsigned char **, unsigned char *, const unsigned char *, unsigned int, void *), void *))dlsym(h, "SSL_CTX_set_alpn_select_cb");
+            lu_tls_api.SSL_new = (void *(*)(void *))dlsym(h, "SSL_new");
+            lu_tls_api.SSL_set_fd = (int (*)(void *, int))dlsym(h, "SSL_set_fd");
+            lu_tls_api.SSL_accept = (int (*)(void *))dlsym(h, "SSL_accept");
+            lu_tls_api.SSL_connect = (int (*)(void *))dlsym(h, "SSL_connect");
+            lu_tls_api.SSL_read = (int (*)(void *, void *, int))dlsym(h, "SSL_read");
+            lu_tls_api.SSL_write = (int (*)(void *, const void *, int))dlsym(h, "SSL_write");
+            lu_tls_api.SSL_shutdown = (int (*)(void *))dlsym(h, "SSL_shutdown");
+            lu_tls_api.SSL_free = (void (*)(void *))dlsym(h, "SSL_free");
+            lu_tls_api.SSL_ctrl = (long (*)(void *, int, long, void *))dlsym(h, "SSL_ctrl");
+            lu_tls_api.SSL_get0_alpn_selected = (void (*)(const void *, const unsigned char **, unsigned int *))dlsym(h, "SSL_get0_alpn_selected");
+            lu_tls_api.ok = lu_tls_api.TLS_server_method && lu_tls_api.TLS_client_method &&
+                            lu_tls_api.SSL_CTX_new && lu_tls_api.SSL_new && lu_tls_api.SSL_set_fd &&
+                            lu_tls_api.SSL_accept && lu_tls_api.SSL_connect &&
+                            lu_tls_api.SSL_read && lu_tls_api.SSL_write && lu_tls_api.SSL_free;
+        }
+        __atomic_store_n(&lu_tls_api.tried, true, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (!lu_tls_api.ok && err) *err = lu_error_msg("TLS library (libssl) is not available on this system", (lu_str){0});
+    return lu_tls_api.ok;
+}
+
+static int lu_tls_alpn_select(void *ssl, const unsigned char **out, unsigned char *outlen,
+                              const unsigned char *in, unsigned int inlen, void *arg) {
+    (void)ssl; (void)arg;
+    /* Prefer "h2" if offered by client, else "http/1.1". */
+    const unsigned char *h1 = NULL;
+    unsigned int i = 0;
+    while (i < inlen) {
+        unsigned char plen = in[i++];
+        if (i + plen > inlen) break;
+        if (plen == 2 && memcmp(in + i, "h2", 2) == 0) {
+            *out = in + i;
+            *outlen = 2;
+            return 0; /* SSL_TLSEXT_ERR_OK */
+        }
+        if (plen == 8 && memcmp(in + i, "http/1.1", 8) == 0) {
+            h1 = in + i;
+        }
+        i += plen;
+    }
+    if (h1) {
+        *out = h1;
+        *outlen = 8;
+        return 0;
+    }
+    return 3; /* SSL_TLSEXT_ERR_NOACK */
+}
+
+static bool lu_tls_server_ctx(lu_str cert_path, lu_str key_path, int64_t *out, lu_error *err) {
+    if (!lu_tls_load(err)) return false;
+    void *ctx = lu_tls_api.SSL_CTX_new(lu_tls_api.TLS_server_method());
+    if (!ctx) {
+        *err = lu_error_msg("cannot create TLS server context", (lu_str){0});
+        return false;
+    }
+    char *cert = lu_cstr(cert_path);
+    char *key = lu_cstr(key_path);
+    int r1 = lu_tls_api.SSL_CTX_use_certificate_chain_file(ctx, cert);
+    int r2 = r1 == 1 ? lu_tls_api.SSL_CTX_use_PrivateKey_file(ctx, key, 1 /* SSL_FILETYPE_PEM */) : 0;
+    lu_free(cert);
+    lu_free(key);
+    if (r1 != 1 || r2 != 1) {
+        lu_tls_api.SSL_CTX_free(ctx);
+        *err = lu_error_msg("cannot load TLS certificate or private key", cert_path);
+        return false;
+    }
+    if (lu_tls_api.SSL_CTX_set_alpn_select_cb) {
+        lu_tls_api.SSL_CTX_set_alpn_select_cb(ctx, lu_tls_alpn_select, NULL);
+    }
+    pthread_mutex_lock(&lu_tls_mu);
+    int slot = -1;
+    for (int i = 1; i < LU_TLS_CTXS_CAP; i++) {
+        if (!lu_tls_ctxs[i]) { lu_tls_ctxs[i] = ctx; slot = i; break; }
+    }
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (slot < 0) {
+        lu_tls_api.SSL_CTX_free(ctx);
+        *err = lu_error_msg("too many TLS contexts", (lu_str){0});
+        return false;
+    }
+    *out = (int64_t)slot;
+    return true;
+}
+
+static void lu_tls_ctx_free(int64_t id) {
+    if (id <= 0 || id >= LU_TLS_CTXS_CAP) return;
+    pthread_mutex_lock(&lu_tls_mu);
+    void *ctx = lu_tls_ctxs[id];
+    lu_tls_ctxs[id] = NULL;
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (ctx && lu_tls_api.SSL_CTX_free) lu_tls_api.SSL_CTX_free(ctx);
+}
+
+static void lu_sock_arm_slice_timeo(int fd, int64_t limit);
+
+/* `SSL_accept` or `SSL_connect`, resumed after each read slice until the socket's timeout
+ * or the deadline: a cancel or a peer that sends nothing ends it. */
+static bool lu_tls_handshake(int fd, void *ssl, int (*step)(void *)) {
+    bool sliced = lu_cancel_armed() || lu_sock_until;
+    int64_t limit = lu_fd_bufs[fd].timeout_ms;
+    if (sliced) lu_sock_arm_slice_timeo(fd, limit);
+    int64_t start = lu_now_ms();
+    for (;;) {
+        if (lu_cancel_io()) return false;
+        if (lu_sock_until && lu_now_ms() >= lu_sock_until) return false;
+        errno = 0;
+        if (step(ssl) == 1) return true;
+        if (!sliced || (errno != EAGAIN && errno != EWOULDBLOCK)) return false;
+        if (limit > 0 && lu_now_ms() - start >= limit) return false;
+    }
+}
+
+static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
+    if (!lu_tls_load(err)) return false;
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP || ctx_id <= 0 || ctx_id >= LU_TLS_CTXS_CAP) {
+        *err = lu_error_msg("invalid TLS socket or context", (lu_str){0});
+        return false;
+    }
+    pthread_mutex_lock(&lu_tls_mu);
+    void *ctx = lu_tls_ctxs[ctx_id];
+    pthread_mutex_unlock(&lu_tls_mu);
+    if (!ctx) {
+        *err = lu_error_msg("TLS context is closed", (lu_str){0});
+        return false;
+    }
+    void *ssl = lu_tls_api.SSL_new(ctx);
+    if (!ssl) {
+        *err = lu_error_msg("cannot create TLS session", (lu_str){0});
+        return false;
+    }
+    lu_tls_api.SSL_set_fd(ssl, (int)fd);
+    if (!lu_tls_handshake((int)fd, ssl, lu_tls_api.SSL_accept)) {
+        lu_tls_api.SSL_free(ssl);
+        *err = lu_error_msg("TLS handshake failed", (lu_str){0});
+        return false;
+    }
+    lu_fd_bufs[fd].tls_ssl = ssl;
+    return true;
+}
+
+static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
+    if (!lu_tls_load(err)) return false;
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP) {
+        *err = lu_error_msg("invalid TLS socket", (lu_str){0});
+        return false;
+    }
+    void *ctx = lu_tls_api.SSL_CTX_new(lu_tls_api.TLS_client_method());
+    if (!ctx) {
+        *err = lu_error_msg("cannot create TLS client context", (lu_str){0});
+        return false;
+    }
+    void *ssl = lu_tls_api.SSL_new(ctx);
+    lu_tls_api.SSL_CTX_free(ctx);
+    if (!ssl) {
+        *err = lu_error_msg("cannot create TLS session", (lu_str){0});
+        return false;
+    }
+    if (lu_tls_api.SSL_ctrl && host.len > 0) {
+        char *chost = lu_cstr(host);
+        lu_tls_api.SSL_ctrl(ssl, 55 /* SSL_CTRL_SET_TLSEXT_HOSTNAME */, 0, chost);
+        lu_free(chost);
+    }
+    lu_tls_api.SSL_set_fd(ssl, (int)fd);
+    if (!lu_tls_handshake((int)fd, ssl, lu_tls_api.SSL_connect)) {
+        lu_tls_api.SSL_free(ssl);
+        *err = lu_error_msg("TLS client handshake failed", host);
+        return false;
+    }
+    lu_fd_bufs[fd].tls_ssl = ssl;
+    return true;
+}
+
+static lu_str lu_tls_alpn(int64_t fd) {
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP || !lu_fd_bufs[fd].tls_ssl || !lu_tls_api.SSL_get0_alpn_selected) {
+        return (lu_str){0};
+    }
+    const unsigned char *proto = NULL;
+    unsigned int plen = 0;
+    lu_tls_api.SSL_get0_alpn_selected(lu_fd_bufs[fd].tls_ssl, &proto, &plen);
+    if (!proto || plen == 0) return (lu_str){0};
+    lu_str s = lu_str_new((int64_t)plen);
+    memcpy((uint8_t *)s.ptr, proto, plen);
+    return s;
+}
+#ifdef LU_UNWIND
+static pthread_mutex_t lu_hangup_mu = PTHREAD_MUTEX_INITIALIZER;
+static int lu_hangup_max_fd = 0;
+static bool lu_hangup_started = false;
+
+static bool lu_sock_hung_up(int64_t fd);
+
+static void *lu_hangup_watchdog(void *arg) {
+    (void)arg;
+    for (;;) {
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        pthread_mutex_lock(&lu_hangup_mu);
+        int max_fd = __atomic_load_n(&lu_hangup_max_fd, __ATOMIC_ACQUIRE);
+        for (int fd = 0; fd <= max_fd && fd < LU_FD_BUFS_CAP; fd++) {
+            lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+            if (__atomic_load_n(&fb->watch_state, __ATOMIC_ACQUIRE) == 1) {
+                lu_cancel *c = __atomic_load_n(&fb->watch_cancel, __ATOMIC_ACQUIRE);
+                if (c && lu_sock_hung_up(fd)) {
+                    __atomic_store_n(&fb->watch_state, 0, __ATOMIC_RELEASE);
+                    lu_cancel_fire(c, LU_CANCEL_ASKED);
+                }
+            }
+        }
+        pthread_mutex_unlock(&lu_hangup_mu);
+    }
+    return NULL;
+}
+
+static void lu_hangup_arm(int fd) {
+    if (fd < 0 || fd >= LU_FD_BUFS_CAP) return;
+    lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+    if (!fb->is_server_conn || !lu_cancel_self) return;
+    /* The watch holds the token: the watchdog may fire it after its task has ended. */
+    pthread_mutex_lock(&lu_hangup_mu);
+    if (fb->watch_cancel != lu_cancel_self) {
+        lu_cancel_release(fb->watch_cancel);
+        __atomic_add_fetch(&lu_cancel_self->rc, 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&fb->watch_cancel, lu_cancel_self, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&lu_hangup_mu);
+    int cur_max = __atomic_load_n(&lu_hangup_max_fd, __ATOMIC_RELAXED);
+    if (fd > cur_max) {
+        pthread_mutex_lock(&lu_hangup_mu);
+        if (fd > lu_hangup_max_fd) __atomic_store_n(&lu_hangup_max_fd, fd, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&lu_hangup_mu);
+    }
+    if (!__atomic_load_n(&lu_hangup_started, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_lock(&lu_hangup_mu);
+        if (!lu_hangup_started) {
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            pthread_create(&th, &attr, lu_hangup_watchdog, NULL);
+            pthread_attr_destroy(&attr);
+            __atomic_store_n(&lu_hangup_started, true, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&lu_hangup_mu);
+    }
+    __atomic_store_n(&fb->watch_state, 1, __ATOMIC_RELEASE);
+}
+#else
+static void lu_hangup_arm(int fd) { (void)fd; }
+#endif
+
+static void lu_sock_arm_slice_timeo(int fd, int64_t limit) {
+    int64_t slice = (limit > 0 && limit < 100) ? limit : 100;
+    struct timeval tv = {(time_t)(slice / 1000), (suseconds_t)((slice % 1000) * 1000)};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) lu_fd_bufs[fd].slice_timeo = true;
+}
+
 static int lu_sock_ready(int fd, short events) {
     if (!lu_cancel_armed() && !lu_sock_until) return 1;
-    struct timeval tv = {0, 0};
-    socklen_t tl = sizeof tv;
     int64_t limit = 0;
-    if (events == POLLIN && getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0) limit = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
-    int64_t start = lu_now_ms();
+    if (events == POLLIN) {
+        if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+            limit = lu_fd_bufs[fd].timeout_ms;
+        } else {
+            struct timeval tv = {0, 0};
+            socklen_t tl = sizeof tv;
+            if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tl) == 0) limit = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+        }
+    }
+    int64_t start = 0;
     for (;;) {
         if (lu_cancel_io()) return 0;
         int slice = 100;
@@ -7877,30 +8413,100 @@ static int lu_sock_ready(int fd, short events) {
         struct pollfd p = {fd, events, 0};
         int r = poll(&p, 1, slice);
         if (r > 0 || (r < 0 && errno != EINTR)) return 1;
-        if (limit > 0 && lu_now_ms() - start >= limit) return 2;
+        if (limit > 0) {
+            if (start == 0) start = lu_now_ms();
+            else if (lu_now_ms() - start >= limit) return 2;
+        }
     }
 }
 
-/* `recv` that a cancel ends (-2, the cancel is recorded). The data that is there is read at
- * once, as without a token: the sliced wait only starts when there is nothing yet. */
+/* `recv` that a cancel ends (-2, the cancel is recorded). Uses blocking recv() with a
+ * 100ms kernel SO_RCVTIMEO slice so the hot path executes a single syscall (no EAGAIN+poll). */
 static ssize_t lu_sock_recv(int fd, void *buf, size_t n, int flags) {
-    if (!lu_cancel_armed() && !lu_sock_until) return recv(fd, buf, n, flags);
-    for (;;) {
-        /* A peer that never stops sending is held to the deadline too. */
-        if (lu_sock_until && lu_now_ms() >= lu_sock_until) {
-            errno = EAGAIN;
-            return -1;
-        }
-        ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
-        if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
-        int ready = lu_sock_ready(fd, POLLIN);
-        if (ready == 0) return -2;
-        if (ready == 2) {
-            errno = EAGAIN; /* as the receive itself ends at the timeout */
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
+        void *ssl = lu_fd_bufs[fd].tls_ssl;
+        int64_t limit = lu_fd_bufs[fd].timeout_ms;
+        if ((lu_cancel_armed() || lu_sock_until) && !lu_fd_bufs[fd].slice_timeo) lu_sock_arm_slice_timeo(fd, limit);
+        int64_t start = 0;
+        for (;;) {
+            if (lu_cancel_io()) return -2;
+            if (lu_sock_until && lu_now_ms() >= lu_sock_until) {
+                errno = EAGAIN;
+                return -1;
+            }
+            errno = 0; /* a connection cut without a TLS goodbye sets none */
+            int r = lu_tls_api.SSL_read(ssl, buf, (int)(n > 65536 ? 65536 : n));
+            if (r > 0) return (ssize_t)r;
+            if (r == 0) return 0;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (lu_cancel_io()) return -2;
+                if (limit > 0) {
+                    if (start == 0) start = lu_now_ms();
+                    else if (lu_now_ms() - start >= limit) { errno = EAGAIN; return -1; }
+                }
+                continue;
+            }
             return -1;
         }
     }
+    if (!lu_cancel_armed() && !lu_sock_until) return recv(fd, buf, n, flags);
+    /* Under a deadline the wait is a `poll`, which looks at it between slices. */
+    if (lu_sock_until || fd < 0 || fd >= LU_FD_BUFS_CAP) {
+        for (;;) {
+            /* A peer that never stops sending is held to the deadline too. */
+            if (lu_sock_until && lu_now_ms() >= lu_sock_until) {
+                errno = EAGAIN;
+                return -1;
+            }
+            ssize_t r = recv(fd, buf, n, flags | MSG_DONTWAIT);
+            if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
+            int ready = lu_sock_ready(fd, POLLIN);
+            if (ready == 0) return -2;
+            if (ready == 2) {
+                errno = EAGAIN;
+                return -1;
+            }
+        }
+    }
+    int64_t limit = lu_fd_bufs[fd].timeout_ms;
+    if (!lu_fd_bufs[fd].slice_timeo) {
+        lu_sock_arm_slice_timeo(fd, limit);
+    }
+    int64_t start = 0;
+    for (;;) {
+        if (lu_cancel_io()) return -2;
+        ssize_t r = recv(fd, buf, n, flags);
+        if (r >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return r;
+        if (lu_cancel_io()) return -2;
+        if (limit > 0) {
+            if (start == 0) start = lu_now_ms();
+            else if (lu_now_ms() - start >= limit) {
+                errno = EAGAIN;
+                return -1;
+            }
+        }
+    }
 }
+#endif
+
+#ifdef LU_WASM
+static bool lu_tls_server_ctx(lu_str cert_path, lu_str key_path, int64_t *out, lu_error *err) {
+    (void)cert_path; (void)key_path; (void)out; (void)err;
+    lu_unavailable("TLS (http.serve_tls)");
+    return false;
+}
+static void lu_tls_ctx_free(int64_t id) { (void)id; }
+static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
+    (void)fd; (void)ctx_id; (void)err;
+    lu_unavailable("TLS (http.serve_tls)");
+    return false;
+}
+static bool lu_tls_connect(int64_t fd, lu_str host, lu_error *err) {
+    (void)fd; (void)host; (void)err;
+    lu_unavailable("TLS (https://)");
+    return false;
+}
+static lu_str lu_tls_alpn(int64_t fd) { (void)fd; return (lu_str){0}; }
 #endif
 
 static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
@@ -7924,6 +8530,9 @@ static bool lu_sock_accept(int64_t fd, int64_t *conn, lu_error *err) {
             setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
             setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+            if (c >= 0 && c < LU_FD_BUFS_CAP) {
+                lu_fd_bufs[c].is_server_conn = true;
+            }
             *conn = c;
             return true;
         }
@@ -7943,6 +8552,32 @@ static bool lu_sock_write(int64_t fd, lu_str data, lu_error *err) {
     lu_unavailable("sockets (http.serve, http.listen, connecting)");
     return false;
 #else
+#ifdef LU_UNWIND
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].is_server_conn) {
+        __atomic_store_n(&lu_fd_bufs[fd].watch_state, 0, __ATOMIC_RELEASE);
+    }
+#endif
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
+        void *ssl = lu_fd_bufs[fd].tls_ssl;
+        int64_t done = 0;
+        if (lu_sock_until) {
+            /* A send that waits past the deadline fails. */
+            int64_t left = lu_sock_until - lu_now_ms();
+            if (left < 1) left = 1;
+            struct timeval tv = {(time_t)(left / 1000), (suseconds_t)((left % 1000) * 1000)};
+            setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+        }
+        while (done < data.len) {
+            int chunk = (int)((data.len - done) > 65536 ? 65536 : (data.len - done));
+            int n = lu_tls_api.SSL_write(ssl, data.ptr + done, chunk);
+            if (n <= 0) {
+                *err = lu_error_msg("cannot write to the TLS connection", (lu_str){0});
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
     int64_t done = 0;
     while (done < data.len) {
         bool armed = lu_cancel_armed() || lu_sock_until != 0;
@@ -7979,6 +8614,17 @@ static bool lu_sock_read_exact(int64_t fd, uint8_t *buf, int64_t n, int64_t *got
     return false;
 #else
     *got = 0;
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+        int64_t avail = fb->len - fb->pos;
+        if (avail > 0) {
+            int64_t take = avail < n ? avail : n;
+            memcpy(buf, fb->ptr + fb->pos, (size_t)take);
+            fb->pos += take;
+            if (fb->pos == fb->len) fb->pos = fb->len = 0;
+            *got = take;
+        }
+    }
     while (*got < n) {
         ssize_t r = lu_sock_recv((int)fd, buf + *got, (size_t)(n - *got), 0);
         if (r == -2) {
@@ -8010,6 +8656,20 @@ static bool lu_sock_read_some(int64_t fd, int64_t max, lu_str *out, lu_error *er
 #else
     uint8_t tmp[65536];
     if (max < 1 || max > (int64_t)sizeof tmp) max = sizeof tmp;
+    /* What `read_until` received and did not give yet comes first. */
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+        int64_t avail = fb->len - fb->pos;
+        if (avail > 0) {
+            int64_t take = avail < max ? avail : max;
+            lu_str s = lu_str_new(take);
+            memcpy((uint8_t *)s.ptr, fb->ptr + fb->pos, (size_t)take);
+            fb->pos += take;
+            if (fb->pos == fb->len) fb->pos = fb->len = 0;
+            *out = s;
+            return true;
+        }
+    }
     for (;;) {
         ssize_t r = lu_sock_recv((int)fd, tmp, (size_t)max, 0);
         if (r == -2) {
@@ -8037,6 +8697,93 @@ static bool lu_sock_read_some(int64_t fd, int64_t max, lu_str *out, lu_error *er
 static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out, lu_error *err) {
     lu_buf b = {0};
 #ifndef LU_WASM
+    /* Single-syscall buffered read for fds < LU_FD_BUFS_CAP (no MSG_PEEK). */
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && end.len > 0) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+        if (!fb->ptr) fb->ptr = malloc(4096);
+        if (fb->ptr) {
+            for (;;) {
+                if (fb->pos == fb->len) {
+                    ssize_t n = lu_sock_recv((int)fd, fb->ptr, 4096, 0);
+                    if (n == -2) {
+                        *err = (lu_error){0};
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                    if (n < 0) {
+                        if (errno == EINTR) continue;
+                        *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                    if (n == 0) {
+                        if (b.len == 0) {
+                            *out = (lu_str){0};
+                            return true;
+                        }
+                        *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                    fb->pos = 0;
+                    fb->len = n;
+                }
+                const uint8_t *cur = fb->ptr + fb->pos;
+                int64_t avail = fb->len - fb->pos;
+                if (b.len == 0 && avail >= end.len) {
+                    uint8_t first = end.ptr[0];
+                    int64_t limit = avail - end.len + 1;
+                    const uint8_t *p = cur;
+                    const uint8_t *found_at = NULL;
+                    while (p < cur + limit) {
+                        const uint8_t *hit = memchr(p, first, (size_t)((cur + limit) - p));
+                        if (!hit) break;
+                        if (end.len == 1 || memcmp(hit, end.ptr, (size_t)end.len) == 0) {
+                            found_at = hit;
+                            break;
+                        }
+                        p = hit + 1;
+                    }
+                    if (found_at) {
+                        int64_t take = (found_at - cur) + end.len;
+                        if (take > max) {
+                            *err = lu_error_msg("the message is too long", (lu_str){0});
+                            return false;
+                        }
+                        lu_str s = lu_str_new(take);
+                        memcpy((char *)s.ptr, cur, (size_t)take);
+                        fb->pos += take;
+                        if (fb->pos == fb->len) fb->pos = fb->len = 0;
+                        *out = s;
+                        lu_hangup_arm((int)fd);
+                        return true;
+                    }
+                }
+                bool found = false;
+                int64_t take = avail;
+                for (int64_t i = 0; i < avail; i++) {
+                    lu_buf_put(&b, &cur[i], 1);
+                    if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
+                        take = i + 1;
+                        found = true;
+                        break;
+                    }
+                    if (b.len > max) {
+                        *err = lu_error_msg("the message is too long", (lu_str){0});
+                        lu_buf_free(&b);
+                        return false;
+                    }
+                }
+                fb->pos += take;
+                if (fb->pos == fb->len) fb->pos = fb->len = 0;
+                if (found) {
+                    *out = lu_buf_str(&b);
+                    lu_hangup_arm((int)fd);
+                    return true;
+                }
+            }
+        }
+    }
     /* Looks at what is there (MSG_PEEK) and takes the bytes up to `end` and no more: a
      * system call or two for a message, not one for each byte. */
     for (;;) {
@@ -8064,17 +8811,54 @@ static bool lu_sock_read_until(int64_t fd, lu_str end, int64_t max, lu_str *out,
         }
         ssize_t take = n;
         bool found = false;
-        for (ssize_t i = 0; i < n; i++) {
-            lu_buf_put(&b, &tmp[i], 1);
-            if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
-                take = i + 1;
-                found = true;
-                break;
+        if (b.len == 0 && end.len > 0 && n >= end.len) {
+            uint8_t first = end.ptr[0];
+            ssize_t limit = n - end.len + 1;
+            const uint8_t *p = tmp;
+            while (p < tmp + limit) {
+                const uint8_t *hit = memchr(p, first, (size_t)((tmp + limit) - p));
+                if (!hit) break;
+                if (end.len == 1 || memcmp(hit, end.ptr, (size_t)end.len) == 0) {
+                    take = (hit - tmp) + end.len;
+                    found = true;
+                    break;
+                }
+                p = hit + 1;
             }
-            if (b.len > max) {
+            if (take > max) {
                 *err = lu_error_msg("the message is too long", (lu_str){0});
-                lu_buf_free(&b);
                 return false;
+            }
+            if (found) {
+                lu_str s = lu_str_new(take);
+                memcpy((char *)s.ptr, tmp, (size_t)take);
+                for (ssize_t got = 0; got < take;) {
+                    ssize_t r = recv((int)fd, tmp + got, (size_t)(take - got), 0);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        lu_str_release(s);
+                        *err = lu_sock_error("cannot read from the connection", (lu_str){0});
+                        return false;
+                    }
+                    got += r;
+                }
+                *out = s;
+                return true;
+            }
+            lu_buf_put(&b, tmp, n);
+        } else {
+            for (ssize_t i = 0; i < n; i++) {
+                lu_buf_put(&b, &tmp[i], 1);
+                if (b.len >= end.len && memcmp(b.ptr + b.len - end.len, end.ptr, (size_t)end.len) == 0) {
+                    take = i + 1;
+                    found = true;
+                    break;
+                }
+                if (b.len > max) {
+                    *err = lu_error_msg("the message is too long", (lu_str){0});
+                    lu_buf_free(&b);
+                    return false;
+                }
             }
         }
         for (ssize_t got = 0; got < take;) {
@@ -8140,7 +8924,957 @@ static bool lu_sock_read_n(int64_t fd, int64_t n, lu_str *out, lu_error *err) {
     return true;
 }
 
-static void lu_sock_close(int64_t fd) { close((int)fd); }
+static bool lu_sock_write_bytes(int64_t fd, const uint8_t *ptr, int64_t len, lu_error *err) {
+    lu_str view = {ptr, len, NULL};
+    return lu_sock_write(fd, view, err);
+}
+
+static bool lu_sock_read_bytes(int64_t fd, int64_t n, uint8_t **items, int64_t *count, lu_error *err) {
+    if (n < 0 || n > ((int64_t)1 << 30)) {
+        *err = lu_error_msg("invalid length to read", (lu_str){0});
+        return false;
+    }
+    uint8_t *buf = lu_alloc(n > 0 ? n : 1);
+    int64_t got = 0;
+    if (n > 0) {
+        if (!lu_sock_read_exact(fd, buf, n, &got, err)) {
+            lu_free(buf);
+            return false;
+        }
+        if (got < n) {
+            *err = lu_error_msg("the connection closed in the middle of a message", (lu_str){0});
+            lu_free(buf);
+            return false;
+        }
+    }
+    *items = buf;
+    *count = n;
+    return true;
+}
+
+/* RFC 1321 MD5 hex digest (32 lowercase hex chars), used by PostgreSQL MD5 auth. */
+static lu_str lu_md5_hex(lu_str input) {
+    static const uint32_t k[64] = {
+        0xd76aa478u,0xe8c7b756u,0x242070dbu,0xc1bdceeeu,0xf57c0fafu,0x4787c62au,0xa8304613u,0xfd469501u,
+        0x698098d8u,0x8b44f7afu,0xffff5bb1u,0x895cd7beu,0x6b901122u,0xfd987193u,0xa679438eu,0x49b40821u,
+        0xf61e2562u,0xc040b340u,0x265e5a51u,0xe9b6c7aau,0xd62f105du,0x02441453u,0xd8a1e681u,0xe7d3fbc8u,
+        0x21e1cde6u,0xc33707d6u,0xf4d50d87u,0x455a14edu,0xa9e3e905u,0xfcefa3f8u,0x676f02d9u,0x8d2a4c8au,
+        0xfffa3942u,0x8771f681u,0x6d9d6122u,0xfde5380cu,0xa4beea44u,0x4bdecfa9u,0xf6bb4b60u,0xbebfbc70u,
+        0x289b7ec6u,0xeaa127fau,0xd4ef3085u,0x04881d05u,0xd9d4d039u,0xe6db99e5u,0x1fa27cf8u,0xc4ac5665u,
+        0xf4292244u,0x432aff97u,0xab9423a7u,0xfc93a039u,0x655b59c3u,0x8f0ccc92u,0xffeff47du,0x85845dd1u,
+        0x6fa87e4fu,0xfe2ce6e0u,0xa3014314u,0x4e0811a1u,0xf7537e82u,0xbd3af235u,0x2ad7d2bbu,0xeb86d391u
+    };
+    static const uint32_t r[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+    };
+    uint32_t h0 = 0x67452301u, h1 = 0xefcdab89u, h2 = 0x98badcfeu, h3 = 0x10325476u;
+    uint64_t len = (uint64_t)(input.len > 0 ? input.len : 0);
+    uint64_t padded = ((len + 8) / 64 + 1) * 64;
+    uint8_t *msg = lu_alloc((int64_t)padded);
+    memset(msg, 0, (size_t)padded);
+    if (len > 0) memcpy(msg, input.ptr, (size_t)len);
+    msg[len] = 0x80;
+    uint64_t bits = len * 8;
+    for (int i = 0; i < 8; i++) msg[padded - 8 + i] = (uint8_t)(bits >> (i * 8));
+    for (uint64_t off = 0; off < padded; off += 64) {
+        uint32_t w[16];
+        for (int i = 0; i < 16; i++) {
+            uint64_t p = off + (uint64_t)i * 4;
+            w[i] = (uint32_t)msg[p] | ((uint32_t)msg[p + 1] << 8) | ((uint32_t)msg[p + 2] << 16) | ((uint32_t)msg[p + 3] << 24);
+        }
+        uint32_t a = h0, b = h1, c = h2, d = h3;
+        for (int i = 0; i < 64; i++) {
+            uint32_t f, g;
+            if (i < 16) { f = (b & c) | ((~b) & d); g = (uint32_t)i; }
+            else if (i < 32) { f = (d & b) | ((~d) & c); g = (uint32_t)((5 * i + 1) % 16); }
+            else if (i < 48) { f = b ^ c ^ d; g = (uint32_t)((3 * i + 5) % 16); }
+            else { f = c ^ (b | (~d)); g = (uint32_t)((7 * i) % 16); }
+            uint32_t tmp = d;
+            d = c;
+            c = b;
+            uint32_t x = a + f + k[i] + w[g];
+            b = b + ((x << r[i]) | (x >> (32 - r[i])));
+            a = tmp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d;
+    }
+    lu_free(msg);
+    uint8_t digest[16];
+    uint32_t hs[4] = {h0, h1, h2, h3};
+    for (int i = 0; i < 4; i++) {
+        digest[i * 4 + 0] = (uint8_t)(hs[i] & 0xff);
+        digest[i * 4 + 1] = (uint8_t)((hs[i] >> 8) & 0xff);
+        digest[i * 4 + 2] = (uint8_t)((hs[i] >> 16) & 0xff);
+        digest[i * 4 + 3] = (uint8_t)((hs[i] >> 24) & 0xff);
+    }
+    static const char hex[] = "0123456789abcdef";
+    lu_str out = lu_str_new(32);
+    uint8_t *p = (uint8_t *)out.ptr;
+    for (int i = 0; i < 16; i++) {
+        p[i * 2] = (uint8_t)hex[digest[i] >> 4];
+        p[i * 2 + 1] = (uint8_t)hex[digest[i] & 15];
+    }
+    return out;
+}
+
+/* Pure C11 SHA-256, HMAC-SHA-256, PBKDF2-HMAC-SHA-256, and SCRAM-SHA-256 client proof (RFC 7677). */
+static void lu_sha256_raw(const uint8_t *data, size_t len, uint8_t out[32]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t h[8] = {0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    size_t padded = ((len + 9 + 63) / 64) * 64;
+    uint8_t *msg = lu_alloc((int64_t)padded);
+    memset(msg, 0, padded);
+    if (len > 0) memcpy(msg, data, len);
+    msg[len] = 0x80;
+    uint64_t bits = (uint64_t)len * 8;
+    for (int i = 0; i < 8; i++) msg[padded - 1 - i] = (uint8_t)(bits >> (i * 8));
+    for (size_t off = 0; off < padded; off += 64) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; i++) {
+            size_t p = off + (size_t)i * 4;
+            w[i] = ((uint32_t)msg[p] << 24) | ((uint32_t)msg[p+1] << 16) | ((uint32_t)msg[p+2] << 8) | msg[p+3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = ((w[i-15] >> 7) | (w[i-15] << 25)) ^ ((w[i-15] >> 18) | (w[i-15] << 14)) ^ (w[i-15] >> 3);
+            uint32_t s1 = ((w[i-2] >> 17) | (w[i-2] << 15)) ^ ((w[i-2] >> 19) | (w[i-2] << 13)) ^ (w[i-2] >> 10);
+            w[i] = w[i-16] + s0 + w[i-7] + s1;
+        }
+        uint32_t a=h[0], b=h[1], c=h[2], d=h[3], e=h[4], f=h[5], g=h[6], hh=h[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+        }
+        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+    }
+    lu_free(msg);
+    for (int i = 0; i < 8; i++) {
+        out[i*4+0] = (uint8_t)(h[i] >> 24);
+        out[i*4+1] = (uint8_t)(h[i] >> 16);
+        out[i*4+2] = (uint8_t)(h[i] >> 8);
+        out[i*4+3] = (uint8_t)(h[i]);
+    }
+}
+
+static void lu_hmac_sha256(const uint8_t *key, size_t klen, const uint8_t *msg, size_t mlen, uint8_t out[32]) {
+    uint8_t kbuf[64];
+    memset(kbuf, 0, sizeof kbuf);
+    if (klen > 64) { lu_sha256_raw(key, klen, kbuf); }
+    else if (klen > 0) { memcpy(kbuf, key, klen); }
+    uint8_t *inner = lu_alloc((int64_t)(64 + mlen));
+    for (int i = 0; i < 64; i++) inner[i] = kbuf[i] ^ 0x36;
+    if (mlen > 0) memcpy(inner + 64, msg, mlen);
+    uint8_t ih[32];
+    lu_sha256_raw(inner, 64 + mlen, ih);
+    lu_free(inner);
+    uint8_t outer[96];
+    for (int i = 0; i < 64; i++) outer[i] = kbuf[i] ^ 0x5c;
+    memcpy(outer + 64, ih, 32);
+    lu_sha256_raw(outer, 96, out);
+}
+
+static size_t lu_b64_decode(const uint8_t *in, size_t len, uint8_t *out, size_t cap) {
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = in[i];
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        else if (c == '=') break;
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n < cap) out[n++] = (uint8_t)((acc >> bits) & 0xff);
+        }
+    }
+    return n;
+}
+
+static lu_str lu_b64_encode_bytes(const uint8_t *in, size_t len) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t olen = ((len + 2) / 3) * 4;
+    lu_str s = lu_str_new((int64_t)olen);
+    uint8_t *p = (uint8_t *)s.ptr;
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) | (i + 1 < len ? ((uint32_t)in[i + 1] << 8) : 0) | (i + 2 < len ? in[i + 2] : 0);
+        p[j++] = (uint8_t)t[(v >> 18) & 63];
+        p[j++] = (uint8_t)t[(v >> 12) & 63];
+        p[j++] = (i + 1 < len) ? (uint8_t)t[(v >> 6) & 63] : (uint8_t)'=';
+        p[j++] = (i + 2 < len) ? (uint8_t)t[v & 63] : (uint8_t)'=';
+    }
+    return s;
+}
+
+static lu_str lu_scram_sha256_proof(lu_str password, lu_str salt_b64, int64_t iterations, lu_str auth_msg) {
+    uint8_t salt[128];
+    size_t slen = lu_b64_decode(salt_b64.ptr, (size_t)(salt_b64.len > 0 ? salt_b64.len : 0), salt, sizeof salt - 4);
+    salt[slen] = 0; salt[slen + 1] = 0; salt[slen + 2] = 0; salt[slen + 3] = 1;
+    uint8_t u[32], salted[32];
+    lu_hmac_sha256(password.ptr, (size_t)(password.len > 0 ? password.len : 0), salt, slen + 4, u);
+    memcpy(salted, u, 32);
+    for (int64_t i = 1; i < iterations; i++) {
+        lu_hmac_sha256(password.ptr, (size_t)(password.len > 0 ? password.len : 0), u, 32, u);
+        for (int b = 0; b < 32; b++) salted[b] ^= u[b];
+    }
+    uint8_t client_key[32], stored_key[32], client_sig[32], proof[32];
+    lu_hmac_sha256(salted, 32, (const uint8_t *)"Client Key", 10, client_key);
+    lu_sha256_raw(client_key, 32, stored_key);
+    lu_hmac_sha256(stored_key, 32, auth_msg.ptr, (size_t)(auth_msg.len > 0 ? auth_msg.len : 0), client_sig);
+    for (int b = 0; b < 32; b++) proof[b] = client_key[b] ^ client_sig[b];
+    return lu_b64_encode_bytes(proof, 32);
+}
+
+static lu_str lu_hex_lower(const uint8_t *in, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    lu_str s = lu_str_new((int64_t)(len * 2));
+    uint8_t *p = (uint8_t *)s.ptr;
+    for (size_t i = 0; i < len; i++) {
+        p[i * 2] = (uint8_t)hex[in[i] >> 4];
+        p[i * 2 + 1] = (uint8_t)hex[in[i] & 15];
+    }
+    return s;
+}
+
+static lu_str lu_sha256_hex(lu_str data) {
+    uint8_t digest[32];
+    lu_sha256_raw(data.ptr, (size_t)(data.len > 0 ? data.len : 0), digest);
+    return lu_hex_lower(digest, 32);
+}
+
+static lu_str lu_hmac_sha256_hex(lu_str key, lu_str data) {
+    uint8_t mac[32];
+    lu_hmac_sha256(key.ptr, (size_t)(key.len > 0 ? key.len : 0), data.ptr, (size_t)(data.len > 0 ? data.len : 0), mac);
+    return lu_hex_lower(mac, 32);
+}
+
+static lu_str lu_b64url_encode_bytes(const uint8_t *in, size_t len) {
+    static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    size_t full = (len / 3) * 4;
+    size_t rem = len % 3;
+    size_t olen = full + (rem == 0 ? 0 : (rem == 1 ? 2 : 3));
+    lu_str s = lu_str_new((int64_t)olen);
+    uint8_t *p = (uint8_t *)s.ptr;
+    size_t j = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) | (i + 1 < len ? ((uint32_t)in[i + 1] << 8) : 0) | (i + 2 < len ? in[i + 2] : 0);
+        p[j++] = (uint8_t)t[(v >> 18) & 63];
+        p[j++] = (uint8_t)t[(v >> 12) & 63];
+        if (i + 1 < len) p[j++] = (uint8_t)t[(v >> 6) & 63];
+        if (i + 2 < len) p[j++] = (uint8_t)t[v & 63];
+    }
+    return s;
+}
+
+static lu_str lu_hmac_sha256_b64url(lu_str key, lu_str data) {
+    uint8_t mac[32];
+    lu_hmac_sha256(key.ptr, (size_t)(key.len > 0 ? key.len : 0), data.ptr, (size_t)(data.len > 0 ? data.len : 0), mac);
+    return lu_b64url_encode_bytes(mac, 32);
+}
+
+static lu_str lu_b64_encode(lu_str data) {
+    return lu_b64_encode_bytes(data.ptr, (size_t)(data.len > 0 ? data.len : 0));
+}
+
+static lu_str lu_b64url_encode(lu_str data) {
+    return lu_b64url_encode_bytes(data.ptr, (size_t)(data.len > 0 ? data.len : 0));
+}
+
+static lu_str lu_b64_decode_any(lu_str data) {
+    size_t len = (size_t)(data.len > 0 ? data.len : 0);
+    size_t cap = (len * 3) / 4 + 4;
+    uint8_t *tmp = lu_alloc((int64_t)cap);
+    size_t n = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = data.ptr[i];
+        int v = -1;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+' || c == '-') v = 62;
+        else if (c == '/' || c == '_') v = 63;
+        else if (c == '=') break;
+        if (v < 0) continue;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (n < cap) tmp[n++] = (uint8_t)((acc >> bits) & 0xff);
+        }
+    }
+    lu_str s = lu_str_new((int64_t)n);
+    if (n > 0) memcpy((uint8_t *)s.ptr, tmp, n);
+    lu_free(tmp);
+    return s;
+}
+
+static bool lu_ct_eq(lu_str a, lu_str b) {
+    if (a.len != b.len) return false;
+    uint8_t diff = 0;
+    for (int64_t i = 0; i < a.len; i++) diff |= (uint8_t)(a.ptr[i] ^ b.ptr[i]);
+    return diff == 0;
+}
+
+static lu_str lu_random_hex(int64_t nbytes) {
+    if (nbytes <= 0) return (lu_str){0};
+    if (nbytes > 4096) nbytes = 4096;
+    uint8_t *buf = lu_alloc(nbytes);
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    arc4random_buf(buf, (size_t)nbytes);
+#elif !defined(LU_WASM)
+    int fd = open("/dev/urandom", O_RDONLY);
+    int64_t got = 0;
+    if (fd >= 0) {
+        while (got < nbytes) {
+            ssize_t r = read(fd, buf + got, (size_t)(nbytes - got));
+            if (r <= 0) break;
+            got += r;
+        }
+        close(fd);
+    }
+    while (got < nbytes) { buf[got] = (uint8_t)(lu_fs_random() & 0xff); got++; }
+#else
+    for (int64_t i = 0; i < nbytes; i++) buf[i] = (uint8_t)(lu_fs_random() & 0xff);
+#endif
+    lu_str out = lu_hex_lower(buf, (size_t)nbytes);
+    lu_free(buf);
+    return out;
+}
+
+/* Wall-clock UTC epoch ms, monotonic ns, and portable UTC ISO-8601 format/parse. */
+static int64_t lu_time_unix_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+static int64_t lu_time_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static lu_str lu_time_format_iso(int64_t unix_ms) {
+    int64_t secs = unix_ms / 1000;
+    int64_t ms = unix_ms % 1000;
+    if (ms < 0) { ms += 1000; secs -= 1; }
+    int64_t days = secs / 86400;
+    int64_t rem = secs % 86400;
+    if (rem < 0) { rem += 86400; days -= 1; }
+    int64_t hh = rem / 3600;
+    int64_t mm = (rem % 3600) / 60;
+    int64_t ss = rem % 60;
+    /* Howard Hinnant's civil-from-days algorithm (works identically on all OSes & Wasm). */
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t y = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t d = doy - (153 * mp + 2) / 5 + 1;
+    int64_t mo = mp + (mp < 10 ? 3 : -9);
+    y += (mo <= 2);
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld.%03lldZ",
+                     (long long)y, (long long)mo, (long long)d, (long long)hh, (long long)mm, (long long)ss, (long long)ms);
+    lu_str s = lu_str_new(n);
+    memcpy((uint8_t *)s.ptr, buf, (size_t)n);
+    return s;
+}
+
+static int lu_parse_dec(const uint8_t *p, int n, int64_t *out) {
+    int64_t v = 0;
+    for (int i = 0; i < n; i++) {
+        if (p[i] < '0' || p[i] > '9') return 0;
+        v = v * 10 + (p[i] - '0');
+    }
+    *out = v;
+    return 1;
+}
+
+static bool lu_time_parse_iso(lu_str s, int64_t *out, lu_error *err) {
+    if (s.len < 19 || s.ptr[4] != '-' || s.ptr[7] != '-' || (s.ptr[10] != 'T' && s.ptr[10] != ' ') || s.ptr[13] != ':' || s.ptr[16] != ':') {
+        *err = lu_error_msg("invalid ISO-8601 timestamp", (lu_str){0});
+        return false;
+    }
+    int64_t y, mo, d, hh, mm, ss;
+    if (!lu_parse_dec(s.ptr + 0, 4, &y) || !lu_parse_dec(s.ptr + 5, 2, &mo) || !lu_parse_dec(s.ptr + 8, 2, &d) ||
+        !lu_parse_dec(s.ptr + 11, 2, &hh) || !lu_parse_dec(s.ptr + 14, 2, &mm) || !lu_parse_dec(s.ptr + 17, 2, &ss)) {
+        *err = lu_error_msg("invalid ISO-8601 timestamp digits", (lu_str){0});
+        return false;
+    }
+    int64_t ms = 0;
+    int64_t pos = 19;
+    if (pos < s.len && s.ptr[pos] == '.') {
+        pos++;
+        int64_t mult = 100;
+        while (pos < s.len && s.ptr[pos] >= '0' && s.ptr[pos] <= '9') {
+            if (mult > 0) { ms += (s.ptr[pos] - '0') * mult; mult /= 10; }
+            pos++;
+        }
+    }
+    int64_t tz_off_sec = 0;
+    if (pos < s.len && (s.ptr[pos] == '+' || s.ptr[pos] == '-')) {
+        int sign = s.ptr[pos] == '+' ? 1 : -1;
+        pos++;
+        int64_t tzh = 0, tzm = 0;
+        if (pos + 2 <= s.len && lu_parse_dec(s.ptr + pos, 2, &tzh)) {
+            pos += 2;
+            if (pos < s.len && s.ptr[pos] == ':') pos++;
+            if (pos + 2 <= s.len) lu_parse_dec(s.ptr + pos, 2, &tzm);
+            tz_off_sec = sign * (tzh * 3600 + tzm * 60);
+        }
+    }
+    int64_t yc = y - (mo <= 2 ? 1 : 0);
+    int64_t era = (yc >= 0 ? yc : yc - 399) / 400;
+    int64_t yoe = yc - era * 400;
+    int64_t doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    int64_t secs = days * 86400 + hh * 3600 + mm * 60 + ss - tz_off_sec;
+    *out = secs * 1000 + ms;
+    return true;
+}
+
+/* M46: Math helpers, POSIX Extended Regex, and async-signal-safe SIGINT/SIGTERM handling. */
+static double lu_math_sqrt(double x) { return sqrt(x); }
+static double lu_math_pow(double x, double y) { return pow(x, y); }
+static double lu_math_sin(double x) { return sin(x); }
+static double lu_math_cos(double x) { return cos(x); }
+static double lu_math_tan(double x) { return tan(x); }
+static double lu_math_atan2(double y, double x) { return atan2(y, x); }
+static double lu_math_exp(double x) { return exp(x); }
+static double lu_math_log(double x) { return log(x); }
+static double lu_math_log10(double x) { return log10(x); }
+static double lu_math_floor(double x) { return floor(x); }
+static double lu_math_ceil(double x) { return ceil(x); }
+static double lu_math_round(double x) { return round(x); }
+
+static char *lu_str_cstr_alloc(lu_str s) {
+    int64_t n = s.len > 0 ? s.len : 0;
+    char *p = (char *)lu_alloc(n + 1);
+    if (n > 0) memcpy(p, s.ptr, (size_t)n);
+    p[n] = '\0';
+    return p;
+}
+
+static bool lu_regex_is_match(lu_str pattern, lu_str text, bool *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)pattern; (void)text; (void)out;
+    *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
+    return false;
+#else
+    char *cp = lu_str_cstr_alloc(pattern);
+    regex_t re;
+    int rc = regcomp(&re, cp, REG_EXTENDED | REG_NOSUB);
+    lu_free(cp);
+    if (rc != 0) {
+        char ebuf[128];
+        regerror(rc, &re, ebuf, sizeof ebuf);
+        *err = lu_error_msg(ebuf, (lu_str){0});
+        return false;
+    }
+    char *ct = lu_str_cstr_alloc(text);
+    int m = regexec(&re, ct, 0, NULL, 0);
+    lu_free(ct);
+    regfree(&re);
+    *out = (m == 0);
+    return true;
+#endif
+}
+
+static bool lu_regex_find(lu_str pattern, lu_str text, bool *some, lu_str *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)pattern; (void)text; (void)some; (void)out;
+    *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
+    return false;
+#else
+    char *cp = lu_str_cstr_alloc(pattern);
+    regex_t re;
+    int rc = regcomp(&re, cp, REG_EXTENDED);
+    lu_free(cp);
+    if (rc != 0) {
+        char ebuf[128];
+        regerror(rc, &re, ebuf, sizeof ebuf);
+        *err = lu_error_msg(ebuf, (lu_str){0});
+        return false;
+    }
+    char *ct = lu_str_cstr_alloc(text);
+    regmatch_t rm;
+    int m = regexec(&re, ct, 1, &rm, 0);
+    if (m == 0 && rm.rm_so >= 0 && rm.rm_eo >= rm.rm_so) {
+        int64_t len = (int64_t)(rm.rm_eo - rm.rm_so);
+        lu_str s = lu_str_new(len);
+        if (len > 0) memcpy((uint8_t *)s.ptr, ct + rm.rm_so, (size_t)len);
+        *some = true;
+        *out = s;
+    } else {
+        *some = false;
+        *out = (lu_str){0};
+    }
+    lu_free(ct);
+    regfree(&re);
+    return true;
+#endif
+}
+
+static bool lu_regex_replace_all(lu_str pattern, lu_str text, lu_str repl, lu_str *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)pattern; (void)text; (void)repl; (void)out;
+    *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
+    return false;
+#else
+    char *cp = lu_str_cstr_alloc(pattern);
+    regex_t re;
+    int rc = regcomp(&re, cp, REG_EXTENDED);
+    lu_free(cp);
+    if (rc != 0) {
+        char ebuf[128];
+        regerror(rc, &re, ebuf, sizeof ebuf);
+        *err = lu_error_msg(ebuf, (lu_str){0});
+        return false;
+    }
+    char *ct = lu_str_cstr_alloc(text);
+    int64_t tlen = text.len > 0 ? text.len : 0;
+    lu_buf b = {0};
+    int64_t pos = 0;
+    int eflags = 0;
+    while (pos <= tlen) {
+        regmatch_t rm;
+        if (regexec(&re, ct + pos, 1, &rm, eflags) != 0 || rm.rm_so < 0) {
+            if (tlen > pos) lu_buf_put(&b, (const uint8_t *)(ct + pos), tlen - pos);
+            break;
+        }
+        if (rm.rm_so > 0) lu_buf_put(&b, (const uint8_t *)(ct + pos), (int64_t)rm.rm_so);
+        if (repl.len > 0) lu_buf_put(&b, repl.ptr, repl.len);
+        if (rm.rm_eo == rm.rm_so) {
+            if (pos + rm.rm_eo < tlen) {
+                lu_buf_put(&b, (const uint8_t *)(ct + pos + rm.rm_eo), 1);
+                pos += rm.rm_eo + 1;
+            } else {
+                break;
+            }
+        } else {
+            pos += rm.rm_eo;
+        }
+        eflags = REG_NOTBOL;
+    }
+    lu_free(ct);
+    regfree(&re);
+    *out = lu_buf_str(&b);
+    return true;
+#endif
+}
+
+#ifndef LU_WASM
+static volatile sig_atomic_t lu_sig_last = 0;
+static bool lu_sig_installed = false;
+static void lu_sig_handler(int sig) { lu_sig_last = sig; }
+static void lu_os_trap_signals(void) {
+    if (!lu_sig_installed) {
+        lu_sig_installed = true;
+        signal(SIGINT, lu_sig_handler);
+        signal(SIGTERM, lu_sig_handler);
+    }
+}
+static lu_str lu_sig_name(int sig) {
+    if (sig == SIGINT) return LU_STR("SIGINT", 6);
+    if (sig == SIGTERM) return LU_STR("SIGTERM", 7);
+    return (lu_str){0};
+}
+static lu_str lu_os_signal_received(void) {
+    lu_os_trap_signals();
+    return lu_sig_name((int)lu_sig_last);
+}
+static lu_str lu_os_wait_signal(void) {
+    lu_os_trap_signals();
+    for (;;) {
+        int s = (int)lu_sig_last;
+        if (s != 0) {
+            lu_sig_last = 0;
+            return lu_sig_name(s);
+        }
+        if (lu_cancel_io()) return (lu_str){0};
+        struct timespec ts = {0, 50 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
+#else
+static lu_str lu_os_signal_received(void) { return (lu_str){0}; }
+static lu_str lu_os_wait_signal(void) { return (lu_str){0}; }
+#endif
+
+/* M47: AWS SigV4 signing helper (reuses lu_hmac_sha256), dynamic libz gzip/gunzip, and dynamic libsqlite3. */
+static lu_str lu_aws_sigv4_sign(lu_str secret, lu_str date8, lu_str region, lu_str service, lu_str sts) {
+    int64_t klen = (secret.len > 0 ? secret.len : 0) + 4;
+    uint8_t *k0 = lu_alloc(klen);
+    memcpy(k0, "AWS4", 4);
+    if (secret.len > 0) memcpy(k0 + 4, secret.ptr, (size_t)secret.len);
+    uint8_t k_date[32], k_region[32], k_service[32], k_signing[32], sig[32];
+    lu_hmac_sha256(k0, (size_t)klen, date8.ptr, (size_t)(date8.len > 0 ? date8.len : 0), k_date);
+    lu_free(k0);
+    lu_hmac_sha256(k_date, 32, region.ptr, (size_t)(region.len > 0 ? region.len : 0), k_region);
+    lu_hmac_sha256(k_region, 32, service.ptr, (size_t)(service.len > 0 ? service.len : 0), k_service);
+    lu_hmac_sha256(k_service, 32, (const uint8_t *)"aws4_request", 12, k_signing);
+    lu_hmac_sha256(k_signing, 32, sts.ptr, (size_t)(sts.len > 0 ? sts.len : 0), sig);
+    return lu_hex_lower(sig, 32);
+}
+
+#ifndef LU_WASM
+typedef struct {
+    const uint8_t *next_in;
+    unsigned int avail_in;
+    unsigned long total_in;
+    uint8_t *next_out;
+    unsigned int avail_out;
+    unsigned long total_out;
+    const char *msg;
+    void *state;
+    void *zalloc;
+    void *zfree;
+    void *opaque;
+    int data_type;
+    unsigned long adler;
+    unsigned long reserved;
+} lu_z_stream;
+
+typedef int (*lu_deflateInit2_fn)(lu_z_stream *, int, int, int, int, int, const char *, int);
+typedef int (*lu_deflate_fn)(lu_z_stream *, int);
+typedef int (*lu_deflateEnd_fn)(lu_z_stream *);
+typedef int (*lu_inflateInit2_fn)(lu_z_stream *, int, const char *, int);
+typedef int (*lu_inflate_fn)(lu_z_stream *, int);
+typedef int (*lu_inflateEnd_fn)(lu_z_stream *);
+
+static struct {
+    bool tried;
+    bool ok;
+    lu_deflateInit2_fn deflateInit2_;
+    lu_deflate_fn deflate;
+    lu_deflateEnd_fn deflateEnd;
+    lu_inflateInit2_fn inflateInit2_;
+    lu_inflate_fn inflate;
+    lu_inflateEnd_fn inflateEnd;
+} lu_zlib_api;
+
+static bool lu_zlib_load(void) {
+    if (lu_zlib_api.tried) return lu_zlib_api.ok;
+    lu_zlib_api.tried = true;
+    const char *names[] = {"libz.1.dylib", "libz.dylib", "libz.so.1", "libz.so", NULL};
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    lu_zlib_api.deflateInit2_ = (lu_deflateInit2_fn)dlsym(h, "deflateInit2_");
+    lu_zlib_api.deflate = (lu_deflate_fn)dlsym(h, "deflate");
+    lu_zlib_api.deflateEnd = (lu_deflateEnd_fn)dlsym(h, "deflateEnd");
+    lu_zlib_api.inflateInit2_ = (lu_inflateInit2_fn)dlsym(h, "inflateInit2_");
+    lu_zlib_api.inflate = (lu_inflate_fn)dlsym(h, "inflate");
+    lu_zlib_api.inflateEnd = (lu_inflateEnd_fn)dlsym(h, "inflateEnd");
+    lu_zlib_api.ok = lu_zlib_api.deflateInit2_ && lu_zlib_api.deflate && lu_zlib_api.deflateEnd &&
+                     lu_zlib_api.inflateInit2_ && lu_zlib_api.inflate && lu_zlib_api.inflateEnd;
+    return lu_zlib_api.ok;
+}
+
+static bool lu_gzip_compress(lu_str data, uint8_t **items, int64_t *count, lu_error *err) {
+    if (!lu_zlib_load()) {
+        *err = lu_error_msg("compress: libz is not available on this system", (lu_str){0});
+        return false;
+    }
+    lu_z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    /* windowBits = 15 + 16 enables gzip wrapper; level = -1 (default), method = 8 (Z_DEFLATED). */
+    if (lu_zlib_api.deflateInit2_(&zs, -1, 8, 31, 8, 0, "1.2.11", (int)sizeof(lu_z_stream)) != 0) {
+        *err = lu_error_msg("compress: deflateInit2 failed", (lu_str){0});
+        return false;
+    }
+    int64_t in_len = data.len > 0 ? data.len : 0;
+    int64_t cap = in_len + 64;
+    if (cap < 128) cap = 128;
+    uint8_t *out = lu_alloc(cap);
+    zs.next_in = data.ptr;
+    zs.avail_in = (unsigned int)in_len;
+    int ret = 0;
+    for (;;) {
+        if ((int64_t)zs.total_out >= cap) {
+            cap *= 2;
+            out = lu_realloc(out, cap);
+        }
+        zs.next_out = out + zs.total_out;
+        zs.avail_out = (unsigned int)(cap - (int64_t)zs.total_out);
+        ret = lu_zlib_api.deflate(&zs, 4 /* Z_FINISH */);
+        if (ret == 1 /* Z_STREAM_END */) break;
+        if (ret != 0 /* Z_OK */ && ret != -5 /* Z_BUF_ERROR */) {
+            lu_zlib_api.deflateEnd(&zs);
+            lu_free(out);
+            *err = lu_error_msg("compress: gzip deflate failed", (lu_str){0});
+            return false;
+        }
+    }
+    int64_t n = (int64_t)zs.total_out;
+    lu_zlib_api.deflateEnd(&zs);
+    *items = out;
+    *count = n;
+    return true;
+}
+
+static bool lu_gzip_decompress(const uint8_t *ptr, int64_t len, lu_str *out, lu_error *err) {
+    if (!lu_zlib_load()) {
+        *err = lu_error_msg("compress: libz is not available on this system", (lu_str){0});
+        return false;
+    }
+    lu_z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    /* windowBits = 15 + 32 auto-detects gzip or zlib header. */
+    if (lu_zlib_api.inflateInit2_(&zs, 47, "1.2.11", (int)sizeof(lu_z_stream)) != 0) {
+        *err = lu_error_msg("compress: inflateInit2 failed", (lu_str){0});
+        return false;
+    }
+    zs.next_in = ptr;
+    zs.avail_in = (unsigned int)(len > 0 ? len : 0);
+    lu_buf b = {0};
+    uint8_t chunk[4096];
+    for (;;) {
+        zs.next_out = chunk;
+        zs.avail_out = sizeof chunk;
+        int ret = lu_zlib_api.inflate(&zs, 0);
+        size_t got = sizeof chunk - zs.avail_out;
+        if (got > 0) lu_buf_put(&b, chunk, (int64_t)got);
+        if (ret == 1 /* Z_STREAM_END */) break;
+        if (ret != 0 /* Z_OK */) {
+            lu_zlib_api.inflateEnd(&zs);
+            lu_buf_free(&b);
+            *err = lu_error_msg("compress: invalid gzip stream", (lu_str){0});
+            return false;
+        }
+    }
+    lu_zlib_api.inflateEnd(&zs);
+    *out = lu_buf_str(&b);
+    return true;
+}
+
+/* Dynamic libsqlite3 loader (zero -lsqlite3 link flag). */
+typedef int (*lu_sq_open_fn)(const char *, void **);
+typedef int (*lu_sq_close_fn)(void *);
+typedef int (*lu_sq_exec_fn)(void *, const char *, int (*)(void *, int, char **, char **), void *, char **);
+typedef void (*lu_sq_free_fn)(void *);
+typedef const char *(*lu_sq_errmsg_fn)(void *);
+typedef int (*lu_sq_changes_fn)(void *);
+
+static struct {
+    bool tried;
+    bool ok;
+    lu_sq_open_fn open;
+    lu_sq_close_fn close;
+    lu_sq_exec_fn exec;
+    lu_sq_free_fn sqfree;
+    lu_sq_errmsg_fn errmsg;
+    lu_sq_changes_fn changes;
+} lu_sq_api;
+
+static bool lu_sq_load(void) {
+    if (lu_sq_api.tried) return lu_sq_api.ok;
+    lu_sq_api.tried = true;
+    const char *names[] = {"libsqlite3.dylib", "/usr/lib/libsqlite3.dylib", "libsqlite3.so.0", "libsqlite3.so", NULL};
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    lu_sq_api.open = (lu_sq_open_fn)dlsym(h, "sqlite3_open");
+    lu_sq_api.close = (lu_sq_close_fn)dlsym(h, "sqlite3_close");
+    lu_sq_api.exec = (lu_sq_exec_fn)dlsym(h, "sqlite3_exec");
+    lu_sq_api.sqfree = (lu_sq_free_fn)dlsym(h, "sqlite3_free");
+    lu_sq_api.errmsg = (lu_sq_errmsg_fn)dlsym(h, "sqlite3_errmsg");
+    lu_sq_api.changes = (lu_sq_changes_fn)dlsym(h, "sqlite3_changes");
+    lu_sq_api.ok = lu_sq_api.open && lu_sq_api.close && lu_sq_api.exec && lu_sq_api.sqfree && lu_sq_api.errmsg;
+    return lu_sq_api.ok;
+}
+
+#define LU_SQ_MAX 64
+static void *lu_sq_dbs[LU_SQ_MAX];
+static pthread_mutex_t lu_sq_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool lu_sqlite_open(lu_str path, int64_t *out, lu_error *err) {
+    if (!lu_sq_load()) {
+        *err = lu_error_msg("sqlite: libsqlite3 is not available on this system", (lu_str){0});
+        return false;
+    }
+    char *cp = lu_str_cstr_alloc(path);
+    void *db = NULL;
+    int rc = lu_sq_api.open(cp, &db);
+    lu_free(cp);
+    if (rc != 0 || !db) {
+        const char *m = db ? lu_sq_api.errmsg(db) : "cannot open database";
+        *err = lu_error_msg(m, (lu_str){0});
+        if (db) lu_sq_api.close(db);
+        return false;
+    }
+    pthread_mutex_lock(&lu_sq_mu);
+    int slot = -1;
+    for (int i = 1; i < LU_SQ_MAX; i++) {
+        if (!lu_sq_dbs[i]) { lu_sq_dbs[i] = db; slot = i; break; }
+    }
+    pthread_mutex_unlock(&lu_sq_mu);
+    if (slot < 0) {
+        lu_sq_api.close(db);
+        *err = lu_error_msg("sqlite: too many open databases", (lu_str){0});
+        return false;
+    }
+    *out = slot;
+    return true;
+}
+
+static void lu_sqlite_close(int64_t h) {
+    if (h <= 0 || h >= LU_SQ_MAX) return;
+    pthread_mutex_lock(&lu_sq_mu);
+    void *db = lu_sq_dbs[h];
+    lu_sq_dbs[h] = NULL;
+    pthread_mutex_unlock(&lu_sq_mu);
+    if (db && lu_sq_api.close) lu_sq_api.close(db);
+}
+
+static bool lu_sqlite_exec(int64_t h, lu_str sql, int64_t *out, lu_error *err) {
+    if (h <= 0 || h >= LU_SQ_MAX || !lu_sq_dbs[h]) {
+        *err = lu_error_msg("sqlite: database is closed", (lu_str){0});
+        return false;
+    }
+    char *csql = lu_str_cstr_alloc(sql);
+    char *emsg = NULL;
+    int rc = lu_sq_api.exec(lu_sq_dbs[h], csql, NULL, NULL, &emsg);
+    lu_free(csql);
+    if (rc != 0) {
+        *err = lu_error_msg(emsg ? emsg : "sqlite exec failed", (lu_str){0});
+        if (emsg) lu_sq_api.sqfree(emsg);
+        return false;
+    }
+    *out = lu_sq_api.changes ? (int64_t)lu_sq_api.changes(lu_sq_dbs[h]) : 0;
+    return true;
+}
+
+typedef struct { lu_buf *b; bool has_hdr; } lu_sq_qctx;
+static int lu_sq_row_cb(void *ud, int ncols, char **vals, char **names) {
+    lu_sq_qctx *q = (lu_sq_qctx *)ud;
+    if (!q->has_hdr) {
+        q->has_hdr = true;
+        for (int i = 0; i < ncols; i++) {
+            if (i > 0) lu_buf_put(q->b, (const uint8_t *)"\t", 1);
+            const char *nm = names[i] ? names[i] : "";
+            lu_buf_put(q->b, (const uint8_t *)nm, (int64_t)strlen(nm));
+        }
+        lu_buf_put(q->b, (const uint8_t *)"\n", 1);
+    }
+    for (int i = 0; i < ncols; i++) {
+        if (i > 0) lu_buf_put(q->b, (const uint8_t *)"\t", 1);
+        const char *v = vals[i] ? vals[i] : "\x01";
+        lu_buf_put(q->b, (const uint8_t *)v, (int64_t)strlen(v));
+    }
+    lu_buf_put(q->b, (const uint8_t *)"\n", 1);
+    return 0;
+}
+
+static bool lu_sqlite_query_tsv(int64_t h, lu_str sql, lu_str *out, lu_error *err) {
+    if (h <= 0 || h >= LU_SQ_MAX || !lu_sq_dbs[h]) {
+        *err = lu_error_msg("sqlite: database is closed", (lu_str){0});
+        return false;
+    }
+    char *csql = lu_str_cstr_alloc(sql);
+    char *emsg = NULL;
+    lu_buf b = {0};
+    lu_sq_qctx q = {&b, false};
+    int rc = lu_sq_api.exec(lu_sq_dbs[h], csql, lu_sq_row_cb, &q, &emsg);
+    lu_free(csql);
+    if (rc != 0) {
+        lu_buf_free(&b);
+        *err = lu_error_msg(emsg ? emsg : "sqlite query failed", (lu_str){0});
+        if (emsg) lu_sq_api.sqfree(emsg);
+        return false;
+    }
+    *out = lu_buf_str(&b);
+    return true;
+}
+#else
+static bool lu_gzip_compress(lu_str data, uint8_t **items, int64_t *count, lu_error *err) {
+    (void)data; (void)items; (void)count;
+    *err = lu_error_msg("compress: not available on wasm", (lu_str){0});
+    return false;
+}
+static bool lu_gzip_decompress(const uint8_t *ptr, int64_t len, lu_str *out, lu_error *err) {
+    (void)ptr; (void)len; (void)out;
+    *err = lu_error_msg("compress: not available on wasm", (lu_str){0});
+    return false;
+}
+static bool lu_sqlite_open(lu_str path, int64_t *out, lu_error *err) {
+    (void)path; (void)out;
+    *err = lu_error_msg("sqlite: not available on wasm", (lu_str){0});
+    return false;
+}
+static void lu_sqlite_close(int64_t h) { (void)h; }
+static bool lu_sqlite_exec(int64_t h, lu_str sql, int64_t *out, lu_error *err) {
+    (void)h; (void)sql; (void)out;
+    *err = lu_error_msg("sqlite: not available on wasm", (lu_str){0});
+    return false;
+}
+static bool lu_sqlite_query_tsv(int64_t h, lu_str sql, lu_str *out, lu_error *err) {
+    (void)h; (void)sql; (void)out;
+    *err = lu_error_msg("sqlite: not available on wasm", (lu_str){0});
+    return false;
+}
+#endif
+
+static void lu_sock_close(int64_t fd) {
+#ifndef LU_WASM
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_buf_t *fb = &lu_fd_bufs[fd];
+#ifdef LU_UNWIND
+        __atomic_store_n(&fb->watch_state, 0, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&fb->watch_cancel, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_lock(&lu_hangup_mu);
+            lu_cancel_release(fb->watch_cancel);
+            __atomic_store_n(&fb->watch_cancel, NULL, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&lu_hangup_mu);
+        }
+#endif
+        if (fb->tls_ssl) {
+            if (lu_tls_api.SSL_shutdown) lu_tls_api.SSL_shutdown(fb->tls_ssl);
+            if (lu_tls_api.SSL_free) lu_tls_api.SSL_free(fb->tls_ssl);
+            fb->tls_ssl = NULL;
+        }
+        if (fb->ptr) {
+            free(fb->ptr);
+            fb->ptr = NULL;
+        }
+        fb->pos = 0;
+        fb->len = 0;
+        fb->timeout_ms = 0;
+        fb->slice_timeo = false;
+        fb->is_server_conn = false;
+    }
+#endif
+    close((int)fd);
+}
 
 /* Stops reading and writing, but keeps the descriptor: only its owner
  * closes it, so its number cannot go to another connection meanwhile. */
@@ -8158,8 +9892,16 @@ static void lu_sock_timeout(int64_t fd, int64_t ms) {
     (void)fd;
     (void)ms;
 #else
-    struct timeval tv = {(time_t)(ms / 1000), (suseconds_t)((ms % 1000) * 1000)};
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP) {
+        lu_fd_bufs[fd].timeout_ms = ms > 0 ? ms : 0;
+        lu_fd_bufs[fd].slice_timeo = false;
+    }
+    int64_t eff = (lu_cancel_armed() && (ms == 0 || ms > 100)) ? 100 : ms;
+    struct timeval tv = {(time_t)(eff / 1000), (suseconds_t)((eff % 1000) * 1000)};
     setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_cancel_armed()) {
+        lu_fd_bufs[fd].slice_timeo = true;
+    }
 #endif
 }
 
@@ -8177,6 +9919,239 @@ static bool lu_sock_hung_up(int64_t fd) {
     char c;
     ssize_t n = recv((int)fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
     return n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR;
+#endif
+}
+
+/* Native kqueue (macOS/BSD) / epoll (Linux) reactor for high-concurrency HTTP serving. */
+static int64_t lu_reactor_new(void) {
+#if defined(LU_HAVE_KQUEUE)
+    int kq = kqueue();
+    if (kq >= 0) fcntl(kq, F_SETFD, FD_CLOEXEC);
+    return (int64_t)kq;
+#elif defined(LU_HAVE_EPOLL)
+    return (int64_t)epoll_create1(EPOLL_CLOEXEC);
+#else
+    return -1;
+#endif
+}
+
+static bool lu_reactor_add(int64_t reactor, int64_t fd) {
+#if defined(LU_HAVE_KQUEUE)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, NULL);
+    return kevent((int)reactor, &ev, 1, NULL, 0, NULL) == 0;
+#elif defined(LU_HAVE_EPOLL)
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.fd = (int)fd;
+    return epoll_ctl((int)reactor, EPOLL_CTL_ADD, (int)fd, &ev) == 0;
+#else
+    (void)reactor;
+    (void)fd;
+    return false;
+#endif
+}
+
+/* Removes `fd` from `reactor` (used before handing off to a WebSocket/SSE task). */
+static void lu_reactor_del(int64_t reactor, int64_t fd) {
+#if defined(LU_HAVE_KQUEUE)
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    kevent((int)reactor, &ev, 1, NULL, 0, NULL);
+#elif defined(LU_HAVE_EPOLL)
+    epoll_ctl((int)reactor, EPOLL_CTL_DEL, (int)fd, NULL);
+#else
+    (void)reactor;
+    (void)fd;
+#endif
+}
+
+#if defined(LU_HAVE_KQUEUE) || defined(LU_HAVE_EPOLL)
+static __thread int64_t lu_ev_fds[64];
+static __thread int lu_ev_pos = 0;
+static __thread int lu_ev_len = 0;
+static __thread int64_t lu_ev_reactor = -1;
+#endif
+
+/* Waits for the next readable socket fd on this worker's private reactor, batching up to
+ * 64 ready events per kevent/epoll_wait syscall. If `rearm_fd == -2`, detaches `fd` is not
+ * needed; if `rearm_fd >= 0` and has buffered bytes, returns it immediately.
+ * Returns fd >= 0 when ready, -2 if cancelled, -1 on error/close. */
+static int64_t lu_reactor_next(int64_t reactor, int64_t rearm_fd) {
+#if defined(LU_HAVE_KQUEUE)
+    if (rearm_fd >= 0 && rearm_fd < LU_FD_BUFS_CAP && lu_fd_bufs[rearm_fd].pos < lu_fd_bufs[rearm_fd].len) {
+        return rearm_fd;
+    }
+    if (lu_ev_reactor != reactor) {
+        lu_ev_reactor = reactor;
+        lu_ev_pos = 0;
+        lu_ev_len = 0;
+    }
+    if (lu_ev_pos < lu_ev_len) {
+        return lu_ev_fds[lu_ev_pos++];
+    }
+    for (;;) {
+        if (lu_cancel_io()) return -2;
+        struct kevent evs[64];
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        int n = kevent((int)reactor, NULL, 0, evs, 64, &ts);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) lu_ev_fds[i] = (int64_t)evs[i].ident;
+            lu_ev_len = n;
+            lu_ev_pos = 1;
+            return lu_ev_fds[0];
+        }
+        if (n < 0 && errno != EINTR) return -1;
+    }
+#elif defined(LU_HAVE_EPOLL)
+    if (rearm_fd >= 0 && rearm_fd < LU_FD_BUFS_CAP && lu_fd_bufs[rearm_fd].pos < lu_fd_bufs[rearm_fd].len) {
+        return rearm_fd;
+    }
+    if (lu_ev_reactor != reactor) {
+        lu_ev_reactor = reactor;
+        lu_ev_pos = 0;
+        lu_ev_len = 0;
+    }
+    if (lu_ev_pos < lu_ev_len) {
+        return lu_ev_fds[lu_ev_pos++];
+    }
+    for (;;) {
+        if (lu_cancel_io()) return -2;
+        struct epoll_event evs[64];
+        int n = epoll_wait((int)reactor, evs, 64, 100);
+        if (n > 0) {
+            for (int i = 0; i < n; i++) lu_ev_fds[i] = (int64_t)evs[i].data.fd;
+            lu_ev_len = n;
+            lu_ev_pos = 1;
+            return lu_ev_fds[0];
+        }
+        if (n < 0 && errno != EINTR) return -1;
+    }
+#else
+    (void)reactor;
+    (void)rearm_fd;
+    return -1;
+#endif
+}
+
+static int64_t lu_reactor_workers(void) {
+#ifdef LU_WASM
+    return 1;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 4) n = 4;
+    if (n > 32) n = 32;
+    return (int64_t)n;
+#endif
+}
+
+/* Zero-allocation, zero-snprintf HTTP/1.1 response writer (single send() for <= 1KB, writev() otherwise). */
+static inline char *lu_put_u64(char *p, int64_t v) {
+    char tmp[24];
+    int n = 0;
+    uint64_t u = (uint64_t)v;
+    do {
+        tmp[n++] = (char)('0' + (u % 10));
+        u /= 10;
+    } while (u > 0);
+    while (n > 0) *p++ = tmp[--n];
+    return p;
+}
+
+static bool lu_sock_write_http(int64_t fd, int64_t status, lu_str reason, lu_str ct, lu_str body, bool keep_alive) {
+#ifdef LU_WASM
+    (void)fd; (void)status; (void)reason; (void)ct; (void)body; (void)keep_alive;
+    return false;
+#else
+#ifdef LU_UNWIND
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].is_server_conn) {
+        __atomic_store_n(&lu_fd_bufs[fd].watch_state, 0, __ATOMIC_RELEASE);
+    }
+#endif
+    char hdr[1024];
+    if (reason.len + ct.len > 800 || status < 0) return false;
+    char *p = hdr;
+    memcpy(p, "HTTP/1.1 ", 9); p += 9;
+    p = lu_put_u64(p, status);
+    *p++ = ' ';
+    if (reason.len > 0) { memcpy(p, reason.ptr, (size_t)reason.len); p += reason.len; }
+    memcpy(p, "\r\ncontent-type: ", 16); p += 16;
+    if (ct.len > 0) { memcpy(p, ct.ptr, (size_t)ct.len); p += ct.len; }
+    memcpy(p, "\r\ncontent-length: ", 18); p += 18;
+    p = lu_put_u64(p, body.len);
+    if (keep_alive) {
+        memcpy(p, "\r\nconnection: keep-alive\r\n\r\n", 28); p += 28;
+    } else {
+        memcpy(p, "\r\nconnection: close\r\n\r\n", 23); p += 23;
+    }
+    int64_t hlen = p - hdr;
+    if (fd >= 0 && fd < LU_FD_BUFS_CAP && lu_fd_bufs[fd].tls_ssl) {
+        void *ssl = lu_fd_bufs[fd].tls_ssl;
+        if (hlen + body.len <= (int64_t)sizeof hdr) {
+            if (body.len > 0) memcpy(p, body.ptr, (size_t)body.len);
+            int64_t total = hlen + body.len;
+            int64_t done = 0;
+            while (done < total) {
+                int n = lu_tls_api.SSL_write(ssl, hdr + done, (int)(total - done));
+                if (n <= 0) return false;
+                done += n;
+            }
+            return true;
+        }
+        int64_t done = 0;
+        while (done < hlen) {
+            int n = lu_tls_api.SSL_write(ssl, hdr + done, (int)(hlen - done));
+            if (n <= 0) return false;
+            done += n;
+        }
+        done = 0;
+        while (done < body.len) {
+            int chunk = (int)((body.len - done) > 65536 ? 65536 : (body.len - done));
+            int n = lu_tls_api.SSL_write(ssl, body.ptr + done, chunk);
+            if (n <= 0) return false;
+            done += n;
+        }
+        return true;
+    }
+    if (hlen + body.len <= (int64_t)sizeof hdr) {
+        if (body.len > 0) memcpy(p, body.ptr, (size_t)body.len);
+        int64_t total = hlen + body.len;
+        int64_t done = 0;
+        while (done < total) {
+            ssize_t n = send((int)fd, hdr + done, (size_t)(total - done), 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            done += n;
+        }
+        return true;
+    }
+    struct iovec iov[2] = {
+        { hdr, (size_t)hlen },
+        { (void *)body.ptr, (size_t)body.len }
+    };
+    int64_t total = hlen + body.len;
+    int64_t done = 0;
+    while (done < total) {
+        ssize_t n;
+        if (done < hlen) {
+            iov[0].iov_base = hdr + done;
+            iov[0].iov_len = (size_t)(hlen - done);
+            iov[1].iov_base = (void *)body.ptr;
+            iov[1].iov_len = (size_t)body.len;
+            n = writev((int)fd, iov, body.len > 0 ? 2 : 1);
+        } else {
+            int64_t off = done - hlen;
+            n = send((int)fd, body.ptr + off, (size_t)(body.len - off), 0);
+        }
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        done += n;
+    }
+    return true;
 #endif
 }
 
@@ -8314,16 +10289,22 @@ static bool lu_ws_frame(int64_t fd, int opcode, lu_str payload, bool mask, lu_er
 
 static bool lu_ws_send(int64_t fd, lu_str text, bool mask, lu_error *err) { return lu_ws_frame(fd, 1, text, mask, err); }
 
+static bool lu_ws_send_bytes(int64_t fd, const uint8_t *ptr, int64_t len, bool mask, lu_error *err) {
+    return lu_ws_frame(fd, 2, (lu_str){ptr, len, NULL}, mask, err);
+}
+
 static void lu_ws_close(int64_t fd, bool mask) {
     lu_error ignored;
     lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xe8", 2}, mask, &ignored); /* 1000: normal closure */
 }
 
 /* The next message: false in `*some` once the peer closed. Answers pings,
- * and puts fragments together. */
-static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err, lu_buf *msgp) {
+ * and puts fragments together. When `allow_binary` is true, opcode 2 (binary)
+ * is accepted and raw bytes are returned without UTF-8 validation. */
+static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool allow_binary, bool *some, lu_error *err, lu_buf *msgp) {
 #define msg (*msgp)
     bool started = false; /* a fragmented message is going on */
+    bool is_binary = false;
     for (;;) {
         uint8_t h[2];
         int64_t got;
@@ -8346,9 +10327,12 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
             return false;
         }
         if (opcode == 2) {
-            lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xeb", 2}, mask_replies, err); /* 1003: unsupported data */
-            *err = lu_error_msg("binary WebSocket messages are not supported", (lu_str){0});
-            return false;
+            if (!allow_binary) {
+                lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xeb", 2}, mask_replies, err); /* 1003: unsupported data */
+                *err = lu_error_msg("binary WebSocket messages are not supported", (lu_str){0});
+                return false;
+            }
+            is_binary = true;
         }
         uint64_t len = h[1] & 0x7f;
         uint8_t ext[8];
@@ -8400,13 +10384,12 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
         started = true;
         if (fin) break;
     }
-    if (!lu_utf8_valid(msg.ptr, msg.len)) {
+    if (!allow_binary && !is_binary && !lu_utf8_valid(msg.ptr, msg.len)) {
         lu_ws_frame(fd, 8, (lu_str){(const uint8_t *)"\x03\xef", 2}, mask_replies, err); /* 1007: invalid data */
         *err = lu_error_msg("the WebSocket message is not valid UTF-8", (lu_str){0});
         return false;
     }
     *some = true;
-    *out = lu_buf_str(&msg);
     return true;
 }
 #undef msg
@@ -8414,7 +10397,27 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool *some, lu_str *o
 /* The message is in a buffer that is freed unless it is handed out. */
 static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {
     lu_buf msg = {0};
-    bool ok = lu_ws_recv_into(fd, mask_replies, some, out, err, &msg);
-    if (!(ok && *some)) lu_buf_free(&msg);
+    bool ok = lu_ws_recv_into(fd, mask_replies, false, some, err, &msg);
+    if (ok && *some) {
+        *out = lu_buf_str(&msg);
+    } else {
+        lu_buf_free(&msg);
+    }
+    return ok;
+}
+
+static bool lu_ws_recv_bytes(int64_t fd, bool mask_replies, bool *some, uint8_t **out_ptr, int64_t *out_len, lu_error *err) {
+    lu_buf msg = {0};
+    bool ok = lu_ws_recv_into(fd, mask_replies, true, some, err, &msg);
+    if (ok && *some) {
+        uint8_t *copy = msg.len > 0 ? lu_alloc(msg.len) : NULL;
+        if (msg.len > 0) memcpy(copy, msg.ptr, (size_t)msg.len);
+        *out_ptr = copy;
+        *out_len = msg.len;
+    } else {
+        *out_ptr = NULL;
+        *out_len = 0;
+    }
+    lu_buf_free(&msg);
     return ok;
 }

@@ -1,0 +1,832 @@
+// M33: Generator functions (`gen fn name(...) -> T { ... yield expr ... }`),
+// lowered to a state-machine struct `Gen__<name>` implementing M26's structural
+// iterator protocol (`fn (g: mut Gen__<name>) next() -> ?T`).
+//
+// Because lowering happens before typechecking, monomorphisation, ownership,
+// and codegen, every backend (C11, LLVM IR, WebAssembly, JavaScript) runs
+// generators with zero backend changes, full RAII drops on early exit, and
+// seamless interoperability with `for x in gen(...)` and `std/iter`.
+
+const GEN_DONE = 999999
+
+copy struct GenLoop {
+    cont_state: int
+    break_state: int
+}
+
+struct GenLower {
+    next_id: int
+    gen_span: Span
+    fields: []FieldDecl
+    field_types: map[str]TypeExpr
+    hoisted: map[str]bool
+    states: [][]Stmt
+    cur: int
+    loops: []GenLoop
+    temp_seq: int
+    diags: []Diagnostic
+}
+
+fn (gl: mut GenLower) fresh_id() -> int {
+    let id = gl.next_id
+    gl.next_id += 1
+    return id
+}
+
+fn (gl: mut GenLower) mk(kind: own ExprKind, span: Span) -> Expr {
+    return Expr{ id: gl.fresh_id(), kind: kind, span: span }
+}
+
+fn (gl: mut GenLower) new_state() -> int {
+    let idx = gl.states.len()
+    gl.states.push([])
+    return idx
+}
+
+fn (gl: mut GenLower) emit(s: own Stmt) {
+    gl.states[gl.cur].push(s)
+}
+
+fn (gl: mut GenLower) g_ident(span: Span) -> Expr {
+    return gl.mk(ExprKind.Ident("g"), span)
+}
+
+fn (gl: mut GenLower) g_field(name: str, span: Span) -> Expr {
+    let base = gl.g_ident(span)
+    return gl.mk(ExprKind.Field(base, name, span), span)
+}
+
+fn (gl: mut GenLower) emit_branch(cond: own Expr, then_st: int, else_st: int, sp: Span) {
+    let lhs1 = gl.g_field("_state", sp)
+    let rhs1 = gl.mk(ExprKind.Int(then_st), sp)
+    let then_b = Block{ stmts: [Stmt.Assign(lhs1, "=", rhs1)], span: sp }
+    let lhs2 = gl.g_field("_state", sp)
+    let rhs2 = gl.mk(ExprKind.Int(else_st), sp)
+    let else_b = Block{ stmts: [Stmt.Assign(lhs2, "=", rhs2)], span: sp }
+    let if_e = gl.mk(ExprKind.If(none, cond, then_b, Else.Block(else_b)), sp)
+    gl.emit(Stmt.Expr(if_e))
+}
+
+fn (gl: mut GenLower) set_state(target: int, span: Span) {
+    let lhs = gl.g_field("_state", span)
+    let rhs = gl.mk(ExprKind.Int(target), span)
+    gl.emit(Stmt.Assign(lhs, "=", rhs))
+}
+
+fn (gl: mut GenLower) add_field(name: str, ty: TypeExpr, span: Span) {
+    if !gl.field_types.has(name) {
+        gl.fields.push(FieldDecl{ name: name, ty: ty.clone(), span: span })
+        gl.field_types.set(name, ty.clone())
+        gl.hoisted.set(name, true)
+    }
+}
+
+fn is_copy_type_expr(ty: TypeExpr) -> bool {
+    return match ty.kind {
+        Named(n) => {
+            n == "int" || n == "i8" || n == "i16" || n == "i32" || n == "i64" || n == "u8" || n == "u16" || n == "u32" || n == "u64" || n == "byte" || n == "uint" || n == "f32" || n == "f64" || n == "bool" || n == "rune" || n == "Duration"
+        }
+        _ => false
+    }
+}
+
+fn (gl: GenLower) infer_type_expr(e: Expr) -> ?TypeExpr {
+    let sp = e.span
+    return match e.kind {
+        Int(v) => TypeExpr{ kind: TypeKind.Named("int"), span: sp }
+        Float(t) => TypeExpr{ kind: TypeKind.Named("f64"), span: sp }
+        Rune(v) => TypeExpr{ kind: TypeKind.Named("rune"), span: sp }
+        Bool(v) => TypeExpr{ kind: TypeKind.Named("bool"), span: sp }
+        Str(segs) => TypeExpr{ kind: TypeKind.Named("str"), span: sp }
+        Duration(ms) => TypeExpr{ kind: TypeKind.Named("Duration"), span: sp }
+        Cast(v, ty) => ty.clone()
+        Ident(name) => gl.field_types.get(name)
+        Unary(op, operand) => {
+            if op == "!" {
+                TypeExpr{ kind: TypeKind.Named("bool"), span: sp }
+            } else {
+                gl.infer_type_expr(operand)
+            }
+        }
+        Binary(op, left, right) => {
+            if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
+                TypeExpr{ kind: TypeKind.Named("bool"), span: sp }
+            } else {
+                gl.infer_type_expr(left)
+            }
+        }
+        StructLit(name, args, fields) => {
+            if args.len() == 0 {
+                TypeExpr{ kind: TypeKind.Named(name), span: sp }
+            } else {
+                TypeExpr{ kind: TypeKind.App(name, args.clone()), span: sp }
+            }
+        }
+        Tuple(items) => {
+            var tys: []TypeExpr = []
+            for it in items {
+                if let t = gl.infer_type_expr(it) {
+                    tys.push(t)
+                } else {
+                    return none
+                }
+            }
+            TypeExpr{ kind: TypeKind.Tuple(tys), span: sp }
+        }
+        List(items) => {
+            if items.len() > 0 {
+                if let t = gl.infer_type_expr(items[0]) {
+                    return TypeExpr{ kind: TypeKind.List(t), span: sp }
+                }
+            }
+            none
+        }
+        _ => none
+    }
+}
+
+fn (gl: mut GenLower) rename_expr(e: Expr, shadow: map[str]bool) -> Expr {
+    let sp = e.span
+    let kind = match e.kind {
+        Int(v) => ExprKind.Int(v)
+        Float(t) => ExprKind.Float(t)
+        Rune(v) => ExprKind.Rune(v)
+        Cast(v, ty) => ExprKind.Cast(gl.rename_expr(v, shadow), ty.clone())
+        Duration(ms) => ExprKind.Duration(ms)
+        Bool(v) => ExprKind.Bool(v)
+        Str(segs) => {
+            var out: []StrSegment = []
+            for s in segs {
+                out.push(match s {
+                    Text(t) => StrSegment.Text(t)
+                    Code(x) => StrSegment.Code(gl.rename_expr(x, shadow))
+                })
+            }
+            ExprKind.Str(out)
+        }
+        None => ExprKind.None
+        List(items) => {
+            var out: []Expr = []
+            for it in items {
+                out.push(gl.rename_expr(it, shadow))
+            }
+            ExprKind.List(out)
+        }
+        Tuple(items) => {
+            var out: []Expr = []
+            for it in items {
+                out.push(gl.rename_expr(it, shadow))
+            }
+            ExprKind.Tuple(out)
+        }
+        Map(entries) => {
+            var out: []MapEntry = []
+            for en in entries {
+                out.push(MapEntry{ key: gl.rename_expr(en.key, shadow), value: gl.rename_expr(en.value, shadow) })
+            }
+            ExprKind.Map(out)
+        }
+        Propagate(inner) => ExprKind.Propagate(gl.rename_expr(inner, shadow))
+        Or(val, binding, handler) => {
+            let rv = gl.rename_expr(val, shadow)
+            var s2 = shadow.clone()
+            if let b = binding {
+                s2.set(b.name, true)
+            }
+            let rh = match handler {
+                Value(x) => OrHandler.Value(gl.rename_expr(x, s2))
+                Block(b) => OrHandler.Block(gl.rename_block(b, s2))
+            }
+            ExprKind.Or(rv, binding, rh)
+        }
+        TryCatch(body, binding, handler) => {
+            var s2 = shadow.clone()
+            s2.set(binding.name, true)
+            ExprKind.TryCatch(gl.rename_block(body, shadow), binding, gl.rename_block(handler, s2))
+        }
+        Ident(name) => {
+            if gl.hoisted.has(name) && !shadow.has(name) {
+                return gl.g_field(name, sp)
+            }
+            ExprKind.Ident(name)
+        }
+        Index(base, idx) => ExprKind.Index(gl.rename_expr(base, shadow), gl.rename_expr(idx, shadow))
+        Slice(base, start, end) => ExprKind.Slice(gl.rename_expr(base, shadow), gl.rename_expr(start, shadow), gl.rename_expr(end, shadow))
+        Unary(op, operand) => ExprKind.Unary(op, gl.rename_expr(operand, shadow))
+        Binary(op, l, r) => ExprKind.Binary(op, gl.rename_expr(l, shadow), gl.rename_expr(r, shadow))
+        Call(callee, cspan, targs, args) => {
+            var out: []Arg = []
+            for a in args {
+                out.push(Arg{ mut_mark: a.mut_mark, e: gl.rename_expr(a.e, shadow) })
+            }
+            ExprKind.Call(callee, cspan, targs.clone(), out)
+        }
+        Field(base, name, nspan) => ExprKind.Field(gl.rename_expr(base, shadow), name, nspan)
+        MethodCall(recv, method, mspan, args) => {
+            var out: []Arg = []
+            for a in args {
+                out.push(Arg{ mut_mark: a.mut_mark, e: gl.rename_expr(a.e, shadow) })
+            }
+            ExprKind.MethodCall(gl.rename_expr(recv, shadow), method, mspan, out)
+        }
+        Match(scrut, arms) => {
+            var out: []Arm = []
+            for a in arms {
+                var s2 = shadow.clone()
+                match a.pattern.kind {
+                    Variant(vn, hb, binds) => {
+                        for b in binds {
+                            s2.set(b.name, true)
+                        }
+                    }
+                    _ => {}
+                }
+                let ab = match a.body {
+                    Expr(x) => ArmBody.Expr(gl.rename_expr(x, s2))
+                    Block(b) => ArmBody.Block(gl.rename_block(b, s2))
+                }
+                out.push(Arm{ pattern: a.pattern.clone(), body: ab })
+            }
+            ExprKind.Match(gl.rename_expr(scrut, shadow), out)
+        }
+        StructLit(name, targs, fields) => {
+            var out: []FieldInit = []
+            for f in fields {
+                out.push(FieldInit{ name: f.name, value: gl.rename_expr(f.value, shadow), span: f.span })
+            }
+            ExprKind.StructLit(name, targs.clone(), out)
+        }
+        TypePath(name, args) => ExprKind.TypePath(name, args.clone())
+        If(binding, cond, then, otherwise) => {
+            let rc = gl.rename_expr(cond, shadow)
+            var s2 = shadow.clone()
+            if let b = binding {
+                s2.set(b.name, true)
+            }
+            let rt = gl.rename_block(then, s2)
+            var ro: ?Else = none
+            if let o = otherwise {
+                ro = match o {
+                    Block(b) => Else.Block(gl.rename_block(b, shadow))
+                    If(x) => Else.If(gl.rename_expr(x, shadow))
+                }
+            }
+            ExprKind.If(binding, rc, rt, ro)
+        }
+        Closure(c) => {
+            var s2 = shadow.clone()
+            for p in c.params {
+                s2.set(p.name, true)
+            }
+            ExprKind.Closure(Closure{ params: c.params.clone(), escapes: c.escapes, ret: c.ret.clone(), body: gl.rename_block(c.body, s2) })
+        }
+        Spawn(c) => ExprKind.Spawn(Closure{ params: c.params.clone(), escapes: c.escapes, ret: c.ret.clone(), body: gl.rename_block(c.body, shadow) })
+        ChanNew(it, cap) => {
+            var rc: ?Expr = none
+            if let c = cap {
+                rc = gl.rename_expr(c, shadow)
+            }
+            ExprKind.ChanNew(it.clone(), rc)
+        }
+        Send(ch, v) => ExprKind.Send(gl.rename_expr(ch, shadow), gl.rename_expr(v, shadow))
+        Recv(ch) => ExprKind.Recv(gl.rename_expr(ch, shadow))
+        Select(arms) => ExprKind.Select(arms.clone())
+        Scope(b) => ExprKind.Scope(gl.rename_block(b, shadow))
+        Unsafe(b) => ExprKind.Unsafe(gl.rename_block(b, shadow))
+    }
+    return gl.mk(kind, sp)
+}
+
+fn (gl: mut GenLower) rename_block(b: Block, shadow: map[str]bool) -> Block {
+    var s2 = shadow.clone()
+    var out: []Stmt = []
+    for st in b.stmts {
+        match st {
+            Let(name, nspan, mutable, ty, value) => {
+                let rv = gl.rename_expr(value, s2)
+                s2.set(name, true)
+                out.push(Stmt.Let(name, nspan, mutable, ty.clone(), rv))
+            }
+            LetTuple(names, mutable, value) => {
+                let rv = gl.rename_expr(value, s2)
+                for bnd in names {
+                    s2.set(bnd.name, true)
+                }
+                out.push(Stmt.LetTuple(names.clone(), mutable, rv))
+            }
+            Assign(target, op, value) => {
+                out.push(Stmt.Assign(gl.rename_expr(target, s2), op, gl.rename_expr(value, s2)))
+            }
+            Expr(e) => {
+                out.push(Stmt.Expr(gl.rename_expr(e, s2)))
+            }
+            Return(val, sp) => {
+                if val.is_none() {
+                    let st_f = gl.g_field("_state", sp)
+                    let done_e = gl.mk(ExprKind.Int(GEN_DONE), sp)
+                    out.push(Stmt.Assign(st_f, "=", done_e))
+                    let none_e = gl.mk(ExprKind.None, sp)
+                    out.push(Stmt.Return(none_e, sp))
+                } else {
+                    var rv: ?Expr = none
+                    if let v = val {
+                        rv = gl.rename_expr(v, s2)
+                    }
+                    out.push(Stmt.Return(rv, sp))
+                }
+            }
+            Break(sp) => {
+                if gl.loops.len() > 0 {
+                    let top = gl.loops[gl.loops.len() - 1]
+                    let st_f = gl.g_field("_state", sp)
+                    let dst_e = gl.mk(ExprKind.Int(top.break_state), sp)
+                    out.push(Stmt.Assign(st_f, "=", dst_e))
+                    out.push(Stmt.Continue(sp))
+                } else {
+                    out.push(Stmt.Break(sp))
+                }
+            }
+            Continue(sp) => {
+                if gl.loops.len() > 0 {
+                    let top = gl.loops[gl.loops.len() - 1]
+                    let st_f = gl.g_field("_state", sp)
+                    let dst_e = gl.mk(ExprKind.Int(top.cont_state), sp)
+                    out.push(Stmt.Assign(st_f, "=", dst_e))
+                    out.push(Stmt.Continue(sp))
+                } else {
+                    out.push(Stmt.Continue(sp))
+                }
+            }
+            For(kind, body) => {
+                var s3 = s2.clone()
+                let rk = match kind {
+                    Infinite => ForKind.Infinite
+                    Cond(c) => ForKind.Cond(gl.rename_expr(c, s2))
+                    Range(n, ns, st_e, en_e) => {
+                        s3.set(n, true)
+                        ForKind.Range(n, ns, gl.rename_expr(st_e, s2), gl.rename_expr(en_e, s2))
+                    }
+                    Each(n, ns, own_k, mut_k, it) => {
+                        s3.set(n, true)
+                        ForKind.Each(n, ns, own_k, mut_k, gl.rename_expr(it, s2))
+                    }
+                }
+                out.push(Stmt.For(rk, gl.rename_block(body, s3)))
+            }
+            Defer(body, sp) => {
+                out.push(Stmt.Defer(gl.rename_block(body, s2), sp))
+            }
+            Yield(val, sp) => {
+                out.push(Stmt.Yield(gl.rename_expr(val, s2), sp))
+            }
+        }
+    }
+    return Block{ stmts: out, span: b.span }
+}
+
+fn block_has_yield(b: Block) -> bool {
+    for st in b.stmts {
+        if stmt_has_yield(st) {
+            return true
+        }
+    }
+    return false
+}
+
+fn stmt_has_yield(st: Stmt) -> bool {
+    return match st {
+        Yield(v, sp) => true
+        For(k, body) => block_has_yield(body)
+        Defer(body, sp) => block_has_yield(body)
+        Expr(e) => match e.kind {
+            If(bnd, c, then, otherwise) => {
+                if block_has_yield(then) {
+                    return true
+                }
+                if let o = otherwise {
+                    return match o {
+                        Block(b) => block_has_yield(b)
+                        If(x) => stmt_has_yield(Stmt.Expr(x.clone()))
+                    }
+                }
+                false
+            }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+fn (gl: mut GenLower) lower_block(b: Block) {
+    for st in b.stmts {
+        gl.lower_stmt(st)
+    }
+}
+
+fn (gl: mut GenLower) lower_stmt(st: Stmt) {
+    let empty_shadow: map[str]bool = {}
+    match st {
+        Let(name, nspan, mutable, ty_opt, value) => {
+            var resolved_ty = ty_opt.clone()
+            if resolved_ty.is_none() {
+                resolved_ty = gl.infer_type_expr(value)
+            }
+            if let t = resolved_ty {
+                gl.add_field(name, t, nspan)
+                let lhs = gl.g_field(name, nspan)
+                let rv = gl.rename_expr(value, empty_shadow)
+                gl.emit(Stmt.Assign(lhs, "=", rv))
+            } else {
+                gl.diags.push(Diagnostic{
+                    message: "generator local `{name}` needs a type annotation",
+                    help: "add an explicit type, e.g. `var {name}: int = ...`",
+                    start: nspan.start,
+                    end: nspan.end
+                })
+            }
+        }
+        Assign(target, op, value) => {
+            let rt = gl.rename_expr(target, empty_shadow)
+            let rv = gl.rename_expr(value, empty_shadow)
+            gl.emit(Stmt.Assign(rt, op, rv))
+        }
+        Yield(value, sp) => {
+            let rv = gl.rename_expr(value, empty_shadow)
+            let next_st = gl.new_state()
+            gl.set_state(next_st, sp)
+            gl.emit(Stmt.Return(rv, sp))
+            gl.cur = next_st
+        }
+        Return(val_opt, sp) => {
+            if val_opt.is_some() {
+                gl.diags.push(Diagnostic{
+                    message: "use `yield` to produce a value from a `gen fn`; `return` ends the generator",
+                    start: sp.start,
+                    end: sp.end
+                })
+                return
+            }
+            gl.set_state(GEN_DONE, sp)
+            let none_e = gl.mk(ExprKind.None, sp)
+            gl.emit(Stmt.Return(none_e, sp))
+        }
+        Break(sp) => {
+            if gl.loops.len() > 0 {
+                let top = gl.loops[gl.loops.len() - 1]
+                gl.set_state(top.break_state, sp)
+                gl.emit(Stmt.Continue(sp))
+            } else {
+                gl.emit(Stmt.Break(sp))
+            }
+        }
+        Continue(sp) => {
+            if gl.loops.len() > 0 {
+                let top = gl.loops[gl.loops.len() - 1]
+                gl.set_state(top.cont_state, sp)
+                gl.emit(Stmt.Continue(sp))
+            } else {
+                gl.emit(Stmt.Continue(sp))
+            }
+        }
+        For(kind, body) => {
+            let sp = body.span
+            if !block_has_yield(body) {
+                let rk = match kind {
+                    Infinite => ForKind.Infinite
+                    Cond(c) => ForKind.Cond(gl.rename_expr(c, empty_shadow))
+                    Range(n, ns, st_e, en_e) => {
+                        let rs = gl.rename_expr(st_e, empty_shadow)
+                        let re = gl.rename_expr(en_e, empty_shadow)
+                        ForKind.Range(n, ns, rs, re)
+                    }
+                    Each(n, ns, own_k, mut_k, it) => ForKind.Each(n, ns, own_k, mut_k, gl.rename_expr(it, empty_shadow))
+                }
+                let rb = gl.rename_block(body, empty_shadow)
+                gl.emit(Stmt.For(rk, rb))
+                return
+            }
+            match kind {
+                Infinite => {
+                    let head = gl.new_state()
+                    let after = gl.new_state()
+                    gl.set_state(head, sp)
+                    gl.cur = head
+                    gl.loops.push(GenLoop{ cont_state: head, break_state: after })
+                    gl.lower_block(body)
+                    gl.loops.pop()
+                    gl.set_state(head, sp)
+                    gl.cur = after
+                }
+                Cond(cond) => {
+                    let head = gl.new_state()
+                    let body_st = gl.new_state()
+                    let after = gl.new_state()
+                    gl.set_state(head, sp)
+                    gl.cur = head
+                    let rc = gl.rename_expr(cond, empty_shadow)
+                    gl.emit_branch(rc, body_st, after, sp)
+                    gl.cur = body_st
+                    gl.loops.push(GenLoop{ cont_state: head, break_state: after })
+                    gl.lower_block(body)
+                    gl.loops.pop()
+                    gl.set_state(head, sp)
+                    gl.cur = after
+                }
+                Range(name, nspan, start_e, end_e) => {
+                    let k = gl.temp_seq
+                    gl.temp_seq += 1
+                    let end_field = "_end_{k}"
+                    let int_ty = TypeExpr{ kind: TypeKind.Named("int"), span: nspan }
+                    gl.add_field(name, int_ty.clone(), nspan)
+                    gl.add_field(end_field, int_ty, nspan)
+                    let f_name1 = gl.g_field(name, nspan)
+                    let r_start = gl.rename_expr(start_e, empty_shadow)
+                    gl.emit(Stmt.Assign(f_name1, "=", r_start))
+                    let f_end1 = gl.g_field(end_field, nspan)
+                    let r_end = gl.rename_expr(end_e, empty_shadow)
+                    gl.emit(Stmt.Assign(f_end1, "=", r_end))
+                    let head = gl.new_state()
+                    let body_st = gl.new_state()
+                    let step_st = gl.new_state()
+                    let after = gl.new_state()
+                    gl.set_state(head, sp)
+                    gl.cur = head
+                    let f_name2 = gl.g_field(name, nspan)
+                    let f_end2 = gl.g_field(end_field, nspan)
+                    let cond = gl.mk(ExprKind.Binary("<", f_name2, f_end2), nspan)
+                    gl.emit_branch(cond, body_st, after, sp)
+                    gl.cur = body_st
+                    gl.loops.push(GenLoop{ cont_state: step_st, break_state: after })
+                    gl.lower_block(body)
+                    gl.loops.pop()
+                    gl.set_state(step_st, sp)
+                    gl.cur = step_st
+                    let f_name3 = gl.g_field(name, nspan)
+                    let one = gl.mk(ExprKind.Int(1), nspan)
+                    gl.emit(Stmt.Assign(f_name3, "+=", one))
+                    gl.set_state(head, sp)
+                    gl.cur = after
+                }
+                Each(name, nspan, own_k, mut_k, iter_e) => {
+                    let iter_ty_opt = gl.infer_type_expr(iter_e)
+                    var item_ty_opt: ?TypeExpr = none
+                    if let it = iter_ty_opt.clone() {
+                        match it.kind {
+                            List(inner) => {
+                                item_ty_opt = inner.clone()
+                            }
+                            Array(n, inner) => {
+                                item_ty_opt = inner.clone()
+                            }
+                            _ => {}
+                        }
+                    }
+                    if iter_ty_opt.is_none() || item_ty_opt.is_none() {
+                        gl.diags.push(Diagnostic{
+                            message: "cannot infer element type of `for {name} in ...` inside a `gen fn`",
+                            help: "bind the list to a typed parameter or `let xs: []T = ...` first",
+                            start: nspan.start,
+                            end: nspan.end
+                        })
+                        return
+                    }
+                    let k = gl.temp_seq
+                    gl.temp_seq += 1
+                    let iter_field = "_iter_{k}"
+                    let idx_field = "_idx_{k}"
+                    let int_ty = TypeExpr{ kind: TypeKind.Named("int"), span: nspan }
+                    let iter_ty = iter_ty_opt ?? int_ty.clone()
+                    let item_ty = item_ty_opt ?? int_ty.clone()
+                    gl.add_field(iter_field, iter_ty.clone(), nspan)
+                    gl.add_field(idx_field, int_ty, nspan)
+                    gl.add_field(name, item_ty.clone(), nspan)
+                    var init_iter = gl.rename_expr(iter_e, empty_shadow)
+                    if !is_copy_type_expr(iter_ty) {
+                        init_iter = gl.mk(ExprKind.MethodCall(init_iter, "clone", nspan, []), nspan)
+                    }
+                    let f_iter1 = gl.g_field(iter_field, nspan)
+                    gl.emit(Stmt.Assign(f_iter1, "=", init_iter))
+                    let f_idx1 = gl.g_field(idx_field, nspan)
+                    let zero = gl.mk(ExprKind.Int(0), nspan)
+                    gl.emit(Stmt.Assign(f_idx1, "=", zero))
+                    let head = gl.new_state()
+                    let body_st = gl.new_state()
+                    let step_st = gl.new_state()
+                    let after = gl.new_state()
+                    gl.set_state(head, sp)
+                    gl.cur = head
+                    let f_iter2 = gl.g_field(iter_field, nspan)
+                    let len_call = gl.mk(ExprKind.MethodCall(f_iter2, "len", nspan, []), nspan)
+                    let f_idx2 = gl.g_field(idx_field, nspan)
+                    let cond = gl.mk(ExprKind.Binary("<", f_idx2, len_call), nspan)
+                    let f_iter3 = gl.g_field(iter_field, nspan)
+                    let f_idx3 = gl.g_field(idx_field, nspan)
+                    var elem = gl.mk(ExprKind.Index(f_iter3, f_idx3), nspan)
+                    if !is_copy_type_expr(item_ty) {
+                        elem = gl.mk(ExprKind.MethodCall(elem, "clone", nspan, []), nspan)
+                    }
+                    let f_elem_dst = gl.g_field(name, nspan)
+                    let f_st1 = gl.g_field("_state", sp)
+                    let rhs_bst = gl.mk(ExprKind.Int(body_st), sp)
+                    let then_b = Block{ stmts: [
+                        Stmt.Assign(f_elem_dst, "=", elem),
+                        Stmt.Assign(f_st1, "=", rhs_bst)
+                    ], span: sp }
+                    let f_st2 = gl.g_field("_state", sp)
+                    let rhs_aft = gl.mk(ExprKind.Int(after), sp)
+                    let else_b = Block{ stmts: [Stmt.Assign(f_st2, "=", rhs_aft)], span: sp }
+                    let if_e = gl.mk(ExprKind.If(none, cond, then_b, Else.Block(else_b)), sp)
+                    gl.emit(Stmt.Expr(if_e))
+                    gl.cur = body_st
+                    gl.loops.push(GenLoop{ cont_state: step_st, break_state: after })
+                    gl.lower_block(body)
+                    gl.loops.pop()
+                    gl.set_state(step_st, sp)
+                    gl.cur = step_st
+                    let f_idx4 = gl.g_field(idx_field, nspan)
+                    let one = gl.mk(ExprKind.Int(1), nspan)
+                    gl.emit(Stmt.Assign(f_idx4, "+=", one))
+                    gl.set_state(head, sp)
+                    gl.cur = after
+                }
+            }
+        }
+        Expr(e) => {
+            if stmt_has_yield(Stmt.Expr(e.clone())) {
+                match e.kind {
+                    If(bnd, cond, then, otherwise) => {
+                        let sp = e.span
+                        let then_st = gl.new_state()
+                        let else_st = gl.new_state()
+                        let after = gl.new_state()
+                        let rc = gl.rename_expr(cond, empty_shadow)
+                        let f_s1 = gl.g_field("_state", sp)
+                        let r_s1 = gl.mk(ExprKind.Int(then_st), sp)
+                        let then_jmp = Block{ stmts: [Stmt.Assign(f_s1, "=", r_s1)], span: sp }
+                        let f_s2 = gl.g_field("_state", sp)
+                        let r_s2 = gl.mk(ExprKind.Int(else_st), sp)
+                        let else_jmp = Block{ stmts: [Stmt.Assign(f_s2, "=", r_s2)], span: sp }
+                        let if_e = gl.mk(ExprKind.If(bnd, rc, then_jmp, Else.Block(else_jmp)), sp)
+                        gl.emit(Stmt.Expr(if_e))
+                        gl.cur = then_st
+                        gl.lower_block(then)
+                        gl.set_state(after, sp)
+                        gl.cur = else_st
+                        if let o = otherwise {
+                            match o {
+                                Block(b) => {
+                                    gl.lower_block(b)
+                                }
+                                If(x) => {
+                                    gl.lower_stmt(Stmt.Expr(x.clone()))
+                                }
+                            }
+                        }
+                        gl.set_state(after, sp)
+                        gl.cur = after
+                        return
+                    }
+                    _ => {}
+                }
+            }
+            let re = gl.rename_expr(e, empty_shadow)
+            gl.emit(Stmt.Expr(re))
+        }
+        _ => {
+            gl.emit(st.clone())
+        }
+    }
+}
+
+/// Lowers all `gen fn` declarations into state-machine structs + `next()` methods.
+fn lower_generators(map: mut SourceMap, program: mut Program) -> []Diagnostic {
+    var has_gen = false
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_gen {
+                    has_gen = true
+                }
+            }
+            _ => {}
+        }
+    }
+    if !has_gen {
+        return []
+    }
+    let gen_base = map.next_base()
+    map.add("<generators>", " ")
+    if program.std_from > gen_base {
+        program.std_from = gen_base
+    }
+    let gsp = Span{ start: gen_base, end: gen_base + 1 }
+    var next_id = 5000000
+    var diags: []Diagnostic = []
+    var out: []Item = []
+
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if !f.is_gen {
+                    out.push(Item.Fn(f.clone()))
+                    continue
+                }
+                if f.receiver.is_some() {
+                    diags.push(Diagnostic{ message: "methods cannot be `gen fn`", start: f.name_span.start, end: f.name_span.end })
+                    continue
+                }
+                if f.ret.is_none() {
+                    diags.push(Diagnostic{ message: "a `gen fn` must declare its yielded type with `-> T`", start: f.name_span.start, end: f.name_span.end })
+                    continue
+                }
+                let yield_ty = f.ret.clone() ?? TypeExpr{ kind: TypeKind.Named("int"), span: f.name_span }
+                let struct_name = "Gen__{f.name}"
+                let int_ty = TypeExpr{ kind: TypeKind.Named("int"), span: gsp }
+                var gl = GenLower{
+                    next_id: next_id,
+                    gen_span: gsp,
+                    fields: [FieldDecl{ name: "_state", ty: int_ty, span: gsp }],
+                    states: [[]],
+                    cur: 0
+                }
+                for p in f.params {
+                    gl.add_field(p.name, p.ty.clone(), p.span)
+                }
+                gl.lower_block(f.body.clone())
+                // End of generator: mark done and return none.
+                gl.set_state(GEN_DONE, gsp)
+                let end_none = gl.mk(ExprKind.None, gsp)
+                gl.emit(Stmt.Return(end_none, gsp))
+                next_id = gl.next_id
+                for d in gl.diags {
+                    diags.push(d.clone())
+                }
+
+                // 1. State-machine struct `Gen__<name>`
+                out.push(Item.Struct(StructDecl{
+                    name: struct_name,
+                    name_span: gsp,
+                    type_params: f.type_params.clone(),
+                    is_copy: false,
+                    fields: gl.fields.clone()
+                }))
+
+                // 2. Constructor `fn <name>(params...) -> Gen__<name>`
+                var inits: []FieldInit = [FieldInit{ name: "_state", value: gl.mk(ExprKind.Int(0), gsp), span: gsp }]
+                for p in f.params {
+                    var arg_expr = gl.mk(ExprKind.Ident(p.name), p.span)
+                    if p.mode != Mode.Own && !is_copy_type_expr(p.ty) {
+                        arg_expr = gl.mk(ExprKind.MethodCall(arg_expr, "clone", p.span, []), p.span)
+                    }
+                    inits.push(FieldInit{ name: p.name, value: arg_expr, span: p.span })
+                }
+                let struct_ty = TypeExpr{ kind: TypeKind.Named(struct_name), span: gsp }
+                let ctor_ret = gl.mk(ExprKind.StructLit(struct_name, [], inits), gsp)
+                out.push(Item.Fn(FnDecl{
+                    name: f.name,
+                    name_span: f.name_span,
+                    doc: f.doc,
+                    is_pub: f.is_pub,
+                    caps: f.caps.clone(),
+                    type_params: f.type_params.clone(),
+                    params: f.params.clone(),
+                    ret: struct_ty.clone(),
+                    body: Block{ stmts: [Stmt.Return(ctor_ret, gsp)], span: gsp }
+                }))
+
+                // 3. Iterator method `fn (g: mut Gen__<name>) next() -> ?T`
+                var arms: []Arm = []
+                for si in 0..gl.states.len() {
+                    arms.push(Arm{
+                        pattern: Pattern{ kind: PatternKind.Int(si), span: gsp },
+                        body: ArmBody.Block(Block{ stmts: gl.states[si].clone(), span: gsp })
+                    })
+                }
+                arms.push(Arm{
+                    pattern: Pattern{ kind: PatternKind.Wildcard, span: gsp },
+                    body: ArmBody.Block(Block{ stmts: [Stmt.Return(gl.mk(ExprKind.None, gsp), gsp)], span: gsp })
+                })
+                let state_scrut = gl.g_field("_state", gsp)
+                let match_e = gl.mk(ExprKind.Match(state_scrut, arms), gsp)
+                let loop_stmt = Stmt.For(ForKind.Infinite, Block{ stmts: [Stmt.Expr(match_e)], span: gsp })
+                let tail_none = gl.mk(ExprKind.None, gsp)
+                let recv = Param{ name: "g", mode: Mode.Mut, ty: struct_ty, span: gsp }
+                let next_ret = TypeExpr{ kind: TypeKind.Optional(yield_ty), span: gsp }
+                out.push(Item.Fn(FnDecl{
+                    name: "next",
+                    name_span: gsp,
+                    receiver: recv,
+                    params: [],
+                    ret: next_ret,
+                    body: Block{ stmts: [loop_stmt, Stmt.Return(tail_none, gsp)], span: gsp }
+                }))
+                next_id = gl.next_id
+            }
+            _ => {
+                out.push(item.clone())
+            }
+        }
+    }
+    program.items = out
+    return diags
+}

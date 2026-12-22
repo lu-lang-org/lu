@@ -89,6 +89,8 @@ struct Checker {
     /// User-imported module aliases and their private functions.
     user_modules: map[str]bool
     private_fns: map[str]bool
+    /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
+    method_type_args: map[int][]TypeExpr
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -182,7 +184,7 @@ fn check_expanded(program: Program, hints: own Hints) -> CheckResult {
 }
 
 fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> CheckResult {
-    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }
+    var c = Checker{ ret: Ty.Unit, allow_reserved: allow_reserved, hints: hints, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), method_type_args: program.method_type_args.clone() }
     c.collect(program)
     c.purity = compute_purity(program, c.info, c.imports)
     // Constants first, so functions can use constants declared after them.
@@ -343,14 +345,14 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/crypto" || path == "std/math" || path == "std/regex" || path == "std/url" || path == "std/cli" || path == "std/collections" || path == "std/csv" || path == "std/compress" || path == "std/sqlite"
                 let alias = module_alias(path)
                 let user_mod = c.user_modules.has(alias)
                 if known || std_only || user_mod {
                     // Imports apply to the whole module, so several files may import the same module.
                     c.imports.set(alias, true)
                 } else {
-                    c.error_help("unknown module `{path}`", span, "use a `std/*` module, a relative path `./...`, or a `lu.mod` dependency")
+                    c.error_help("unknown module `{path}`", span, "use a `std/*` module, a relative path `./...`, or a `lu.pkg` dependency")
                 }
             }
             Interface(i) => {
@@ -833,10 +835,23 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
                     return "its method `{im.name}` declares parameter {i + 1} with a type parameter where `{iface_name}` takes a function; declare it with the function type"
                 }
             }
-            if decl.type_params.len() > type_args(t).len() {
-                return "its method `{im.name}` has type parameters of its own, which an interface method cannot"
+            let want_own = im.sig.type_params.len()
+            let recv_n = type_args(t).len()
+            let have_own = if decl.type_params.len() > recv_n { decl.type_params.len() - recv_n } else { 0 }
+            if have_own != want_own {
+                if want_own == 0 {
+                    return "its method `{im.name}` has type parameters of its own, which an interface method cannot"
+                }
+                return "its method `{im.name}` has {have_own} type parameter(s), but `{iface_name}` expects {want_own}"
             }
-            let found = instantiate_method(decl, t)
+            var found = instantiate_method(decl.clone(), t)
+            if want_own > 0 {
+                var rename_env: map[str]Ty = {}
+                for j in 0..want_own {
+                    rename_env.set(decl.type_params[recv_n + j].name, Ty.Param(im.sig.type_params[j].name))
+                }
+                found = instantiate_sig(found, rename_env)
+            }
             if !same_sig(found, wanted) {
                 return "its method `{show_sig(im.name, found)}` does not match `{show_sig(im.name, wanted)}`"
             }
@@ -980,6 +995,22 @@ fn (c: mut Checker) collect_interface(i: InterfaceDecl) {
             c.error("method `{m.name}` is declared more than once in `{i.name}`", m.span)
             continue
         }
+        let saved_m = c.type_params.clone()
+        var m_tps: []TypeParamInfo = []
+        if m.type_params.len() > 0 {
+            var all_m: []TypeParam = []
+            for p in i.type_params {
+                all_m.push(p.clone())
+            }
+            for p in m.type_params {
+                all_m.push(p.clone())
+            }
+            c.enter_type_params(all_m, true)
+            let base_n = i.type_params.len()
+            for j in base_n..c.type_params.len() {
+                m_tps.push(c.type_params[j].clone())
+            }
+        }
         var params: []ParamSig = []
         var seen: map[str]bool = {}
         for p in m.params {
@@ -993,7 +1024,8 @@ fn (c: mut Checker) collect_interface(i: InterfaceDecl) {
         if let r = m.ret {
             ret = c.resolve_type(r)
         }
-        methods.push(IfaceMethod{ name: m.name, sig: MethodSig{ recv_mode: m.mode, params: params, ret: ret } })
+        c.type_params = saved_m
+        methods.push(IfaceMethod{ name: m.name, sig: MethodSig{ recv_mode: m.mode, type_params: m_tps, params: params, ret: ret } })
     }
     c.type_params = saved
     c.info.interfaces.set(i.name, InterfaceInfo{ params: type_param_names(i.type_params), methods: methods })
@@ -1956,6 +1988,9 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.check_block(body)
             c.in_defer -= 1
             c.loop_depth = saved_loop
+        }
+        Yield(value, span) => {
+            c.error("`yield` can only be used inside a `gen fn`", span)
         }
     }
 }
@@ -3056,6 +3091,10 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                 } else {
                     c.error("`{show(ty)}` cannot be used as `{show(wrapped)}`: {reason}", e.span)
                 }
+                return target.clone()
+            }
+            if let gm = c.iface_generic_method(wrapped) {
+                c.error_help("interface `{show(wrapped)}` has generic method `{gm}` and cannot be used as a value", e.span, "use it as a generic bound instead: `fn f[T: {show(wrapped)}](x: T)`")
                 return target.clone()
             }
             c.set_coercion(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
@@ -5302,8 +5341,9 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
             return c.check_untrusted_method(e, receiver, recv_ty, method, span, args)
         }
     }
-    // A method with type parameters of its own (`s.map(f)` on a `Seq[T]`): they
-    // are solved from the arguments, as for a generic function.
+    // A method with type parameters of its own (`s.map(f)` on a `Seq[T]`, or a
+    // generic method on a bounded type parameter `T: Iface`): they are solved
+    // from the arguments, as for a generic function.
     if c.own_methods && !untrusted_recv {
         if let tn = type_name(recv_ty) {
             if let raw = c.info.method(tn, method) {
@@ -5312,8 +5352,21 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
                 }
             }
         }
+        match recv_ty {
+            Param(p) => {
+                if let raw = c.method_sig(recv_ty, method) {
+                    if raw.type_params.len() > 0 {
+                        return c.check_generic_method(e, receiver, recv_ty, raw, method, span, args)
+                    }
+                }
+            }
+            _ => {}
+        }
     }
     // `xs.map(f)`: the result type comes from `f`.
+    if c.method_type_args.has(e.id) {
+        c.error("method `{show(recv_ty)}.{method}` does not take type arguments", span)
+    }
     var mapped = false
     var found: ?MethodSig = none
     match recv_ty {
@@ -5555,6 +5608,17 @@ fn (c: mut Checker) check_generic_method(e: Expr, receiver: Expr, recv_ty: Ty, r
             c.unify_types(env.get(names[i]) ?? Ty.Bad, given[i])
         }
     }
+    if let explicit = c.method_type_args.get(e.id) {
+        let need = names.len() - given.len()
+        if explicit.len() != need {
+            c.error("{what} takes {need} type argument(s), but {explicit.len()} were given", span)
+        } else {
+            for i in 0..explicit.len() {
+                let resolved = c.resolve_type(explicit[i])
+                c.unify_types(env.get(names[given.len() + i]) ?? Ty.Bad, resolved)
+            }
+        }
+    }
     var params: []ParamSig = []
     for p in raw.params {
         params.push(ParamSig{ name: p.name, mode: p.mode, ty: subst(p.ty, env) })
@@ -5589,6 +5653,23 @@ fn (c: mut Checker) check_generic_method(e: Expr, receiver: Expr, recv_ty: Ty, r
     let inst = c.finish_inst(e.id, what, raw.type_params, env, span, quiet)
     let ret = subst(raw.ret, param_map(names, inst))
     return if args_untrusted { lift(ret) } else { ret }
+}
+
+/// Returns the name of the first generic method of an interface type, if any.
+fn (c: Checker) iface_generic_method(t: Ty) -> ?str {
+    match t {
+        Iface(name, args) => {
+            if let info = c.info.interfaces.get(name) {
+                for m in info.methods {
+                    if m.sig.type_params.len() > 0 {
+                        return m.name
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return none
 }
 
 /// What to say when a method is called on a `Weak[T]` that does not exist.

@@ -29,9 +29,14 @@ struct Response {
     status: int
     headers: map[str]str
     body: str
+    /// The content type, when set: it takes the place of a `content-type` header.
+    content_type: str
     /// Server-sent events: each value received becomes an event, until the
     /// channel is closed.
     events: ?chan[str]
+    /// Chunked HTTP/1.1 streaming response body: each string received is sent as
+    /// an HTTP chunk until the channel is closed.
+    chunks: ?chan[str]
     /// A WebSocket: after the upgrade, this runs with the connection.
     websocket: ?fn(WebSocket)
 }
@@ -67,6 +72,30 @@ fn (ws: WebSocket) receive() -> ?str! {
         return none
     }
     return sys.ws_recv(ws.socket, ws.client)
+}
+
+/// Sends a binary WebSocket message (RFC 6455 opcode 2).
+fn (ws: WebSocket) send_bytes(data: []byte) -> ! {
+    let socket = ws.socket
+    let client = ws.client
+    let sent = ws.open.with(fn(open: mut bool) -> str {
+        if !open {
+            return "the WebSocket is closed"
+        }
+        sys.ws_send_bytes(socket, data, client) or err { return err.message() }
+        return ""
+    })
+    if sent != "" {
+        return error(sent)
+    }
+}
+
+/// The next binary (or text) WebSocket message as raw bytes; `none` once closed.
+fn (ws: WebSocket) receive_bytes() -> ?[]byte! {
+    if !ws.open.get() {
+        return none
+    }
+    return sys.ws_recv_bytes(ws.socket, ws.client)
 }
 
 /// Closes the connection. On a server, the connection itself ends when the
@@ -116,6 +145,12 @@ fn http__sse(events: own chan[str]) -> Response {
     return Response{ status: 200, headers: {"content-type": "text/event-stream"}, body: "", events: events, websocket: none }
 }
 
+/// A chunked HTTP/1.1 streaming response: each value received from `chunks`
+/// is written as an HTTP/1.1 chunk until the channel is closed.
+fn http__stream(status: int, content_type: str, chunks: own chan[str]) -> Response {
+    return Response{ status: status, headers: {}, body: "", content_type: content_type, events: none, chunks: chunks, websocket: none }
+}
+
 /// An event with a name, to send through `sse`: the browser's
 /// `addEventListener(name, ...)` receives it.
 fn http__event(name: str, data: str) -> str {
@@ -142,23 +177,62 @@ fn http__upgrade(req: Request, handler: own fn(WebSocket)) -> Response {
 // --------------------------------------------------------------------- server
 
 /// Serves HTTP on `addr` ("127.0.0.1:8080", or ":8080" for every interface).
-/// Each connection runs in its own task. It only returns if it cannot listen.
+/// Each connection has a task of its own, which reads, runs the handler and
+/// writes: a slow client or handler holds up no other. It only returns if it
+/// cannot listen, or when the task serving is cancelled, which also ends the
+/// connections.
 fn http__serve(addr: str, handler: own fn(Request) -> Response) -> ! {
     let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
     let active = Atomic(0)
     for {
-        let socket = sys.accept(listener) or err { continue }
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
         // Each connection takes a thread: past the limit, new ones are turned away.
         if active.add(1) > Http__max_connections() {
             active.add(-1)
             sys.timeout(socket, 1000)
-            Http__respond(socket, http__text(503, "too many connections"), false)
+            Http__respond(socket, http__text(503, "too many connections"), false, false, false)
             sys.close(socket)
             continue
         }
+        let h = handler.clone()
+        let act = active.clone()
         spawn {
-            Http__connection(socket, handler)
+            defer { act.add(-1) }
+            Http__connection(socket, 0, h)
+        }
+    }
+}
+
+/// Serves HTTPS (TLS 1.2/1.3) on `addr` using PEM certificate and private key files.
+fn http__serve_tls(addr: str, cert_path: str, key_path: str, handler: own fn(Request) -> Response) -> ! {
+    let ctx = sys.tls_server_ctx(cert_path, key_path)?
+    defer { sys.tls_ctx_free(ctx) }
+    let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
+    let active = Atomic(0)
+    for {
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
+        if active.add(1) > Http__max_connections() {
             active.add(-1)
+            sys.close(socket)
+            continue
+        }
+        let h = handler.clone()
+        let act = active.clone()
+        spawn {
+            defer { act.add(-1) }
+            Http__connection(socket, ctx, h)
         }
     }
 }
@@ -171,7 +245,7 @@ fn http__serve_n(addr: str, count: int, handler: own fn(Request) -> Response) ->
         for i in 0..count {
             let socket = sys.accept(listener) or err { continue }
             spawn {
-                Http__connection(socket, handler)
+                Http__connection(socket, 0, handler)
             }
         }
     }
@@ -182,51 +256,71 @@ fn Http__max_connections() -> int {
     return 1024
 }
 
-fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
+/// Serves one connection and closes it; `tls` is the context of a TLS server,
+/// or 0.
+fn Http__connection(socket: int, tls: int, handler: own fn(Request) -> Response) {
+    // Deferred, so that a cancel closes the connection wherever it finds the task.
+    defer sys.close(socket)
     // A client that sends nothing for 30 seconds is let go.
     sys.timeout(socket, 30000)
-    let read = Http__read(socket) or err {
-        Http__respond(socket, http__text(400, "bad request: {err.message()}"), false)
-        sys.close(socket)
-        return
+    if tls > 0 {
+        // The whole handshake, not each of its reads.
+        sys.deadline(30000)
+        defer sys.deadline(0)
+        sys.tls_accept(socket, tls) or err { return }
     }
-    if let req = read {
-        let head_only = req.method == "HEAD"
-        // The handler runs in a task of its own: if it panics the client gets a 500
-        // and the connection ends as any other (the socket is closed, and the caller
-        // gives the connection back), instead of the panic ending this task halfway.
-        //
-        // While it runs, the connection watches the client: one that hangs up cancels the
-        // handler (it stops at its next wait, and its drops run), and gets no answer.
-        let done = chan[int](1)
-        let request = spawn {
-            let call = spawn { return handler(req) }
-            let response = call.join() or err { Http__failed(err.message()) }
-            done <- 1
-            return response
-        }
-        var waiting = true
-        var hung = false
-        for waiting {
-            select {
-                v = <-done => {
-                    waiting = false
-                }
-                after(100) => {
-                    if sys.hung_up(socket) {
-                        request.cancel()
-                        hung = true
-                        waiting = false
+    var open = true
+    for open {
+        // Each request has a task, so a cancel token, of its own: a client that hangs
+        // up cancels the handler of that request and nothing that an earlier one left
+        // running. The scope waits for the task, so the socket outlives it.
+        scope {
+            let in_handler = Atomic(0)
+            let flag = in_handler.clone()
+            let h = handler.clone()
+            let request = spawn { return Http__serve_request(socket, h, flag) }
+            open = request.join() or err {
+                // A handler that panicked. A cancelled one gets no answer.
+                if !err.message().starts_with("task cancelled") {
+                    let failed = Http__failed(err.message())
+                    if in_handler.get() == 1 && !sys.hung_up(socket) {
+                        Http__respond(socket, failed, false, false, false)
                     }
                 }
+                false
             }
         }
-        let response = request.join() or err { Http__failed(err.message()) }
-        if !hung {
-            Http__respond(socket, response, head_only)
-        }
     }
-    sys.close(socket)
+}
+
+/// Reads one request, runs the handler and writes the answer. Whether the
+/// connection stays open for another one.
+fn Http__serve_request(socket: int, handler: own fn(Request) -> Response, in_handler: Atomic[int]) -> bool {
+    // A client has 30 seconds to send a request, however it spaces the bytes, the
+    // wait for it included: a connection that stays idle that long is closed.
+    let until = sys.real_ms() + 30000
+    sys.deadline(30000)
+    defer sys.deadline(0)
+    let read = Http__read(socket) or err {
+        sys.deadline(0)
+        if sys.real_ms() < until && !sys.task_cancelled() {
+            Http__respond(socket, http__text(400, "bad request: {err.message()}"), false, false, false)
+        }
+        return false
+    }
+    sys.deadline(0)
+    if let incoming = read {
+        let keep_alive = incoming.keep_alive
+        let old = incoming.old
+        let req = incoming.request.clone()
+        let head_only = req.method == "HEAD"
+        in_handler.set(1)
+        let response = handler(req)
+        in_handler.set(0)
+        let can_keep = keep_alive && response.websocket.is_none() && response.events.is_none() && response.chunks.is_none()
+        return Http__respond(socket, response, can_keep, head_only, old) && can_keep
+    }
+    return false
 }
 
 /// The answer to a request whose handler panicked (`why` is what `join()` said).
@@ -239,8 +333,36 @@ fn Http__failed(why: str) -> Response {
     return http__text(500, "internal server error")
 }
 
+/// Fast header name normalization without allocating for common HTTP/1.1 headers.
+/// Dispatches by length first to avoid sequential memcmp chains.
+fn Http__norm_header(raw: str) -> str {
+    return match raw.len() {
+        4 => if raw == "Host" || raw == "host" { "host" } else { sys.lower(raw) }
+        6 => if raw == "Accept" || raw == "accept" { "accept" } else { sys.lower(raw) }
+        10 => match raw {
+            "User-Agent" => "user-agent"
+            "user-agent" => "user-agent"
+            "Connection" => "connection"
+            "connection" => "connection"
+            _ => sys.lower(raw)
+        }
+        12 => if raw == "Content-Type" || raw == "content-type" { "content-type" } else { sys.lower(raw) }
+        14 => if raw == "Content-Length" || raw == "content-length" { "content-length" } else { sys.lower(raw) }
+        15 => if raw == "Accept-Encoding" || raw == "accept-encoding" { "accept-encoding" } else { sys.lower(raw) }
+        _ => sys.lower(raw)
+    }
+}
+
+/// A request, and what its version and `connection` header say about the connection.
+struct Http__Incoming {
+    request: Request
+    keep_alive: bool
+    /// HTTP/1.0: the connection closes, and it takes no chunked answer.
+    old: bool
+}
+
 /// The next request; `none` when the client closed the connection first.
-fn Http__read(socket: int) -> ?Request! {
+fn Http__read(socket: int) -> ?Http__Incoming! {
     let head = sys.read_until(socket, "\r\n\r\n", 65536)?
     if head == "" {
         return none
@@ -291,52 +413,91 @@ fn Http__read(socket: int) -> ?Request! {
         if !Http__token(name) {
             return error("a header line is not `name: value`")
         }
-        if headers.has(name) && (name == "content-length" || name == "transfer-encoding") {
-            return error("more than one {name} header")
+        var value = line.slice(colon + 1, line.len()).trim()
+        if let before = headers.get(name) {
+            if name == "content-length" || name == "transfer-encoding" {
+                return error("more than one {name} header")
+            }
+            if name == "connection" {
+                value = "{before}, {value}"
+            }
         }
-        headers.set(name, line.slice(colon + 1, line.len()).trim())
+        headers.set(name, value)
     }
-    // Any coding, with or without a content-length.
-    if headers.has("transfer-encoding") {
-        return error("chunked requests are not supported: send a content-length")
-    }
-    let length = Http__decimal(headers.get("content-length") ?? "0") ?? -1
-    if length < 0 || length > Http__max_body() {
-        return error("the content-length is not valid")
-    }
+    let old = first[2] != "HTTP/1.1"
     var body = ""
-    if length > 0 {
-        body = sys.read_n(socket, length)?
-        if !sys.utf8_valid(body) {
-            return error("the body is not valid UTF-8")
+    if let coding = headers.get("transfer-encoding") {
+        // Only what every server reads the same way: `chunked`, alone.
+        if old || headers.has("content-length") || sys.lower(coding) != "chunked" {
+            return error("the transfer-encoding is not supported: send `chunked` alone, or a content-length")
+        }
+        body = Http__chunked(socket, "bad chunked body")?
+    } else {
+        let length = Http__decimal(headers.get("content-length") ?? "0") ?? -1
+        if length < 0 || length > Http__max_body() {
+            return error("the content-length is not valid")
+        }
+        if length > 0 {
+            body = sys.read_n(socket, length)?
         }
     }
-    return Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
+    if !sys.utf8_valid(body) {
+        return error("the body is not valid UTF-8")
+    }
+    var keep_alive = !old
+    for option in sys.lower(headers.get("connection") ?? "").split(",") {
+        if option.trim() == "close" {
+            keep_alive = false
+        }
+    }
+    let request = Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
+    return Http__Incoming{ request: request, keep_alive: keep_alive, old: old }
 }
 
-/// `head_only`: the request was a `HEAD`, whose answer has no body.
-fn Http__respond(socket: int, response: own Response, head_only: bool) {
+/// Writes the answer. `head_only`: the request was a `HEAD`, whose answer has no
+/// body; `old`: it was HTTP/1.0. Whether the connection can take another one.
+fn Http__respond(socket: int, response: own Response, keep_alive: bool, head_only: bool, old: bool) -> bool {
+    var chosen = response.content_type
+    if !Http__header_value(chosen) {
+        chosen = ""
+    }
+    // The common text, JSON and HTML answers are written without building a string.
+    if !head_only && response.websocket.is_none() && response.events.is_none() && response.chunks.is_none() {
+        let only = response.headers.len() == 0 || (response.headers.len() == 1 && response.headers.has("content-type"))
+        var content_type = chosen
+        if content_type == "" {
+            content_type = response.headers.get("content-type") ?? ""
+        }
+        // The runtime writes it in a buffer of its own, which a long value does not fit.
+        if only && content_type != "" && content_type.len() <= 512 && Http__header_value(content_type) {
+            return sys.http_write_fast(socket, response.status, Http__reason(response.status), content_type, response.body, keep_alive)
+        }
+    }
     var head = "HTTP/1.1 {response.status} {Http__reason(response.status)}\r\n"
+    if chosen != "" {
+        head += "content-type: {chosen}\r\n"
+    }
     for key in response.headers.keys() {
         let name = sys.lower(key)
         let value = response.headers.get(key) ?? ""
         // A line break would start a header (or the body) of its own; the
         // server writes the framing headers itself.
         let framing = name == "content-length" || name == "connection" || name == "transfer-encoding"
-        if Http__token(name) && Http__header_value(value) && !framing {
+        let replaced = name == "content-type" && chosen != ""
+        if Http__token(name) && Http__header_value(value) && !framing && !replaced {
             head += "{name}: {value}\r\n"
         }
     }
     if let websocket = response.websocket {
         head += "connection: Upgrade\r\n\r\n"
-        sys.write(socket, head) or err { return }
+        sys.write(socket, head) or err { return false }
         sys.timeout(socket, 0)
         let ws = WebSocket{ socket: socket, client: false, open: Mutex(true) }
         websocket(ws.clone())
         // The client hears that the connection ends, and copies of the
         // WebSocket kept elsewhere can no longer use it.
         ws.close()
-        return
+        return false
     }
     if let events = response.events {
         head += "cache-control: no-cache\r\nconnection: close\r\n\r\n"
@@ -351,14 +512,41 @@ fn Http__respond(socket: int, response: own Response, head_only: bool) {
                 sys.write(socket, Http__event_text(event)) or err { open = false }
             }
         }
-        return
+        return false
     }
-    head += "content-length: {response.body.len()}\r\nconnection: close\r\n\r\n"
+    if let chunks = response.chunks {
+        // To HTTP/1.0 the body goes as it is, and ends with the connection.
+        if !old {
+            head += "transfer-encoding: chunked\r\n"
+        }
+        head += "connection: close\r\n\r\n"
+        var open = true
+        sys.write(socket, head) or err { open = false }
+        if head_only {
+            open = false
+        }
+        for chunk in chunks {
+            if open && chunk.len() > 0 {
+                var framed = chunk
+                if !old {
+                    framed = "{Http__to_hex(chunk.len())}\r\n{chunk}\r\n"
+                }
+                sys.write(socket, framed) or err { open = false }
+            }
+        }
+        if open && !old {
+            sys.write(socket, "0\r\n\r\n") or err {}
+        }
+        return false
+    }
+    let connection = if keep_alive { "keep-alive" } else { "close" }
+    head += "content-length: {response.body.len()}\r\nconnection: {connection}\r\n\r\n"
     // Not `if` as the argument: the string one of its branches makes is not freed.
     if !head_only {
         head += response.body
     }
-    sys.write(socket, head) or err { return }
+    sys.write(socket, head) or err { return false }
+    return true
 }
 
 /// Whether `text` can be the value of a header: no control characters but tabs.
@@ -422,7 +610,7 @@ fn http__script() -> Response {
 /// `sse` sent them (a named event as `event` makes it), until the server
 /// ends the stream.
 fn http__events(url: str) -> chan[str]! {
-    let target = Http__url(url, "http://")?
+    let target = Http__url(url, "http://", "https://")?
     // A budget that has run out stops the request before it starts, and the time it
     // has left ends the wait for the server (SPEC §10, "Budgets").
     let spent = sys.budget_check()
@@ -433,6 +621,12 @@ fn http__events(url: str) -> chan[str]! {
     let socket = sys.connect(target.addr)?
     if left >= 0 {
         sys.timeout(socket, if left < 1 { 1 } else { left })
+    }
+    if target.tls {
+        sys.tls_connect(socket, target.name) or err {
+            sys.close(socket)
+            return err
+        }
     }
     let request = "GET {target.path} HTTP/1.1\r\nhost: {target.host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
     sys.write(socket, request) or err {
@@ -563,6 +757,22 @@ fn Http__next_line(socket: int, chunked: bool, buffer: mut str) -> ?str! {
     }
 }
 
+/// Lowercase hexadecimal representation of a non-negative integer (for HTTP chunk sizes).
+fn Http__to_hex(n: int) -> str {
+    if n <= 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    var v = n
+    var out = ""
+    for v > 0 {
+        let d = v % 16
+        out = "{digits.slice(d, d + 1)}{out}"
+        v = v / 16
+    }
+    return out
+}
+
 /// A hexadecimal number, such as a chunk size ("1a" is 26).
 fn Http__hex(text: str) -> ?int {
     if text == "" || text.len() > 12 {
@@ -587,11 +797,16 @@ fn Http__hex(text: str) -> ?int {
     return n
 }
 
-/// Connects to a WebSocket server: "ws://host:port/path" (`wss://` needs TLS,
-/// which it does not have).
+/// Connects to a WebSocket server: "ws://host:port/path" or "wss://host:port/path".
 fn http__connect_ws(url: str) -> WebSocket! {
-    let target = Http__url(url, "ws://")?
+    let target = Http__url(url, "ws://", "wss://")?
     let socket = sys.connect(target.addr)?
+    if target.tls {
+        sys.tls_connect(socket, target.name) or err {
+            sys.close(socket)
+            return err
+        }
+    }
     let key = sys.ws_new_key()
     let request = "GET {target.path} HTTP/1.1\r\nhost: {target.host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
     sys.write(socket, request) or err {
@@ -610,12 +825,12 @@ fn http__connect_ws(url: str) -> WebSocket! {
     return WebSocket{ socket: socket, client: true, open: Mutex(true) }
 }
 
-/// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports
-/// `http://host[:port][/path][?query]`, custom headers, Content-Length and chunked
-/// bodies. Any status is a `Response`; a reply that is cut short or not HTTP, or
-/// whose body is not UTF-8, is an error. The whole exchange has 30 seconds (less
-/// under a time budget). `host`, `connection`, `content-length` and
-/// `transfer-encoding` are written by `fetch`: the caller cannot set them.
+/// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports `http://` and
+/// `https://` URLs, custom headers, Content-Length and chunked bodies. Any status
+/// is a `Response`; a reply that is cut short or not HTTP, or whose body is not
+/// UTF-8, is an error. The whole exchange has 30 seconds (less under a time
+/// budget). `host`, `connection`, `content-length` and `transfer-encoding` are
+/// written by `fetch`: the caller cannot set them.
 fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Response! {
     if !Http__token(method) {
         return error("http.fetch: the method is not an HTTP token")
@@ -629,7 +844,7 @@ fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Respon
             return error("http.fetch: the header `{name}` cannot be set")
         }
     }
-    let target = Http__url(url, "http://")?
+    let target = Http__url(url, "http://", "https://")?
     let spent = sys.budget_check()
     if !spent.is_empty() {
         return error(spent)
@@ -667,25 +882,31 @@ fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Respon
 struct Http__Url {
     /// The host and port as written, for the `host` header.
     host: str
+    /// The host alone, for TLS.
+    name: str
+    /// "https://" or "wss://".
+    tls: bool
     /// "host:port", for the socket.
     addr: str
     /// The path and query, which start with `/`.
     path: str
 }
 
-/// Splits a URL of `scheme` ("http://" or "ws://"). Nothing that could end the
-/// request line or a header gets through.
-fn Http__url(url: str, scheme: str) -> Http__Url! {
+/// Splits a URL of `scheme` ("http://" or "ws://") or of `secure`, its TLS form.
+/// Nothing that could end the request line or a header gets through.
+fn Http__url(url: str, scheme: str, secure: str) -> Http__Url! {
     for i in 0..url.len() {
         let c = url.byte(i)
         if c <= 32 || c == 127 || c == 92 {
             return error("the URL has a space, a control character or a backslash (percent-encode it)")
         }
     }
-    if !sys.lower(url).starts_with(scheme) {
-        return error("only {scheme} addresses are supported: `{url}`")
+    let lower = sys.lower(url)
+    let tls = lower.starts_with(secure)
+    if !tls && !lower.starts_with(scheme) {
+        return error("only {scheme} and {secure} addresses are supported: `{url}`")
     }
-    var rest = url.slice(scheme.len(), url.len())
+    var rest = url.slice(if tls { secure.len() } else { scheme.len() }, url.len())
     if let hash = rest.find("#") {
         rest = rest.slice(0, hash)
     }
@@ -707,7 +928,8 @@ fn Http__url(url: str, scheme: str) -> Http__Url! {
     }
     let name = if bracketed && name_end > 1 { host.slice(1, name_end - 1) } else { host.slice(0, name_end) }
     var valid = Http__host_name(name, bracketed)
-    var port = 80
+    let default_port = if tls { 443 } else { 80 }
+    var port = default_port
     if name_end < host.len() {
         valid = valid && host.byte(name_end) == 58
         if valid {
@@ -717,8 +939,8 @@ fn Http__url(url: str, scheme: str) -> Http__Url! {
     if !valid || port < 1 || port > 65535 {
         return error("the URL has no valid host and port: `{url}`")
     }
-    let addr = if name_end < host.len() { host } else { "{host}:80" }
-    return Http__Url{ host: host, addr: addr, path: path }
+    let addr = if name_end < host.len() { host } else { "{host}:{default_port}" }
+    return Http__Url{ host: host, name: name, tls: tls, addr: addr, path: path }
 }
 
 /// A host name or IPv4 address; in brackets, an IPv6 address.
@@ -783,6 +1005,9 @@ fn Http__max_body() -> int {
 fn Http__exchange(method: str, target: Http__Url, body: str, headers: map[str]str) -> Response! {
     let socket = sys.connect(target.addr)?
     defer sys.close(socket)
+    if target.tls {
+        sys.tls_connect(socket, target.name)?
+    }
     var req = "{method} {target.path} HTTP/1.1\r\nhost: {target.host}\r\nconnection: close\r\n"
     if body.len() > 0 {
         req += "content-length: {body.len()}\r\n"
@@ -861,7 +1086,7 @@ fn Http__body(socket: int, headers: map[str]str) -> str! {
     if coding != "" {
         let codings = coding.split(",")
         if codings[codings.len() - 1].trim() == "chunked" {
-            return Http__chunked(socket)
+            return Http__chunked(socket, "bad HTTP reply")
         }
         return Http__rest(socket)
     }
@@ -873,19 +1098,19 @@ fn Http__body(socket: int, headers: map[str]str) -> str! {
         if length > Http__max_body() {
             return error("bad HTTP reply: the body is too large")
         }
-        return Http__exactly(socket, length)
+        return Http__exactly(socket, length, "bad HTTP reply")
     }
     return Http__rest(socket)
 }
 
 /// `n` bytes of a body: a connection that ends before them cut it short.
-fn Http__exactly(socket: int, n: int) -> str! {
+fn Http__exactly(socket: int, n: int, what: str) -> str! {
     var pieces: []str = []
     var left = n
     for left > 0 {
         let piece = sys.read_some(socket, left)?
         if piece == "" {
-            return error("bad HTTP reply: the connection closed in the middle of the body")
+            return error("{what}: the connection closed in the middle of the body")
         }
         left -= piece.len()
         pieces.push(piece)
@@ -912,28 +1137,35 @@ fn Http__rest(socket: int) -> str! {
 }
 
 /// A chunked body, and the trailers after it, which are read and left out.
-fn Http__chunked(socket: int) -> str! {
+/// `what` starts the errors.
+fn Http__chunked(socket: int, what: str) -> str! {
     var pieces: []str = []
     var total = 0
     for {
         let line = sys.read_until(socket, "\r\n", 4096)?
         if line == "" {
-            return error("bad HTTP reply: the connection closed in the middle of the body")
+            return error("{what}: the connection closed in the middle of the body")
         }
-        let size = Http__hex(line.split(";")[0].trim()) ?? -1
+        var size = -1
+        if line.ends_with("\r\n") {
+            let text = line.slice(0, line.len() - 2)
+            if !text.contains("\r") && !text.contains("\n") {
+                size = Http__hex(text.split(";")[0].trim()) ?? -1
+            }
+        }
         if size < 0 {
-            return error("bad HTTP reply: a chunk size is missing or not valid")
+            return error("{what}: a chunk size is missing or not valid")
         }
         if size == 0 {
             break
         }
         total += size
         if total > Http__max_body() {
-            return error("bad HTTP reply: the body is too large")
+            return error("{what}: the body is too large")
         }
-        pieces.push(Http__exactly(socket, size)?)
-        if Http__exactly(socket, 2)? != "\r\n" {
-            return error("bad HTTP reply: a chunk is longer than its size")
+        pieces.push(Http__exactly(socket, size, what)?)
+        if Http__exactly(socket, 2, what)? != "\r\n" {
+            return error("{what}: a chunk is longer than its size")
         }
     }
     var trailers = 0
@@ -944,7 +1176,7 @@ fn Http__chunked(socket: int) -> str! {
         }
         trailers += line.len()
         if line == "" || trailers > Http__max_head() {
-            return error("bad HTTP reply: the trailers do not end")
+            return error("{what}: the trailers do not end")
         }
     }
     return pieces.join("")

@@ -312,6 +312,9 @@ fn (w: mut PureWalker) stmt(s: Stmt) {
         Defer(body, span) => {
             w.block(body)
         }
+        Yield(value, span) => {
+            w.expr(value)
+        }
     }
 }
 

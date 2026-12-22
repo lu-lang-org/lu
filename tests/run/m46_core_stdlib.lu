@@ -1,0 +1,55 @@
+// js: no, native crypto/regex/signals
+import "std/cli"
+import "std/crypto"
+import "std/math"
+import "std/os"
+import "std/regex"
+import "std/url"
+
+fn main() -> ! {
+    // 1. std/math
+    let s = math.sqrt(81.0)
+    let p = math.pow(2.0, 10.0)
+    let fl = math.floor(3.9)
+    let cl = math.ceil(3.1)
+    let cm = math.clamp_int(42, 0, 10)
+    print("math: sqrt={s} pow={p} floor={fl} ceil={cl} clamp={cm}")
+
+    // 2. std/regex
+    let ok_email = regex.is_match("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]\{2,\}$", "dev@lu-lang.dev")?
+    let bad_email = regex.is_match("^[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]\{2,\}$", "not-an-email")?
+    let found = regex.find("[0-9]+", "order #4821 confirmed")? ?? ""
+    let masked = regex.replace_all("[0-9]", "pin 1234 ok", "*")?
+    print("regex: ok={ok_email} bad={bad_email} found={found} masked={masked}")
+
+    // 3. UUID v4 & v7 (RFC 9562)
+    let u4 = crypto.uuid_v4()
+    let u7a = crypto.uuid_v7()
+    let u7b = crypto.uuid_v7()
+    let v4_ok = u4.len() == 36 && u4.slice(14, 15) == "4"
+    let v7_ok = u7a.len() == 36 && u7a.slice(14, 15) == "7" && u7b.len() == 36 && u7a != u7b
+    print("uuid: v4_ok={v4_ok} v7_ok={v7_ok}")
+
+    // 4. std/url
+    let u = url.parse("https://api.lu.dev:8443/v1/users?q=hello%20world&page=2#top")?
+    let qv = u.query.get("q") ?? ""
+    let pg = u.query.get("page") ?? ""
+    let enc = url.encode("a b+c/d")
+    print("url: {u.scheme}://{u.host}:{u.port}{u.path} q={qv} page={pg} frag={u.fragment} enc={enc}")
+
+    // 5. std/cli (.env + flags)
+    let env_map = cli.parse_dotenv("# comment\nPORT=8080\nexport DB_URL=\"postgres://localhost/app\"\n")
+    let port_env = env_map.get("PORT") ?? ""
+    let db_env = env_map.get("DB_URL") ?? ""
+    let parsed = cli.parse(["serve", "--port=9090", "-v", "--host", "0.0.0.0", "extra"])
+    let p_port = parsed.flag_int("port", 3000)
+    let p_host = parsed.flag("host", "127.0.0.1")
+    let p_verb = parsed.has("v")
+    let pos_s = parsed.positional.join(",")
+    print("cli: env={port_env}|{db_env} port={p_port} host={p_host} v={p_verb} pos={pos_s}")
+
+    // 6. os.signal_received (non-blocking check, no signal sent)
+    let sig = os.signal_received()
+    let sig_empty = sig == ""
+    print("sig_empty={sig_empty}")
+}

@@ -23,6 +23,8 @@ struct Parser {
     lit_braces: map[int]bool
     /// Set by `fail` when parsing stops at an error.
     diag: ?Diagnostic
+    /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
+    method_type_args: map[int][]TypeExpr
 }
 
 /// Type arguments, `[T, U]`, and the span of the closing `]`.
@@ -45,6 +47,7 @@ fn parse(src: str) -> ParseResult {
 /// its own, so a declaration cannot start in one file and end in another.
 fn parse_module(map: SourceMap) -> ParseResult {
     var items: []Item = []
+    var method_type_args: map[int][]TypeExpr = {}
     var next_id = 0
     for file in map.files {
         let parsed = parse_at(file.src, file.base, next_id)
@@ -54,6 +57,11 @@ fn parse_module(map: SourceMap) -> ParseResult {
         if let program = parsed.result.program {
             for item in own program.items {
                 items.push(item)
+            }
+            for k in program.method_type_args.keys() {
+                if let tas = program.method_type_args.get(k) {
+                    method_type_args.set(k, tas)
+                }
             }
         }
         next_id = parsed.next_id
@@ -69,7 +77,7 @@ fn parse_module(map: SourceMap) -> ParseResult {
             std_files.push(StdFile{ base: file.base, module: "std/{name}" })
         }
     }
-    return ParseResult{ program: Program{ items: items, std_from: std_from, std_files: std_files } }
+    return ParseResult{ program: Program{ items: items, std_from: std_from, std_files: std_files, method_type_args: method_type_args } }
 }
 
 /// A parse, and the next free expression id.
@@ -93,6 +101,7 @@ fn parse_at(src: str, base: int, next_id: int) -> Parsed {
     if let at = budget_use(p.tokens) {
         program.items.push(Item.Import("std/budget", at))
     }
+    program.method_type_args = p.method_type_args
     return Parsed{ result: ParseResult{ program: program, lit_braces: p.lit_braces }, next_id: p.next_id }
 }
 
@@ -344,6 +353,14 @@ fn (p: mut Parser) item() -> Item! {
         doc = p.doc()
     }
     let k = p.peek()
+    if k == Kind.Ident && p.tokens[p.pos].text == "gen" && p.peek_at(1) == Kind.Fn {
+        p.bump()
+        var f = p.fn_decl()?
+        f.doc = doc
+        f.is_pub = is_pub
+        f.is_gen = true
+        return Item.Fn(f)
+    }
     if k == Kind.Ident && p.tokens[p.pos].text == "extern" {
         p.bump()
         let abi = p.plain_string() ?? ""
@@ -668,6 +685,7 @@ fn (p: mut Parser) interface_decl() -> InterfaceDecl! {
             return p.unsupported("`own` receivers in interfaces", p.span())
         }
         let method = p.ident("method name")?
+        let m_type_params = p.type_params()?
         p.expect(Kind.LParen, "after the method name")?
         var params: []Param = []
         for !p.at(Kind.RParen) {
@@ -678,7 +696,7 @@ fn (p: mut Parser) interface_decl() -> InterfaceDecl! {
         }
         p.expect(Kind.RParen, "to close the parameter list")?
         let ret = p.ret_type()?
-        methods.push(InterfaceMethod{ name: method.name, span: join(start, method.span), mode: mode, params: params, ret: ret })
+        methods.push(InterfaceMethod{ name: method.name, span: join(start, method.span), mode: mode, type_params: m_type_params, params: params, ret: ret })
         if !p.at(Kind.Semi) && !p.at(Kind.RBrace) {
             return p.expected("a new line after the interface method")
         }
@@ -862,6 +880,11 @@ fn (p: mut Parser) stmt() -> Stmt! {
         return Stmt.Expr(p.scope_expr()?)
     } else if k == Kind.Select {
         return Stmt.Expr(p.select_expr()?)
+    } else if k == Kind.Ident && p.tokens[p.pos].text == "yield" && !p.at(Kind.Eof) && p.peek_at(1) != Kind.Assign && p.peek_at(1) != Kind.LParen && p.peek_at(1) != Kind.Dot {
+        let start = p.bump()
+        let val = p.expr()?
+        let end_span = val.span
+        s = Stmt.Yield(val, join(start, end_span))
     } else if k == Kind.Unsafe {
         return Stmt.Expr(p.unsafe_expr()?)
     } else {
@@ -1114,6 +1137,19 @@ fn (p: mut Parser) postfix_rest(first: own Expr) -> Expr! {
             if field.name == "of" && p.at(Kind.LBracket) && p.is_fake_module(e) {
                 e = p.fake_of(e.span, field.span)?
                 continue
+            }
+            if p.at(Kind.LBracket) {
+                if let ta = p.speculative_type_args() {
+                    if p.at(Kind.LParen) {
+                        let a = p.args()?
+                        let span = join(e.span, a.end)
+                        let node = p.node(ExprKind.MethodCall(e, field.name, field.span, a.args), span)
+                        p.method_type_args.set(node.id, ta.args)
+                        e = node
+                        continue
+                    }
+                    p.pos = p.type_args_start
+                }
             }
             if p.at(Kind.LParen) {
                 let a = p.args()?

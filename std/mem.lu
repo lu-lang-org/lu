@@ -1,0 +1,187 @@
+// std/mem: safe, deterministic arena and pool allocators (SPEC §16), written in Lu.
+//
+// Works identically across C11, LLVM IR, WebAssembly, and JavaScript with full
+// RAII destruction and zero raw pointers. Generational `Slot` handles guarantee
+// that stale references after `reset()` or `free()` safely return `none`.
+
+/// A generational handle into an `Arena[T]` or `Pool[T]`.
+copy struct Slot {
+    index: int
+    gen: int
+}
+
+/// A typed generational bump arena: O(1) allocation, O(1) lookup, and O(1) bulk
+/// `reset()` that invalidates all prior `Slot` handles.
+struct Arena[T] {
+    items: []?T
+    gens: []int
+    epoch: int
+    count: int
+}
+
+/// Creates a new empty `Arena[T]`.
+fn mem__arena[T]() -> Arena[T] {
+    return Arena[T]{ items: [], gens: [], epoch: 1, count: 0 }
+}
+
+/// Allocates `value` in the arena and returns its generational `Slot`.
+fn (a: mut Arena[T]) alloc(value: own T) -> Slot {
+    let idx = a.count
+    a.count += 1
+    if idx < a.items.len() {
+        a.items[idx] = value
+        a.gens[idx] = a.epoch
+    } else {
+        a.items.push(value)
+        a.gens.push(a.epoch)
+    }
+    return Slot{ index: idx, gen: a.epoch }
+}
+
+/// Returns a copy of the value at `slot`, or `none` if the slot is stale or invalid.
+fn (a: Arena[T]) get(slot: Slot) -> ?T {
+    if slot.index < 0 || slot.index >= a.count {
+        return none
+    }
+    if a.gens[slot.index] != slot.gen {
+        return none
+    }
+    return a.items[slot.index].clone()
+}
+
+/// Replaces the value at `slot` if it is still live; returns `true` on success.
+fn (a: mut Arena[T]) set(slot: Slot, value: own T) -> bool {
+    if slot.index < 0 || slot.index >= a.count || a.gens[slot.index] != slot.gen {
+        return false
+    }
+    a.items[slot.index] = value
+    return true
+}
+
+/// Number of live values currently allocated in the arena.
+fn (a: Arena[T]) len() -> int {
+    return a.count
+}
+
+/// Drops all live values and invalidates all existing `Slot` handles while
+/// retaining the backing storage for reuse.
+fn (a: mut Arena[T]) reset() {
+    for i in 0..a.count {
+        a.items[i] = none
+    }
+    a.count = 0
+    a.epoch += 1
+}
+
+/// A reusable object pool with an O(1) free-list and generational `Slot` handles.
+struct Pool[T] {
+    items: []?T
+    gens: []int
+    free_list: []int
+    live_count: int
+}
+
+/// Creates a new empty `Pool[T]`.
+fn mem__pool[T]() -> Pool[T] {
+    return Pool[T]{ items: [], gens: [], free_list: [], live_count: 0 }
+}
+
+/// Allocates `value` in the pool (reusing a freed slot when available).
+fn (p: mut Pool[T]) alloc(value: own T) -> Slot {
+    p.live_count += 1
+    if let idx = p.free_list.pop() {
+        p.items[idx] = value
+        return Slot{ index: idx, gen: p.gens[idx] }
+    }
+    let idx = p.items.len()
+    p.items.push(value)
+    p.gens.push(1)
+    return Slot{ index: idx, gen: 1 }
+}
+
+/// Returns a copy of the value at `slot`, or `none` if it was freed or invalid.
+fn (p: Pool[T]) get(slot: Slot) -> ?T {
+    if slot.index < 0 || slot.index >= p.items.len() {
+        return none
+    }
+    if p.gens[slot.index] != slot.gen {
+        return none
+    }
+    return p.items[slot.index].clone()
+}
+
+/// Frees `slot`, dropping its value and advancing its generation counter.
+fn (p: mut Pool[T]) free(slot: Slot) -> bool {
+    if slot.index < 0 || slot.index >= p.items.len() || p.gens[slot.index] != slot.gen {
+        return false
+    }
+    p.items[slot.index] = none
+    p.gens[slot.index] += 1
+    p.free_list.push(slot.index)
+    p.live_count -= 1
+    return true
+}
+
+/// Number of live values currently in the pool.
+fn (p: Pool[T]) live() -> int {
+    return p.live_count
+}
+
+/// A fixed-capacity byte bump allocator over a contiguous `[]byte` slab.
+struct ByteArena {
+    buf: []byte
+    pos: int
+}
+
+/// Creates a `ByteArena` with `cap` zeroed bytes of contiguous storage.
+fn mem__byte_arena(cap: int) -> ByteArena {
+    var b: []byte = []
+    for i in 0..cap {
+        b.push(0)
+    }
+    return ByteArena{ buf: b, pos: 0 }
+}
+
+/// Reserves `n` bytes (8-byte aligned) and returns the starting offset, or `none` if full.
+fn (b: mut ByteArena) alloc(n: int) -> ?int {
+    if n < 0 {
+        return none
+    }
+    let aligned = (b.pos + 7) / 8 * 8
+    if aligned + n > b.buf.len() {
+        return none
+    }
+    b.pos = aligned + n
+    return aligned
+}
+
+/// Writes `data` at byte offset `off`; returns `false` if out of bounds.
+fn (b: mut ByteArena) write(off: int, data: []byte) -> bool {
+    if off < 0 || off + data.len() > b.pos {
+        return false
+    }
+    for i in 0..data.len() {
+        b.buf[off + i] = data[i]
+    }
+    return true
+}
+
+/// Copies `len` bytes starting at `off`.
+fn (b: ByteArena) slice(off: int, len: int) -> []byte {
+    return b.buf[off..off + len]
+}
+
+/// Bytes currently allocated.
+fn (b: ByteArena) used() -> int {
+    return b.pos
+}
+
+/// Bytes remaining in the slab.
+fn (b: ByteArena) remaining() -> int {
+    return b.buf.len() - b.pos
+}
+
+/// Resets the bump cursor to 0 in O(1).
+fn (b: mut ByteArena) reset() {
+    b.pos = 0
+}

@@ -1,9 +1,21 @@
-// Multi-module loader, `lu.mod` manifest parser, and `pub` visibility prefixer (M23).
+// Multi-module loader, `lu.pkg` / `lu.lock` package system, and `pub` visibility prefixer (M28, M38).
 
-struct LuMod {
+struct PkgDep {
+    name: str
+    source: str
+    version: str
+    path: str
+    allows: []str
+}
+
+struct LuPkg {
     root: str
     name: str
-    requires: map[str]str
+    version: str
+    deps: map[str]PkgDep
+    dep_order: []str
+    replaces: map[str]str
+    replace_order: []str
 }
 
 fn dir_of(path: str) -> str {
@@ -48,37 +60,132 @@ fn is_std_import(imp: str) -> bool {
     return imp.starts_with("std/")
 }
 
-fn parse_lu_mod(root: str, text: str) -> LuMod {
-    var m = LuMod{ root: root }
+fn unquote(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        return t.slice(1, t.len() - 1)
+    }
+    return t
+}
+
+/// Parses a `lu.pkg` manifest:
+///   package "app" version "0.1.0"
+///   deps {
+///       pg = "lu/pg" @ "0.1.0" allow [net]
+///       utils = path("./packages/utils") @ "0.1.0" allow []
+///   }
+///   replace {
+///       pg => path("./packages/pg")
+///   }
+fn parse_lu_pkg(root: str, text: str) -> LuPkg {
+    var m = LuPkg{ root: root, version: "0.1.0" }
+    var section = ""
     for raw in text.split("\n") {
         let line = raw.trim()
         if line == "" || line.starts_with("//") || line.starts_with("#") {
             continue
         }
-        let parts = line.split(" ")
-        var toks: []str = []
-        for p in parts {
-            let t = p.trim()
-            if t != "" {
-                toks.push(t)
+        if line.starts_with("package ") {
+            let rest = line.slice(8, line.len()).trim()
+            if let vpos = rest.find("version ") {
+                m.name = unquote(rest.slice(0, vpos))
+                m.version = unquote(rest.slice(vpos + 8, rest.len()))
+            } else {
+                m.name = unquote(rest)
             }
+            continue
         }
-        if toks.len() >= 2 && toks[0] == "module" {
-            m.name = toks[1]
-        } else if toks.len() >= 3 && toks[0] == "require" {
-            m.requires.set(toks[1], toks[2])
+        if line == "deps \{" || line == "deps\{" {
+            section = "deps"
+            continue
+        }
+        if line == "replace \{" || line == "replace\{" {
+            section = "replace"
+            continue
+        }
+        if section != "" && line == "\}" {
+            section = ""
+            continue
+        }
+        if section == "replace" {
+            if let arrow = line.find("=>") {
+                let rname = line.slice(0, arrow).trim()
+                let rhs = line.slice(arrow + 2, line.len()).trim()
+                var rpath = ""
+                if let pstart = rhs.find("path(") {
+                    let after = rhs.slice(pstart + 5, rhs.len())
+                    if let pend = after.find(")") {
+                        rpath = unquote(after.slice(0, pend))
+                    }
+                } else {
+                    rpath = unquote(rhs)
+                }
+                if rname != "" && rpath != "" {
+                    if !m.replaces.has(rname) {
+                        m.replace_order.push(rname)
+                    }
+                    m.replaces.set(rname, rpath)
+                }
+            }
+            continue
+        }
+        if section == "deps" {
+            if let eq = line.find("=") {
+                let dname = line.slice(0, eq).trim()
+                var rhs = line.slice(eq + 1, line.len()).trim()
+                var allows: []str = []
+                if let astart = rhs.find("allow") {
+                    let after = rhs.slice(astart + 5, rhs.len())
+                    if let lb = after.find("[") {
+                        let inner_start = after.slice(lb + 1, after.len())
+                        if let rb = inner_start.find("]") {
+                            let body = inner_start.slice(0, rb).trim()
+                            if body != "" {
+                                for part in body.split(",") {
+                                    let cap = unquote(part.trim())
+                                    if cap != "" {
+                                        allows.push(cap)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    rhs = rhs.slice(0, astart).trim()
+                }
+                var dver = "0.1.0"
+                if let at = rhs.find("@") {
+                    dver = unquote(rhs.slice(at + 1, rhs.len()).trim())
+                    rhs = rhs.slice(0, at).trim()
+                }
+                var dpath = ""
+                var dsource = ""
+                if let pstart = rhs.find("path(") {
+                    let after = rhs.slice(pstart + 5, rhs.len())
+                    if let pend = after.find(")") {
+                        dpath = unquote(after.slice(0, pend))
+                    }
+                } else {
+                    dsource = unquote(rhs)
+                }
+                if dname != "" && (dpath != "" || dsource != "") {
+                    if !m.deps.has(dname) {
+                        m.dep_order.push(dname)
+                    }
+                    m.deps.set(dname, PkgDep{ name: dname, source: dsource, version: dver, path: dpath, allows: allows })
+                }
+            }
         }
     }
     return m
 }
 
-fn find_lu_mod(start_dir: str) -> ?LuMod {
+fn find_lu_pkg(start_dir: str) -> ?LuPkg {
     var dir = start_dir
     for i in 0..16 {
-        let cand = join_path(dir, "lu.mod")
+        let cand = join_path(dir, "lu.pkg")
         if fs.exists(cand) {
             let text = fs.read_file(cand) or ""
-            return parse_lu_mod(dir, text)
+            return parse_lu_pkg(dir, text)
         }
         let parent = dir_of(dir)
         if parent == dir || parent == "." && dir == "." {
@@ -89,15 +196,31 @@ fn find_lu_mod(start_dir: str) -> ?LuMod {
     return none
 }
 
-fn resolve_import_target(imp: str, base_dir: str, manifest: ?LuMod) -> ?str {
+fn resolve_dep_path(m: LuPkg, name: str) -> str {
+    if let rep = m.replaces.get(name) {
+        return rep
+    }
+    if let dep = m.deps.get(name) {
+        if dep.path != "" {
+            return dep.path
+        }
+        if dep.source != "" {
+            return ".lu_pkgs/{dep.name}@{dep.version}"
+        }
+    }
+    return ""
+}
+
+fn resolve_import_target(imp: str, base_dir: str, manifest: ?LuPkg) -> ?str {
     var rel = ""
     var root = base_dir
     if imp.starts_with("./") || imp.starts_with("../") {
         rel = imp
     } else if let m = manifest {
-        if let req = m.requires.get(imp) {
+        let p = resolve_dep_path(m, imp)
+        if p != "" {
             root = m.root
-            rel = req
+            rel = p
         }
     }
     if rel == "" {
@@ -181,6 +304,7 @@ fn (r: mut ModRewriter) stmt(s: Stmt) -> Stmt {
         Break(span) => Stmt.Break(span)
         Continue(span) => Stmt.Continue(span)
         Defer(body, span) => Stmt.Defer(r.block(body), span)
+        Yield(value, span) => Stmt.Yield(r.expr(value), span)
         For(kind, body) => {
             r.locals.push({})
             let k = match kind {
@@ -392,10 +516,18 @@ fn (r: mut ModRewriter) expr(e: Expr) -> Expr {
     return Expr{ id: e.id, kind: kind, span: e.span }
 }
 
-/// Loads user-imported modules (`./foo` or `lu.mod` requires), enforcing `pub` visibility.
+/// Loads user-imported modules (`./foo` or `lu.pkg` dependencies), enforcing `pub` visibility
+/// and recording each dependency's `allow [...]` capability grants for `caps.lu`.
 fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: mut Program) -> ?Diagnostic {
     let entry_dir = if entry_path.ends_with(".lu") { dir_of(entry_path) } else { entry_path }
-    let manifest = find_lu_mod(entry_dir)
+    let manifest = find_lu_pkg(entry_dir)
+    if let m = manifest {
+        for dep_name in m.dep_order {
+            if let dep = m.deps.get(dep_name) {
+                program.dep_allows.set(dep.name, dep.allows.clone())
+            }
+        }
+    }
     var loaded: map[str]bool = {}
     var next_id = max_id(program) + 1
     for true {
@@ -460,6 +592,7 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
                 }
             }
             let prefix = "{alias}__"
+            let is_pkg_dep = program.dep_allows.has(imp)
             program.user_modules.set(alias, true)
             var rw = ModRewriter{ prefix: prefix, local_fns: local_fns }
             for it in mod_items {
@@ -469,6 +602,9 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
                             let full_name = prefix + f.name
                             if !f.is_pub {
                                 program.private_fns.set(full_name, true)
+                            }
+                            if is_pkg_dep {
+                                program.fn_dep.set(full_name, imp)
                             }
                             rw.locals.push({})
                             for p in f.params { rw.declare(p.name) }
@@ -487,6 +623,10 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
                                 body: nb
                             }))
                         } else {
+                            if is_pkg_dep {
+                                let mkey = caps_fn_key(f)
+                                program.fn_dep.set(mkey, imp)
+                            }
                             rw.locals.push({})
                             if let rv = f.receiver { rw.declare(rv.name) }
                             for p in f.params { rw.declare(p.name) }
@@ -516,14 +656,358 @@ fn load_user_modules(entry_path: str, wasm: bool, map: mut SourceMap, program: m
             break
         }
     }
+    // Load any `std/*` modules imported transitively by user packages.
+    for true {
+        var std_added = false
+        var needed_std: []str = []
+        for item in program.items {
+            match item {
+                Import(imp, span) => {
+                    if is_std_import(imp) && imp != "std/sys" {
+                        if let src = std_source(imp) {
+                            let file = "<std>/{imp.slice(4, imp.len())}.lu"
+                            var present = false
+                            for f in map.files {
+                                if f.path == file {
+                                    present = true
+                                }
+                            }
+                            if !present {
+                                needed_std.push(imp)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for imp in needed_std {
+            let file = "<std>/{imp.slice(4, imp.len())}.lu"
+            var present = false
+            for f in map.files {
+                if f.path == file {
+                    present = true
+                }
+            }
+            if present {
+                continue
+            }
+            let src = std_source(imp) ?? ""
+            let base = map.next_base()
+            map.add(file, src)
+            if program.std_from > base {
+                program.std_from = base
+            }
+            program.std_files.push(StdFile{ base: base, module: imp })
+            let p = parse_at(src, base, next_id)
+            if let d = p.result.error {
+                return d
+            }
+            next_id = p.next_id
+            for it in (p.result.program ?? Program{}).items {
+                program.items.push(it.clone())
+            }
+            std_added = true
+        }
+        if !std_added {
+            break
+        }
+    }
     return none
 }
 
-fn init_lu_mod(name: str) -> ! {
-    if fs.exists("lu.mod") {
-        return error("`lu.mod` already exists in this directory")
+fn init_lu_pkg(name: str) -> ! {
+    if fs.exists("lu.pkg") {
+        return error("`lu.pkg` already exists in this directory")
     }
-    let content = "module {name}\nlu 0.1\n"
-    fs.write_file("lu.mod", content)?
-    print("created lu.mod (module {name})")
+    let content = "package \"{name}\" version \"0.1.0\"\n\ndeps \{\n\}\n"
+    fs.write_file("lu.pkg", content)?
+    print("created lu.pkg (package \"{name}\" version \"0.1.0\")")
+}
+
+fn pkg_hash_bytes(acc: int, text: str) -> int {
+    // Deterministic 52-bit polynomial rolling hash over package source content for `lu.lock`.
+    var h = acc
+    for i in 0..text.len() {
+        h = (h * 131 + text.byte(i) + 1) % 4503599627370449
+    }
+    return h
+}
+
+fn pkg_hex16(v: int) -> str {
+    let digits = "0123456789abcdef"
+    var x = if v < 0 { -v } else { v }
+    var rev: []str = []
+    for i in 0..16 {
+        let nib = x % 16
+        rev.push(digits.slice(nib, nib + 1))
+        x = x / 16
+    }
+    var out = ""
+    var idx = 15
+    for idx >= 0 {
+        out += rev[idx]
+        idx -= 1
+    }
+    return out
+}
+
+fn pkg_hash_target(target: str) -> str! {
+    var h = 2166136261
+    if fs.exists(target + ".lu") {
+        let src = fs.read_file(target + ".lu")?
+        h = pkg_hash_bytes(h, src)
+        return pkg_hex16(h)
+    }
+    let m = load_module(target, false, false)?
+    for sf in m.files {
+        h = pkg_hash_bytes(h, sf.path)
+        h = pkg_hash_bytes(h, "\n")
+        h = pkg_hash_bytes(h, sf.src)
+    }
+    return pkg_hex16(h)
+}
+
+fn pkg_format_manifest(m: LuPkg) -> str {
+    var out = "package \"{m.name}\" version \"{m.version}\"\n\ndeps \{\n"
+    for name in m.dep_order {
+        if let dep = m.deps.get(name) {
+            let caps = dep.allows.join(", ")
+            let src = if dep.path != "" { "path(\"{dep.path}\")" } else { "\"{dep.source}\"" }
+            out += "    {dep.name} = {src} @ \"{dep.version}\" allow [{caps}]\n"
+        }
+    }
+    out += "\}\n"
+    if m.replace_order.len() > 0 {
+        out += "\nreplace \{\n"
+        for name in m.replace_order {
+            if let rpath = m.replaces.get(name) {
+                out += "    {name} => path(\"{rpath}\")\n"
+            }
+        }
+        out += "\}\n"
+    }
+    return out
+}
+
+fn pkg_git_url(src: str) -> str {
+    if src.starts_with("https://") || src.starts_with("http://") || src.starts_with("git@") || src.starts_with("file://") || src.starts_with("/") {
+        return src
+    }
+    return "https://{src}.git"
+}
+
+fn parse_lu_lock_hashes(text: str) -> map[str]str {
+    var out: map[str]str = {}
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("dep ") {
+            continue
+        }
+        let rest = line.slice(4, line.len()).trim()
+        if let q2 = rest.slice(1, rest.len()).find("\"") {
+            let dname = rest.slice(1, q2 + 1)
+            if let hpos = line.find("hash \"") {
+                let after = line.slice(hpos + 6, line.len())
+                if let hend = after.find("\"") {
+                    out.set(dname, after.slice(0, hend))
+                }
+            }
+        }
+    }
+    return out
+}
+
+fn pkg_command(args: []str) -> ! {
+    if args.len() < 2 {
+        return error("usage: lu pkg <init [name] | add <name> <source|path> [--version ver] [--allow cap1,cap2] | replace <name> <path> | install | lock | verify | audit>")
+    }
+    let sub = args[1]
+    if sub == "init" {
+        let name = if args.len() >= 3 { args[2] } else { "app" }
+        init_lu_pkg(name)?
+        return
+    }
+    if sub == "add" {
+        if args.len() < 4 {
+            return error("usage: lu pkg add <name> <source|path> [--version ver] [--allow cap1,cap2]")
+        }
+        let dep_name = args[2]
+        let dep_target = args[3]
+        var dep_ver = "0.1.0"
+        var allows: []str = []
+        var i = 4
+        for i < args.len() {
+            if args[i] == "--allow" && i + 1 < args.len() {
+                for p in args[i + 1].split(",") {
+                    let c = p.trim()
+                    if c != "" {
+                        allows.push(c)
+                    }
+                }
+                i += 2
+            } else if args[i] == "--version" && i + 1 < args.len() {
+                dep_ver = args[i + 1]
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory; run `lu pkg init` first")
+        }
+        let text = fs.read_file("lu.pkg")?
+        var m = parse_lu_pkg(".", text)
+        if !m.deps.has(dep_name) {
+            m.dep_order.push(dep_name)
+        }
+        let is_local = dep_target.starts_with("./") || dep_target.starts_with("../") || dep_target.starts_with("/")
+        let dpath = if is_local { dep_target } else { "" }
+        let dsrc = if is_local { "" } else { dep_target }
+        let caps_s = allows.join(", ")
+        m.deps.set(dep_name, PkgDep{ name: dep_name, source: dsrc, version: dep_ver, path: dpath, allows: allows })
+        fs.write_file("lu.pkg", pkg_format_manifest(m))?
+        print("added `{dep_name}` @ \"{dep_ver}\" allow [{caps_s}] to lu.pkg")
+        return
+    }
+    if sub == "replace" {
+        if args.len() < 4 {
+            return error("usage: lu pkg replace <name> <local-path>")
+        }
+        let rname = args[2]
+        let rpath = args[3]
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory; run `lu pkg init` first")
+        }
+        let text = fs.read_file("lu.pkg")?
+        var m = parse_lu_pkg(".", text)
+        if !m.replaces.has(rname) {
+            m.replace_order.push(rname)
+        }
+        m.replaces.set(rname, rpath)
+        fs.write_file("lu.pkg", pkg_format_manifest(m))?
+        print("replaced `{rname}` => path(\"{rpath}\") in lu.pkg")
+        return
+    }
+    if sub == "install" {
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory")
+        }
+        let text = fs.read_file("lu.pkg")?
+        let m = parse_lu_pkg(".", text)
+        var lock_hashes: map[str]str = {}
+        let has_lock = fs.exists("lu.lock")
+        if has_lock {
+            let ltext = fs.read_file("lu.lock")?
+            lock_hashes = parse_lu_lock_hashes(ltext)
+        }
+        var installed = 0
+        for name in m.dep_order {
+            if let dep = m.deps.get(name) {
+                if m.replaces.has(dep.name) || dep.path != "" {
+                    continue
+                }
+                let dest = ".lu_pkgs/{dep.name}@{dep.version}"
+                if !fs.exists(dest) {
+                    fs.create_dir_all(".lu_pkgs") or err {}
+                    let url = pkg_git_url(dep.source)
+                    var git_args = ["clone", "--depth", "1"]
+                    if dep.version != "" && dep.version != "latest" && dep.version != "*" {
+                        git_args.push("--branch")
+                        git_args.push(dep.version)
+                    }
+                    git_args.push(url)
+                    git_args.push(dest)
+                    let code = os.run("git", git_args)?
+                    if code != 0 {
+                        // Retry default branch if tag/branch name differed from semver.
+                        let code2 = os.run("git", ["clone", "--depth", "1", url, dest])?
+                        if code2 != 0 {
+                            return error("failed to clone `{dep.name}` from {url} (exit {code2})")
+                        }
+                    }
+                }
+                let got_hash = pkg_hash_target(dest)?
+                if let want_hash = lock_hashes.get(dep.name) {
+                    if got_hash != want_hash {
+                        return error("integrity check failed for `{dep.name}`: lu.lock has {want_hash}, got {got_hash}")
+                    }
+                }
+                print("installed {dep.name}@{dep.version} ({got_hash})")
+                installed += 1
+            }
+        }
+        if !has_lock {
+            pkg_command(["pkg", "lock"])?
+        }
+        print("install complete ({installed} remote packages)")
+        return
+    }
+    if sub == "verify" {
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory")
+        }
+        if !fs.exists("lu.lock") {
+            return error("no `lu.lock` in this directory; run `lu pkg lock` first")
+        }
+        let m = parse_lu_pkg(".", fs.read_file("lu.pkg")?)
+        let lock_hashes = parse_lu_lock_hashes(fs.read_file("lu.lock")?)
+        for name in m.dep_order {
+            if let dep = m.deps.get(name) {
+                let target = resolve_dep_path(m, dep.name)
+                let got = pkg_hash_target(join_path(".", target))?
+                let want = lock_hashes.get(dep.name) ?? ""
+                if want == "" {
+                    return error("dependency `{dep.name}` is missing from lu.lock")
+                }
+                if got != want {
+                    return error("integrity mismatch for `{dep.name}`: lu.lock has {want}, workspace has {got}")
+                }
+            }
+        }
+        print("verified {m.dep_order.len()} dependencies against lu.lock")
+        return
+    }
+    if sub == "lock" {
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory")
+        }
+        let text = fs.read_file("lu.pkg")?
+        let m = parse_lu_pkg(".", text)
+        var out = "# lu.lock — deterministic dependency hashes (generated by `lu pkg lock`)\n"
+        out += "package \"{m.name}\" version \"{m.version}\"\n"
+        for name in m.dep_order {
+            if let dep = m.deps.get(name) {
+                let target = resolve_dep_path(m, dep.name)
+                let hash = pkg_hash_target(join_path(".", target))?
+                let rep = if let r = m.replaces.get(dep.name) { " replace \"{r}\"" } else { "" }
+                let caps_s = dep.allows.join(", ")
+                out += "dep \"{dep.name}\" version \"{dep.version}\" path \"{target}\"{rep} hash \"{hash}\" allow [{caps_s}]\n"
+            }
+        }
+        fs.write_file("lu.lock", out)?
+        print("wrote lu.lock ({m.dep_order.len()} dependencies)")
+        return
+    }
+    if sub == "audit" {
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory")
+        }
+        let text = fs.read_file("lu.pkg")?
+        let m = parse_lu_pkg(".", text)
+        print("package \"{m.name}\" version \"{m.version}\"")
+        if m.dep_order.len() == 0 {
+            print("  (no dependencies)")
+            return
+        }
+        for name in m.dep_order {
+            if let dep = m.deps.get(name) {
+                let grant = if dep.allows.len() == 0 { "pure (no capabilities)" } else { dep.allows.join(", ") }
+                let rep = if let r = m.replaces.get(dep.name) { " => replace({r})" } else { "" }
+                print("  {dep.name}@{dep.version}{rep}: {grant}")
+            }
+        }
+        return
+    }
+    return error("unknown `lu pkg` subcommand `{sub}` (expected init, add, replace, install, lock, verify, or audit)")
 }

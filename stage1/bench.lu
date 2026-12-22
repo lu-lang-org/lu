@@ -1,0 +1,69 @@
+// Native benchmarking runner (`lu bench <path>`), M43.
+// Discovers 0-parameter `fn bench_*()` functions in a Lu file/module, synthesizes an
+// adaptive timing harness, compiles with `-O2`, and reports iterations, ns/op, and ops/s.
+
+fn bench_discover(src: str) -> []str {
+    var names: []str = []
+    for raw in src.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("fn bench_") {
+            let rest = line.slice(3, line.len())
+            if let lp = rest.find("(") {
+                let name = rest.slice(0, lp).trim()
+                if name != "" {
+                    names.push(name)
+                }
+            }
+        }
+    }
+    return names
+}
+
+fn bench_command(path: str) -> ! {
+    let src = fs.read_file(path)?
+    let names = bench_discover(src)
+    if names.len() == 0 {
+        return error("no `fn bench_*()` functions found in `{path}`")
+    }
+    var runner = src + "\nimport \"std/time\"\n\nfn main() \{\n"
+    for name in names {
+        runner += "    if true \{\n"
+        runner += "        // Warmup\n"
+        runner += "        {name}()\n"
+        runner += "        var iters = 1\n"
+        runner += "        var elapsed = 0\n"
+        runner += "        for elapsed < 200000000 \{\n"
+        runner += "            let t0 = time.now_ns()\n"
+        runner += "            for _i in 0..iters \{\n"
+        runner += "                {name}()\n"
+        runner += "            \}\n"
+        runner += "            elapsed = time.now_ns() - t0\n"
+        runner += "            if elapsed < 200000000 \{\n"
+        runner += "                iters = iters * 4\n"
+        runner += "                if iters > 100000000 \{ break \}\n"
+        runner += "            \}\n"
+        runner += "        \}\n"
+        runner += "        let ns_op = if iters > 0 \{ elapsed / iters \} else \{ 0 \}\n"
+        runner += "        let ops_s = if elapsed > 0 \{ (iters * 1000000000) / elapsed \} else \{ 0 \}\n"
+        runner += "        print(\"{name}    \{iters\} iters    \{ns_op\} ns/op    \{ops_s\} ops/s\")\n"
+        runner += "    \}\n"
+    }
+    runner += "\}\n"
+    let tmp_lu = "/tmp/lu_bench_runner.lu"
+    let tmp_c = "/tmp/lu_bench_runner.c"
+    let tmp_bin = "/tmp/lu_bench_runner"
+    fs.write_file(tmp_lu, runner)?
+    let f = front(tmp_lu, false)?
+    let checked = compile(f)
+    let c_code = generate_c(checked.program, checked.info.clone(), checked.map, RUNTIME_C, "", false)
+    fs.write_file(tmp_c, c_code)?
+    let cc = os.env("CC") ?? "cc"
+    let code = os.run(cc, ["-std=gnu11", "-O2", "-pthread", "-w", tmp_c, "-lm", "-o", tmp_bin])?
+    if code != 0 {
+        return error("C compiler failed while building benchmarks (exit {code})")
+    }
+    let rcode = os.run(tmp_bin, [])?
+    if rcode != 0 {
+        return error("benchmark runner exited with {rcode}")
+    }
+}

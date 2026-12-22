@@ -501,6 +501,7 @@ fn stmt_mentions(s: Stmt, name: str) -> bool {
             in_header || (var_name != name && block_mentions(body, name))
         }
         Defer(body, span) => block_mentions(body, name)
+        Yield(value, span) => mentions(value, name)
     }
 }
 
@@ -586,6 +587,7 @@ fn block_breaks(block: Block) -> bool {
             }
             Continue(span) => false
             Defer(body, span) => false
+            Yield(value, span) => false
         }
         if breaks {
             return true

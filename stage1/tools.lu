@@ -152,7 +152,7 @@ fn expand_tools(program: Program, generated: int, tests: []str, runner_from: int
         }
     }
     return Expansion{
-        program: Program{ items: items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() },
+        program: Program{ items: items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), dep_allows: program.dep_allows.clone(), fn_dep: program.fn_dep.clone(), method_type_args: program.method_type_args.clone() },
         used: gen.next_offset - generated,
         limited: limited,
         diags: gen.diags.clone()
@@ -388,6 +388,7 @@ fn (g: mut ToolGen) stmt(s: Stmt) -> Stmt {
             Stmt.For(k, g.scoped(declared, body))
         }
         Defer(body, span) => Stmt.Defer(g.scoped([], body), span)
+        Yield(value, span) => Stmt.Yield(g.expr_of(value), span)
     }
 }
 
@@ -857,6 +858,7 @@ fn id_stmt(s: Stmt, m: int) -> int {
             id_block(body, out)
         }
         Defer(body, span) => id_block(body, m)
+        Yield(value, span) => id_expr(value, m)
     }
 }
 

@@ -59,6 +59,12 @@ struct Program {
     user_modules: map[str]bool
     /// Non-`pub` functions in user-imported modules (prefixed `mod__fn`).
     private_fns: map[str]bool
+    /// Allowed capability kinds per dependency from `lu.pkg` (`allow [...]`).
+    dep_allows: map[str][]str
+    /// Maps a function/method caps key to the `lu.pkg` dependency that defined it.
+    fn_dep: map[str]str
+    /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
+    method_type_args: map[int][]TypeExpr
 }
 
 struct StdFile {
@@ -96,6 +102,7 @@ struct FnDecl {
     doc: ?str
     is_pub: bool
     is_extern: bool
+    is_gen: bool
     /// The `uses` clause, if any.
     caps: ?[]Capability
     type_params: []TypeParam
@@ -161,6 +168,7 @@ struct InterfaceMethod {
     name: str
     span: Span
     mode: Mode
+    type_params: []TypeParam
     params: []Param
     ret: ?TypeExpr
 }
@@ -215,6 +223,7 @@ enum Stmt {
     Continue(span: Span)
     For(kind: ForKind, body: Block)
     Defer(body: Block, span: Span)
+    Yield(value: Expr, span: Span)
 }
 
 enum ForKind {

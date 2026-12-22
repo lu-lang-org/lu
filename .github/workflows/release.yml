@@ -22,20 +22,25 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-latest
             target: darwin-arm64
+            cflags: "-arch arm64"
             ext: tar.gz
-          - os: macos-13
+          - os: macos-latest
             target: darwin-x86_64
+            cflags: "-arch x86_64"
             ext: tar.gz
           - os: ubuntu-latest
             target: linux-x86_64
+            cflags: ""
             ext: tar.gz
           - os: ubuntu-24.04-arm
             target: linux-arm64
+            cflags: ""
             ext: tar.gz
           - os: windows-latest
             target: windows-x86_64
+            cflags: ""
             ext: zip
 
     steps:
@@ -45,8 +50,12 @@ jobs:
       - name: Build and package (macOS / Linux)
         if: runner.os != 'Windows'
         run: |
-          cc -std=gnu11 -O2 -pthread -w bootstrap/lu.c -lm -o lu
-          ./lu --version
+          cc -std=gnu11 -O2 -pthread -w ${{ matrix.cflags }} bootstrap/lu.c -lm -o lu
+          if [ "${{ matrix.target }}" != "darwin-x86_64" ]; then
+            ./lu --version
+          else
+            file lu
+          fi
           mkdir -p dist
           tar -czf "dist/lu-${{ matrix.target }}.tar.gz" lu
 

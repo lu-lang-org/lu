@@ -3,8 +3,28 @@
   <h1>Lu</h1>
   <p><strong>A self-hosted, memory-safe systems and AI-agent programming language.</strong></p>
   <p>
+    <a href="https://github.com/lu-lang-org/lu/tags"><img src="https://img.shields.io/github/v/tag/lu-lang-org/lu?label=version&style=flat-square&color=38BDF8" alt="Version" /></a>
+    <a href="https://github.com/lu-lang-org/lu/actions/workflows/release.yml"><img src="https://github.com/lu-lang-org/lu/actions/workflows/release.yml/badge.svg?style=flat-square" alt="Release" /></a>
+    <a href="https://github.com/lu-lang-org/lu/actions/workflows/docs.yml"><img src="https://github.com/lu-lang-org/lu/actions/workflows/docs.yml/badge.svg?style=flat-square" alt="Docs" /></a>
+    <a href="https://lu-lang-org.github.io/lu"><img src="https://img.shields.io/badge/docs-lu--lang--org.github.io%2Flu-0EA5E9?style=flat-square" alt="Documentation" /></a>
+    <br />
+    <img src="https://img.shields.io/badge/self--hosted-Lu-09090B?style=flat-square&labelColor=18181B" alt="Self-hosted in Lu" />
+    <img src="https://img.shields.io/badge/targets-C11%20%7C%20LLVM%20%7C%20Wasm%20%7C%20JS-2563EB?style=flat-square" alt="Targets: C11, LLVM, Wasm, JS" />
+    <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-334155?style=flat-square" alt="Platforms: macOS, Linux, Windows" />
+    <a href="https://github.com/lu-lang-org/lu/stargazers"><img src="https://img.shields.io/github/stars/lu-lang-org/lu?style=flat-square&color=E4E4E7&labelColor=18181B" alt="GitHub stars" /></a>
+    <a href="https://github.com/lu-lang-org/lu/issues"><img src="https://img.shields.io/github/issues/lu-lang-org/lu?style=flat-square&color=F59E0B&labelColor=18181B" alt="Open issues" /></a>
+    <a href="https://github.com/lu-lang-org/lu/commits/main"><img src="https://img.shields.io/github/last-commit/lu-lang-org/lu?style=flat-square&color=22C55E&labelColor=18181B" alt="Last commit" /></a>
+  </p>
+  <p>
     Ownership &amp; RAII &middot; Capability &amp; taint security &middot; Structured concurrency &middot;
     Durable runs &middot; C11, LLVM IR, WebAssembly &amp; JavaScript backends
+  </p>
+  <p>
+    <a href="https://lu-lang-org.github.io/lu">Docs</a> &middot;
+    <a href="docs/INSTALL.md">Install</a> &middot;
+    <a href="SPEC.md">Specification</a> &middot;
+    <a href="examples/">Examples</a> &middot;
+    <a href="benchmarks/">Benchmarks</a>
   </p>
 </div>
 

@@ -25,7 +25,7 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         tys.push(sig.params[i].ty.clone())
         exprs.push(args[i].e.clone())
     }
-    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "os.exit" || key == "os.args" {
+    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "time.unix_ms" || key == "time.now_ns" || key == "time.format_iso" || key == "os.exit" || key == "os.args" || key == "os.wait_signal" || key == "os.signal_received" {
         let ops = g.operands(modes, tys, exprs)
         g.at = e.span.start
         let all = ops_text(ops)
@@ -45,6 +45,23 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
             return g.val("icmp ne i64 {r}, 0")
         } else if key == "time.now_ms" {
             return g.call_rt_val("now_ms", "i64", "")
+        } else if key == "time.unix_ms" {
+            return g.call_rt_val("time_unix_ms", "i64", "")
+        } else if key == "time.now_ns" {
+            return g.call_rt_val("time_now_ns", "i64", "")
+        } else if key == "time.format_iso" {
+            let out = g.new_slot(Ty.Str)
+            g.call_rt("time_format_iso", "ptr {out}, {all}")
+            return out
+        } else if key == "os.wait_signal" {
+            let out = g.new_slot(Ty.Str)
+            g.call_rt("os_wait_signal", "ptr {out}")
+            g.pan_check()
+            return out
+        } else if key == "os.signal_received" {
+            let out = g.new_slot(Ty.Str)
+            g.call_rt("os_signal_received", "ptr {out}")
+            return out
         } else {
             let out = g.new_slot(sig.ret)
             g.call_rt("os_args", "ptr {out}")
@@ -165,7 +182,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     has_body = "1"
                 }
                 ok = g.call_rt_val("http", "i64", "i64 {post}, ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {body}, i64 {has_body}, ptr {vp}, ptr {ep}")
-            } else if name == "ws_recv" || name == "ws_recv_bytes" || name == "file_read_line" {
+            } else if name == "ws_recv" || name == "ws_recv_bytes" || name == "file_read_line" || name == "regex_find" {
                 // The optional text or bytes: whether there was one, and the payload.
                 let some_p = g.gep_at(value, vp, 0)
                 let text_p = g.gep_at(value, vp, 1)
@@ -207,6 +224,18 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     tail = ", ptr {vp}"
                 } else if name == "durable_open" || name == "tls_server_ctx" {
                     tail = ", ptr {vp}"
+                } else if key == "time.parse_iso" {
+                    rt = "time_parse_iso"
+                    tail = ", ptr {vp}"
+                } else if name == "regex_is_match" || name == "regex_replace_all" || name == "gzip_compress" || name == "sqlite_open" || name == "sqlite_exec" || name == "sqlite_query_tsv" {
+                    tail = ", ptr {vp}"
+                } else if name == "gzip_decompress" {
+                    let lp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 0)
+                    let dp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 2)
+                    let len = g.val("load i64, ptr {lp}")
+                    let data = g.val("load ptr, ptr {dp}")
+                    args = ["ptr {data}", "i64 {len}"]
+                    tail = ", ptr {vp}"
                 }
                 ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
             }
@@ -232,7 +261,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" || name == "sqlite_close" {
         var rt = name
         if name == "close" {
             rt = "sock_close"
@@ -260,9 +289,12 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.pan_check()
         return ""
     }
-    if name == "budget_reserve" || name == "utf8_valid" || name == "hung_up" || name == "reactor_add" || name == "http_write_fast" {
+    if name == "budget_reserve" || name == "utf8_valid" || name == "hung_up" || name == "reactor_add" || name == "http_write_fast" || name == "ct_eq" {
         let r = g.call_rt_val(name, "i64", args.join(", "))
         return g.val("icmp ne i64 {r}, 0")
+    }
+    if name.starts_with("math_") {
+        return g.call_rt_val(name, "double", args.join(", "))
     }
     // The rest give a string, through the first pointer.
     var rt = name

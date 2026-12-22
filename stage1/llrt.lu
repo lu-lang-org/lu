@@ -302,6 +302,42 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("sock_read_bytes", "lu_hl_sock_read_bytes", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("md5_hex", "lu_md5_hex", RtTy.Str, [RtTy.Str], false),
         rt_fn("scram_sha256_proof", "lu_scram_sha256_proof", RtTy.Str, [RtTy.Str, RtTy.Str, RtTy.I64, RtTy.Str], false),
+        rt_fn("sha256_hex", "lu_sha256_hex", RtTy.Str, [RtTy.Str], false),
+        rt_fn("hmac_sha256_hex", "lu_hmac_sha256_hex", RtTy.Str, [RtTy.Str, RtTy.Str], false),
+        rt_fn("hmac_sha256_b64url", "lu_hmac_sha256_b64url", RtTy.Str, [RtTy.Str, RtTy.Str], false),
+        rt_fn("random_hex", "lu_random_hex", RtTy.Str, [RtTy.I64], false),
+        rt_fn("b64_encode", "lu_b64_encode", RtTy.Str, [RtTy.Str], false),
+        rt_fn("b64url_encode", "lu_b64url_encode", RtTy.Str, [RtTy.Str], false),
+        rt_fn("b64_decode", "lu_b64_decode_any", RtTy.Str, [RtTy.Str], false),
+        rt_fn("ct_eq", "lu_ct_eq", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
+        rt_fn("time_unix_ms", "lu_time_unix_ms", RtTy.I64, [], false),
+        rt_fn("time_now_ns", "lu_time_now_ns", RtTy.I64, [], false),
+        rt_fn("time_format_iso", "lu_time_format_iso", RtTy.Str, [RtTy.I64], false),
+        rt_fn("time_parse_iso", "lu_time_parse_iso", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("os_wait_signal", "lu_os_wait_signal", RtTy.Str, [], false),
+        rt_fn("os_signal_received", "lu_os_signal_received", RtTy.Str, [], false),
+        rt_fn("math_sqrt", "lu_math_sqrt", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_pow", "lu_math_pow", RtTy.F64, [RtTy.F64, RtTy.F64], false),
+        rt_fn("math_sin", "lu_math_sin", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_cos", "lu_math_cos", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_tan", "lu_math_tan", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_atan2", "lu_math_atan2", RtTy.F64, [RtTy.F64, RtTy.F64], false),
+        rt_fn("math_exp", "lu_math_exp", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_log", "lu_math_log", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_log10", "lu_math_log10", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_floor", "lu_math_floor", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_ceil", "lu_math_ceil", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_round", "lu_math_round", RtTy.F64, [RtTy.F64], false),
+        rt_fn("regex_is_match", "lu_regex_is_match", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("regex_find", "lu_regex_find", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("regex_replace_all", "lu_regex_replace_all", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aws_sigv4_sign", "lu_aws_sigv4_sign", RtTy.Str, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Str], false),
+        rt_fn("gzip_compress", "lu_hl_gzip_compress", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("gzip_decompress", "lu_gzip_decompress", RtTy.Bool, [RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_open", "lu_sqlite_open", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_close", "lu_sqlite_close", RtTy.Void, [RtTy.I64], false),
+        rt_fn("sqlite_exec", "lu_sqlite_exec", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_query_tsv", "lu_sqlite_query_tsv", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
@@ -611,6 +647,15 @@ fn shim_helpers() -> []str {
     c.push("    int64_t n = 0;\n")
     c.push("    bool ok = lu_ws_recv_bytes(fd, mask, some, &items, &n, err);\n")
     c.push("    if (ok && *some) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_gzip_compress(lu_str data, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_gzip_compress(data, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
     c.push("    lu_free(items);\n")
     c.push("    return ok;\n")
     c.push("\}\n")

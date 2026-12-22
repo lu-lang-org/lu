@@ -1,0 +1,69 @@
+// js: no, native gzip/sqlite/sigv4
+import "std/collections"
+import "std/compress"
+import "std/crypto"
+import "std/csv"
+import "std/sqlite"
+
+fn main() -> ! {
+    // 1. std/collections: StrSet, Deque, MinHeap, sort_ints
+    var s = collections.str_set()
+    s.add("go")
+    s.add("rust")
+    s.add("lu")
+    s.add("lu")
+    let has_lu = s.has("lu")
+    let slen = s.len()
+    print("set: len={slen} has_lu={has_lu}")
+
+    var dq = Deque[int]{}
+    dq.push_back(2)
+    dq.push_front(1)
+    dq.push_back(3)
+    let f1 = dq.pop_front() ?? -1
+    let b1 = dq.pop_back() ?? -1
+    let f2 = dq.pop_front() ?? -1
+    print("deque: {f1},{b1},{f2}")
+
+    var hp = MinHeap[str]{}
+    hp.push(30, "low")
+    hp.push(10, "urgent")
+    hp.push(20, "normal")
+    let h1 = hp.pop() ?? ""
+    let h2 = hp.pop() ?? ""
+    let h3 = hp.pop() ?? ""
+    print("heap: {h1},{h2},{h3}")
+
+    let sorted = collections.sort_ints([5, 1, 9, 2, 7, 3])
+    print("sorted: {sorted[0]},{sorted[1]},{sorted[2]},{sorted[3]},{sorted[4]},{sorted[5]}")
+
+    // 2. std/csv: parse, parse_maps, encode
+    let csv_src = "name,role,note\nAlice,admin,\"hello, \"\"world\"\"\"\nBob,user,plain\n"
+    let maps = csv.parse_maps(csv_src)
+    let a_note = maps[0].get("note") ?? ""
+    let b_role = maps[1].get("role") ?? ""
+    let encoded = csv.encode([["k", "v"], ["a", "x,y"]])
+    let enc_flat = encoded.split("\n").join("|")
+    print("csv: note={a_note} role={b_role} enc={enc_flat}")
+
+    // 3. std/compress: gzip + gunzip roundtrip
+    let original = "Lu 2027 native gzip compression test! Lu 2027 native gzip compression test! Lu 2027!"
+    let gz = compress.gzip(original)?
+    let restored = compress.gunzip(gz)?
+    let smaller = gz.len() < original.len()
+    let exact = restored == original
+    print("gzip: smaller={smaller} exact={exact}")
+
+    // 4. std/sqlite: embedded SQLite3 in-memory DB
+    var db = sqlite.open(":memory:")?
+    let _ = db.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, qty INTEGER);")?
+    let c1 = db.exec("INSERT INTO items (name, qty) VALUES ('bolt', 50), ('nut', 120);")?
+    let rows = db.query("SELECT id, name, qty FROM items ORDER BY id;")?
+    let r0_name = rows[0].get("name") ?? ""
+    let r1_qty = rows[1].get("qty") ?? ""
+    print("sqlite: inserted={c1} count={rows.len()} r0={r0_name} r1_qty={r1_qty}")
+
+    // 5. AWS SigV4 signing helper (packages/s3)
+    let sig = crypto.aws_sigv4_sign("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20261222", "us-east-1", "s3", "test-sts")
+    print("sigv4_len={sig.len()}")
+}

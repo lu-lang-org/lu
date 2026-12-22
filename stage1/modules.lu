@@ -205,7 +205,7 @@ fn resolve_dep_path(m: LuPkg, name: str) -> str {
             return dep.path
         }
         if dep.source != "" {
-            return ".lu_pkgs/{dep.source}@{dep.version}"
+            return ".lu_pkgs/{dep.name}@{dep.version}"
         }
     }
     return ""
@@ -790,9 +790,37 @@ fn pkg_format_manifest(m: LuPkg) -> str {
     return out
 }
 
+fn pkg_git_url(src: str) -> str {
+    if src.starts_with("https://") || src.starts_with("http://") || src.starts_with("git@") || src.starts_with("file://") || src.starts_with("/") {
+        return src
+    }
+    return "https://{src}.git"
+}
+
+fn parse_lu_lock_hashes(text: str) -> map[str]str {
+    var out: map[str]str = {}
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("dep ") {
+            continue
+        }
+        let rest = line.slice(4, line.len()).trim()
+        if let q2 = rest.slice(1, rest.len()).find("\"") {
+            let dname = rest.slice(1, q2 + 1)
+            if let hpos = line.find("hash \"") {
+                let after = line.slice(hpos + 6, line.len())
+                if let hend = after.find("\"") {
+                    out.set(dname, after.slice(0, hend))
+                }
+            }
+        }
+    }
+    return out
+}
+
 fn pkg_command(args: []str) -> ! {
     if args.len() < 2 {
-        return error("usage: lu pkg <init [name] | add <name> <source|path> [--version ver] [--allow cap1,cap2] | replace <name> <path> | lock | audit>")
+        return error("usage: lu pkg <init [name] | add <name> <source|path> [--version ver] [--allow cap1,cap2] | replace <name> <path> | install | lock | verify | audit>")
     }
     let sub = args[1]
     if sub == "init" {
@@ -861,6 +889,85 @@ fn pkg_command(args: []str) -> ! {
         print("replaced `{rname}` => path(\"{rpath}\") in lu.pkg")
         return
     }
+    if sub == "install" {
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory")
+        }
+        let text = fs.read_file("lu.pkg")?
+        let m = parse_lu_pkg(".", text)
+        var lock_hashes: map[str]str = {}
+        let has_lock = fs.exists("lu.lock")
+        if has_lock {
+            let ltext = fs.read_file("lu.lock")?
+            lock_hashes = parse_lu_lock_hashes(ltext)
+        }
+        var installed = 0
+        for name in m.dep_order {
+            if let dep = m.deps.get(name) {
+                if m.replaces.has(dep.name) || dep.path != "" {
+                    continue
+                }
+                let dest = ".lu_pkgs/{dep.name}@{dep.version}"
+                if !fs.exists(dest) {
+                    fs.create_dir_all(".lu_pkgs") or err {}
+                    let url = pkg_git_url(dep.source)
+                    var git_args = ["clone", "--depth", "1"]
+                    if dep.version != "" && dep.version != "latest" && dep.version != "*" {
+                        git_args.push("--branch")
+                        git_args.push(dep.version)
+                    }
+                    git_args.push(url)
+                    git_args.push(dest)
+                    let code = os.run("git", git_args)?
+                    if code != 0 {
+                        // Retry default branch if tag/branch name differed from semver.
+                        let code2 = os.run("git", ["clone", "--depth", "1", url, dest])?
+                        if code2 != 0 {
+                            return error("failed to clone `{dep.name}` from {url} (exit {code2})")
+                        }
+                    }
+                }
+                let got_hash = pkg_hash_target(dest)?
+                if let want_hash = lock_hashes.get(dep.name) {
+                    if got_hash != want_hash {
+                        return error("integrity check failed for `{dep.name}`: lu.lock has {want_hash}, got {got_hash}")
+                    }
+                }
+                print("installed {dep.name}@{dep.version} ({got_hash})")
+                installed += 1
+            }
+        }
+        if !has_lock {
+            pkg_command(["pkg", "lock"])?
+        }
+        print("install complete ({installed} remote packages)")
+        return
+    }
+    if sub == "verify" {
+        if !fs.exists("lu.pkg") {
+            return error("no `lu.pkg` in this directory")
+        }
+        if !fs.exists("lu.lock") {
+            return error("no `lu.lock` in this directory; run `lu pkg lock` first")
+        }
+        let m = parse_lu_pkg(".", fs.read_file("lu.pkg")?)
+        let lock_hashes = parse_lu_lock_hashes(fs.read_file("lu.lock")?)
+        for name in m.dep_order {
+            if let dep = m.deps.get(name) {
+                let target = resolve_dep_path(m, dep.name)
+                let got = pkg_hash_target(join_path(".", target))?
+                let want = lock_hashes.get(dep.name) ?? ""
+                if want == "" {
+                    return error("dependency `{dep.name}` is missing from lu.lock")
+                }
+                if got != want {
+                    return error("integrity mismatch for `{dep.name}`: lu.lock has {want}, workspace has {got}")
+                }
+            }
+        }
+        print("verified {m.dep_order.len()} dependencies against lu.lock")
+        return
+    }
     if sub == "lock" {
         if !fs.exists("lu.pkg") {
             return error("no `lu.pkg` in this directory")
@@ -902,5 +1009,5 @@ fn pkg_command(args: []str) -> ! {
         }
         return
     }
-    return error("unknown `lu pkg` subcommand `{sub}` (expected init, add, replace, lock, or audit)")
+    return error("unknown `lu pkg` subcommand `{sub}` (expected init, add, replace, install, lock, verify, or audit)")
 }

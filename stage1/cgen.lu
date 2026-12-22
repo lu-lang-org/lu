@@ -4270,6 +4270,12 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "os.args" {
         return "lu_os_args()"
     }
+    if key == "os.wait_signal" {
+        return g.unavailable_guard("lu_os_wait_signal()", Ty.Str)
+    }
+    if key == "os.signal_received" {
+        return "lu_os_signal_received()"
+    }
     if key == "os.env" {
         return "(\{ lu_str {out} = \{0\}; bool {ok} = lu_os_env({cs[0]}, &{out}); ({opt_str})\{{ok}, {out}\}; \})"
     }
@@ -4312,6 +4318,19 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     }
     if key == "time.now_ms" {
         return "lu_time_now_ms()"
+    }
+    if key == "time.unix_ms" {
+        return "lu_time_unix_ms()"
+    }
+    if key == "time.now_ns" {
+        return "lu_time_now_ns()"
+    }
+    if key == "time.format_iso" {
+        return "lu_time_format_iso({cs[0]})"
+    }
+    if key == "time.parse_iso" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_time_parse_iso({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
     return "lu_io_eprint({cs[0]})"
 }
@@ -4502,6 +4521,44 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         }
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Str))
     }
+    if name == "regex_is_match" {
+        let r = c_type(fallible(Ty.Bool))
+        return "(\{ bool {out} = false; lu_error {err} = \{0\}; bool {ok} = lu_regex_is_match({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "regex_find" {
+        let r = c_type(fallible(Ty.Optional(Ty.Str)))
+        let some = g.fresh("t_some")
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_regex_find({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})"
+    }
+    if name == "regex_replace_all" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_regex_replace_all({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "gzip_compress" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let r = c_type(fallible(bytes.clone()))
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_gzip_compress({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+    }
+    if name == "gzip_decompress" {
+        let r = c_type(fallible(Ty.Str))
+        let data = g.fresh("t_data")
+        return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[0]}; lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_gzip_decompress({data}.ptr, {data}.len, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "sqlite_open" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_open({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "sqlite_exec" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_exec({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "sqlite_query_tsv" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_query_tsv({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
     if name == "ws_recv" {
         let r = c_type(fallible(Ty.Optional(Ty.Str)))
         let some = g.fresh("t_some")
@@ -4633,6 +4690,28 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "lower" => "lu_lower_ascii({cs[0]})"
         "md5_hex" => "lu_md5_hex({cs[0]})"
         "scram_sha256_proof" => "lu_scram_sha256_proof({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]})"
+        "sha256_hex" => "lu_sha256_hex({cs[0]})"
+        "hmac_sha256_hex" => "lu_hmac_sha256_hex({cs[0]}, {cs[1]})"
+        "hmac_sha256_b64url" => "lu_hmac_sha256_b64url({cs[0]}, {cs[1]})"
+        "random_hex" => "lu_random_hex({cs[0]})"
+        "b64_encode" => "lu_b64_encode({cs[0]})"
+        "b64url_encode" => "lu_b64url_encode({cs[0]})"
+        "b64_decode" => "lu_b64_decode_any({cs[0]})"
+        "ct_eq" => "lu_ct_eq({cs[0]}, {cs[1]})"
+        "math_sqrt" => "lu_math_sqrt({cs[0]})"
+        "math_pow" => "lu_math_pow({cs[0]}, {cs[1]})"
+        "math_sin" => "lu_math_sin({cs[0]})"
+        "math_cos" => "lu_math_cos({cs[0]})"
+        "math_tan" => "lu_math_tan({cs[0]})"
+        "math_atan2" => "lu_math_atan2({cs[0]}, {cs[1]})"
+        "math_exp" => "lu_math_exp({cs[0]})"
+        "math_log" => "lu_math_log({cs[0]})"
+        "math_log10" => "lu_math_log10({cs[0]})"
+        "math_floor" => "lu_math_floor({cs[0]})"
+        "math_ceil" => "lu_math_ceil({cs[0]})"
+        "math_round" => "lu_math_round({cs[0]})"
+        "aws_sigv4_sign" => "lu_aws_sigv4_sign({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]})"
+        "sqlite_close" => "lu_sqlite_close({cs[0]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
         "percent_decode" => "lu_percent_decode({cs[0]})"

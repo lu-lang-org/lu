@@ -1,0 +1,43 @@
+// js: no, native crypto primitives
+import "std/crypto"
+import "std/time"
+
+fn main() -> ! {
+    // 1. SHA-256 & HMAC-SHA-256 (standard RFC test vectors)
+    let h_sha = crypto.sha256_hex("abc")
+    let h_mac = crypto.hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog")
+    let h_md5 = crypto.md5_hex("abc")
+    print("sha256={h_sha}")
+    print("hmac={h_mac}")
+    print("md5={h_md5}")
+
+    // 2. Base64 roundtrip + constant-time equality + CSPRNG
+    let enc = crypto.base64_encode("hello lu 2027")
+    let dec = crypto.base64_decode(enc)
+    let eq_same = crypto.constant_time_eq("secret", "secret")
+    let eq_diff = crypto.constant_time_eq("secret", "secrex")
+    let rlen = crypto.random_hex(16).len()
+    print("b64={enc} dec={dec}")
+    print("ct_eq_same={eq_same} diff={eq_diff}")
+    print("rand_len={rlen}")
+
+    // 3. HS256 JWT sign, verify, and tamper rejection
+    let payload = "\{\"sub\":\"u1\",\"role\":\"admin\"\}"
+    let tok = crypto.jwt_sign_hs256(payload, "super-secret-key")
+    let j_ok = crypto.jwt_verify_hs256(tok, "super-secret-key") ?? "invalid"
+    let j_bad = crypto.jwt_verify_hs256(tok, "wrong-key") ?? "rejected"
+    print("jwt_ok={j_ok}")
+    print("jwt_bad={j_bad}")
+
+    // 4. ISO-8601 UTC formatting & parsing
+    let epoch = time.parse_iso("2026-12-22T07:30:15.250Z")?
+    let rt = time.format_iso(epoch)
+    let tz_epoch = time.parse_iso("2026-12-22T09:30:15.250+02:00")?
+    let tz_eq = epoch == tz_epoch
+    let unix_pos = time.unix_ms() > 1700000000000
+    let ns_pos = time.now_ns() > 0
+    print("iso_rt={rt}")
+    print("tz_eq={tz_eq}")
+    print("unix_pos={unix_pos}")
+    print("ns_pos={ns_pos}")
+}

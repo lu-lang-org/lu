@@ -1244,6 +1244,46 @@ fn (o: mut Owner) declare_binding(name: str, span: Span, scrutinee: Scrutinee) {
     }
 }
 
+/// Whether a value of type `t` has a tuple or a fixed-size array in it.
+fn holds_fixed(info: Info, t: Ty, seen: mut map[str]bool) -> bool {
+    var parts: []Ty = []
+    match t {
+        Array(len, item) => {
+            return true
+        }
+        Tuple(items) => {
+            return true
+        }
+        Optional(inner) => {
+            parts = [inner.clone()]
+        }
+        Untrusted(inner) => {
+            parts = [inner.clone()]
+        }
+        Result(value, err) => {
+            parts = [value.clone(), err.clone()]
+        }
+        Struct(name, args) => {
+            if seen.has(name) {
+                return false
+            }
+            seen.set(name, true)
+            if let s = info.structs.get(name) {
+                for f in s.fields {
+                    parts.push(f.ty.clone())
+                }
+            }
+        }
+        _ => {}
+    }
+    for part in parts {
+        if holds_fixed(info, part, mut seen) {
+            return true
+        }
+    }
+    return false
+}
+
 fn access_is(a: Access, b: Access) -> bool {
     return access_code(a) == access_code(b)
 }
@@ -1322,8 +1362,15 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     if o.is_copy(ty) {
         // A copy of a value with heap data is owned by its new place: it
         // needs a duplicate.
-        if o.recording && needs_dup(o.info, ty) {
-            o.sites.set(e.id, MoveSite{ at: e.span.start, dups: [Place{ key: key, name: root, path: path.clone() }] })
+        if o.recording {
+            var seen: map[str]bool = {}
+            var site = MoveSite{ at: e.span.start, copied: holds_fixed(o.info, ty, mut seen) }
+            if needs_dup(o.info, ty) {
+                site.dups = [Place{ key: key, name: root, path: path.clone() }]
+            }
+            if site.copied || site.dups.len() > 0 {
+                o.sites.set(e.id, site)
+            }
         }
         return
     }

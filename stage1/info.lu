@@ -260,6 +260,9 @@ struct MoveSite {
     dups: []Place
     /// For a `spawn`: what the task takes.
     captures: []TaskCapture
+    /// A copy-type place with a tuple or a fixed-size array in it used where a
+    /// value is owned: JavaScript, where those are references, copies it.
+    copied: bool
 }
 
 /// The built-ins that convert values to and from JSON.

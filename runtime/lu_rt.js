@@ -470,15 +470,6 @@ function $set_at(a, i, v, site) {
     a[i] = v;
 }
 
-// Fixed-size arrays and tuples are values: changing an item makes a new one,
-// so two places never share a change.
-function $with(a, i, v, site) {
-    if (i < 0 || i >= a.length) $index_panic(i, a.length, site);
-    const out = a.slice();
-    out[i] = v;
-    return out;
-}
-
 const $OK = { ok: true, v: undefined };
 
 function $ok(v) {

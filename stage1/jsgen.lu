@@ -41,8 +41,8 @@ struct JsTry {
 
 /// A step of a place: a field (`name`) or an item of a list, a fixed-size
 /// array or a tuple (`name` is its index, a stable expression, and `site` is
-/// for panics). With `by_copy` (a copy struct, an array, a tuple) the value
-/// is changed by copying it.
+/// for panics). With `by_copy` (a copy struct) the value is changed by
+/// copying it.
 struct JsStep {
     is_index: bool
     name: str
@@ -624,6 +624,11 @@ fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
         Struct(name, args) => {
             if let s = g.info.structs.get(name) {
                 m = !s.is_copy
+                for f in s.fields {
+                    if !m && g.mutable_in(f.ty, mut visiting) {
+                        m = true
+                    }
+                }
             }
         }
         Enum(name, args) => {
@@ -640,16 +645,12 @@ fn (g: mut JsGen) mutable_in(t: Ty, visiting: mut []Ty) -> bool {
         Optional(inner) => {
             m = g.mutable_in(inner, mut visiting)
         }
-        // Changed by copying, so only what they hold can be shared.
+        // Values in Lu, references here: copied where the language copies.
         Array(len, item) => {
-            m = g.mutable_in(item, mut visiting)
+            m = true
         }
         Tuple(items) => {
-            for it in items {
-                if !m && g.mutable_in(it, mut visiting) {
-                    m = true
-                }
-            }
+            m = true
         }
         Untrusted(inner) => {
             m = g.mutable_in(inner, mut visiting)
@@ -1045,7 +1046,6 @@ fn (g: mut JsGen) place(e: Expr) -> JsPlace {
                         }
                     }
                     Tuple(items) => {
-                        by_copy = true
                         is_item = true
                     }
                     _ => {}
@@ -1060,8 +1060,7 @@ fn (g: mut JsGen) place(e: Expr) -> JsPlace {
             let i0 = g.expr(index)
             let i = g.temp(i0)
             let site = g.site(e.span.start)
-            let by_copy = is_array(untrusted_inner(g.info.ty(base)))
-            p.steps.push(JsStep{ is_index: true, name: i, by_copy: by_copy, site: site })
+            p.steps.push(JsStep{ is_index: true, name: i, site: site })
             return p
         }
         _ => {}
@@ -1086,8 +1085,8 @@ fn (g: JsGen) read_place(p: JsPlace) -> str {
     return js_read_steps(p.root, p.steps, p.steps.len())
 }
 
-/// Stores a value in a place. A copy struct, an array or a tuple gets a new
-/// value with that part changed, stored in its own place.
+/// Stores a value in a place. A copy struct gets a new object with the
+/// field changed, stored in its own place.
 fn (g: mut JsGen) write_place(p: JsPlace, value: str) {
     var v = value
     var n = p.steps.len()
@@ -1102,7 +1101,7 @@ fn (g: mut JsGen) write_place(p: JsPlace, value: str) {
             }
             return
         }
-        v = if step.is_index { "$with({base}, {step.name}, {v}, {step.site})" } else { "(\{ ...{base}, {step.name}: {v} \})" }
+        v = "(\{ ...{base}, {step.name}: {v} \})"
         n -= 1
     }
     g.line("{p.root} = {v};")
@@ -1197,33 +1196,9 @@ fn (g: mut JsGen) for_stmt(kind: ForKind, body: Block) {
                 g.line("\}")
                 return
             }
-            let i = g.fresh("t")
-            if mutable && is_array(untrusted_inner(g.info.ty(iter))) {
-                // An array is changed by copying it, so its item is written
-                // back into the place, not into the value the loop reads.
-                var item = g.place(iter)
-                let array = g.read_place(item)
-                item.steps.push(JsStep{ is_index: true, name: i, by_copy: true, site: "\"\"" })
-                g.line("for (let {i} = 0; {i} < {array}.length; {i}++) \{")
-                g.scopes.push({})
-                let x = g.declare(name, false)
-                let read = g.read_place(item)
-                g.line("    let {x} = {read};")
-                g.line("    try \{")
-                g.indent += 1
-                g.block(body)
-                g.indent -= 1
-                g.line("    \} finally \{")
-                g.indent += 1
-                g.write_place(item, x)
-                g.indent -= 1
-                g.line("    \}")
-                g.scopes.pop()
-                g.line("\}")
-                return
-            }
             let l0 = g.expr(iter)
             let list = g.temp(l0)
+            let i = g.fresh("t")
             g.line("for (let {i} = 0; {i} < {list}.length; {i}++) \{")
             g.scopes.push({})
             let x = g.declare(name, false)
@@ -1344,7 +1319,13 @@ fn (g: mut JsGen) after_call(call: str, writes: []JsWrite, ret: Ty) -> str {
 }
 
 fn (g: mut JsGen) expr(e: Expr) -> str {
-    let js = g.raw_expr(e)
+    var js = g.raw_expr(e)
+    if let site = g.info.moves.get(e.id) {
+        if site.copied {
+            let value = g.clone_of(g.info.ty(e), js)
+            js = value
+        }
+    }
     if let coercion = g.info.coercions.get(e.id) {
         match coercion {
             Untrusted(target) => {
@@ -1392,7 +1373,9 @@ fn (g: mut JsGen) expr(e: Expr) -> str {
         let source = g.info.ty(e)
         let vt = js_vtable_name(name, source)
         g.vtables.set(vt, JsVtable{ iface: name, source: source.clone() })
-        let boxed = "(\{ d: {js}, vt: {vt} \})"
+        // The box owns its value: a copy type is a copy of what was given.
+        let held = if g.info.is_copy(source) { g.clone_of(source, js) } else { js }
+        let boxed = "(\{ d: {held}, vt: {vt} \})"
         return match coercion {
             DynOk(t) => "$ok({boxed})"
             DynErr(t) => "$fail({boxed})"
@@ -1962,7 +1945,9 @@ fn (g: mut JsGen) closure(e: Expr, c: Closure) -> str {
             captured.set(name, outer)
         } else {
             let v = outer.value()
-            let value = if info.task { v } else { g.clone_of(info.captures[i].ty, v) }
+            // A task takes what moves; a copy type it gets its own copy of.
+            let cap_ty = info.captures[i].ty.clone()
+            let value = if info.task && !g.info.is_copy(cap_ty) { v } else { g.clone_of(cap_ty, v) }
             let duplicate = g.fresh("t")
             g.line("const {duplicate} = {value};")
             captured.set(name, JsLocal{ js: duplicate, boxed: false })

@@ -2011,8 +2011,12 @@ fn (c: mut Checker) check_stmt_expr(e: Expr, strict: bool) {
         Scope(body) => {
             c.check_value(e, none)
         }
+        // As a statement it is a block: it needs no value at its end.
         Unsafe(body) => {
-            c.check_value(e, none)
+            c.in_unsafe += 1
+            c.check_block(body)
+            c.in_unsafe -= 1
+            let none_ty = c.record(e, Ty.Unit)
         }
         Call(callee, callee_span, type_args, args) => {
             c.check_call_stmt(e, strict)

@@ -2686,7 +2686,9 @@ fn struct_lit_expr(g: mut Gen, name: str, fields: []FieldInit) -> str {
 
 fn index_expr(g: mut Gen, e: Expr, base: Expr, index: Expr, line: int, hold_root: bool) -> str {
     let list = c_type(g.info.ty(base))
-    let temp_base = owned_rvalue(g.info, base)
+    // A list made on the spot, or one that is a field or item of such a value
+    // (`make().list[0]`): it dies with the statement.
+    let temp_base = owned_rvalue(g.info, base) || (!hold_root && temp_root(g.info, base))
     let seq = g.sequenced([base.clone(), index.clone()], [hold_root || temp_base, hold_root])
     let item_c = "{list}_get({seq.cs[0]}, {seq.cs[1]}, {line})"
     if temp_base && !hold_root {
@@ -4316,7 +4318,9 @@ fn (g: mut Gen) match_chain(e: Expr, tmp: ?str) {
     match e.kind {
         Match(scrutinee, arms) => {
             let scrut_ty = g.info.ty(scrutinee)
-            let scrut_c = g.expr(scrutinee)
+            // A field or item of a temporary that is only counted (`make().name`) is
+            // read where it is: the temporary dies with the statement.
+            let scrut_c = if !owned_rvalue(g.info, scrutinee) && g.info.is_copy(scrut_ty) { g.borrowed(scrutinee) } else { g.expr(scrutinee) }
             let s = g.fresh("t_scrut")
             g.line("{c_type(scrut_ty)} {s} = {scrut_c};")
             // The arms own what a temporary scrutinee holds.

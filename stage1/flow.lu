@@ -540,6 +540,7 @@ fn (c: Checker) expr_diverges(e: Expr) -> bool {
             c.info.module_calls.has(e.id) && is_os && method == "exit"
         }
         TryCatch(body, binding, handler) => c.block_diverges(body) && c.block_diverges(handler)
+        Unsafe(body) => c.block_diverges(body)
         If(binding, cond, then, otherwise) => {
             var both = false
             if let o = otherwise {

@@ -95,6 +95,30 @@ fn wasm_refuses_a_c_function_it_cannot_link() {
     }
 }
 
+/// Values narrower than 32 bits cross to C and back as the C ABI says, through
+/// both native backends. The C side is `fixtures/ffi_abi.c`.
+#[test]
+fn ffi_passes_narrow_values_as_c_does() {
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let dir = std::env::temp_dir().join(format!("lu-ffi-abi-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (object, library) = (dir.join("ffi_abi.o"), dir.join("libffi_abi.a"));
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    assert!(Command::new(cc).args(["-O2", "-c"]).arg(fixtures.join("ffi_abi.c")).arg("-o").arg(&object).status().unwrap().success());
+    assert!(Command::new("ar").arg("rcs").arg(&library).arg(&object).status().unwrap().success());
+    let expected = "-1\n-56\n44\n-5536\n4464\n1\n1\n-1\n255\n-1\ntrue\nfalse\n";
+    let mut backends = vec![None];
+    match common::llvm_unavailable() {
+        Some(why) => eprintln!("note: {why}; the FFI ABI case did not run through LLVM"),
+        None => backends.push(Some("--llvm")),
+    }
+    for backend in backends {
+        let out = Command::new(common::lu()).arg("run").args(backend).arg(fixtures.join("ffi_abi.lu")).env("LU_CFLAGS", &library).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{backend:?}:\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every program that does not say `// llvm: no, <reason>` also runs through
 /// the LLVM backend (`lu run --llvm`) with the same results. Each slice of
 /// M14b removes some of those headers.

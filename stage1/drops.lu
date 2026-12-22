@@ -718,12 +718,25 @@ fn owned_rvalue(info: Info, e: Expr) -> bool {
         Binary(op, left, right) => (op == "+" && is_str(info.ty(left))) || (op == "??" && qq_owned(info, left, right))
         // A value that comes out of a branch is new when every branch gives
         // a new value.
-        If(binding, cond, then, otherwise) => block_owned(info, then) && else_owned(info, otherwise)
-        Match(scrutinee, arms) => arms_owned(info, arms)
-        TryCatch(body, binding, handler) => block_owned(info, body) && block_owned(info, handler)
-        Unsafe(body) => block_owned(info, body)
+        If(binding, cond, then, otherwise) => counted_branch(info, e) || (block_owned(info, then) && else_owned(info, otherwise))
+        Match(scrutinee, arms) => counted_branch(info, e) || arms_owned(info, arms)
+        TryCatch(body, binding, handler) => counted_branch(info, e) || (block_owned(info, body) && block_owned(info, handler))
+        Unsafe(body) => counted_branch(info, e) || block_owned(info, body)
         _ => false
     }
+}
+
+/// Whether a branch (`if`, `match`, `try`, `unsafe`) gives a value of which a
+/// copy is only counted (a `str`, not a list): the last expression of every
+/// branch is then taken, whoever reads the result, so the result is always a
+/// new value. (A function value is left out: a borrowed one cannot be copied.)
+fn counted_branch(info: Info, e: Expr) -> bool {
+    let t = info.ty(e)
+    let is_fn = match t {
+        Fn(params, ret) => true
+        _ => false
+    }
+    return !is_fn && info.is_copy(t) && needs_drop(info, t)
 }
 
 /// Whether a block yields a new owned value: its last expression is one, or it
@@ -736,7 +749,7 @@ fn block_owned(info: Info, b: Block) -> bool {
         return true
     }
     return match b.stmts[b.stmts.len() - 1] {
-        Expr(x) => owned_or_inert(info, x)
+        Expr(x) => owned_or_inert(info, x) || taken_field(info, x)
         _ => false
     }
 }
@@ -760,7 +773,7 @@ fn owned_or_inert(info: Info, e: Expr) -> bool {
 
 fn body_owned(info: Info, body: ArmBody) -> bool {
     return match body {
-        Expr(x) => owned_or_inert(info, x)
+        Expr(x) => owned_or_inert(info, x) || taken_field(info, x)
         Block(b) => block_owned(info, b)
     }
 }

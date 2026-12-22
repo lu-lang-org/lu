@@ -1754,7 +1754,7 @@ fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> s
             arg_parts.push("ptr {cs}")
             cstrs.push(cs)
         } else {
-            arg_parts.push("{ll_ext_ty(pt)} {values[i]}")
+            arg_parts.push("{ll_ext_param(pt)} {values[i]}")
         }
     }
     let rty = ll_ext_ty(sig.ret)
@@ -1763,7 +1763,7 @@ fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> s
         g.ins("call void @{callee}({arg_parts.join(", ")})")
     } else {
         res = g.fresh()
-        g.ins("{res} = call {rty} @{callee}({arg_parts.join(", ")})")
+        g.ins("{res} = call {ll_ext_ret(sig.ret)} @{callee}({arg_parts.join(", ")})")
     }
     // Copied before the arguments die: C may return a pointer into one.
     var out = res

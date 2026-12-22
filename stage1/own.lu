@@ -762,15 +762,16 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
             o.state = join_states(before, o.take_state())
         }
         TryCatch(body, binding, handler) => {
+            let taken = consume || counted_branch(o.info, e)
             o.tries.push(dead_state())
-            o.value_block(body, consume)
+            o.value_block(body, taken)
             let body_end = o.take_state()
             o.state = o.tries.pop() ?? dead_state()
             o.scopes.push({})
             if binding.name != "_" {
                 o.declare(binding.name, binding.span.start, o.local_ty(binding.span), Access.Owned)
             }
-            o.value_block(handler, consume)
+            o.value_block(handler, taken)
             o.scopes.pop()
             o.state = join_states(body_end, o.take_state())
         }
@@ -814,17 +815,18 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                 o.check_destructure(cond, scrutinee, b.name, b.span)
                 o.declare_binding(b.name, b.span, scrutinee)
             }
-            o.value_block(then, consume)
+            let taken = consume || counted_branch(o.info, e)
+            o.value_block(then, taken)
             o.scopes.pop()
             let then_end = o.take_state()
             o.state = after_cond
             if let other = otherwise {
                 match other {
                     Block(b) => {
-                        o.value_block(b, consume)
+                        o.value_block(b, taken)
                     }
                     If(x) => {
-                        o.expr(x, consume)
+                        o.expr(x, taken)
                     }
                 }
             }
@@ -853,12 +855,13 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                     }
                     _ => {}
                 }
+                let taken = consume || counted_branch(o.info, e)
                 match arm.body {
                     Expr(x) => {
-                        o.expr(x, consume)
+                        o.expr(x, taken)
                     }
                     Block(b) => {
-                        o.value_block(b, consume)
+                        o.value_block(b, taken)
                     }
                 }
                 o.scopes.pop()
@@ -891,7 +894,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         }
         // Its value is the last expression's, taken like a branch's.
         Unsafe(body) => {
-            o.value_block(body, consume)
+            o.value_block(body, consume || counted_branch(o.info, e))
         }
         Select(arms) => {
             // Every channel and value is evaluated first; a value to send may

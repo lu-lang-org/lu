@@ -35,9 +35,10 @@ function ensureLuBinary() {
     return process.env.LU_BIN;
   }
   const tmpBin = path.join(os.tmpdir(), process.platform === 'win32' ? 'lu_docs.exe' : 'lu_docs');
-  if (!fs.existsSync(tmpBin)) {
+  const seed = path.join(REPO_ROOT, 'bootstrap', 'lu.c');
+  const stale = !fs.existsSync(tmpBin) || fs.statSync(seed).mtimeMs > fs.statSync(tmpBin).mtimeMs;
+  if (stale) {
     const cc = process.env.CC || 'cc';
-    const seed = path.join(REPO_ROOT, 'bootstrap', 'lu.c');
     console.log(`[docs] Compiling bootstrap/lu.c with ${cc}...`);
     execFileSync(cc, ['-std=gnu11', '-O1', '-pthread', '-w', seed, '-lm', '-o', tmpBin], {
       stdio: 'inherit',

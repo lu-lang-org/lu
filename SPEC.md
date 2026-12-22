@@ -97,6 +97,17 @@ test    try     catch
 
 Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrapping arithmetic is explicit: `a.wrapping_add(b)`.
 
+A number literal, and arithmetic of literals, takes the number type its context wants, also through `?T` and `T!`: `let m: ?u8 = 5`, `let z: u8 = 1 + 2`, `z * (1 + 2)`. Each literal and each intermediate result of the arithmetic must fit the type, as if it ran at that width, and a float literal too large (or too small) for its type is an error. An integer literal is never a float.
+
+Conversions are explicit too, with `as`, and mean the same on every backend:
+
+- **Integer to integer** (also from `rune` and `bool`) never fails: it keeps the low bits of the value, so `300 as u8` is `44`, `200 as i8` is `-56` and `-1 as u32` is `4294967295`.
+- **Float to integer** truncates toward zero (`-0.9 as u8` is `0`). NaN, an infinity and a value whose integer part does not fit the type **panic** (`cast of NaN, infinity or an out-of-range value to ...`).
+- **Integer to `rune`** accepts only Unicode scalar values (0 to `0x10FFFF`, without the surrogates `0xD800` to `0xDFFF`), as `chr` does, and panics otherwise (`as rune: not a Unicode code point`).
+- When the compiler can see that the value of one of the last two cannot be converted (literals and constants, and for a float also `+ - * /` of them, computed in the type of the value), it is a compile error instead.
+
+In JavaScript a 64-bit result past ±(2^53 − 1) panics with `integer overflow` (§11, "The browser").
+
 ### Composite types
 
 | Syntax | Description |
@@ -157,12 +168,17 @@ A list cannot be modified while a `for` loop iterates over it.
 | `trim()` | `str` | Removes ASCII whitespace at both ends. |
 | `repeat(n)` | `str` | |
 | `parse_int()` | `?int` | Decimal, with an optional `-`. |
+| `parse_float()` | `?f64` | Decimal: `[+-]`, digits with an optional `.` (`1.`, `.5`), an optional exponent. |
+
+`parse_float` accepts the same texts on every backend, at most 128 bytes long: no spaces, no hexadecimal (`0x1p3`), no `inf` or `nan`. It gives `none` for a number too large for an `f64`, and for a nonzero one too small to be told from zero (`1e-400`).
+
+A float is printed (interpolation, `print`, JSON) as the `%.15g` of C writes it (`%.7g` for an `f32`), on every backend: at most that many significant digits and no trailing zeros, with an exponent below `0.0001` and from 10^15 up (`1e-05`, `1e+15`), `NaN`, `Inf`, `-Inf`, and `-0` as `0`.
 
 `chr(code)` returns the one-character string for a Unicode code point.
 
 ### Maps
 
-`map[K]V` is a hash map with `int` or `str` keys. It remembers insertion order, so iterating over its keys is deterministic.
+`map[K]V` is a hash map with `int` or `str` keys (no other type, the sized integers and `rune` included: write `id as int`). It remembers insertion order, so iterating over its keys is deterministic.
 
 ```lu
 var ages: map[str]int = {"ana": 31, "bo": 25}
@@ -754,7 +770,7 @@ enum Tree[T] {
 | (none) | Moving, passing, storing and `clone()`. |
 | `Eq` | `==` and `!=`. |
 | `Ordered` | `Eq`, plus `<`, `<=`, `>`, `>=`. |
-| `Hash` | `Eq`, plus being a map key. |
+| `Hash` | `Eq`, plus being a map key: only `int` and `str` meet it. |
 | `Clone` | `clone()` (every type has it; the bound only documents intent). |
 
 Identifiers containing `__` are reserved for the compiler.
@@ -2580,7 +2596,7 @@ fn browser() -> ! {
 
 - **Building.** `lu build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `lu build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `lu run --js app.lu` runs it with Node, and `lu emit-js` prints it.
 - **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: a type with a `drop` method (JavaScript has no deterministic destruction), and in the browser no `std/fs`, `os.run`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
-- **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int` is exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow`, and a larger literal is a compile error.
+- **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int`, `uint`, `i64` and `u64` are exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow` (of arithmetic, of an `as` cast and of `wrapping_add`, `wrapping_sub` and `wrapping_mul`, which are computed exactly first: `(0 as uint).wrapping_sub(1)` panics there), and a larger literal is a compile error. Text and data that hold a larger one are refused, not rounded: `parse_int` gives `none` and `from_json` an error.
 - **Tasks** run on one thread, each until it waits (a channel, `select`, `wait`, `time.sleep`, a `Mutex` or I/O): `time.sleep(0)` lets the others run, and a task that never waits keeps them waiting. Channels, `select`, `scope` and deadlock detection behave as in native code. Recursion is limited by the JavaScript engine's stack (about 10,000 calls in Node).
 - **I/O.** `http.get` and `http.post` use `fetch` (a URL may be relative to the page), `http.connect_ws` and `http.events` the browser's connections. Redirects are not followed, on either side. `print` and `io.eprint` write to the console. In the browser, `os.args()` is empty, `os.env` gives `none`, `io.read_line()` gives `none`, and `os.exit` stops the program. Capabilities are checked as in native code.
 
@@ -2689,6 +2705,9 @@ Built today: `run`, `build`, `check`, `test`, `fmt`, `caps`, `emit-c`, `emit-js`
 ```
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
+
+- **Nesting.** Code may nest at most 4000 levels deep (parentheses, blocks, types; each operator of a chain, `.method()` of a chain and `else if` adds one). Deeper is a compile error, not a crash of the compiler.
+- **The stack of `main`.** A program may declare `const LU_MAIN_STACK_MB = n` to run `main` with a stack of `n` MiB (native builds; on a thread of its own, with a smaller stack if that much cannot be reserved). The compiler does, since its passes recurse along the source.
 
 #### Testing
 

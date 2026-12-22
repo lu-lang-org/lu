@@ -1,0 +1,37 @@
+// js: no, uses 64-bit integers
+// The edges of the 64-bit casts, whose limits are not all floats.
+fn f(x: f64) -> f64 {
+    return x
+}
+
+fn n(x: int) -> int {
+    return x
+}
+
+fn show(name: str, r: int!) {
+    let v = r or err {
+        let parts = err.message().split(" (at ")
+        print("{name}: {parts[0]}")
+        return
+    }
+    print("{name}: {v}")
+}
+
+fn main() {
+    // The largest floats below 2^63 and 2^64, and -2^63 itself.
+    print("{f(9223372036854774784.0) as int} {f(-9223372036854775808.0) as int}")
+    print("{f(9223372036854775808.0) as u64} {f(18446744073709549568.0) as uint}")
+    print("{n(-1) as uint} {(n(-1) as uint) as int} {n(-1) as u64}")
+    let high = spawn {
+        return f(9223372036854775808.0) as int
+    }
+    show("2^63 as int", high.join())
+    let low = spawn {
+        return f(-9223372036854777856.0) as int
+    }
+    show("below -2^63 as int", low.join())
+    let huge = spawn {
+        return (f(18446744073709551616.0) as u64) as int
+    }
+    show("2^64 as u64", huge.join())
+}

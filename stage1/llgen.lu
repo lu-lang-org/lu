@@ -384,7 +384,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push("!llvm.dbg.cu = !\{!{g.cu}\}\n")
     ir.push("!llvm.module.flags = !\{!{version}, !{dwarf}\}\n")
     ir.push(g.meta.lines.join(""))
-    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script, g.unwind) }
+    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script, g.unwind, main_stack_mb(program)) }
 }
 
 // ----------------------------------------------------------------- output

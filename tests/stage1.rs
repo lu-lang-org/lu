@@ -581,6 +581,75 @@ fn driver_builds_and_runs() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// Long chains compile and run on every backend this machine has, and nesting
+/// past the limit is a compile error, not a crash of the compiler.
+#[test]
+fn deep_nesting_is_compiled_or_refused() {
+    let dir = scratch("deep");
+    let chain = |item: &str, op: &str, n: usize| vec![item; n].join(op);
+    let else_ifs: String = (0..1180).map(|i| format!(" else if n == {i} {{\n        print({i})\n    }}")).collect();
+    let long = format!(
+        "fn main() {{\n    let n = 1\n    let t = true\n    let s = \"a\"\n    print({plus})\n    print({and})\n    print(({cat}).len())\n    if n == -1 {{\n        print(0)\n    }}{else_ifs}\n{open}    print(n)\n{close}}}\n",
+        plus = chain("n", " + ", 1500),
+        and = chain("t", " && ", 1500),
+        cat = chain("s", " + ", 1500),
+        open = "    if n == 1 {\n".repeat(820),
+        close = "    }\n".repeat(820),
+    );
+    let program = dir.join("long.lu");
+    std::fs::write(&program, long).unwrap();
+    let mut targets: Vec<&[&str]> = vec![&[], &["--js"]];
+    if common::llvm_unavailable().is_none() {
+        targets.push(&["--llvm"]);
+    }
+    let mut failures = Vec::new();
+    for target in targets {
+        let out = Command::new(lu()).arg("run").args(target).arg(&program).output().unwrap();
+        if !out.status.success() || out.stdout != b"1500\ntrue\n1500\n1\n1\n" {
+            failures.push(format!("lu run {target:?}: {:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr)));
+        }
+    }
+    for (name, expr) in [("plus", chain("1", " + ", 100_000)), ("parens", format!("{}1{}", "(".repeat(100_000), ")".repeat(100_000))), ("not", format!("{}true", "!".repeat(100_000)))] {
+        let program = dir.join(format!("{name}.lu"));
+        std::fs::write(&program, format!("fn main() {{\n    let x = {expr}\n}}\n")).unwrap();
+        let out = Command::new(lu()).arg("check").arg(&program).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.code() != Some(1) || !stderr.contains("levels deep") {
+            failures.push(format!("lu check {name}: {:?}\n{stderr}", out.status.code()));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// The C of a long chain of strings built by calls takes time in proportion to
+/// its length. Four times the terms may take twelve times as long, which leaves
+/// room for a busy machine; a quadratic emitter takes sixteen, and the cubic one
+/// this guards against took sixty-four.
+#[test]
+fn long_chains_are_emitted_in_linear_time() {
+    let dir = scratch("chain-time");
+    let time = |terms: usize| {
+        let program = dir.join(format!("chain{terms}.lu"));
+        let chain = vec!["f()"; terms].join(" + ");
+        std::fs::write(&program, format!("fn f() -> str {{\n    return \"a\"\n}}\n\nfn main() {{\n    let s = {chain}\n    print(s.len())\n}}\n")).unwrap();
+        // The best of three, so that a pause in one run does not count.
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let out = Command::new(lu()).arg("emit-c").arg(&program).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let short = time(300).max(std::time::Duration::from_millis(100));
+    let long = time(1200);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(long < short * 12, "300 terms: {short:?}, 1200 terms: {long:?}");
+}
+
 /// `lu test`: which modules a path names, the options, exit codes, errors as
 /// JSON, and what the other commands do with tests (leave them out).
 #[test]

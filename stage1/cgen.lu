@@ -879,9 +879,15 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         }
     }
 
-    g.line("int main(int argc, char **argv) \{")
-    g.line("    lu_argc = argc;")
-    g.line("    lu_argv = argv;")
+    // With `LU_MAIN_STACK_MB`, the body of `main` runs on a stack of that size.
+    let stack_mb = main_stack_mb(program)
+    if stack_mb > 0 {
+        g.line("static int lu_program(void) \{")
+    } else {
+        g.line("int main(int argc, char **argv) \{")
+        g.line("    lu_argc = argc;")
+        g.line("    lu_argv = argv;")
+    }
     // A `main` with a `uses` clause runs within its capabilities.
     let main_fn = "lu_fn_{g.info.main_entry()}"
     if g.info.main_fallible {
@@ -903,6 +909,34 @@ fn (g: mut Gen) program(program: Program, paths: []str, runtime: str, script: st
         g.line("    return 0;")
     }
     g.line("\}")
+    if stack_mb > 0 {
+        g.line("int main(int argc, char **argv) \{")
+        g.line("    lu_argc = argc;")
+        g.line("    lu_argv = argv;")
+        g.line("    return lu_main_on_stack(lu_program, {stack_mb});")
+        g.line("\}")
+    }
+}
+
+/// The value of the program's `const LU_MAIN_STACK_MB`, or 0.
+fn main_stack_mb(program: Program) -> int {
+    var mb = 0
+    for item in program.items {
+        match item {
+            Const(decl) => {
+                if decl.name == "LU_MAIN_STACK_MB" {
+                    match decl.value.kind {
+                        Int(value) => {
+                            mb = value
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return mb
 }
 
 /// The values behind task, mutex and shared handles, and the thread entry of
@@ -2473,6 +2507,14 @@ fn (g: mut Gen) raw_expr(e: Expr) -> str {
         }
         Cast(value, ty) => {
             let target = untrusted_inner(g.info.ty(e))
+            let source = untrusted_inner(g.info.ty(value))
+            if is_float(source) && is_any_int(target) {
+                return "lu_ftoi_{show(target)}({g.expr(value)}, {line})"
+            }
+            if is_any_int(source) && is_rune(target) {
+                // A negative value becomes a huge unsigned one: out of range too.
+                return "lu_to_rune((uint64_t)({g.expr(value)}), {line})"
+            }
             return "(({c_type(target)})({g.expr(value)}))"
         }
         Duration(ms) => {
@@ -3562,6 +3604,10 @@ fn (g: mut Gen) handle_with(recv_ty: Ty, result: Ty, cs: []str, line: int) -> st
 }
 
 fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
+    // Decided here once for the whole chain: what is below is not visited again.
+    if goes_on(op, left, FLAT_CHAIN) {
+        return g.flat_chain(op, left, right, line)
+    }
     if op == "&&" || op == "||" {
         // Short-circuit: the right operand must stay unevaluated.
         let lc = g.expr(left)
@@ -3601,6 +3647,112 @@ fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
         body = "({a} {op} {b})"
     }
     return wrap(seq.prelude, body)
+}
+
+/// From this many links on, a chain of operators is written as a list of
+/// statements: nested C that deep is more than the C compiler takes.
+const FLAT_CHAIN = 32
+
+/// Whether a chain of `op` goes on through a left operand with operator `other`.
+fn chains_with(op: str, other: str) -> bool {
+    if op == "&&" || op == "||" {
+        return other == op
+    }
+    return is_arithmetic(op) && is_arithmetic(other)
+}
+
+/// Whether at least `more` operators of the same chain are below `left`. It
+/// looks no further than that.
+fn goes_on(op: str, left: Expr, more: int) -> bool {
+    if more == 0 {
+        return true
+    }
+    match left.kind {
+        Binary(other, l, r) => {
+            if chains_with(op, other) {
+                return goes_on(op, l, more - 1)
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// Splits the chain of `op` in `e` into its first operand, which is returned,
+/// and the operators and operands after it, in order. Only the operands are
+/// copied: a copy of each link would copy the chain below it.
+fn chain_spine(op: str, e: Expr, ops: mut []str, operands: mut []Expr) -> Expr {
+    match e.kind {
+        Binary(other, l, r) => {
+            if chains_with(op, other) {
+                let first = chain_spine(op, l, mut ops, mut operands)
+                ops.push(other)
+                operands.push(r.clone())
+                return first
+            }
+        }
+        _ => {}
+    }
+    return e.clone()
+}
+
+/// `a + b + c + ...` (or a long `&&` or `||`) as one statement per operator,
+/// in the order the nested form evaluates.
+fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> str {
+    let ty = untrusted_inner(g.info.ty(left))
+    var ops: []str = []
+    var operands: []Expr = []
+    let first = chain_spine(op, left, mut ops, mut operands)
+    ops.push(op)
+    operands.push(right.clone())
+    let n = operands.len()
+    let acc = g.fresh("t_chain")
+    var parts: []str = []
+    if is_str(ty) {
+        // Whether an operand after each one may change what it was read from.
+        var later: []bool = []
+        var seen = false
+        for i in 0..n {
+            later.push(seen)
+            seen = seen || has_effects(operands[n - 1 - i])
+        }
+        parts.push("lu_str {acc}[{n + 1}];")
+        parts.push("{acc}[0] = {g.joined(first, seen)};")
+        for i in 0..n {
+            let c = g.joined(operands[i], later[n - 1 - i])
+            parts.push("{acc}[{i + 1}] = {c};")
+        }
+        parts.push("lu_str_join({n + 1}, {acc});")
+    } else {
+        let start = g.expr(first)
+        parts.push("{c_type(ty)} {acc} = {start};")
+        for i in 0..n {
+            let o = ops[i]
+            let c = g.expr(operands[i])
+            if o == "&&" || o == "||" {
+                parts.push("{acc} = {acc} {o} ({c});")
+            } else {
+                parts.push("{acc} = {c_arith(o, ty, acc, c, line)};")
+                if g.unwinds() && !is_float(ty) {
+                    parts.push(g.leave_if_panicking())
+                }
+            }
+        }
+        parts.push("{acc};")
+    }
+    return "(\{ {parts.join(" ")} \})"
+}
+
+/// An operand of a chain of strings, which is read when the whole chain has
+/// been evaluated. With `kept`, a string that is not a new one gets a reference
+/// of its own, so that what comes later cannot free it first.
+fn (g: mut Gen) joined(e: Expr, kept: bool) -> str {
+    let c = g.borrowed(e)
+    if !kept || owned_rvalue(g.info, e) {
+        return c
+    }
+    let t = g.info.final_ty(e)
+    return g.hold(dup_expr(g.info, t, c), t)
 }
 
 fn (g: Gen) as_str(e: Expr, c: str) -> str {

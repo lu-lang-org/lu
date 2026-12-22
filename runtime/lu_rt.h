@@ -586,6 +586,33 @@ static inline T lu_wmul_##sfx(T a, T b) { return (T)(a * b); }
 LU_DEF_SINT_OPS(i8, int8_t, uint8_t, INT8_MIN)
 LU_DEF_SINT_OPS(i16, int16_t, uint16_t, INT16_MIN)
 LU_DEF_SINT_OPS(i32, int32_t, uint32_t, INT32_MIN)
+/*
+ * `float as <int>`: truncates toward zero; NaN, infinity and a result outside
+ * the type panic (the C conversion would be undefined). The limits are tested
+ * on the double: `LO` and `HI` are exact, and `ABOVE` says whether `v == LO`
+ * is already too low (`MIN - 1`) or is the minimum itself (the 64-bit signed
+ * types, where `MIN - 1` is not representable).
+ */
+#define LU_DEF_FTOI(sfx, T, LO, ABOVE, HI, NAME) \
+static inline T lu_ftoi_##sfx(double v, int64_t line) { if (!((ABOVE ? v > (LO) : v >= (LO)) && v < (HI))) { lu_panic("cast of NaN, infinity or an out-of-range value to `" NAME "`", line); return 0; } return (T)v; }
+LU_DEF_FTOI(i8, int8_t, -129.0, 1, 128.0, "i8")
+LU_DEF_FTOI(i16, int16_t, -32769.0, 1, 32768.0, "i16")
+LU_DEF_FTOI(i32, int32_t, -2147483649.0, 1, 2147483648.0, "i32")
+LU_DEF_FTOI(int, int64_t, -9223372036854775808.0, 0, 9223372036854775808.0, "int")
+LU_DEF_FTOI(u8, uint8_t, -1.0, 1, 256.0, "u8")
+LU_DEF_FTOI(u16, uint16_t, -1.0, 1, 65536.0, "u16")
+LU_DEF_FTOI(u32, uint32_t, -1.0, 1, 4294967296.0, "u32")
+LU_DEF_FTOI(u64, uint64_t, -1.0, 1, 18446744073709551616.0, "u64")
+
+/* `int as rune`: a Unicode scalar value, as `chr`. */
+static inline uint32_t lu_to_rune(uint64_t code, int64_t line) {
+    if (code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)) {
+        lu_panic("as rune: not a Unicode code point", line);
+        return 0;
+    }
+    return (uint32_t)code;
+}
+
 static inline int64_t lu_wadd_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }
 static inline int64_t lu_wsub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 static inline int64_t lu_wmul_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a * (uint64_t)b); }
@@ -1018,12 +1045,28 @@ static lu_str lu_uint_to_str(uint64_t v) {
     return r;
 }
 
+/* `%.*g` of a finite number, without the trailing zero that the macOS libc
+ * keeps when rounding leaves one (`1.473270e+07`). Returns the length. */
+static int lu_fmt_g(char *out, size_t size, int digits, double v) {
+    int n = snprintf(out, size, "%.*g", digits, v);
+    char *point = memchr(out, '.', (size_t)n);
+    if (!point) return n;
+    char *exponent = memchr(out, 'e', (size_t)n);
+    char *end = exponent ? exponent : out + n;
+    char *kept = end;
+    while (kept > point + 1 && kept[-1] == '0') kept--;
+    if (kept == point + 1) kept = point;
+    if (kept == end) return n;
+    memmove(kept, end, (size_t)(out + n - end) + 1);
+    return n - (int)(end - kept);
+}
+
 static lu_str lu_f64_to_str(double v) {
     if (__builtin_isnan(v)) return LU_STR("NaN", 3);
     if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
     if (v == 0.0) v = 0.0;
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "%.15g", v);
+    int n = lu_fmt_g(tmp, sizeof tmp, 15, v);
     lu_str r = lu_str_new(n);
     memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
     return r;
@@ -1034,7 +1077,7 @@ static lu_str lu_f32_to_str(float v) {
     if (__builtin_isinf(v)) return v < 0 ? LU_STR("-Inf", 4) : LU_STR("Inf", 3);
     if (v == 0.0f) v = 0.0f;
     char tmp[64];
-    int n = snprintf(tmp, sizeof tmp, "%.7g", (double)v);
+    int n = lu_fmt_g(tmp, sizeof tmp, 7, (double)v);
     lu_str r = lu_str_new(n);
     memcpy((uint8_t *)r.ptr, tmp, (size_t)n);
     return r;
@@ -1191,16 +1234,36 @@ static bool lu_str_parse_int(lu_str s, int64_t *out) {
     return true;
 }
 
+/*
+ * A decimal number only: `[+-]? (digits [. digits] | . digits) [(e|E) [+-] digits]`,
+ * with no spaces, hexadecimal, `inf` or `nan` (which `strtod` would take, and
+ * differently on each platform). None too when it overflows, or when a nonzero
+ * number is so small that it is zero.
+ */
 static bool lu_str_parse_float(lu_str s, double *out) {
     if (s.len == 0 || s.len > 128) return false;
-    if (s.ptr[0] == ' ' || s.ptr[0] == '\t' || s.ptr[0] == '\n' || s.ptr[0] == '\r') return false;
     char tmp[130];
     memcpy(tmp, s.ptr, (size_t)s.len);
     tmp[s.len] = '\0';
-    char *end = NULL;
-    errno = 0;
-    double v = strtod(tmp, &end);
-    if (end != tmp + s.len || errno == ERANGE || __builtin_isnan(v) || __builtin_isinf(v)) return false;
+    int64_t i = 0;
+    int64_t digits = 0;
+    bool nonzero = false;
+    if (tmp[i] == '+' || tmp[i] == '-') i++;
+    for (; tmp[i] >= '0' && tmp[i] <= '9'; i++, digits++) nonzero = nonzero || tmp[i] != '0';
+    if (tmp[i] == '.') {
+        i++;
+        for (; tmp[i] >= '0' && tmp[i] <= '9'; i++, digits++) nonzero = nonzero || tmp[i] != '0';
+    }
+    if (digits == 0) return false;
+    if (tmp[i] == 'e' || tmp[i] == 'E') {
+        i++;
+        if (tmp[i] == '+' || tmp[i] == '-') i++;
+        if (!(tmp[i] >= '0' && tmp[i] <= '9')) return false;
+        while (tmp[i] >= '0' && tmp[i] <= '9') i++;
+    }
+    if (i != s.len) return false;
+    double v = strtod(tmp, NULL);
+    if (__builtin_isinf(v) || (v == 0.0 && nonzero)) return false;
     *out = v;
     return true;
 }
@@ -7096,7 +7159,7 @@ static void lu_jenc_f64(lu_buf *b, double v) {
     if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
     if (v == 0.0) v = 0.0;
     char num[64];
-    snprintf(num, sizeof num, "%.15g", v);
+    lu_fmt_g(num, sizeof num, 15, v);
     lu_buf_cstr(b, num);
 }
 
@@ -7104,7 +7167,7 @@ static void lu_jenc_f32(lu_buf *b, float v) {
     if (__builtin_isnan(v) || __builtin_isinf(v)) { lu_buf_cstr(b, "null"); return; }
     if (v == 0.0f) v = 0.0f;
     char num[64];
-    snprintf(num, sizeof num, "%.7g", (double)v);
+    lu_fmt_g(num, sizeof num, 7, (double)v);
     lu_buf_cstr(b, num);
 }
 
@@ -7271,6 +7334,26 @@ static bool lu_jdec_s(lu_jp *p, lu_str *out) {
     return true;
 }
 
+/* After the digits of an integer: `3.0` is accepted as 3; other fractions, and
+ * exponents, are not integers, and the error says which it found. */
+static bool lu_jp_whole(lu_jp *p) {
+    if (p->pos >= p->len) return true;
+    int64_t save = p->pos;
+    if (p->s[p->pos] == '.') {
+        p->pos++;
+        while (p->pos < p->len && p->s[p->pos] == '0') p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] >= '1' && p->s[p->pos] <= '9')) {
+            p->pos = save;
+            return lu_jp_fail(p, "expected an integer, found a fraction");
+        }
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos = save;
+        return lu_jp_fail(p, "expected an integer, found an exponent");
+    }
+    return true;
+}
+
 static bool lu_jdec_i(lu_jp *p, int64_t *out) {
     lu_jp_ws(p);
     int64_t start = p->pos;
@@ -7284,22 +7367,7 @@ static bool lu_jdec_i(lu_jp *p, int64_t *out) {
         v = v * 10 + (p->s[p->pos++] - '0');
         if (v > ((__int128)INT64_MAX + 1)) return lu_jp_fail(p, "integer too large");
     }
-    if (p->pos < p->len && (p->s[p->pos] == '.' || p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-        /* `3.0` is accepted as 3; other fractions are not integers. */
-        int64_t save = p->pos;
-        if (p->s[p->pos] == '.') {
-            p->pos++;
-            while (p->pos < p->len && p->s[p->pos] == '0') p->pos++;
-            if (p->pos < p->len && (p->s[p->pos] >= '1' && p->s[p->pos] <= '9')) {
-                p->pos = save;
-                return lu_jp_fail(p, "expected an integer, found a fraction");
-            }
-        }
-        if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
-            p->pos = save;
-            return lu_jp_fail(p, "expected an integer, found an exponent");
-        }
-    }
+    if (!lu_jp_whole(p)) return false;
     if (p->s[start] == '-') v = -v;
     if (v > INT64_MAX || v < INT64_MIN) return lu_jp_fail(p, "integer too large");
     *out = (int64_t)v;
@@ -7336,6 +7404,7 @@ static bool lu_jdec_u8(lu_jp *p, uint64_t *out) {
         v = v * 10 + (unsigned)(p->s[p->pos++] - '0');
         if (v > UINT64_MAX) { p->pos = start; return lu_jp_fail(p, "integer too large"); }
     }
+    if (!lu_jp_whole(p)) return false;
     *out = (uint64_t)v; return true;
 }
 static bool lu_jdec_u1(lu_jp *p, uint8_t *out) {
@@ -10119,6 +10188,56 @@ static bool lu_ws_recv_into(int64_t fd, bool mask_replies, bool allow_binary, bo
     return true;
 }
 #undef msg
+
+/* -------------------------------------------------------------- main stack */
+
+/*
+ * `const LU_MAIN_STACK_MB = n` in a program asks for `main` to run with a
+ * stack of n MiB (the compiler does: its passes recurse as deep as the source
+ * nests). The stack of the process's first thread cannot be grown portably, so
+ * `main` runs on a thread of its own. The memory is only reserved, and only
+ * what is used is committed; if it cannot be reserved, a smaller one is tried.
+ */
+#ifndef __wasm__
+#include <sys/resource.h>
+
+static int (*lu_main_body)(void);
+static void *lu_main_thread(void *code) { *(int *)code = lu_main_body(); return NULL; }
+
+/* The programs it starts (for the compiler, the C compiler) recurse too: they
+ * get the same limit, for their first thread, up to 64 MiB. */
+static void lu_raise_child_stack(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_STACK, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return;
+    rlim_t wanted = (rlim_t)64 << 20;
+    if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < wanted) wanted = limit.rlim_max;
+    if (limit.rlim_cur >= wanted) return;
+    limit.rlim_cur = wanted;
+    (void)setrlimit(RLIMIT_STACK, &limit);
+}
+#endif
+
+static inline int lu_main_on_stack(int (*body)(void), size_t megabytes) {
+#ifndef __wasm__
+    lu_main_body = body;
+    lu_raise_child_stack();
+    for (size_t mb = megabytes; mb >= 16; mb /= 2) {
+        pthread_attr_t attr;
+        pthread_t thread;
+        int code = 0;
+        if (pthread_attr_init(&attr) != 0) break;
+        bool started = pthread_attr_setstacksize(&attr, mb << 20) == 0 && pthread_create(&thread, &attr, lu_main_thread, &code) == 0;
+        pthread_attr_destroy(&attr);
+        if (started) {
+            pthread_join(thread, NULL);
+            return code;
+        }
+    }
+#else
+    (void)megabytes; /* the module's stack is set when it is linked */
+#endif
+    return body();
+}
 
 /* The message is in a buffer that is freed unless it is handed out. */
 static bool lu_ws_recv(int64_t fd, bool mask_replies, bool *some, lu_str *out, lu_error *err) {

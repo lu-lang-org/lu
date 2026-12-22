@@ -846,7 +846,7 @@ fn unwind_helpers() -> []str {
 /// wrappers the IR uses (`used`, by name) and `main`. `paths` are the source
 /// files, for the panic messages, and `script` the browser part of the program
 /// (what `http.script()` serves).
-fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool) -> str {
+fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool, stack_mb: int) -> str {
     var quoted: []str = []
     for p in paths {
         quoted.push("\"{c_string(p)}\"")
@@ -877,9 +877,7 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: b
         }
     }
     out.push("\nextern int lu_ll_main(void);\n")
-    out.push("int main(int argc, char **argv) \{\n")
-    out.push("    lu_argc = argc;\n")
-    out.push("    lu_argv = argv;\n")
+    out.push("static int lu_program(void) \{\n")
     if unwind {
         // A panic that nobody saw (a task nobody waited for) still fails the program.
         out.push("    int code = lu_ll_main();\n")
@@ -887,6 +885,15 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: b
         out.push("    return code;\n")
     } else {
         out.push("    return lu_ll_main();\n")
+    }
+    out.push("\}\n")
+    out.push("int main(int argc, char **argv) \{\n")
+    out.push("    lu_argc = argc;\n")
+    out.push("    lu_argv = argv;\n")
+    if stack_mb > 0 {
+        out.push("    return lu_main_on_stack(lu_program, {stack_mb});\n")
+    } else {
+        out.push("    return lu_program();\n")
     }
     out.push("\}\n")
     return out.join("")

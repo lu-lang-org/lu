@@ -345,7 +345,7 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/crypto" || path == "std/math" || path == "std/regex" || path == "std/url" || path == "std/cli"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/crypto" || path == "std/math" || path == "std/regex" || path == "std/url" || path == "std/cli" || path == "std/collections" || path == "std/csv" || path == "std/compress" || path == "std/sqlite"
                 let alias = module_alias(path)
                 let user_mod = c.user_modules.has(alias)
                 if known || std_only || user_mod {

@@ -134,3 +134,8 @@ fn crypto__uuid_v7() -> str {
     let p5 = r.slice(7, 19)
     return "{p1}-{p2}-{p3}-{p4}-{p5}"
 }
+
+/// Computes an AWS Signature Version 4 HMAC-SHA-256 hex signature.
+fn crypto__aws_sigv4_sign(secret: str, date8: str, region: str, service: str, string_to_sign: str) -> str {
+    return sys.aws_sigv4_sign(secret, date8, region, service, string_to_sign)
+}

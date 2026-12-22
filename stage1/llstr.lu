@@ -232,7 +232,14 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                 } else if key == "time.parse_iso" {
                     rt = "time_parse_iso"
                     tail = ", ptr {vp}"
-                } else if name == "regex_is_match" || name == "regex_replace_all" {
+                } else if name == "regex_is_match" || name == "regex_replace_all" || name == "gzip_compress" || name == "sqlite_open" || name == "sqlite_exec" || name == "sqlite_query_tsv" {
+                    tail = ", ptr {vp}"
+                } else if name == "gzip_decompress" {
+                    let lp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 0)
+                    let dp = g.gep_at(Ty.List(Ty.U8), ops[0].v, 2)
+                    let len = g.val("load i64, ptr {lp}")
+                    let data = g.val("load ptr, ptr {dp}")
+                    args = ["ptr {data}", "i64 {len}"]
                     tail = ", ptr {vp}"
                 }
                 ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
@@ -259,7 +266,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
         g.ins("store ptr {h}, ptr {out}")
         return out
     }
-    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" {
+    if name == "budget_pop" || name == "budget_deadline" || name == "durable_close" || name == "durable_crash_point" || name == "task_key_set" || name == "test_enter" || name == "fake_add" || name == "close" || name == "shutdown" || name == "timeout" || name == "ws_close" || name == "budget_push" || name == "reactor_del" || name == "tls_ctx_free" || name == "sqlite_close" {
         var rt = name
         if name == "close" {
             rt = "sock_close"

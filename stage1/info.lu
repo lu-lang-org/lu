@@ -598,6 +598,13 @@ fn module_fn(module: str, name: str) -> ?FnSig {
         "sys.regex_is_match" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Bool) }
         "sys.regex_find" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str)], ret: fallible(Ty.Optional(Ty.Str)) }
         "sys.regex_replace_all" => FnSig{ params: [param("pattern", Ty.Str), param("text", Ty.Str), param("repl", Ty.Str)], ret: fallible(Ty.Str) }
+        "sys.aws_sigv4_sign" => FnSig{ params: [param("secret", Ty.Str), param("date8", Ty.Str), param("region", Ty.Str), param("service", Ty.Str), param("sts", Ty.Str)], ret: Ty.Str }
+        "sys.gzip_compress" => FnSig{ params: [param("data", Ty.Str)], ret: fallible(Ty.List(Ty.U8)) }
+        "sys.gzip_decompress" => FnSig{ params: [param("data", Ty.List(Ty.U8))], ret: fallible(Ty.Str) }
+        "sys.sqlite_open" => FnSig{ params: [param("path", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.sqlite_close" => FnSig{ params: [param("db", Ty.Int)], ret: Ty.Unit }
+        "sys.sqlite_exec" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Int) }
+        "sys.sqlite_query_tsv" => FnSig{ params: [param("db", Ty.Int), param("sql", Ty.Str)], ret: fallible(Ty.Str) }
         "sys.close" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.shutdown" => FnSig{ params: [param("socket", Ty.Int)], ret: Ty.Unit }
         "sys.timeout" => FnSig{ params: [param("socket", Ty.Int), param("ms", Ty.Int)], ret: Ty.Unit }

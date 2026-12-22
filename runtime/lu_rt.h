@@ -9208,6 +9208,320 @@ static lu_str lu_os_signal_received(void) { return (lu_str){0}; }
 static lu_str lu_os_wait_signal(void) { return (lu_str){0}; }
 #endif
 
+/* M47: AWS SigV4 signing helper (reuses lu_hmac_sha256), dynamic libz gzip/gunzip, and dynamic libsqlite3. */
+static lu_str lu_aws_sigv4_sign(lu_str secret, lu_str date8, lu_str region, lu_str service, lu_str sts) {
+    int64_t klen = (secret.len > 0 ? secret.len : 0) + 4;
+    uint8_t *k0 = lu_alloc(klen);
+    memcpy(k0, "AWS4", 4);
+    if (secret.len > 0) memcpy(k0 + 4, secret.ptr, (size_t)secret.len);
+    uint8_t k_date[32], k_region[32], k_service[32], k_signing[32], sig[32];
+    lu_hmac_sha256(k0, (size_t)klen, date8.ptr, (size_t)(date8.len > 0 ? date8.len : 0), k_date);
+    lu_free(k0);
+    lu_hmac_sha256(k_date, 32, region.ptr, (size_t)(region.len > 0 ? region.len : 0), k_region);
+    lu_hmac_sha256(k_region, 32, service.ptr, (size_t)(service.len > 0 ? service.len : 0), k_service);
+    lu_hmac_sha256(k_service, 32, (const uint8_t *)"aws4_request", 12, k_signing);
+    lu_hmac_sha256(k_signing, 32, sts.ptr, (size_t)(sts.len > 0 ? sts.len : 0), sig);
+    return lu_hex_lower(sig, 32);
+}
+
+#ifndef LU_WASM
+typedef struct {
+    const uint8_t *next_in;
+    unsigned int avail_in;
+    unsigned long total_in;
+    uint8_t *next_out;
+    unsigned int avail_out;
+    unsigned long total_out;
+    const char *msg;
+    void *state;
+    void *zalloc;
+    void *zfree;
+    void *opaque;
+    int data_type;
+    unsigned long adler;
+    unsigned long reserved;
+} lu_z_stream;
+
+typedef int (*lu_deflateInit2_fn)(lu_z_stream *, int, int, int, int, int, const char *, int);
+typedef int (*lu_deflate_fn)(lu_z_stream *, int);
+typedef int (*lu_deflateEnd_fn)(lu_z_stream *);
+typedef int (*lu_inflateInit2_fn)(lu_z_stream *, int, const char *, int);
+typedef int (*lu_inflate_fn)(lu_z_stream *, int);
+typedef int (*lu_inflateEnd_fn)(lu_z_stream *);
+
+static struct {
+    bool tried;
+    bool ok;
+    lu_deflateInit2_fn deflateInit2_;
+    lu_deflate_fn deflate;
+    lu_deflateEnd_fn deflateEnd;
+    lu_inflateInit2_fn inflateInit2_;
+    lu_inflate_fn inflate;
+    lu_inflateEnd_fn inflateEnd;
+} lu_zlib_api;
+
+static bool lu_zlib_load(void) {
+    if (lu_zlib_api.tried) return lu_zlib_api.ok;
+    lu_zlib_api.tried = true;
+    const char *names[] = {"libz.1.dylib", "libz.dylib", "libz.so.1", "libz.so", NULL};
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    lu_zlib_api.deflateInit2_ = (lu_deflateInit2_fn)dlsym(h, "deflateInit2_");
+    lu_zlib_api.deflate = (lu_deflate_fn)dlsym(h, "deflate");
+    lu_zlib_api.deflateEnd = (lu_deflateEnd_fn)dlsym(h, "deflateEnd");
+    lu_zlib_api.inflateInit2_ = (lu_inflateInit2_fn)dlsym(h, "inflateInit2_");
+    lu_zlib_api.inflate = (lu_inflate_fn)dlsym(h, "inflate");
+    lu_zlib_api.inflateEnd = (lu_inflateEnd_fn)dlsym(h, "inflateEnd");
+    lu_zlib_api.ok = lu_zlib_api.deflateInit2_ && lu_zlib_api.deflate && lu_zlib_api.deflateEnd &&
+                     lu_zlib_api.inflateInit2_ && lu_zlib_api.inflate && lu_zlib_api.inflateEnd;
+    return lu_zlib_api.ok;
+}
+
+static bool lu_gzip_compress(lu_str data, uint8_t **items, int64_t *count, lu_error *err) {
+    if (!lu_zlib_load()) {
+        *err = lu_error_msg("compress: libz is not available on this system", (lu_str){0});
+        return false;
+    }
+    lu_z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    /* windowBits = 15 + 16 enables gzip wrapper; level = -1 (default), method = 8 (Z_DEFLATED). */
+    if (lu_zlib_api.deflateInit2_(&zs, -1, 8, 31, 8, 0, "1.2.11", (int)sizeof(lu_z_stream)) != 0) {
+        *err = lu_error_msg("compress: deflateInit2 failed", (lu_str){0});
+        return false;
+    }
+    int64_t in_len = data.len > 0 ? data.len : 0;
+    int64_t cap = in_len + 64;
+    if (cap < 128) cap = 128;
+    uint8_t *out = lu_alloc(cap);
+    zs.next_in = data.ptr;
+    zs.avail_in = (unsigned int)in_len;
+    int ret = 0;
+    for (;;) {
+        if ((int64_t)zs.total_out >= cap) {
+            cap *= 2;
+            out = lu_realloc(out, cap);
+        }
+        zs.next_out = out + zs.total_out;
+        zs.avail_out = (unsigned int)(cap - (int64_t)zs.total_out);
+        ret = lu_zlib_api.deflate(&zs, 4 /* Z_FINISH */);
+        if (ret == 1 /* Z_STREAM_END */) break;
+        if (ret != 0 /* Z_OK */ && ret != -5 /* Z_BUF_ERROR */) {
+            lu_zlib_api.deflateEnd(&zs);
+            lu_free(out);
+            *err = lu_error_msg("compress: gzip deflate failed", (lu_str){0});
+            return false;
+        }
+    }
+    int64_t n = (int64_t)zs.total_out;
+    lu_zlib_api.deflateEnd(&zs);
+    *items = out;
+    *count = n;
+    return true;
+}
+
+static bool lu_gzip_decompress(const uint8_t *ptr, int64_t len, lu_str *out, lu_error *err) {
+    if (!lu_zlib_load()) {
+        *err = lu_error_msg("compress: libz is not available on this system", (lu_str){0});
+        return false;
+    }
+    lu_z_stream zs;
+    memset(&zs, 0, sizeof zs);
+    /* windowBits = 15 + 32 auto-detects gzip or zlib header. */
+    if (lu_zlib_api.inflateInit2_(&zs, 47, "1.2.11", (int)sizeof(lu_z_stream)) != 0) {
+        *err = lu_error_msg("compress: inflateInit2 failed", (lu_str){0});
+        return false;
+    }
+    zs.next_in = ptr;
+    zs.avail_in = (unsigned int)(len > 0 ? len : 0);
+    lu_buf b = {0};
+    uint8_t chunk[4096];
+    for (;;) {
+        zs.next_out = chunk;
+        zs.avail_out = sizeof chunk;
+        int ret = lu_zlib_api.inflate(&zs, 0);
+        size_t got = sizeof chunk - zs.avail_out;
+        if (got > 0) lu_buf_put(&b, chunk, (int64_t)got);
+        if (ret == 1 /* Z_STREAM_END */) break;
+        if (ret != 0 /* Z_OK */) {
+            lu_zlib_api.inflateEnd(&zs);
+            lu_buf_free(&b);
+            *err = lu_error_msg("compress: invalid gzip stream", (lu_str){0});
+            return false;
+        }
+    }
+    lu_zlib_api.inflateEnd(&zs);
+    *out = lu_buf_str(&b);
+    return true;
+}
+
+/* Dynamic libsqlite3 loader (zero -lsqlite3 link flag). */
+typedef int (*lu_sq_open_fn)(const char *, void **);
+typedef int (*lu_sq_close_fn)(void *);
+typedef int (*lu_sq_exec_fn)(void *, const char *, int (*)(void *, int, char **, char **), void *, char **);
+typedef void (*lu_sq_free_fn)(void *);
+typedef const char *(*lu_sq_errmsg_fn)(void *);
+typedef int (*lu_sq_changes_fn)(void *);
+
+static struct {
+    bool tried;
+    bool ok;
+    lu_sq_open_fn open;
+    lu_sq_close_fn close;
+    lu_sq_exec_fn exec;
+    lu_sq_free_fn sqfree;
+    lu_sq_errmsg_fn errmsg;
+    lu_sq_changes_fn changes;
+} lu_sq_api;
+
+static bool lu_sq_load(void) {
+    if (lu_sq_api.tried) return lu_sq_api.ok;
+    lu_sq_api.tried = true;
+    const char *names[] = {"libsqlite3.dylib", "/usr/lib/libsqlite3.dylib", "libsqlite3.so.0", "libsqlite3.so", NULL};
+    void *h = NULL;
+    for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return false;
+    lu_sq_api.open = (lu_sq_open_fn)dlsym(h, "sqlite3_open");
+    lu_sq_api.close = (lu_sq_close_fn)dlsym(h, "sqlite3_close");
+    lu_sq_api.exec = (lu_sq_exec_fn)dlsym(h, "sqlite3_exec");
+    lu_sq_api.sqfree = (lu_sq_free_fn)dlsym(h, "sqlite3_free");
+    lu_sq_api.errmsg = (lu_sq_errmsg_fn)dlsym(h, "sqlite3_errmsg");
+    lu_sq_api.changes = (lu_sq_changes_fn)dlsym(h, "sqlite3_changes");
+    lu_sq_api.ok = lu_sq_api.open && lu_sq_api.close && lu_sq_api.exec && lu_sq_api.sqfree && lu_sq_api.errmsg;
+    return lu_sq_api.ok;
+}
+
+#define LU_SQ_MAX 64
+static void *lu_sq_dbs[LU_SQ_MAX];
+static pthread_mutex_t lu_sq_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool lu_sqlite_open(lu_str path, int64_t *out, lu_error *err) {
+    if (!lu_sq_load()) {
+        *err = lu_error_msg("sqlite: libsqlite3 is not available on this system", (lu_str){0});
+        return false;
+    }
+    char *cp = lu_str_cstr_alloc(path);
+    void *db = NULL;
+    int rc = lu_sq_api.open(cp, &db);
+    lu_free(cp);
+    if (rc != 0 || !db) {
+        const char *m = db ? lu_sq_api.errmsg(db) : "cannot open database";
+        *err = lu_error_msg(m, (lu_str){0});
+        if (db) lu_sq_api.close(db);
+        return false;
+    }
+    pthread_mutex_lock(&lu_sq_mu);
+    int slot = -1;
+    for (int i = 1; i < LU_SQ_MAX; i++) {
+        if (!lu_sq_dbs[i]) { lu_sq_dbs[i] = db; slot = i; break; }
+    }
+    pthread_mutex_unlock(&lu_sq_mu);
+    if (slot < 0) {
+        lu_sq_api.close(db);
+        *err = lu_error_msg("sqlite: too many open databases", (lu_str){0});
+        return false;
+    }
+    *out = slot;
+    return true;
+}
+
+static void lu_sqlite_close(int64_t h) {
+    if (h <= 0 || h >= LU_SQ_MAX) return;
+    pthread_mutex_lock(&lu_sq_mu);
+    void *db = lu_sq_dbs[h];
+    lu_sq_dbs[h] = NULL;
+    pthread_mutex_unlock(&lu_sq_mu);
+    if (db && lu_sq_api.close) lu_sq_api.close(db);
+}
+
+static bool lu_sqlite_exec(int64_t h, lu_str sql, int64_t *out, lu_error *err) {
+    if (h <= 0 || h >= LU_SQ_MAX || !lu_sq_dbs[h]) {
+        *err = lu_error_msg("sqlite: database is closed", (lu_str){0});
+        return false;
+    }
+    char *csql = lu_str_cstr_alloc(sql);
+    char *emsg = NULL;
+    int rc = lu_sq_api.exec(lu_sq_dbs[h], csql, NULL, NULL, &emsg);
+    lu_free(csql);
+    if (rc != 0) {
+        *err = lu_error_msg(emsg ? emsg : "sqlite exec failed", (lu_str){0});
+        if (emsg) lu_sq_api.sqfree(emsg);
+        return false;
+    }
+    *out = lu_sq_api.changes ? (int64_t)lu_sq_api.changes(lu_sq_dbs[h]) : 0;
+    return true;
+}
+
+typedef struct { lu_buf *b; bool has_hdr; } lu_sq_qctx;
+static int lu_sq_row_cb(void *ud, int ncols, char **vals, char **names) {
+    lu_sq_qctx *q = (lu_sq_qctx *)ud;
+    if (!q->has_hdr) {
+        q->has_hdr = true;
+        for (int i = 0; i < ncols; i++) {
+            if (i > 0) lu_buf_put(q->b, (const uint8_t *)"\t", 1);
+            const char *nm = names[i] ? names[i] : "";
+            lu_buf_put(q->b, (const uint8_t *)nm, (int64_t)strlen(nm));
+        }
+        lu_buf_put(q->b, (const uint8_t *)"\n", 1);
+    }
+    for (int i = 0; i < ncols; i++) {
+        if (i > 0) lu_buf_put(q->b, (const uint8_t *)"\t", 1);
+        const char *v = vals[i] ? vals[i] : "\x01";
+        lu_buf_put(q->b, (const uint8_t *)v, (int64_t)strlen(v));
+    }
+    lu_buf_put(q->b, (const uint8_t *)"\n", 1);
+    return 0;
+}
+
+static bool lu_sqlite_query_tsv(int64_t h, lu_str sql, lu_str *out, lu_error *err) {
+    if (h <= 0 || h >= LU_SQ_MAX || !lu_sq_dbs[h]) {
+        *err = lu_error_msg("sqlite: database is closed", (lu_str){0});
+        return false;
+    }
+    char *csql = lu_str_cstr_alloc(sql);
+    char *emsg = NULL;
+    lu_buf b = {0};
+    lu_sq_qctx q = {&b, false};
+    int rc = lu_sq_api.exec(lu_sq_dbs[h], csql, lu_sq_row_cb, &q, &emsg);
+    lu_free(csql);
+    if (rc != 0) {
+        lu_buf_free(&b);
+        *err = lu_error_msg(emsg ? emsg : "sqlite query failed", (lu_str){0});
+        if (emsg) lu_sq_api.sqfree(emsg);
+        return false;
+    }
+    *out = lu_buf_str(&b);
+    return true;
+}
+#else
+static bool lu_gzip_compress(lu_str data, uint8_t **items, int64_t *count, lu_error *err) {
+    (void)data; (void)items; (void)count;
+    *err = lu_error_msg("compress: not available on wasm", (lu_str){0});
+    return false;
+}
+static bool lu_gzip_decompress(const uint8_t *ptr, int64_t len, lu_str *out, lu_error *err) {
+    (void)ptr; (void)len; (void)out;
+    *err = lu_error_msg("compress: not available on wasm", (lu_str){0});
+    return false;
+}
+static bool lu_sqlite_open(lu_str path, int64_t *out, lu_error *err) {
+    (void)path; (void)out;
+    *err = lu_error_msg("sqlite: not available on wasm", (lu_str){0});
+    return false;
+}
+static void lu_sqlite_close(int64_t h) { (void)h; }
+static bool lu_sqlite_exec(int64_t h, lu_str sql, int64_t *out, lu_error *err) {
+    (void)h; (void)sql; (void)out;
+    *err = lu_error_msg("sqlite: not available on wasm", (lu_str){0});
+    return false;
+}
+static bool lu_sqlite_query_tsv(int64_t h, lu_str sql, lu_str *out, lu_error *err) {
+    (void)h; (void)sql; (void)out;
+    *err = lu_error_msg("sqlite: not available on wasm", (lu_str){0});
+    return false;
+}
+#endif
+
 static void lu_sock_close(int64_t fd) {
 #ifndef LU_WASM
     if (fd >= 0 && fd < LU_FD_BUFS_CAP) {

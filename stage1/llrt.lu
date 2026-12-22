@@ -331,6 +331,13 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("regex_is_match", "lu_regex_is_match", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("regex_find", "lu_regex_find", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("regex_replace_all", "lu_regex_replace_all", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aws_sigv4_sign", "lu_aws_sigv4_sign", RtTy.Str, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Str], false),
+        rt_fn("gzip_compress", "lu_hl_gzip_compress", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("gzip_decompress", "lu_gzip_decompress", RtTy.Bool, [RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_open", "lu_sqlite_open", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_close", "lu_sqlite_close", RtTy.Void, [RtTy.I64], false),
+        rt_fn("sqlite_exec", "lu_sqlite_exec", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_query_tsv", "lu_sqlite_query_tsv", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
@@ -640,6 +647,15 @@ fn shim_helpers() -> []str {
     c.push("    int64_t n = 0;\n")
     c.push("    bool ok = lu_ws_recv_bytes(fd, mask, some, &items, &n, err);\n")
     c.push("    if (ok && *some) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_gzip_compress(lu_str data, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_gzip_compress(data, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
     c.push("    lu_free(items);\n")
     c.push("    return ok;\n")
     c.push("\}\n")

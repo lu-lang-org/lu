@@ -4534,6 +4534,31 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         let r = c_type(fallible(Ty.Str))
         return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_regex_replace_all({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
     }
+    if name == "gzip_compress" {
+        let bytes = Ty.List(Ty.U8)
+        let l = c_type(bytes)
+        let r = c_type(fallible(bytes.clone()))
+        let n = g.fresh("t_count")
+        let res = g.fresh("t_res")
+        return "(\{ uint8_t *{out} = 0; int64_t {n} = 0; lu_error {err} = \{0\}; bool {ok} = lu_gzip_compress({cs[0]}, &{out}, &{n}, &{err}); {r} {res} = ({r})\{{ok}, {ok} ? {l}_from({n}, {out}) : ({l})\{0\}, {err}\}; lu_free({out}); {res}; \})"
+    }
+    if name == "gzip_decompress" {
+        let r = c_type(fallible(Ty.Str))
+        let data = g.fresh("t_data")
+        return "(\{ {c_type(Ty.List(Ty.U8))} {data} = {cs[0]}; lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_gzip_decompress({data}.ptr, {data}.len, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "sqlite_open" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_open({cs[0]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "sqlite_exec" {
+        let r = c_type(fallible(Ty.Int))
+        return "(\{ int64_t {out} = 0; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_exec({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "sqlite_query_tsv" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_sqlite_query_tsv({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
     if name == "ws_recv" {
         let r = c_type(fallible(Ty.Optional(Ty.Str)))
         let some = g.fresh("t_some")
@@ -4685,6 +4710,8 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "math_floor" => "lu_math_floor({cs[0]})"
         "math_ceil" => "lu_math_ceil({cs[0]})"
         "math_round" => "lu_math_round({cs[0]})"
+        "aws_sigv4_sign" => "lu_aws_sigv4_sign({cs[0]}, {cs[1]}, {cs[2]}, {cs[3]}, {cs[4]})"
+        "sqlite_close" => "lu_sqlite_close({cs[0]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
         "percent_decode" => "lu_percent_decode({cs[0]})"

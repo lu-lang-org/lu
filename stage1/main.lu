@@ -502,6 +502,13 @@ fn test_runtime(runtime: str) -> str {
     return runtime
 }
 
+/// Whether a panic in a task unwinds even in a program that spawns none:
+/// `LU_UNWIND=1` asks for it (see `unwind.lu`), and the runner of `lu test`
+/// joins tasks also when the module has no tests to spawn.
+fn force_unwind() -> bool {
+    return testing_mode() || (os.env("LU_UNWIND") ?? "") == "1"
+}
+
 /// The native side as C, with the browser part inside for `http.script()`.
 /// `runtime` is the text of `lu_rt.h` and `js_runtime` that of `lu_rt.js`.
 fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
@@ -514,8 +521,7 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    // `LU_UNWIND=1` makes a panic in a task unwind in any program (see `unwind.lu`).
-    return generate_c(c.program, c.info.clone(), c.map, test_runtime(runtime), script, (os.env("LU_UNWIND") ?? "") == "1")
+    return generate_c(c.program, c.info.clone(), c.map, test_runtime(runtime), script, force_unwind())
 }
 
 /// The native side as LLVM IR and the C file it is linked with (`--llvm`).
@@ -530,7 +536,7 @@ fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    let out = generate_ll(c.program, c.info.clone(), c.map, test_runtime(runtime), script, dir, (os.env("LU_UNWIND") ?? "") == "1")
+    let out = generate_ll(c.program, c.info.clone(), c.map, test_runtime(runtime), script, dir, force_unwind())
     if out.error != "" {
         io.eprint("error: the LLVM backend does not support {out.error} yet")
         os.exit(1)

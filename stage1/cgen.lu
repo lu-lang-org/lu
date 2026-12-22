@@ -1939,7 +1939,10 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.begin_temps()
             }
             let base = g.cleanups.len()
-            let cond_c = g.expr(cond)
+            // Like a `match` scrutinee: a counted field of a temporary (`make().v`)
+            // is read where it is.
+            let read = binding.is_some() && !owned_rvalue(g.info, cond) && g.info.is_copy(g.info.ty(cond))
+            let cond_c = if read { g.borrowed(cond) } else { g.expr(cond) }
             if let b = binding {
                 let opt_ty = g.info.ty(cond)
                 var inner = Ty.Bad

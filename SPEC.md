@@ -405,6 +405,42 @@ Structs, enums, interface values whose interface declares `fn mut next() -> ?T`,
 - `iter.recv(ch)` ends when the channel is closed and empty; waiting for an item is a cancellation point.
 - **Sources that can fail.** `iter.try_unfold(own state, own fn(mut S) -> ?T!)` is `unfold` with a step that may fail, and `f.lines()` (a `File`, `std/fs`, no import of `std/iter` needed) is the lines of a file, a `Lines` iterator with its own `finish()` and `error()`; `iter.fallible(f.lines())` makes it a `Seq` with the adapters. The sequence stops at the first error and keeps it in a cell that every adapter carries (`chain`, `zip` and `flat_map` join the cells of their parts: the first error of any part ends the sequence). Items before the error are seen as usual. `seq.finish()` is `!` with that error after the loop (`for x in seq { ... }`, then `seq.finish()?`), and `seq.try_collect()` is `[]T!`: the items, or the error. The error is not reported if nobody asks for it. `File.lines()` owns the file and closes it when the sequence is dropped (the end of the loop, `break`, `return`, `?` or a panic); a line that is not UTF-8 is the error.
 
+### Generators
+
+A `gen fn` writes an iterator as a function that produces its items with `yield`:
+
+```lu
+gen fn walk(tree: own Tree) -> int {
+    match tree {
+        Leaf => {}
+        Node(value, kids) => {
+            yield value
+            for kid in kids {
+                for x in walk(kid.clone()) { yield x }
+            }
+        }
+    }
+}
+
+for x in walk(tree) { print(x) }
+```
+
+Calling it runs nothing: it makes a **generator**, a value that holds the arguments. Each `next()` runs the body up to the next `yield` and gives that value; when the body ends, `next()` gives `none` from then on. So a generator is an iterator like any other (`for`, `std/iter`, a bound or an interface with `fn mut next() -> ?T`), and it can be kept in a variable, a list or a field, moved to a task and cloned (the copy goes on from the same point). Its type has no name to write: leave it out, or take it through a bound or an interface. A `gen fn` can be generic, `pub` and recursive, and can have a `uses` clause; it cannot be a method.
+
+**The body is an ordinary function that waits at each `yield`.** Its names have the usual scopes, its values move and drop at the usual places, and `break`, `continue` and `return` do what they always do. What is alive at a `yield` lives in the generator. Dropping a generator that is waiting is a `return` at that `yield`: it drops what is alive there, in the usual order, and runs the pending `defer`s. One that never started drops only its parameters, and one that ended has nothing left. A panic inside `next()` ends the generator, and drops its locals as in any function.
+
+**A generator owns its parameters,** because it outlives the call that makes it and no borrow is stored. A parameter of a type that is not copied must be `own` (a function value too), and `mut` parameters are not allowed: share the value (`Shared[Mutex[T]]`) or `yield` the result.
+
+- `return` ends the generator and takes no value.
+- `?` cannot leave a `gen fn`, since `?T` has no place for the error: use `or`, or a `try` inside it. A generator of results (`-> int!`) can `yield` an error.
+- `yield` is a statement. It can be used in any nesting of `if`, `if let`, `match`, loops and the body of a `try`, but not inside a closure, a task, a `scope`, an `unsafe` block, a `select`, a `defer`, the handler of an error, or a block whose value is used.
+- `for x in xs { yield ... }` borrows a local list, as in a function: nothing is cloned.
+- What the body does (its capabilities, purity and untrusted data) counts where `next()` is called, not where the generator is made. What its `drop`s and `defer`s do counts also where it can be dropped. The limits of a `uses` clause of the `gen fn` apply while its body runs.
+
+A few programs that are fine in a function are refused in a `gen fn`, always with an error that says what to write instead: moving a field out of a local that may still be in parts at a `yield`; changing a value in a block that borrows a part of it (`if let part = value.field { ... }`) across a `yield`; using a value in a block that moves a part out of it; and a `yield` inside a loop, `if let` or `match` over an expression that borrows a temporary whose type has a `drop`.
+
+The compiler writes `next` while it expands generics (§7), when every type is known: it keeps the structure of the body, skips what already ran, and takes the locals out of optional slots of the generator. No backend knows about generators. In JavaScript, which has no destruction, a generator with a `defer` pending at a `yield` is refused like a type with a `drop`.
+
 ### Closures
 
 A function literal creates a closure: `fn(x: int) -> int { return x + base }`. Its type is a function type, written the same way without names: `fn(int) -> int`. Parameter modes are part of the type (`fn(mut []str)`), and `fn()` returns nothing.
@@ -2845,7 +2881,7 @@ fn main() -> ! {
 - **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
-- **Iterators (§6, "Iterators"), not yet:** `yield` generators as sugar for an `Iter[T]` (a state machine written by the expansion of generics); explicit type arguments on generic method calls (`s.map[int](f)`); adapters fused by monomorphisation (bounds on struct type parameters).
+- **Iterators (§6, "Iterators"), not yet:** a `gen fn` as a method; `yield` inside `select` arms and error handlers; `uses` on a generic `gen fn`; explicit type arguments on generic method calls (`s.map[int](f)`); adapters fused by monomorphisation (bounds on struct type parameters).
 - String slicing semantics (byte offsets vs. rune indices).
 - **Cancellation:** a task that outlives its spawner's cancellation (a shield or a root token); cancelling the producer of an `sse` stream when the client leaves; cancellation points in `fs` and `io.read_line`.
 - **Panics in tasks:** recovering a poisoned `Mutex`; closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
@@ -2941,7 +2977,7 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M30 | Diagnostics and Language Server (`stage1/lsp.lu`): stable `E0xxx` diagnostic codes (`E0100` lex, `E0200` parse, `E0300` type, `E0400` ownership, `E0500` capabilities/taint/FFI), `lu check --json [--wasm] <path>` structured diagnostics, and `lu lsp` JSON-RPC 2.0 server over stdio supporting live diagnostics, hover, go-to-definition, and document formatting | Done |
 | M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and compact configurable task stacks (8 MiB default, configurable down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
 | M32 | Competitive benchmark suite (`benchmarks/`): `fib(38)`, `sieve(1M)`, and `fanout(2000)` comparing Lu (C11 `-O2` and LLVM `-O2`) against C (`cc -O2`) via `benchmarks/run.sh` | Done |
-| M33 | Generators with `yield` (`stage1/gen.lu`): `gen fn name(...) -> T` lowered to state-machine structs `Gen__<name>` implementing M26's structural `fn mut next() -> ?T` iterator protocol; supports straight-line `yield`, `if`/`else`, `for`/`for cond`/`for i in a..b`/`for x in xs`, `break`, `continue`, early `return`, full RAII drops on half-run generators, `std/iter` composition, and full parity across C11, LLVM IR, WebAssembly, and JavaScript | Done |
+| M33 | Generators with `yield` (`stage1/gen.lu`): a `gen fn name(...) -> T` is checked as written and becomes a type with M26's `fn mut next() -> ?T`, whose body the expansion of generics writes with the types known (§6, "Generators"): locals keep their scopes, moves and drops, a half-run generator drops what is alive at its `yield` and runs its pending `defer`s, and generic, recursive and module-level generators work. The same on C11, LLVM IR, WebAssembly and JavaScript (there, without pending `defer`s). `tests/run/gen_same_as_fn.lu` and `tests/drops/gen_same_as_fn.lu` compare generators with the same bodies written as functions, stopped at every item | Done |
 | M34 | Approval timeouts (`std/ai`): `Agent.approval_timeout: ?Duration` composes with time budgets in `Approvals.Ai__answer`, atomically retiring expired approval tickets and denying timed-out tool calls without hanging across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M35 | Custom allocators (`std/mem`): safe generational `Arena[T]` with O(1) bulk `reset()`, free-list `Pool[T]` with generation-checked `Slot` handles, and 8-byte aligned contiguous `ByteArena` slab allocator with full RAII drops and parity across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M36 | Generic methods on interfaces (§16): interface declarations support method-level type parameters (`fn m[U](...)`) for static-dispatch generic bounds (`fn f[T: Iface]`) with alpha-equivalent signature conformance, full monomorphisation across all 4 backends, and compile-time object-safety diagnostics rejecting dynamic boxing of interfaces with generic methods | Done |

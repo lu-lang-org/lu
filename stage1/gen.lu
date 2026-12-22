@@ -912,7 +912,7 @@ fn lower_generators(map: mut SourceMap, program: mut Program) -> []Diagnostic {
                     for p in f.type_params {
                         params.push(TypeParam{ name: p.name, bounds: [], span: p.span })
                     }
-                    // A `Task` has no JSON form, so neither does the generator.
+                    // What it holds: its parameters, and nothing that is copied or compared.
                     var fields = [FieldDecl{ name: "#task", ty: TypeExpr{ kind: TypeKind.Named("Task"), span: f.name_span }, span: type_span }]
                     for p in f.params {
                         fields.push(FieldDecl{ name: "#{p.name}", ty: p.ty.clone(), span: p.span })
@@ -1060,9 +1060,11 @@ fn (m: mut Mono) gen_facts(program: Program) {
     for id in m.facts.keys() {
         if let site = m.facts.get(id) {
             for p in site.moved {
-                m.moved.set(p.key, true)
+                // A binding whose variable got a new value counts as gone too.
                 if id < 0 {
                     m.moved_at_yield.set(p.key, true)
+                } else {
+                    m.moved.set(p.key, true)
                 }
             }
             for c in site.captures {
@@ -1653,7 +1655,7 @@ fn (m: mut Mono) gen_check_arms(scrutinee: Expr, arms: []Arm, env: map[str]Ty) {
             }
         }
         if stays {
-            m.gen_refuse("this arm keeps a part of `{root_of(scrutinee)}` that another arm moves, which a `gen fn` cannot do with a type that has a `drop`", arm.pattern.span, "match on a value the `match` can take: `let taken = {root_of(scrutinee)}` in a block of its own, or move every part")
+            m.gen_refuse("this arm keeps a part of `{root_of(scrutinee)}` that another arm moves, which a `gen fn` cannot do with a type that has a `drop`", arm.pattern.span, "clone the parts that the other arm moves, or move every part in every arm")
             return
         }
     }

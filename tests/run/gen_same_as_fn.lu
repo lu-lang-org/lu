@@ -1,0 +1,348 @@
+// A generator gives what the same body gives as a function that pushes to a
+// list (`yield v` is `out.push(v)`), and does the same on the way. The version
+// with `drop` and `defer` is `tests/drops/gen_same_as_fn.lu`.
+
+type Log = Shared[Mutex[[]str]]
+
+fn say(log: Log, text: str) {
+    log.get().with(fn(lines: mut []str) { lines.push(text) })
+}
+
+fn taken(log: Log) -> str {
+    return log.get().with(fn(lines: mut []str) -> str { return lines.join(",") })
+}
+
+fn compare(name: str, a: Log, items: []str, b: Log, expected: []str) {
+    let got = items.join(" ") + " / " + taken(a)
+    let want = expected.join(" ") + " / " + taken(b)
+    if got == want {
+        print("{name}: {got}")
+    } else {
+        print("{name} differs: the generator gave {got}, the function {want}")
+    }
+}
+
+// ---- nested loops, `break` and `continue`, shadowed names
+
+gen fn loops_gen(log: Log, n: int) -> str {
+    for i in 0..n {
+        let x = i * 2
+        for j in 0..5 {
+            if j == 2 {
+                break
+            }
+            if j == 1 {
+                continue
+            }
+            say(log, "{i}{j}")
+        }
+        for i in 0..2 {
+            let x = x + i
+            yield "{x}"
+        }
+        if x > 1 {
+            let x = "s{x}"
+            say(log, x)
+        }
+        for _ in 0..2 {
+            for _ in 0..1 {
+                yield "_"
+            }
+        }
+        yield "x{x}"
+    }
+    var k = 0
+    for k < 6 {
+        k += 1
+        if k % 2 == 0 {
+            continue
+        }
+        if k == 5 {
+            break
+        }
+        yield "k{k}"
+    }
+    for {
+        k += 10
+        if k > 30 {
+            return
+        }
+        yield "{k}"
+    }
+}
+
+fn loops_fn(log: Log, n: int, out: mut []str) {
+    for i in 0..n {
+        let x = i * 2
+        for j in 0..5 {
+            if j == 2 {
+                break
+            }
+            if j == 1 {
+                continue
+            }
+            say(log, "{i}{j}")
+        }
+        for i in 0..2 {
+            let x = x + i
+            out.push("{x}")
+        }
+        if x > 1 {
+            let x = "s{x}"
+            say(log, x)
+        }
+        for _ in 0..2 {
+            for _ in 0..1 {
+                out.push("_")
+            }
+        }
+        out.push("x{x}")
+    }
+    var k = 0
+    for k < 6 {
+        k += 1
+        if k % 2 == 0 {
+            continue
+        }
+        if k == 5 {
+            break
+        }
+        out.push("k{k}")
+    }
+    for {
+        k += 10
+        if k > 30 {
+            return
+        }
+        out.push("{k}")
+    }
+}
+
+// ---- `if`, `if let`, `match`, `try`
+
+enum Shape {
+    Dot
+    Line(len: int)
+    Named(name: str, parts: []int)
+}
+
+fn shape(i: int) -> Shape {
+    return match i {
+        0 => Shape.Dot
+        1 => Shape.Line(5)
+        _ => Shape.Named("n{i}", [i, i + 1])
+    }
+}
+
+fn may(n: int) -> int! {
+    if n % 3 == 2 {
+        return error("bad {n}")
+    }
+    return n
+}
+
+gen fn branches_gen(log: Log) -> str {
+    for i in 0..4 {
+        match shape(i) {
+            Dot => {
+                yield "dot"
+            }
+            Line(len) => say(log, "line {len}")
+            Named(name, parts) => {
+                for p in parts {
+                    yield "{name}.{p}"
+                }
+                yield name
+            }
+        }
+        let half: ?int = if i % 2 == 0 { i / 2 } else { none }
+        if let half = half {
+            yield "half {half}"
+            say(log, "had {half}")
+        } else if i == 1 {
+            yield "one"
+        } else {
+            say(log, "no half")
+        }
+        try {
+            yield "{may(i)?}"
+            yield "{may(i + 1)?}"
+        } catch e {
+            say(log, e.message())
+        }
+        let v = may(i + 1) or _ {
+            continue
+        }
+        match v {
+            1 => {
+                yield "v1"
+            }
+            _ => {}
+        }
+    }
+}
+
+fn branches_fn(log: Log, out: mut []str) {
+    for i in 0..4 {
+        match shape(i) {
+            Dot => {
+                out.push("dot")
+            }
+            Line(len) => say(log, "line {len}")
+            Named(name, parts) => {
+                for p in parts {
+                    out.push("{name}.{p}")
+                }
+                out.push(name)
+            }
+        }
+        let half: ?int = if i % 2 == 0 { i / 2 } else { none }
+        if let half = half {
+            out.push("half {half}")
+            say(log, "had {half}")
+        } else if i == 1 {
+            out.push("one")
+        } else {
+            say(log, "no half")
+        }
+        try {
+            out.push("{may(i)?}")
+            out.push("{may(i + 1)?}")
+        } catch e {
+            say(log, e.message())
+        }
+        let v = may(i + 1) or _ {
+            continue
+        }
+        match v {
+            1 => {
+                out.push("v1")
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---- lists, tuples, maps, closures
+
+struct Row {
+    name: str
+    cells: []int
+    note: ?str
+}
+
+gen fn data_gen(log: Log, rows: own []Row) -> str {
+    var rows = rows
+    for mut row in rows {
+        row.cells.push(row.cells.len() * 10)
+        yield "{row.cells.len()}"
+        row.name += "!"
+        for mut c in row.cells {
+            c += 1
+        }
+    }
+    for row in rows {
+        if let note = row.note {
+            yield note
+        }
+        for c in row.cells {
+            yield "{row.name}{c}"
+        }
+    }
+    var (a, b) = (0, 1)
+    for a < 10 {
+        yield "{a}"
+        let next = a + b
+        a = b
+        b = next
+    }
+    var seen: map[str]int = {}
+    for w in ["x", "y", "x"] {
+        seen.set(w, (seen.get(w) ?? 0) + 1)
+        yield "{w}{seen.get(w) ?? 0}"
+    }
+    var total = 0
+    let add = fn(x: int) -> int { return x + b }
+    for row in own rows {
+        let most = row.cells.filter(fn(c: int) -> bool { return c > total })
+        total += most.len()
+        yield "{add(total)}"
+        say(log, row.name)
+    }
+}
+
+fn data_fn(log: Log, rows: own []Row, out: mut []str) {
+    var rows = rows
+    for mut row in rows {
+        row.cells.push(row.cells.len() * 10)
+        out.push("{row.cells.len()}")
+        row.name += "!"
+        for mut c in row.cells {
+            c += 1
+        }
+    }
+    for row in rows {
+        if let note = row.note {
+            out.push(note)
+        }
+        for c in row.cells {
+            out.push("{row.name}{c}")
+        }
+    }
+    var (a, b) = (0, 1)
+    for a < 10 {
+        out.push("{a}")
+        let next = a + b
+        a = b
+        b = next
+    }
+    var seen: map[str]int = {}
+    for w in ["x", "y", "x"] {
+        seen.set(w, (seen.get(w) ?? 0) + 1)
+        out.push("{w}{seen.get(w) ?? 0}")
+    }
+    var total = 0
+    let add = fn(x: int) -> int { return x + b }
+    for row in own rows {
+        let most = row.cells.filter(fn(c: int) -> bool { return c > total })
+        total += most.len()
+        out.push("{add(total)}")
+        say(log, row.name)
+    }
+}
+
+fn some_rows() -> []Row {
+    return [Row{ name: "a", cells: [1, 2], note: "first" }, Row{ name: "b", cells: [], note: none }]
+}
+
+fn main() {
+    var a: Log = Shared(Mutex([]))
+    var b: Log = Shared(Mutex([]))
+    var items: []str = []
+    var expected: []str = []
+    for x in loops_gen(a, 3) {
+        items.push(x)
+    }
+    loops_fn(b, 3, mut expected)
+    compare("loops", a, items, b, expected)
+
+    a = Shared(Mutex([]))
+    b = Shared(Mutex([]))
+    items = []
+    expected = []
+    for x in branches_gen(a) {
+        items.push(x)
+    }
+    branches_fn(b, mut expected)
+    compare("branches", a, items, b, expected)
+
+    a = Shared(Mutex([]))
+    b = Shared(Mutex([]))
+    items = []
+    expected = []
+    for x in data_gen(a, some_rows()) {
+        items.push(x)
+    }
+    data_fn(b, some_rows(), mut expected)
+    compare("data", a, items, b, expected)
+}

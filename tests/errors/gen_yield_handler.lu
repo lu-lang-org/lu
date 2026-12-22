@@ -1,0 +1,10 @@
+// error: `yield` cannot be used inside the handler of an error
+fn may() -> int! { return 1 }
+gen fn g() -> int {
+    let n = may() or _ {
+        yield 0
+        return
+    }
+    yield n
+}
+fn main() {}

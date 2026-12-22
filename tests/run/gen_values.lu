@@ -1,0 +1,231 @@
+// What a generator can hold, take and give: every kind of local and parameter,
+// generic and recursive generators, names that look like the compiler's.
+import "std/iter"
+
+enum Mode {
+    Fast
+    Slow(by: int)
+}
+
+struct Node {
+    v: int
+    kids: []Node
+}
+
+// Locals of types with no zero value.
+gen fn holds() -> int {
+    let shared: Shared[int] = Shared(5)
+    let mode = Mode.Slow(2)
+    let double = fn(x: int) -> int { return x * 2 }
+    yield shared.get()
+    match mode {
+        Fast => {}
+        Slow(by) => {
+            yield double(by)
+        }
+    }
+    let c = chan[int](1)
+    spawn { c <- 9 }
+    yield <-c ?? 0
+}
+
+// A function-typed parameter that is called.
+gen fn apply(f: own fn(int) -> int, n: int) -> int {
+    for i in 0..n {
+        yield f(i)
+    }
+}
+
+gen fn both[T](a: own T, b: own T) -> T {
+    yield a
+    yield b
+}
+
+gen fn pairs[A, B](xs: own []A, ys: own []B) -> (A, B) {
+    for x in xs {
+        for y in ys {
+            yield (x.clone(), y.clone())
+        }
+    }
+}
+
+gen fn unique[T: Hash](xs: own []T) -> T {
+    var seen: map[T]bool = {}
+    for x in xs {
+        if !seen.has(x) {
+            seen.set(x, true)
+            yield x
+        }
+    }
+}
+
+gen fn chained[I: Iter[int], J: Iter[int]](a: own I, b: own J) -> int {
+    for x in own a {
+        yield x
+    }
+    for x in own b {
+        yield x
+    }
+}
+
+// Recursive, over a value it takes.
+gen fn walk(node: own Node) -> int {
+    yield node.v
+    for kid in node.kids {
+        for v in walk(kid.clone()) {
+            yield v
+        }
+    }
+}
+
+gen fn down(n: int) -> int {
+    if n < 0 {
+        return
+    }
+    yield n
+    for x in down(n - 1) {
+        yield x
+    }
+}
+
+// Loops over two lists of different types, and names of the lowering.
+gen fn names(state: int, self_: own []int, words: own []str) -> str {
+    let it = state + 1
+    for x in self_ {
+        yield "{x + it}"
+    }
+    for x in words {
+        yield x
+    }
+    let g = 3
+    let r = g + state
+    yield "{r}"
+}
+
+gen fn results(n: int) -> int! {
+    for i in 0..n {
+        if i == 1 {
+            yield error("one")
+        } else {
+            yield i
+        }
+    }
+}
+
+gen fn options() -> ?int {
+    yield 1
+    yield none
+    yield 3
+}
+
+gen fn functions() -> fn(int) -> int {
+    for i in 0..3 {
+        yield fn(x: int) -> int { return x + i * 100 }
+    }
+}
+
+gen fn lists() -> []int {
+    var acc: []int = []
+    for i in 0..5 {
+        acc.push(i)
+        if acc.len() == 2 {
+            yield acc
+            acc = []
+        }
+    }
+    yield acc
+}
+
+gen fn nothing(n: int) -> int {
+    if n > 100 {
+        yield n
+    }
+}
+
+struct Holder {
+    it: Iter[int]
+    name: str
+}
+
+fn squares() -> Iter[int] {
+    return apply(fn(x: int) -> int { return x * x }, 5)
+}
+
+fn main() {
+    for x in holds() {
+        print(x)
+    }
+    let add = 7
+    for x in apply(fn(x: int) -> int { return x + add }, 2) {
+        print(x)
+    }
+    for x in both(1, 2) {
+        print(x)
+    }
+    for x in both(["a"], ["b", "c"]) {
+        print(x.join("-"))
+    }
+    for p in pairs([1, 2], ["a", "b"]) {
+        print("{p.0}{p.1}")
+    }
+    for x in unique(["a", "b", "a", "c"]) {
+        print(x)
+    }
+    for x in chained(down(1), chained(down(0), iter.from(7).take(2))) {
+        print(x)
+    }
+    let tree = Node{ v: 1, kids: [Node{ v: 2, kids: [Node{ v: 3, kids: [] }] }, Node{ v: 4, kids: [] }] }
+    for x in walk(tree) {
+        print(x)
+    }
+    for x in names(1, [10, 20], ["w"]) {
+        print(x)
+    }
+    for x in results(3) {
+        print(x or e {
+            print(e.message())
+            -1
+        })
+    }
+    for x in options() {
+        print(x ?? 0)
+    }
+    for f in functions() {
+        print(f(1))
+    }
+    for l in lists() {
+        print(l.len())
+    }
+    for x in nothing(1) {
+        print("never {x}")
+    }
+
+    // Finished: `none` from then on.
+    var d = down(0)
+    print("{d.next() ?? -1} {d.next() ?? -1} {d.next() ?? -1}")
+
+    // In a list, in a field, as an interface value; a copy goes on by itself.
+    var many = [down(3), down(1)]
+    for mut it in many {
+        it.next()
+    }
+    for mut it in many {
+        print(it.next() ?? -1)
+    }
+    var h = Holder{ it: squares(), name: "squares" }
+    for x in h.it {
+        if x == 4 {
+            break
+        }
+    }
+    print("{h.name} {h.it.next() ?? -1}")
+    var a = down(5)
+    a.next()
+    var b = a.clone()
+    a.next()
+    print("{a.next() ?? -1} {b.next() ?? -1}")
+
+    // With the adapters of `std/iter`.
+    let shown = iter.seq(down(9)).filter(fn(x: int) -> bool { return x % 2 == 0 }).map(fn(x: own int) -> str { return "<{x}>" }).take(3).collect()
+    print(shown.join(""))
+}

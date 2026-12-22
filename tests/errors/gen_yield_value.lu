@@ -1,0 +1,11 @@
+// error: `yield` cannot be used inside an expression used as a value
+gen fn g(n: int) -> int {
+    let k = if n > 0 {
+        yield n
+        1
+    } else {
+        2
+    }
+    yield k
+}
+fn main() {}

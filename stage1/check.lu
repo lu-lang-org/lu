@@ -4435,7 +4435,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
                 }
             }
             var problem: ?str = none
-            if !seen {
+            if name.starts_with("gen__") {
+                problem = "a generator has no JSON form"
+            } else if !seen {
                 visiting.push(t.clone())
                 if let info = c.info.structs.get(name) {
                     let env = param_map(info.params, args)

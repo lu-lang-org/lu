@@ -718,12 +718,114 @@ fn owned_rvalue(info: Info, e: Expr) -> bool {
         Binary(op, left, right) => (op == "+" && is_str(info.ty(left))) || (op == "??" && qq_owned(info, left, right))
         // A value that comes out of a branch is new when every branch gives
         // a new value.
-        If(binding, cond, then, otherwise) => counted_branch(info, e) || (block_owned(info, then) && else_owned(info, otherwise))
-        Match(scrutinee, arms) => counted_branch(info, e) || arms_owned(info, arms)
-        TryCatch(body, binding, handler) => counted_branch(info, e) || (block_owned(info, body) && block_owned(info, handler))
-        Unsafe(body) => counted_branch(info, e) || block_owned(info, body)
+        If(binding, cond, then, otherwise) => takes_tails(info, e) || (block_owned(info, then) && else_owned(info, otherwise))
+        Match(scrutinee, arms) => takes_tails(info, e) || arms_owned(info, arms)
+        TryCatch(body, binding, handler) => takes_tails(info, e) || (block_owned(info, body) && block_owned(info, handler))
+        Unsafe(body) => takes_tails(info, e) || block_owned(info, body)
         _ => false
     }
+}
+
+/// Whether the last expression of every branch of `e` is taken, whoever reads
+/// the result, so the result is always a new value: a copy is only counted, or a
+/// branch gives a variable that dies with its block.
+fn takes_tails(info: Info, e: Expr) -> bool {
+    return counted_branch(info, e) || gives_local(info, e)
+}
+
+/// Whether a branch of `e` gives a variable of its own block, or a part of one,
+/// which the block would drop before the result is read.
+fn gives_local(info: Info, e: Expr) -> bool {
+    return needs_drop(info, info.ty(e)) && local_tail(info, e, [])
+}
+
+/// `gives_local` for `e` where the variables `names` die before its result is read.
+fn local_tail(info: Info, e: Expr, names: []str) -> bool {
+    return match e.kind {
+        Ident(name) => has_name(names, name)
+        Field(base, field, field_span) => !info.variant_refs.has(e.id) && local_tail(info, base, names)
+        Index(base, index) => local_tail(info, base, names)
+        If(binding, cond, then, otherwise) => {
+            var inner = names.clone()
+            if let b = binding {
+                // The binding of a temporary or of a local dies with the branch.
+                if owned_rvalue(info, cond) || local_tail(info, cond, names) {
+                    inner.push(b.name)
+                }
+            }
+            var found = local_block(info, then, inner)
+            if let o = otherwise {
+                found = found || match o {
+                    Block(b) => local_block(info, b, names)
+                    If(x) => local_tail(info, x, names)
+                }
+            }
+            found
+        }
+        Match(scrutinee, arms) => {
+            let dies = owned_rvalue(info, scrutinee) || local_tail(info, scrutinee, names)
+            var found = false
+            for arm in arms {
+                var inner = names.clone()
+                if dies {
+                    match arm.pattern.kind {
+                        Variant(name, has_bindings, bindings) => {
+                            for b in bindings {
+                                inner.push(b.name)
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                found = found || match arm.body {
+                    Expr(x) => local_tail(info, x, inner)
+                    Block(b) => local_block(info, b, inner)
+                }
+            }
+            found
+        }
+        TryCatch(body, binding, handler) => local_block(info, body, names) || local_block(info, handler, names)
+        Unsafe(body) => local_block(info, body, names)
+        Or(value, binding, handler) => match handler {
+            Value(x) => local_tail(info, x, names)
+            Block(b) => local_block(info, b, names)
+        }
+        _ => false
+    }
+}
+
+/// `local_tail` for the last expression of a block, whose own variables die too.
+fn local_block(info: Info, b: Block, names: []str) -> bool {
+    if b.stmts.len() == 0 {
+        return false
+    }
+    var inner = names.clone()
+    for s in b.stmts {
+        match s {
+            Let(name, name_span, mutable, ty, value) => {
+                inner.push(name)
+            }
+            LetTuple(bindings, mutable, value) => {
+                for x in bindings {
+                    inner.push(x.name)
+                }
+            }
+            _ => {}
+        }
+    }
+    return match b.stmts[b.stmts.len() - 1] {
+        Expr(x) => local_tail(info, x, inner)
+        _ => false
+    }
+}
+
+fn has_name(names: []str, name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    return false
 }
 
 /// Whether a branch (`if`, `match`, `try`, `unsafe`) gives a value of which a
@@ -838,7 +940,8 @@ fn taken_field(info: Info, e: Expr) -> bool {
 fn handler_owned(info: Info, handler: OrHandler) -> bool {
     return match handler {
         Value(x) => owned_or_inert(info, x) || taken_field(info, x)
-        Block(b) => block_owned(info, b)
+        // A variable of the handler is taken out of it (see `gives_local`).
+        Block(b) => block_owned(info, b) || local_block(info, b, [])
     }
 }
 

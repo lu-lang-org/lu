@@ -744,9 +744,10 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         Or(value, binding, handler) => {
             o.expr(value, true)
             let before = o.state.clone()
+            let taken = consume || gives_local(o.info, e)
             match handler {
                 Value(fallback) => {
-                    o.expr(fallback, consume)
+                    o.expr(fallback, taken)
                 }
                 Block(block) => {
                     o.scopes.push({})
@@ -755,14 +756,14 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                             o.declare(b.name, b.span.start, o.local_ty(b.span), Access.Owned)
                         }
                     }
-                    o.value_block(block, consume)
+                    o.value_block(block, taken)
                     o.scopes.pop()
                 }
             }
             o.state = join_states(before, o.take_state())
         }
         TryCatch(body, binding, handler) => {
-            let taken = consume || counted_branch(o.info, e)
+            let taken = consume || takes_tails(o.info, e)
             o.tries.push(dead_state())
             o.value_block(body, taken)
             let body_end = o.take_state()
@@ -815,7 +816,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                 o.check_destructure(cond, scrutinee, b.name, b.span)
                 o.declare_binding(b.name, b.span, scrutinee)
             }
-            let taken = consume || counted_branch(o.info, e)
+            let taken = consume || takes_tails(o.info, e)
             o.value_block(then, taken)
             o.scopes.pop()
             let then_end = o.take_state()
@@ -855,7 +856,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
                     }
                     _ => {}
                 }
-                let taken = consume || counted_branch(o.info, e)
+                let taken = consume || takes_tails(o.info, e)
                 match arm.body {
                     Expr(x) => {
                         o.expr(x, taken)
@@ -894,7 +895,7 @@ fn (o: mut Owner) expr(e: Expr, consume: bool) {
         }
         // Its value is the last expression's, taken like a branch's.
         Unsafe(body) => {
-            o.value_block(body, consume || counted_branch(o.info, e))
+            o.value_block(body, consume || takes_tails(o.info, e))
         }
         Select(arms) => {
             // Every channel and value is evaluated first; a value to send may

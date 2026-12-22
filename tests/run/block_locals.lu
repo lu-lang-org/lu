@@ -1,0 +1,137 @@
+// A variable that a block gives as its value lives until what reads the value is
+// done: an argument, a receiver, a `match` scrutinee or a `for` source that only
+// borrows it (run with `LU_POISON=1` in the memory tests).
+// js: no, a type with `drop` needs native memory
+struct S {
+    l: []int
+}
+
+struct D {
+    name: str
+}
+
+fn (d: mut D) drop() {
+    print("drop " + d.name)
+}
+
+enum E {
+    One(l: []int)
+    No
+}
+
+fn peek(d: D) {
+    print("peek " + d.name)
+}
+
+fn sum(xs: []int) -> int {
+    var n = 0
+    for x in xs {
+        n += x
+    }
+    return n
+}
+
+fn some() -> ?[]int {
+    return [7]
+}
+
+fn one() -> E {
+    return E.One([8])
+}
+
+fn may() -> []int! {
+    return error("no")
+}
+
+fn size(m: map[str]int) -> int {
+    return m.len()
+}
+
+fn call(f: fn() -> int) -> int {
+    return f()
+}
+
+fn main() {
+    var i = 0
+    for i < 2 {
+        let c = i > 0
+        print(sum(if c {
+            let v = [i, 2]
+            v
+        } else { [] }))
+        print(sum(match c {
+            true => {
+                let v = [2, 2]
+                v
+            }
+            _ => []
+        }))
+        print(sum(unsafe {
+            let v = [3, 2]
+            v
+        }))
+        print(sum(unsafe {
+            let s = S{ l: [4, 2] }
+            s.l
+        }))
+        print(sum(if c {
+            let v = [1, 2]
+            if c { v } else { [] }
+        } else { [] }))
+        print(sum(may() or err {
+            let v = [6]
+            v
+        }))
+        print(sum(try {
+            let v = may()?
+            v
+        } catch e {
+            let w = [3]
+            w
+        }))
+        print(sum(if let v = some() { v } else { [] }))
+        print(sum(match one() {
+            One(l) => l
+            No => []
+        }))
+        // A receiver.
+        print(unsafe {
+            let v = [1, 2, 3]
+            v
+        }.len())
+        print((if c {
+            let d = D{ name: "n{i}" }
+            d
+        } else { D{ name: "e{i}" } }).name)
+        // A `match` scrutinee.
+        match unsafe {
+            let e = E.One([i, 9])
+            e
+        } {
+            One(l) => print(sum(l))
+            No => print("no")
+        }
+        // A `for` source.
+        for x in unsafe {
+            let v = [8, 9]
+            v
+        } {
+            print(x)
+        }
+        peek(unsafe {
+            let d = D{ name: "p{i}" }
+            d
+        })
+        print(size(unsafe {
+            var m: map[str]int = {}
+            m.set("a", 1)
+            m
+        }))
+        let n = 5 + i
+        print(call(unsafe {
+            let f = fn() -> int { return n }
+            f
+        }))
+        i += 1
+    }
+}

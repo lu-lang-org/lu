@@ -3589,10 +3589,9 @@ fn (g: mut Gen) handle_with(recv_ty: Ty, result: Ty, cs: []str, line: int) -> st
 }
 
 fn (g: mut Gen) binary(op: str, left: Expr, right: Expr, line: int) -> str {
-    if chain_length(op, left) >= FLAT_CHAIN {
-        if let flat = g.flat_chain(op, left, right, line) {
-            return flat
-        }
+    // Decided here once for the whole chain: what is below is not visited again.
+    if goes_on(op, left, FLAT_CHAIN) {
+        return g.flat_chain(op, left, right, line)
     }
     if op == "&&" || op == "||" {
         // Short-circuit: the right operand must stay unevaluated.
@@ -3647,71 +3646,65 @@ fn chains_with(op: str, other: str) -> bool {
     return is_arithmetic(op) && is_arithmetic(other)
 }
 
-/// How many operators of the same chain are below on the left.
-fn chain_length(op: str, left: Expr) -> int {
-    var n = 0
-    var at = left.clone()
-    for {
-        var next: ?Expr = none
-        match at.kind {
-            Binary(other, l, r) => {
-                if chains_with(op, other) {
-                    next = l.clone()
-                }
-            }
-            _ => {}
-        }
-        if let l = next {
-            at = l
-            n += 1
-        } else {
-            return n
-        }
+/// Whether at least `more` operators of the same chain are below `left`. It
+/// looks no further than that.
+fn goes_on(op: str, left: Expr, more: int) -> bool {
+    if more == 0 {
+        return true
     }
+    match left.kind {
+        Binary(other, l, r) => {
+            if chains_with(op, other) {
+                return goes_on(op, l, more - 1)
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// Splits the chain of `op` in `e` into its first operand, which is returned,
+/// and the operators and operands after it, in order. Only the operands are
+/// copied: a copy of each link would copy the chain below it.
+fn chain_spine(op: str, e: Expr, ops: mut []str, operands: mut []Expr) -> Expr {
+    match e.kind {
+        Binary(other, l, r) => {
+            if chains_with(op, other) {
+                let first = chain_spine(op, l, mut ops, mut operands)
+                ops.push(other)
+                operands.push(r.clone())
+                return first
+            }
+        }
+        _ => {}
+    }
+    return e.clone()
 }
 
 /// `a + b + c + ...` (or a long `&&` or `||`) as one statement per operator,
-/// in the order the nested form evaluates. None when it has to stay nested: a
-/// chain of strings whose operands may change one another.
-fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> ?str {
+/// in the order the nested form evaluates.
+fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> str {
     let ty = untrusted_inner(g.info.ty(left))
-    var ops: []str = [op]
-    var operands: []Expr = [right.clone()]
-    var first = left.clone()
-    for {
-        var next: ?Expr = none
-        match first.kind {
-            Binary(other, l, r) => {
-                if chains_with(op, other) {
-                    ops.push(other)
-                    operands.push(r.clone())
-                    next = l.clone()
-                }
-            }
-            _ => {}
-        }
-        if let l = next {
-            first = l
-        } else {
-            break
-        }
-    }
+    var ops: []str = []
+    var operands: []Expr = []
+    let first = chain_spine(op, left, mut ops, mut operands)
+    ops.push(op)
+    operands.push(right.clone())
     let n = operands.len()
     let acc = g.fresh("t_chain")
     var parts: []str = []
     if is_str(ty) {
-        if has_effects(first) {
-            return none
-        }
-        for x in operands {
-            if has_effects(x) {
-                return none
-            }
+        // Whether an operand after each one may change what it was read from.
+        var later: []bool = []
+        var seen = false
+        for i in 0..n {
+            later.push(seen)
+            seen = seen || has_effects(operands[n - 1 - i])
         }
         parts.push("lu_str {acc}[{n + 1}];")
-        parts.push("{acc}[0] = {g.borrowed(first)};")
+        parts.push("{acc}[0] = {g.joined(first, seen)};")
         for i in 0..n {
-            let c = g.borrowed(operands[n - 1 - i])
+            let c = g.joined(operands[i], later[n - 1 - i])
             parts.push("{acc}[{i + 1}] = {c};")
         }
         parts.push("lu_str_join({n + 1}, {acc});")
@@ -3719,8 +3712,8 @@ fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> ?str 
         let start = g.expr(first)
         parts.push("{c_type(ty)} {acc} = {start};")
         for i in 0..n {
-            let o = ops[n - 1 - i]
-            let c = g.expr(operands[n - 1 - i])
+            let o = ops[i]
+            let c = g.expr(operands[i])
             if o == "&&" || o == "||" {
                 parts.push("{acc} = {acc} {o} ({c});")
             } else {
@@ -3733,6 +3726,18 @@ fn (g: mut Gen) flat_chain(op: str, left: Expr, right: Expr, line: int) -> ?str 
         parts.push("{acc};")
     }
     return "(\{ {parts.join(" ")} \})"
+}
+
+/// An operand of a chain of strings, which is read when the whole chain has
+/// been evaluated. With `kept`, a string that is not a new one gets a reference
+/// of its own, so that what comes later cannot free it first.
+fn (g: mut Gen) joined(e: Expr, kept: bool) -> str {
+    let c = g.borrowed(e)
+    if !kept || owned_rvalue(g.info, e) {
+        return c
+    }
+    let t = g.info.final_ty(e)
+    return g.hold(dup_expr(g.info, t, c), t)
 }
 
 fn (g: Gen) as_str(e: Expr, c: str) -> str {

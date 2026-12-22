@@ -10,7 +10,39 @@ fn yes(n: int) -> bool {
     return true
 }
 
+fn piece(n: int) -> str {
+    return "<{n}>"
+}
+
+/// Puts a new string where the chain has already read the old one.
+fn renew(s: mut str) -> str {
+    s = "new{2}"
+    return "!"
+}
+
+fn boom(n: int) -> str {
+    return "{1 / n}"
+}
+
+fn texts() {
+    var a = "old{1}"
+    let changed = a + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + "." + renew(mut a) + a
+    print(changed)
+    let made = piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + piece(7) + a + renew(mut a) + a
+    print("{made.len()} {made}")
+    let failed = spawn {
+        var b = "kept{3}"
+        return b + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + piece(1) + renew(mut b) + boom(0) + b
+    }
+    let text = failed.join() or e {
+        print(e.message().split(" (at ")[0])
+        "-"
+    }
+    print(text)
+}
+
 fn main() {
+    texts()
     let one = 1
     let s = "ab"
     let t = true

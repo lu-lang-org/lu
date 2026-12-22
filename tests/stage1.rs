@@ -622,6 +622,34 @@ fn deep_nesting_is_compiled_or_refused() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
+/// The C of a long chain of strings built by calls takes time in proportion to
+/// its length. Four times the terms may take twelve times as long, which leaves
+/// room for a busy machine; a quadratic emitter takes sixteen, and the cubic one
+/// this guards against took sixty-four.
+#[test]
+fn long_chains_are_emitted_in_linear_time() {
+    let dir = scratch("chain-time");
+    let time = |terms: usize| {
+        let program = dir.join(format!("chain{terms}.lu"));
+        let chain = vec!["f()"; terms].join(" + ");
+        std::fs::write(&program, format!("fn f() -> str {{\n    return \"a\"\n}}\n\nfn main() {{\n    let s = {chain}\n    print(s.len())\n}}\n")).unwrap();
+        // The best of three, so that a pause in one run does not count.
+        (0..3)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let out = Command::new(lu()).arg("emit-c").arg(&program).output().unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let short = time(300).max(std::time::Duration::from_millis(100));
+    let long = time(1200);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(long < short * 12, "300 terms: {short:?}, 1200 terms: {long:?}");
+}
+
 /// `lu test`: which modules a path names, the options, exit codes, errors as
 /// JSON, and what the other commands do with tests (leave them out).
 #[test]

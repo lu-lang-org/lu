@@ -1859,9 +1859,18 @@ fn (g: mut JsGen) binary(op: str, l: Expr, r: Expr, site: str) -> str {
         return res
     }
     let operand_ty = untrusted_inner(g.info.ty(l))
-    let v = g.operands([l.clone(), r.clone()])
+    // As `operands` does, without copying them: a copy of the left one copies
+    // the whole chain below it.
+    var v = [g.expr(l)]
+    g.begin()
+    let right = g.expr(r)
+    let buf = g.end()
+    if buf != "" {
+        g.freeze(mut v)
+        g.emit(buf)
+    }
     let a = v[0]
-    let b = v[1]
+    let b = right
     if op == "+" && is_str(operand_ty) {
         return "({a} + {b})"
     } else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" {

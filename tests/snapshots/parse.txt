@@ -405,538 +405,576 @@ fn browser @1452-1459
                 ident msgs @1890-1894
 === tests/fullstack/app.lu (exit 0)
 import "std/http" @157-174
-import "std/ui" @175-190
-struct Count @199-204
-  field text @211-220
-    type str @217-220
-  field words @225-235
-    type int @232-235
-struct Note @246-250
-  field n @257-263
-    type int @260-263
-  field text @268-277
-    type str @274-277
-fn main @362-366
+import "std/os" @175-190
+import "std/ui" @191-206
+struct Count @215-220
+  field text @227-236
+    type str @233-236
+  field words @241-251
+    type int @248-251
+struct Note @262-266
+  field n @273-279
+    type int @276-279
+  field text @284-293
+    type str @290-293
+fn main @378-382
   ret
-    result @372-373
-  block @374-419
-    propagate @380-417
-      method serve @385-390 @380-416
-        ident http @380-384
+    result @388-389
+  block @390-424
+    propagate @396-422
+      method serve @401-406 @396-421
+        ident http @396-400
         arg
-          str @391-408
-            text "127.0.0.1:18960"
+          call host @407-411 @407-413
         arg
-          ident route @410-415
-fn route @424-429
-  param req read @430-442
-    type Request @435-442
+          ident route @415-420
+fn host @429-433
   ret
-    type Response @447-455
-  block @456-1415
-    if @462-604
-      binary == @465-480
-        field path @469-473 @465-473
-          ident req @465-468
-        str @477-480
+    type str @439-442
+  block @443-497
+    return @449-495
+      str @456-495
+        text "127.0.0.1:"
+        binary ?? @468-493
+          method env @471-474 @468-482
+            ident os @468-470
+            arg
+              str @475-481
+                text "PORT"
+          str @486-493
+            text "18960"
+fn route @502-507
+  param req read @508-520
+    type Request @513-520
+  ret
+    type Response @525-533
+  block @534-1566
+    if @540-682
+      binary == @543-558
+        field path @547-551 @543-551
+          ident req @543-546
+        str @555-558
           text "/"
-      block @481-604
-        return @491-598
-          method html @503-507 @498-598
-            ident http @498-502
+      block @559-682
+        return @569-676
+          method html @581-585 @576-676
+            ident http @576-580
             arg
-              str @508-597
+              str @586-675
                 text "<!doctype html><title>Lu</title><div id=\"app\"></div><script src=\"/app.js\"></script>"
-    if @609-670
-      binary == @612-633
-        field path @616-620 @612-620
-          ident req @612-615
-        str @624-633
+    if @687-748
+      binary == @690-711
+        field path @694-698 @690-698
+          ident req @690-693
+        str @702-711
           text "/app.js"
-      block @634-670
-        return @644-664
-          method script @656-662 @651-664
-            ident http @651-655
-    if @675-790
-      binary == @678-698
-        field path @682-686 @678-686
-          ident req @678-681
-        str @690-698
-          text "/count"
-      block @699-790
-        return @709-784
-          method json @721-725 @716-784
-            ident http @716-720
+      block @712-748
+        return @722-742
+          method script @734-740 @729-742
+            ident http @729-733
+    if @753-821
+      binary == @756-775
+        field path @760-764 @756-764
+          ident req @756-759
+        str @768-775
+          text "/host"
+      block @776-821
+        return @786-815
+          method text @798-802 @793-815
+            ident http @793-797
             arg
-              struct Count @726-783
-                init text @733-747
-                  field body @743-747 @739-747
-                    ident req @739-742
-                init words @749-781
-                  method len @776-779 @756-781
-                    method split @765-770 @756-775
-                      field body @760-764 @756-764
-                        ident req @756-759
+              int 200 @803-806
+            arg
+              call host @808-812 @808-814
+    if @826-941
+      binary == @829-849
+        field path @833-837 @829-837
+          ident req @829-832
+        str @841-849
+          text "/count"
+      block @850-941
+        return @860-935
+          method json @872-876 @867-935
+            ident http @867-871
+            arg
+              struct Count @877-934
+                init text @884-898
+                  field body @894-898 @890-898
+                    ident req @890-893
+                init words @900-932
+                  method len @927-930 @907-932
+                    method split @916-921 @907-926
+                      field body @911-915 @907-915
+                        ident req @907-910
                       arg
-                        str @771-774
+                        str @922-925
                           text " "
-    if @795-1112
-      binary == @798-818
-        field path @802-806 @798-806
-          ident req @798-801
-        str @810-818
+    if @946-1263
+      binary == @949-969
+        field path @953-957 @949-957
+          ident req @949-952
+        str @961-969
           text "/notes"
-      block @819-1112
-        let events @833-839
-          chan @842-854
-            type str @847-850
-            int 4 @852-853
-        spawn @863-1074
-          block @869-1074
+      block @970-1263
+        let events @984-990
+          chan @993-1005
+            type str @998-1001
+            int 4 @1003-1004
+        spawn @1014-1225
+          block @1020-1225
             for
-              range i @887-888
-                int 1 @892-893
-                int 4 @895-896
-              block @897-978
-                send @915-964
-                  ident events @915-921
-                  call to_json @925-932 @925-964
+              range i @1038-1039
+                int 1 @1043-1044
+                int 4 @1046-1047
+              block @1048-1129
+                send @1066-1115
+                  ident events @1066-1072
+                  call to_json @1076-1083 @1076-1115
                     arg
-                      struct Note @933-963
-                        init n @939-943
-                          ident i @942-943
-                        init text @945-961
-                          str @951-961
+                      struct Note @1084-1114
+                        init n @1090-1094
+                          ident i @1093-1094
+                        init text @1096-1112
+                          str @1102-1112
                             text "note "
-                            ident i @958-959
-            send @991-1037
-              ident events @991-997
-              method event @1006-1011 @1001-1037
-                ident http @1001-1005
+                            ident i @1109-1110
+            send @1142-1188
+              ident events @1142-1148
+              method event @1157-1162 @1152-1188
+                ident http @1152-1156
                 arg
-                  str @1012-1018
+                  str @1163-1169
                     text "done"
                 arg
-                  str @1020-1036
+                  str @1171-1187
                     text "no more\nnotes"
-            method close @1057-1062 @1050-1064
-              ident events @1050-1056
-        return @1083-1106
-          method sse @1095-1098 @1090-1106
-            ident http @1090-1094
+            method close @1208-1213 @1201-1215
+              ident events @1201-1207
+        return @1234-1257
+          method sse @1246-1249 @1241-1257
+            ident http @1241-1245
             arg
-              ident events @1099-1105
-    if @1117-1374
-      binary == @1120-1137
-        field path @1124-1128 @1120-1128
-          ident req @1120-1123
-        str @1132-1137
+              ident events @1250-1256
+    if @1268-1525
+      binary == @1271-1288
+        field path @1275-1279 @1271-1279
+          ident req @1271-1274
+        str @1283-1288
           text "/ws"
-      block @1138-1374
-        return @1148-1368
-          method upgrade @1160-1167 @1155-1368
-            ident http @1155-1159
+      block @1289-1525
+        return @1299-1519
+          method upgrade @1311-1318 @1306-1519
+            ident http @1306-1310
             arg
-              ident req @1168-1171
+              ident req @1319-1322
             arg
-              closure @1173-1367
-                cparam ws read @1176-1189
-                  type WebSocket @1180-1189
-                block @1191-1367
-                  let message @1209-1216
-                    or @1219-1249
-                      method receive @1222-1229 @1219-1231
-                        ident ws @1219-1221
-                      binding err @1235-1238
-                      block @1239-1249
-                        return @1241-1247
-                  if @1262-1357
-                    binding text @1269-1273
-                    ident message @1276-1283
-                    block @1284-1357
-                      or @1302-1343
-                        method send @1305-1309 @1302-1325
-                          ident ws @1302-1304
+              closure @1324-1518
+                cparam ws read @1327-1340
+                  type WebSocket @1331-1340
+                block @1342-1518
+                  let message @1360-1367
+                    or @1370-1400
+                      method receive @1373-1380 @1370-1382
+                        ident ws @1370-1372
+                      binding err @1386-1389
+                      block @1390-1400
+                        return @1392-1398
+                  if @1413-1508
+                    binding text @1420-1424
+                    ident message @1427-1434
+                    block @1435-1508
+                      or @1453-1494
+                        method send @1456-1460 @1453-1476
+                          ident ws @1453-1455
                           arg
-                            str @1310-1324
+                            str @1461-1475
                               text "echo: "
-                              ident text @1318-1322
-                        binding err @1329-1332
-                        block @1333-1343
-                          return @1335-1341
-    return @1379-1413
-      method text @1391-1395 @1386-1413
-        ident http @1386-1390
+                              ident text @1469-1473
+                        binding err @1480-1483
+                        block @1484-1494
+                          return @1486-1492
+    return @1530-1564
+      method text @1542-1546 @1537-1564
+        ident http @1537-1541
         arg
-          int 404 @1396-1399
+          int 404 @1547-1550
         arg
-          str @1401-1412
+          str @1552-1563
             text "not found"
-struct State @1502-1507
-  field words @1514-1524
-    type str @1521-1524
-  field notes @1529-1541
-    list @1536-1541
-      type str @1538-1541
-  field echo @1546-1555
-    type str @1552-1555
-enum Msg @1564-1567
-  variant Typed @1574-1590
-    field text @1580-1589
-      type str @1586-1589
-  variant Stream @1595-1601
-  variant Echo @1606-1610
-fn view @1617-1621
-  param state read @1622-1634
-    type State @1629-1634
-  param msgs read @1636-1651
-    app chan @1642-1651
-      type Msg @1647-1650
+struct State @1653-1658
+  field words @1665-1675
+    type str @1672-1675
+  field notes @1680-1692
+    list @1687-1692
+      type str @1689-1692
+  field echo @1697-1706
+    type str @1703-1706
+enum Msg @1715-1718
+  variant Typed @1725-1741
+    field text @1731-1740
+      type str @1737-1740
+  variant Stream @1746-1752
+  variant Echo @1757-1761
+fn view @1768-1772
+  param state read @1773-1785
+    type State @1780-1785
+  param msgs read @1787-1802
+    app chan @1793-1802
+      type Msg @1798-1801
   ret
-    type View @1656-1660
-  block @1661-2288
-    var notes @1671-1676
-      list @1678-1684
-        type View @1680-1684
-      list @1687-1689
+    type View @1807-1811
+  block @1812-2439
+    var notes @1822-1827
+      list @1829-1835
+        type View @1831-1835
+      list @1838-1840
     for
-      each n @1698-1699
-        field notes @1709-1714 @1703-1714
-          ident state @1703-1708
-      block @1715-1768
-        method push @1731-1735 @1725-1762
-          ident notes @1725-1730
+      each n @1849-1850
+        field notes @1860-1865 @1854-1865
+          ident state @1854-1859
+      block @1866-1919
+        method push @1882-1886 @1876-1913
+          ident notes @1876-1881
           arg
-            method el @1739-1741 @1736-1761
-              ident ui @1736-1738
+            method el @1890-1892 @1887-1912
+              ident ui @1887-1889
               arg
-                str @1742-1746
+                str @1893-1897
                   text "li"
               arg
-                list @1748-1760
-                  method text @1752-1756 @1749-1759
-                    ident ui @1749-1751
+                list @1899-1911
+                  method text @1903-1907 @1900-1910
+                    ident ui @1900-1902
                     arg
-                      ident n @1757-1758
-    return @1773-2286
-      method el @1783-1785 @1780-2286
-        ident ui @1780-1782
+                      ident n @1908-1909
+    return @1924-2437
+      method el @1934-1936 @1931-2437
+        ident ui @1931-1933
         arg
-          str @1786-1792
+          str @1937-1943
             text "main"
         arg
-          list @1794-2285
-            method on @1842-1844 @1804-1897
-              method attr @1823-1827 @1804-1841
-                method el @1807-1809 @1804-1822
-                  ident ui @1804-1806
+          list @1945-2436
+            method on @1993-1995 @1955-2048
+              method attr @1974-1978 @1955-1992
+                method el @1958-1960 @1955-1973
+                  ident ui @1955-1957
                   arg
-                    str @1810-1817
+                    str @1961-1968
                       text "input"
                   arg
-                    list @1819-1821
+                    list @1970-1972
                 arg
-                  str @1828-1832
+                  str @1979-1983
                     text "id"
                 arg
-                  str @1834-1840
+                  str @1985-1991
                     text "text"
               arg
-                str @1845-1853
+                str @1996-2004
                   text "change"
               arg
-                closure @1855-1896
-                  cparam text read @1858-1867
-                    type str @1864-1867
-                  block @1869-1896
-                    send @1871-1894
-                      ident msgs @1871-1875
-                      method Typed @1883-1888 @1879-1894
-                        ident Msg @1879-1882
+                closure @2006-2047
+                  cparam text read @2009-2018
+                    type str @2015-2018
+                  block @2020-2047
+                    send @2022-2045
+                      ident msgs @2022-2026
+                      method Typed @2034-2039 @2030-2045
+                        ident Msg @2030-2033
                         arg
-                          ident text @1889-1893
-            method attr @1942-1946 @1907-1961
-              method el @1910-1912 @1907-1941
-                ident ui @1907-1909
+                          ident text @2040-2044
+            method attr @2093-2097 @2058-2112
+              method el @2061-2063 @2058-2092
+                ident ui @2058-2060
                 arg
-                  str @1913-1916
+                  str @2064-2067
                     text "p"
                 arg
-                  list @1918-1940
-                    method text @1922-1926 @1919-1939
-                      ident ui @1919-1921
+                  list @2069-2091
+                    method text @2073-2077 @2070-2090
+                      ident ui @2070-2072
                       arg
-                        field words @1933-1938 @1927-1938
-                          ident state @1927-1932
+                        field words @2084-2089 @2078-2089
+                          ident state @2078-2083
               arg
-                str @1947-1951
+                str @2098-2102
                   text "id"
               arg
-                str @1953-1960
+                str @2104-2111
                   text "words"
-            method on @2029-2031 @1971-2075
-              method attr @2008-2012 @1971-2028
-                method el @1974-1976 @1971-2007
-                  ident ui @1971-1973
+            method on @2180-2182 @2122-2226
+              method attr @2159-2163 @2122-2179
+                method el @2125-2127 @2122-2158
+                  ident ui @2122-2124
                   arg
-                    str @1977-1985
+                    str @2128-2136
                       text "button"
                   arg
-                    list @1987-2006
-                      method text @1991-1995 @1988-2005
-                        ident ui @1988-1990
+                    list @2138-2157
+                      method text @2142-2146 @2139-2156
+                        ident ui @2139-2141
                         arg
-                          str @1996-2004
+                          str @2147-2155
                             text "Stream"
                 arg
-                  str @2013-2017
+                  str @2164-2168
                     text "id"
                 arg
-                  str @2019-2027
+                  str @2170-2178
                     text "stream"
               arg
-                str @2032-2039
+                str @2183-2190
                   text "click"
               arg
-                closure @2041-2074
-                  cparam v read @2044-2050
-                    type str @2047-2050
-                  block @2052-2074
-                    send @2054-2072
-                      ident msgs @2054-2058
-                      field Stream @2066-2072 @2062-2072
-                        ident Msg @2062-2065
-            method el @2088-2090 @2085-2103
-              ident ui @2085-2087
+                closure @2192-2225
+                  cparam v read @2195-2201
+                    type str @2198-2201
+                  block @2203-2225
+                    send @2205-2223
+                      ident msgs @2205-2209
+                      field Stream @2217-2223 @2213-2223
+                        ident Msg @2213-2216
+            method el @2239-2241 @2236-2254
+              ident ui @2236-2238
               arg
-                str @2091-2095
+                str @2242-2246
                   text "ul"
               arg
-                ident notes @2097-2102
-            method on @2167-2169 @2113-2211
-              method attr @2148-2152 @2113-2166
-                method el @2116-2118 @2113-2147
-                  ident ui @2113-2115
+                ident notes @2248-2253
+            method on @2318-2320 @2264-2362
+              method attr @2299-2303 @2264-2317
+                method el @2267-2269 @2264-2298
+                  ident ui @2264-2266
                   arg
-                    str @2119-2127
+                    str @2270-2278
                       text "button"
                   arg
-                    list @2129-2146
-                      method text @2133-2137 @2130-2145
-                        ident ui @2130-2132
+                    list @2280-2297
+                      method text @2284-2288 @2281-2296
+                        ident ui @2281-2283
                         arg
-                          str @2138-2144
+                          str @2289-2295
                             text "Echo"
                 arg
-                  str @2153-2157
+                  str @2304-2308
                     text "id"
                 arg
-                  str @2159-2165
+                  str @2310-2316
                     text "echo"
               arg
-                str @2170-2177
+                str @2321-2328
                   text "click"
               arg
-                closure @2179-2210
-                  cparam v read @2182-2188
-                    type str @2185-2188
-                  block @2190-2210
-                    send @2192-2208
-                      ident msgs @2192-2196
-                      field Echo @2204-2208 @2200-2208
-                        ident Msg @2200-2203
-            method attr @2255-2259 @2221-2278
-              method el @2224-2226 @2221-2254
-                ident ui @2221-2223
+                closure @2330-2361
+                  cparam v read @2333-2339
+                    type str @2336-2339
+                  block @2341-2361
+                    send @2343-2359
+                      ident msgs @2343-2347
+                      field Echo @2355-2359 @2351-2359
+                        ident Msg @2351-2354
+            method attr @2406-2410 @2372-2429
+              method el @2375-2377 @2372-2405
+                ident ui @2372-2374
                 arg
-                  str @2227-2230
+                  str @2378-2381
                     text "p"
                 arg
-                  list @2232-2253
-                    method text @2236-2240 @2233-2252
-                      ident ui @2233-2235
+                  list @2383-2404
+                    method text @2387-2391 @2384-2403
+                      ident ui @2384-2386
                       arg
-                        field echo @2247-2251 @2241-2251
-                          ident state @2241-2246
+                        field echo @2398-2402 @2392-2402
+                          ident state @2392-2397
               arg
-                str @2260-2264
+                str @2411-2415
                   text "id"
               arg
-                str @2266-2277
+                str @2417-2428
                   text "echo-text"
-fn browser @2293-2300
+fn browser @2444-2451
   ret
-    result @2306-2307
-  block @2308-3467
-    let msgs @2318-2322
-      chan @2325-2338
-        type Msg @2330-2333
-        int 16 @2335-2337
-    var state @2347-2352
-      struct State @2355-2405
-        init words @2362-2382
-          str @2369-2382
+    result @2457-2458
+  block @2459-3627
+    let msgs @2469-2473
+      chan @2476-2489
+        type Msg @2481-2484
+        int 16 @2486-2488
+    var state @2498-2503
+      struct State @2506-2556
+        init words @2513-2533
+          str @2520-2533
             text "nothing yet"
-        init notes @2384-2393
-          list @2391-2393
-        init echo @2395-2403
-          str @2401-2403
+        init notes @2535-2544
+          list @2542-2544
+        init echo @2546-2554
+          str @2552-2554
             text ""
-    method render @2413-2419 @2410-2446
-      ident ui @2410-2412
+    method render @2564-2570 @2561-2597
+      ident ui @2561-2563
       arg
-        str @2420-2426
+        str @2571-2577
           text "#app"
       arg
-        call view @2428-2432 @2428-2445
+        call view @2579-2583 @2579-2596
           arg
-            ident state @2433-2438
+            ident state @2584-2589
           arg
-            ident msgs @2440-2444
+            ident msgs @2591-2595
     for
-      each msg @2455-2458
-        ident msgs @2462-2466
-      block @2467-3465
-        match @2477-3414
-          ident msg @2483-2486
+      each msg @2606-2609
+        ident msgs @2613-2617
+      block @2618-3625
+        match @2628-3574
+          ident msg @2634-2637
           arm
-            pattern variant Typed() @2501-2512
-              binding text @2507-2511
-            block @2516-2705
-              let reply @2538-2543
-                propagate @2546-2621
-                  call from_json @2546-2555 @2546-2620
-                    type Count @2556-2561
+            pattern variant Typed() @2652-2663
+              binding text @2658-2662
+            block @2667-2856
+              let reply @2689-2694
+                propagate @2697-2772
+                  call from_json @2697-2706 @2697-2771
+                    type Count @2707-2712
                     arg
-                      propagate @2563-2619
-                        method post @2568-2572 @2563-2618
-                          ident http @2563-2567
+                      propagate @2714-2770
+                        method post @2719-2723 @2714-2769
+                          ident http @2714-2718
                           arg
-                            str @2573-2581
+                            str @2724-2732
                               text "/count"
                           arg
-                            list @2583-2611
-                              str @2584-2610
+                            list @2734-2762
+                              str @2735-2761
                                 text "content-type: text/plain"
                           arg
-                            ident text @2613-2617
+                            ident text @2764-2768
               assign =
-                field words @2644-2649 @2638-2649
-                  ident state @2638-2643
-                str @2652-2691
-                  field words @2660-2665 @2654-2665
-                    ident reply @2654-2659
+                field words @2795-2800 @2789-2800
+                  ident state @2789-2794
+                str @2803-2842
+                  field words @2811-2816 @2805-2816
+                    ident reply @2805-2810
                   text " words in `"
-                  field text @2684-2688 @2678-2688
-                    ident reply @2678-2683
+                  field text @2835-2839 @2829-2839
+                    ident reply @2829-2834
                   text "`"
           arm
-            pattern variant Stream @2718-2724
-            block @2728-3184
+            pattern variant Stream @2869-2875
+            block @2879-3335
               for
-                each e @2750-2751
-                  propagate @2755-2777
-                    method events @2760-2766 @2755-2776
-                      ident http @2755-2759
+                each e @2901-2902
+                  propagate @2906-2928
+                    method events @2911-2917 @2906-2927
+                      ident http @2906-2910
                       arg
-                        str @2767-2775
+                        str @2918-2926
                           text "/notes"
-                block @2778-3170
-                  if @2800-3095
-                    method starts_with @2805-2816 @2803-2824
-                      ident e @2803-2804
+                block @2929-3321
+                  if @2951-3246
+                    method starts_with @2956-2967 @2954-2975
+                      ident e @2954-2955
                       arg
-                        call chr @2817-2820 @2817-2823
+                        call chr @2968-2971 @2968-2974
                           arg
-                            int 1 @2821-2822
-                    block @2825-2945
-                      method push @2863-2867 @2851-2923
-                        field notes @2857-2862 @2851-2862
-                          ident state @2851-2856
+                            int 1 @2972-2973
+                    block @2976-3096
+                      method push @3014-3018 @3002-3074
+                        field notes @3008-3013 @3002-3013
+                          ident state @3002-3007
                         arg
-                          str @2868-2922
+                          str @3019-3073
                             text "named: "
-                            method join @2909-2913 @2877-2920
-                              method split @2897-2902 @2877-2908
-                                method slice @2879-2884 @2877-2896
-                                  ident e @2877-2878
+                            method join @3060-3064 @3028-3071
+                              method split @3048-3053 @3028-3059
+                                method slice @3030-3035 @3028-3047
+                                  ident e @3028-3029
                                   arg
-                                    int 1 @2885-2886
+                                    int 1 @3036-3037
                                   arg
-                                    method len @2890-2893 @2888-2895
-                                      ident e @2888-2889
+                                    method len @3041-3044 @3039-3046
+                                      ident e @3039-3040
                                 arg
-                                  str @2903-2907
+                                  str @3054-3058
                                     text "\n"
                               arg
-                                str @2914-2919
+                                str @3065-3070
                                   text " / "
-                    block @2951-3095
-                      let note @2981-2985
-                        propagate @2988-3007
-                          call from_json @2988-2997 @2988-3006
-                            type Note @2998-3002
+                    block @3102-3246
+                      let note @3132-3136
+                        propagate @3139-3158
+                          call from_json @3139-3148 @3139-3157
+                            type Note @3149-3153
                             arg
-                              ident e @3004-3005
-                      method push @3044-3048 @3032-3073
-                        field notes @3038-3043 @3032-3043
-                          ident state @3032-3037
+                              ident e @3155-3156
+                      method push @3195-3199 @3183-3224
+                        field notes @3189-3194 @3183-3194
+                          ident state @3183-3188
                         arg
-                          str @3049-3072
-                            field n @3056-3057 @3051-3057
-                              ident note @3051-3055
+                          str @3200-3223
+                            field n @3207-3208 @3202-3208
+                              ident note @3202-3206
                             text ": "
-                            field text @3066-3070 @3061-3070
-                              ident note @3061-3065
-                  method render @3119-3125 @3116-3152
-                    ident ui @3116-3118
+                            field text @3217-3221 @3212-3221
+                              ident note @3212-3216
+                  method render @3270-3276 @3267-3303
+                    ident ui @3267-3269
                     arg
-                      str @3126-3132
+                      str @3277-3283
                         text "#app"
                     arg
-                      call view @3134-3138 @3134-3151
+                      call view @3285-3289 @3285-3302
                         arg
-                          ident state @3139-3144
+                          ident state @3290-3295
                         arg
-                          ident msgs @3146-3150
+                          ident msgs @3297-3301
           arm
-            pattern variant Echo @3197-3201
-            block @3205-3404
-              let ws @3227-3229
-                propagate @3232-3275
-                  method connect_ws @3237-3247 @3232-3274
-                    ident http @3232-3236
+            pattern variant Echo @3348-3352
+            block @3356-3564
+              let ws @3378-3380
+                propagate @3383-3435
+                  method connect_ws @3388-3398 @3383-3434
+                    ident http @3383-3387
                     arg
-                      str @3248-3273
-                        text "ws://127.0.0.1:18960/ws"
-              propagate @3292-3308
-                method send @3295-3299 @3292-3307
-                  ident ws @3292-3294
+                      str @3399-3433
+                        text "ws://"
+                        propagate @3406-3428
+                          method get @3411-3414 @3406-3427
+                            ident http @3406-3410
+                            arg
+                              str @3415-3422
+                                text "/host"
+                            arg
+                              list @3424-3426
+                        text "/ws"
+              propagate @3452-3468
+                method send @3455-3459 @3452-3467
+                  ident ws @3452-3454
                   arg
-                    str @3300-3306
+                    str @3460-3466
                       text "ping"
               assign =
-                field echo @3331-3335 @3325-3335
-                  ident state @3325-3330
-                binary ?? @3338-3363
-                  propagate @3338-3351
-                    method receive @3341-3348 @3338-3350
-                      ident ws @3338-3340
-                  str @3355-3363
+                field echo @3491-3495 @3485-3495
+                  ident state @3485-3490
+                binary ?? @3498-3523
+                  propagate @3498-3511
+                    method receive @3501-3508 @3498-3510
+                      ident ws @3498-3500
+                  str @3515-3523
                     text "closed"
-              method close @3383-3388 @3380-3390
-                ident ws @3380-3382
-        method render @3426-3432 @3423-3459
-          ident ui @3423-3425
+              method close @3543-3548 @3540-3550
+                ident ws @3540-3542
+        method render @3586-3592 @3583-3619
+          ident ui @3583-3585
           arg
-            str @3433-3439
+            str @3593-3599
               text "#app"
           arg
-            call view @3441-3445 @3441-3458
+            call view @3601-3605 @3601-3618
               arg
-                ident state @3446-3451
+                ident state @3606-3611
               arg
-                ident msgs @3453-3457
+                ident msgs @3613-3617
 === tests/js/int_range.lu (exit 0)
 fn main @105-109
   block @112-433

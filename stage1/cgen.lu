@@ -4270,6 +4270,12 @@ fn (g: mut Gen) module_call(module: str, name: str, cs: []str) -> str {
     if key == "os.args" {
         return "lu_os_args()"
     }
+    if key == "os.wait_signal" {
+        return g.unavailable_guard("lu_os_wait_signal()", Ty.Str)
+    }
+    if key == "os.signal_received" {
+        return "lu_os_signal_received()"
+    }
     if key == "os.env" {
         return "(\{ lu_str {out} = \{0\}; bool {ok} = lu_os_env({cs[0]}, &{out}); ({opt_str})\{{ok}, {out}\}; \})"
     }
@@ -4515,6 +4521,19 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         }
         return g.unavailable_guard("(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = {call}; ({r})\{{ok}, {out}, {err}\}; \})", fallible(Ty.Str))
     }
+    if name == "regex_is_match" {
+        let r = c_type(fallible(Ty.Bool))
+        return "(\{ bool {out} = false; lu_error {err} = \{0\}; bool {ok} = lu_regex_is_match({cs[0]}, {cs[1]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
+    if name == "regex_find" {
+        let r = c_type(fallible(Ty.Optional(Ty.Str)))
+        let some = g.fresh("t_some")
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {some} = false; bool {ok} = lu_regex_find({cs[0]}, {cs[1]}, &{some}, &{out}, &{err}); ({r})\{.ok = {ok}, .value = ({opt_str})\{{some}, {out}\}, .err = {err}\}; \})"
+    }
+    if name == "regex_replace_all" {
+        let r = c_type(fallible(Ty.Str))
+        return "(\{ lu_str {out} = \{0\}; lu_error {err} = \{0\}; bool {ok} = lu_regex_replace_all({cs[0]}, {cs[1]}, {cs[2]}, &{out}, &{err}); ({r})\{{ok}, {out}, {err}\}; \})"
+    }
     if name == "ws_recv" {
         let r = c_type(fallible(Ty.Optional(Ty.Str)))
         let some = g.fresh("t_some")
@@ -4654,6 +4673,18 @@ fn (g: mut Gen) sys_call(name: str, args: []str, out: str, err: str, ok: str) ->
         "b64url_encode" => "lu_b64url_encode({cs[0]})"
         "b64_decode" => "lu_b64_decode_any({cs[0]})"
         "ct_eq" => "lu_ct_eq({cs[0]}, {cs[1]})"
+        "math_sqrt" => "lu_math_sqrt({cs[0]})"
+        "math_pow" => "lu_math_pow({cs[0]}, {cs[1]})"
+        "math_sin" => "lu_math_sin({cs[0]})"
+        "math_cos" => "lu_math_cos({cs[0]})"
+        "math_tan" => "lu_math_tan({cs[0]})"
+        "math_atan2" => "lu_math_atan2({cs[0]}, {cs[1]})"
+        "math_exp" => "lu_math_exp({cs[0]})"
+        "math_log" => "lu_math_log({cs[0]})"
+        "math_log10" => "lu_math_log10({cs[0]})"
+        "math_floor" => "lu_math_floor({cs[0]})"
+        "math_ceil" => "lu_math_ceil({cs[0]})"
+        "math_round" => "lu_math_round({cs[0]})"
         "utf8_valid" => "(\{ lu_str t_s = {cs[0]}; lu_utf8_valid(t_s.ptr, t_s.len); \})"
         "ws_close" => "lu_ws_close({cs[0]}, {cs[1]})"
         "percent_decode" => "lu_percent_decode({cs[0]})"

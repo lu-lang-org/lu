@@ -2349,6 +2349,9 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "os.args" {
         return "$args()"
     }
+    if key == "os.wait_signal" || key == "os.signal_received" {
+        return "\"\""
+    }
     if key == "os.env" {
         return "$env({v[0]})"
     }
@@ -2444,6 +2447,27 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     }
     if key == "sys.ct_eq" {
         return "({v[0]} === {v[1]})"
+    }
+    if key == "sys.math_sqrt" { return "Math.sqrt({v[0]})" }
+    if key == "sys.math_pow" { return "Math.pow({v[0]}, {v[1]})" }
+    if key == "sys.math_sin" { return "Math.sin({v[0]})" }
+    if key == "sys.math_cos" { return "Math.cos({v[0]})" }
+    if key == "sys.math_tan" { return "Math.tan({v[0]})" }
+    if key == "sys.math_atan2" { return "Math.atan2({v[0]}, {v[1]})" }
+    if key == "sys.math_exp" { return "Math.exp({v[0]})" }
+    if key == "sys.math_log" { return "Math.log({v[0]})" }
+    if key == "sys.math_log10" { return "Math.log10({v[0]})" }
+    if key == "sys.math_floor" { return "Math.floor({v[0]})" }
+    if key == "sys.math_ceil" { return "Math.ceil({v[0]})" }
+    if key == "sys.math_round" { return "Math.round({v[0]})" }
+    if key == "sys.regex_is_match" {
+        return "(() => \{ try \{ return \{ ok: true, value: new RegExp({v[0]}).test({v[1]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+    }
+    if key == "sys.regex_find" {
+        return "(() => \{ try \{ const m = {v[1]}.match(new RegExp({v[0]})); return \{ ok: true, value: m ? m[0] : null \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+    }
+    if key == "sys.regex_replace_all" {
+        return "(() => \{ try \{ return \{ ok: true, value: {v[1]}.replace(new RegExp({v[0]}, \"g\"), {v[2]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
     }
     if key == "sys.task_cancelled" {
         return "$cancelled()"

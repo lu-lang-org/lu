@@ -25,7 +25,7 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         tys.push(sig.params[i].ty.clone())
         exprs.push(args[i].e.clone())
     }
-    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "time.unix_ms" || key == "time.now_ns" || key == "time.format_iso" || key == "os.exit" || key == "os.args" {
+    if key == "io.write" || key == "io.eprint" || key == "fs.exists" || key == "time.sleep" || key == "time.now_ms" || key == "time.unix_ms" || key == "time.now_ns" || key == "time.format_iso" || key == "os.exit" || key == "os.args" || key == "os.wait_signal" || key == "os.signal_received" {
         let ops = g.operands(modes, tys, exprs)
         g.at = e.span.start
         let all = ops_text(ops)
@@ -52,6 +52,15 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         } else if key == "time.format_iso" {
             let out = g.new_slot(Ty.Str)
             g.call_rt("time_format_iso", "ptr {out}, {all}")
+            return out
+        } else if key == "os.wait_signal" {
+            let out = g.new_slot(Ty.Str)
+            g.call_rt("os_wait_signal", "ptr {out}")
+            g.pan_check()
+            return out
+        } else if key == "os.signal_received" {
+            let out = g.new_slot(Ty.Str)
+            g.call_rt("os_signal_received", "ptr {out}")
             return out
         } else {
             let out = g.new_slot(sig.ret)
@@ -173,7 +182,7 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     has_body = "1"
                 }
                 ok = g.call_rt_val("http", "i64", "i64 {post}, ptr {ops[0].v}, ptr {data}, i64 {len}, ptr {body}, i64 {has_body}, ptr {vp}, ptr {ep}")
-            } else if name == "ws_recv" || name == "ws_recv_bytes" || name == "file_read_line" {
+            } else if name == "ws_recv" || name == "ws_recv_bytes" || name == "file_read_line" || name == "regex_find" {
                 // The optional text or bytes: whether there was one, and the payload.
                 let some_p = g.gep_at(value, vp, 0)
                 let text_p = g.gep_at(value, vp, 1)
@@ -222,6 +231,8 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
                     tail = ", ptr {vp}"
                 } else if key == "time.parse_iso" {
                     rt = "time_parse_iso"
+                    tail = ", ptr {vp}"
+                } else if name == "regex_is_match" || name == "regex_replace_all" {
                     tail = ", ptr {vp}"
                 }
                 ok = g.call_rt_val(rt, "i64", "{args.join(", ")}{tail}, ptr {ep}")
@@ -279,6 +290,9 @@ fn (g: mut LGen) sys_call(e: Expr, key: str, name: str, sig: FnSig, modes: []Mod
     if name == "budget_reserve" || name == "utf8_valid" || name == "hung_up" || name == "reactor_add" || name == "http_write_fast" || name == "ct_eq" {
         let r = g.call_rt_val(name, "i64", args.join(", "))
         return g.val("icmp ne i64 {r}, 0")
+    }
+    if name.starts_with("math_") {
+        return g.call_rt_val(name, "double", args.join(", "))
     }
     // The rest give a string, through the first pointer.
     var rt = name

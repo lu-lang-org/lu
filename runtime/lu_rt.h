@@ -34,6 +34,7 @@
 #include <fcntl.h>
 #ifndef LU_WASM
 #include <signal.h>
+#include <regex.h>
 #endif
 #include <limits.h>
 #include <math.h>
@@ -9038,6 +9039,174 @@ static bool lu_time_parse_iso(lu_str s, int64_t *out, lu_error *err) {
     *out = secs * 1000 + ms;
     return true;
 }
+
+/* M46: Math helpers, POSIX Extended Regex, and async-signal-safe SIGINT/SIGTERM handling. */
+static double lu_math_sqrt(double x) { return sqrt(x); }
+static double lu_math_pow(double x, double y) { return pow(x, y); }
+static double lu_math_sin(double x) { return sin(x); }
+static double lu_math_cos(double x) { return cos(x); }
+static double lu_math_tan(double x) { return tan(x); }
+static double lu_math_atan2(double y, double x) { return atan2(y, x); }
+static double lu_math_exp(double x) { return exp(x); }
+static double lu_math_log(double x) { return log(x); }
+static double lu_math_log10(double x) { return log10(x); }
+static double lu_math_floor(double x) { return floor(x); }
+static double lu_math_ceil(double x) { return ceil(x); }
+static double lu_math_round(double x) { return round(x); }
+
+static char *lu_str_cstr_alloc(lu_str s) {
+    int64_t n = s.len > 0 ? s.len : 0;
+    char *p = (char *)lu_alloc(n + 1);
+    if (n > 0) memcpy(p, s.ptr, (size_t)n);
+    p[n] = '\0';
+    return p;
+}
+
+static bool lu_regex_is_match(lu_str pattern, lu_str text, bool *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)pattern; (void)text; (void)out;
+    *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
+    return false;
+#else
+    char *cp = lu_str_cstr_alloc(pattern);
+    regex_t re;
+    int rc = regcomp(&re, cp, REG_EXTENDED | REG_NOSUB);
+    lu_free(cp);
+    if (rc != 0) {
+        char ebuf[128];
+        regerror(rc, &re, ebuf, sizeof ebuf);
+        *err = lu_error_msg(ebuf, (lu_str){0});
+        return false;
+    }
+    char *ct = lu_str_cstr_alloc(text);
+    int m = regexec(&re, ct, 0, NULL, 0);
+    lu_free(ct);
+    regfree(&re);
+    *out = (m == 0);
+    return true;
+#endif
+}
+
+static bool lu_regex_find(lu_str pattern, lu_str text, bool *some, lu_str *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)pattern; (void)text; (void)some; (void)out;
+    *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
+    return false;
+#else
+    char *cp = lu_str_cstr_alloc(pattern);
+    regex_t re;
+    int rc = regcomp(&re, cp, REG_EXTENDED);
+    lu_free(cp);
+    if (rc != 0) {
+        char ebuf[128];
+        regerror(rc, &re, ebuf, sizeof ebuf);
+        *err = lu_error_msg(ebuf, (lu_str){0});
+        return false;
+    }
+    char *ct = lu_str_cstr_alloc(text);
+    regmatch_t rm;
+    int m = regexec(&re, ct, 1, &rm, 0);
+    if (m == 0 && rm.rm_so >= 0 && rm.rm_eo >= rm.rm_so) {
+        int64_t len = (int64_t)(rm.rm_eo - rm.rm_so);
+        lu_str s = lu_str_new(len);
+        if (len > 0) memcpy((uint8_t *)s.ptr, ct + rm.rm_so, (size_t)len);
+        *some = true;
+        *out = s;
+    } else {
+        *some = false;
+        *out = (lu_str){0};
+    }
+    lu_free(ct);
+    regfree(&re);
+    return true;
+#endif
+}
+
+static bool lu_regex_replace_all(lu_str pattern, lu_str text, lu_str repl, lu_str *out, lu_error *err) {
+#ifdef LU_WASM
+    (void)pattern; (void)text; (void)repl; (void)out;
+    *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
+    return false;
+#else
+    char *cp = lu_str_cstr_alloc(pattern);
+    regex_t re;
+    int rc = regcomp(&re, cp, REG_EXTENDED);
+    lu_free(cp);
+    if (rc != 0) {
+        char ebuf[128];
+        regerror(rc, &re, ebuf, sizeof ebuf);
+        *err = lu_error_msg(ebuf, (lu_str){0});
+        return false;
+    }
+    char *ct = lu_str_cstr_alloc(text);
+    int64_t tlen = text.len > 0 ? text.len : 0;
+    lu_buf b = {0};
+    int64_t pos = 0;
+    int eflags = 0;
+    while (pos <= tlen) {
+        regmatch_t rm;
+        if (regexec(&re, ct + pos, 1, &rm, eflags) != 0 || rm.rm_so < 0) {
+            if (tlen > pos) lu_buf_put(&b, (const uint8_t *)(ct + pos), tlen - pos);
+            break;
+        }
+        if (rm.rm_so > 0) lu_buf_put(&b, (const uint8_t *)(ct + pos), (int64_t)rm.rm_so);
+        if (repl.len > 0) lu_buf_put(&b, repl.ptr, repl.len);
+        if (rm.rm_eo == rm.rm_so) {
+            if (pos + rm.rm_eo < tlen) {
+                lu_buf_put(&b, (const uint8_t *)(ct + pos + rm.rm_eo), 1);
+                pos += rm.rm_eo + 1;
+            } else {
+                break;
+            }
+        } else {
+            pos += rm.rm_eo;
+        }
+        eflags = REG_NOTBOL;
+    }
+    lu_free(ct);
+    regfree(&re);
+    *out = lu_buf_str(&b);
+    return true;
+#endif
+}
+
+#ifndef LU_WASM
+static volatile sig_atomic_t lu_sig_last = 0;
+static bool lu_sig_installed = false;
+static void lu_sig_handler(int sig) { lu_sig_last = sig; }
+static void lu_os_trap_signals(void) {
+    if (!lu_sig_installed) {
+        lu_sig_installed = true;
+        signal(SIGINT, lu_sig_handler);
+        signal(SIGTERM, lu_sig_handler);
+    }
+}
+static lu_str lu_sig_name(int sig) {
+    if (sig == SIGINT) return LU_STR("SIGINT", 6);
+    if (sig == SIGTERM) return LU_STR("SIGTERM", 7);
+    return (lu_str){0};
+}
+static lu_str lu_os_signal_received(void) {
+    lu_os_trap_signals();
+    return lu_sig_name((int)lu_sig_last);
+}
+static lu_str lu_os_wait_signal(void) {
+    lu_os_trap_signals();
+    for (;;) {
+        int s = (int)lu_sig_last;
+        if (s != 0) {
+            lu_sig_last = 0;
+            return lu_sig_name(s);
+        }
+        if (lu_cancel_io()) return (lu_str){0};
+        struct timespec ts = {0, 50 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
+#else
+static lu_str lu_os_signal_received(void) { return (lu_str){0}; }
+static lu_str lu_os_wait_signal(void) { return (lu_str){0}; }
+#endif
 
 static void lu_sock_close(int64_t fd) {
 #ifndef LU_WASM

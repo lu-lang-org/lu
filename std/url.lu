@@ -1,0 +1,119 @@
+// std/url: RFC 3986 URL parser, builder, and percent-encoding utilities.
+
+import "std/sys"
+
+struct Url {
+    scheme: str
+    host: str
+    port: int
+    path: str
+    query: map[str]str
+    fragment: str
+}
+
+fn Url__is_unreserved(b: int) -> bool {
+    if b >= 65 && b <= 90 {
+        return true
+    }
+    if b >= 97 && b <= 122 {
+        return true
+    }
+    if b >= 48 && b <= 57 {
+        return true
+    }
+    return b == 45 || b == 95 || b == 46 || b == 126
+}
+
+fn Url__hex_digit(n: int) -> str {
+    let digits = "0123456789ABCDEF"
+    return digits.slice(n, n + 1)
+}
+
+/// Percent-encodes `text` according to RFC 3986 (safe for URL query values and path segments).
+fn url__encode(text: str) -> str {
+    var out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if Url__is_unreserved(b) {
+            out += text.slice(i, i + 1)
+        } else {
+            out += "%" + Url__hex_digit((b / 16) % 16) + Url__hex_digit(b % 16)
+        }
+    }
+    return out
+}
+
+/// Decodes a percent-encoded string (`"%20"` -> `" "`, `"+"` -> `" "`).
+fn url__decode(text: str) -> str {
+    return sys.percent_decode(text)
+}
+
+/// Encodes a map of query parameters into `"k1=v1&k2=v2"`.
+fn url__encode_query(params: map[str]str) -> str {
+    var parts: []str = []
+    for k in params.keys() {
+        let v = params.get(k) ?? ""
+        parts.push(url__encode(k) + "=" + url__encode(v))
+    }
+    return parts.join("&")
+}
+
+/// Parses an absolute URL such as `"https://api.example.com:8443/v1/users?active=true#top"`.
+fn url__parse(raw: str) -> Url! {
+    let sep = raw.find("://") ?? -1
+    if sep <= 0 {
+        return error("url: missing scheme in `{raw}`")
+    }
+    let scheme = sys.lower(raw.slice(0, sep))
+    var rest = raw.slice(sep + 3, raw.len())
+    var fragment = ""
+    if let h = rest.find("#") {
+        fragment = rest.slice(h + 1, rest.len())
+        rest = rest.slice(0, h)
+    }
+    var query: map[str]str = {}
+    if let q = rest.find("?") {
+        let qs = rest.slice(q + 1, rest.len())
+        rest = rest.slice(0, q)
+        for pair in qs.split("&") {
+            if pair == "" {
+                continue
+            }
+            let eq = pair.find("=") ?? pair.len()
+            let k = sys.percent_decode(pair.slice(0, eq))
+            let v = if eq < pair.len() { sys.percent_decode(pair.slice(eq + 1, pair.len())) } else { "" }
+            query.set(k, v)
+        }
+    }
+    var host_port = rest
+    var path = "/"
+    if let sl = rest.find("/") {
+        host_port = rest.slice(0, sl)
+        path = rest.slice(sl, rest.len())
+    }
+    if host_port == "" {
+        return error("url: missing host in `{raw}`")
+    }
+    var host = host_port
+    var port = 0
+    if let col = host_port.find(":") {
+        host = host_port.slice(0, col)
+        port = host_port.slice(col + 1, host_port.len()).parse_int() ?? 0
+    }
+    return Url{ scheme: scheme, host: host, port: port, path: path, query: query, fragment: fragment }
+}
+
+fn (u: Url) to_string() -> str {
+    var out = "{u.scheme}://{u.host}"
+    if u.port > 0 {
+        out += ":{u.port}"
+    }
+    out += if u.path == "" { "/" } else { u.path }
+    if u.query.len() > 0 {
+        out += "?" + url__encode_query(u.query)
+    }
+    if u.fragment != "" {
+        out += "#{u.fragment}"
+    }
+    return out
+}

@@ -152,7 +152,7 @@ fn http__serve(addr: str, handler: own fn(Request) -> Response) -> ! {
         if active.add(1) > Http__max_connections() {
             active.add(-1)
             sys.timeout(socket, 1000)
-            Http__respond(socket, http__text(503, "too many connections"))
+            Http__respond(socket, http__text(503, "too many connections"), false)
             sys.close(socket)
             continue
         }
@@ -186,11 +186,12 @@ fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
     // A client that sends nothing for 30 seconds is let go.
     sys.timeout(socket, 30000)
     let read = Http__read(socket) or err {
-        Http__respond(socket, http__text(400, "bad request: {err.message()}"))
+        Http__respond(socket, http__text(400, "bad request: {err.message()}"), false)
         sys.close(socket)
         return
     }
     if let req = read {
+        let head_only = req.method == "HEAD"
         // The handler runs in a task of its own: if it panics the client gets a 500
         // and the connection ends as any other (the socket is closed, and the caller
         // gives the connection back), instead of the panic ending this task halfway.
@@ -222,7 +223,7 @@ fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
         }
         let response = request.join() or err { Http__failed(err.message()) }
         if !hung {
-            Http__respond(socket, response)
+            Http__respond(socket, response, head_only)
         }
     }
     sys.close(socket)
@@ -247,9 +248,19 @@ fn Http__read(socket: int) -> ?Request! {
     if !sys.utf8_valid(head) {
         return error("the request is not valid UTF-8")
     }
-    let lines = head.split("\r\n")
+    if !head.ends_with("\r\n\r\n") {
+        return error("the headers do not end")
+    }
+    // A line that another server reads differently could hide a second request in
+    // this one, so what is not strictly HTTP is refused.
+    let lines = head.slice(0, head.len() - 4).split("\r\n")
+    for line in lines {
+        if line.contains("\r") || line.contains("\n") || line.contains(chr(0)) {
+            return error("a line has a bare CR, LF or NUL")
+        }
+    }
     let first = lines[0].split(" ")
-    if first.len() != 3 {
+    if first.len() != 3 || !Http__token(first[0]) || first[2].len() != 8 || !first[2].starts_with("HTTP/1.") {
         return error("the request line is `{lines[0]}`")
     }
     let target = first[1]
@@ -273,15 +284,24 @@ fn Http__read(socket: int) -> ?Request! {
     var headers: map[str]str = {}
     for i in 1..lines.len() {
         let line = lines[i]
-        if let colon = line.find(":") {
-            headers.set(sys.lower(line.slice(0, colon)), line.slice(colon + 1, line.len()).trim())
+        // A name that is not a token also covers a space before the colon and a
+        // header folded onto a second line.
+        let colon = line.find(":") ?? 0
+        let name = sys.lower(line.slice(0, colon))
+        if !Http__token(name) {
+            return error("a header line is not `name: value`")
         }
+        if headers.has(name) && (name == "content-length" || name == "transfer-encoding") {
+            return error("more than one {name} header")
+        }
+        headers.set(name, line.slice(colon + 1, line.len()).trim())
     }
+    // Any coding, with or without a content-length.
     if headers.has("transfer-encoding") {
         return error("chunked requests are not supported: send a content-length")
     }
-    let length = (headers.get("content-length") ?? "0").parse_int() ?? -1
-    if length < 0 || length > 16777216 {
+    let length = Http__decimal(headers.get("content-length") ?? "0") ?? -1
+    if length < 0 || length > Http__max_body() {
         return error("the content-length is not valid")
     }
     var body = ""
@@ -294,16 +314,16 @@ fn Http__read(socket: int) -> ?Request! {
     return Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
 }
 
-fn Http__respond(socket: int, response: own Response) {
+/// `head_only`: the request was a `HEAD`, whose answer has no body.
+fn Http__respond(socket: int, response: own Response, head_only: bool) {
     var head = "HTTP/1.1 {response.status} {Http__reason(response.status)}\r\n"
     for key in response.headers.keys() {
         let name = sys.lower(key)
         let value = response.headers.get(key) ?? ""
         // A line break would start a header (or the body) of its own; the
         // server writes the framing headers itself.
-        let unsafe_text = name.contains("\r") || name.contains("\n") || value.contains("\r") || value.contains("\n")
         let framing = name == "content-length" || name == "connection" || name == "transfer-encoding"
-        if !unsafe_text && !framing && name != "" {
+        if Http__token(name) && Http__header_value(value) && !framing {
             head += "{name}: {value}\r\n"
         }
     }
@@ -322,6 +342,9 @@ fn Http__respond(socket: int, response: own Response) {
         head += "cache-control: no-cache\r\nconnection: close\r\n\r\n"
         var open = true
         sys.write(socket, head) or err { open = false }
+        if head_only {
+            open = false
+        }
         // A client that left stops the writing, not the sender.
         for event in events {
             if open {
@@ -331,7 +354,22 @@ fn Http__respond(socket: int, response: own Response) {
         return
     }
     head += "content-length: {response.body.len()}\r\nconnection: close\r\n\r\n"
-    sys.write(socket, head + response.body) or err { return }
+    // Not `if` as the argument: the string one of its branches makes is not freed.
+    if !head_only {
+        head += response.body
+    }
+    sys.write(socket, head) or err { return }
+}
+
+/// Whether `text` can be the value of a header: no control characters but tabs.
+fn Http__header_value(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c < 32 && c != 9) || c == 127 {
+            return false
+        }
+    }
+    return true
 }
 
 /// `data: ` before every line (`\r\n`, `\r` or `\n`), and an `event: `
@@ -574,11 +612,22 @@ fn http__connect_ws(url: str) -> WebSocket! {
 
 /// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports
 /// `http://host[:port][/path][?query]`, custom headers, Content-Length and chunked
-/// bodies. Any status is a `Response`; a reply that is cut short or not HTTP is an
-/// error. The whole exchange has 30 seconds (less under a time budget).
+/// bodies. Any status is a `Response`; a reply that is cut short or not HTTP, or
+/// whose body is not UTF-8, is an error. The whole exchange has 30 seconds (less
+/// under a time budget). `host`, `connection`, `content-length` and
+/// `transfer-encoding` are written by `fetch`: the caller cannot set them.
 fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Response! {
     if !Http__token(method) {
         return error("http.fetch: the method is not an HTTP token")
+    }
+    for key in headers.keys() {
+        let name = sys.lower(key)
+        if !Http__token(name) || !Http__header_value(headers.get(key) ?? "") {
+            return error("http.fetch: a header name is not a token, or a value has a control character")
+        }
+        if name == "host" || name == "connection" || name == "content-length" || name == "transfer-encoding" {
+            return error("http.fetch: the header `{name}` cannot be set")
+        }
     }
     let target = Http__url(url, "http://")?
     let spent = sys.budget_check()
@@ -740,7 +789,7 @@ fn Http__exchange(method: str, target: Http__Url, body: str, headers: map[str]st
     }
     for k in headers.keys() {
         if let v = headers.get(k) {
-            req += "{Http__one_line(k)}: {Http__one_line(v)}\r\n"
+            req += "{k}: {v}\r\n"
         }
     }
     req += "\r\n" + body
@@ -760,6 +809,9 @@ fn Http__exchange(method: str, target: Http__Url, body: str, headers: map[str]st
     // These replies have no body, whatever their headers say.
     if method != "HEAD" && status != 101 && status != 204 && status != 304 {
         reply = Http__body(socket, head.headers)?
+    }
+    if !sys.utf8_valid(reply) {
+        return error("http.fetch: the body is not valid UTF-8")
     }
     return Response{ status: status, headers: head.headers.clone(), body: reply, events: none, websocket: none }
 }

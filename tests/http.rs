@@ -70,6 +70,9 @@ fn serve(mut stream: TcpStream) {
                 }
             }
         }
+        "/binary" => {
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n\xff\xfe");
+        }
         _ => {
             let _ = stream.write_all(&reply(&path));
         }
@@ -147,6 +150,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("/continue", "200 2 ok"),
     ("/head", "200 0 "),
     ("/not-found", "404 4 gone"),
+    ("/binary", "error: http.fetch: the body is not valid UTF-8"),
 ];
 
 #[test]
@@ -159,6 +163,150 @@ fn replies_are_framed_and_checked() {
     assert_eq!(run(&[], &client, &args), expected);
     if common::llvm_unavailable().is_none() {
         assert_eq!(run(&["--llvm"], &client, &args), expected, "--llvm");
+    }
+}
+
+/// The headers that would let a caller write a second request are refused by
+/// every client, before anything is sent.
+#[test]
+fn a_caller_cannot_break_the_framing() {
+    let port = server();
+    let client = program(
+        "headers.lu",
+        r#"import "std/http"
+import "std/os"
+
+fn said(r: str) {
+    print(if r.contains("header") { "refused" } else { r })
+}
+
+fn main() {
+    let url = "http://127.0.0.1:{os.args()[0]}/x"
+    for name in ["content-length", "Transfer-Encoding", "HOST", "connection", "x y", "a:b", ""] {
+        var headers: map[str]str = {}
+        headers.set(name, "0")
+        let r = http.fetch("POST", url, "body", headers) or err {
+            said(err.message())
+            continue
+        }
+        said("sent {name}")
+    }
+    let folded = http.fetch("GET", url, "", {"x-a": "1\r\nx-b: 2"}) or err {
+        said(err.message())
+        return
+    }
+    for line in ["content-length: 0", "Transfer-Encoding: chunked", "host: y", "Connection: x", "x y: 1", "no colon", "x-a: 1\r\nx-b: 2"] {
+        let got = http.get(url, [line]) or err {
+            said(err.message())
+            let posted = http.post(url, [line], "body") or err {
+                said(err.message())
+                continue
+            }
+            continue
+        }
+        said("sent {line}")
+    }
+    print(http.get(url, ["x-a: 1"]) or err { err.message() })
+}
+"#,
+    );
+    let out = run(&[], &client, &[port.to_string()]);
+    // Seven names and one value of `fetch`; then the lines of `get` and `post`.
+    assert_eq!(out, "refused\n".repeat(8), "{out}");
+}
+
+/// A Lu server, killed when the test is over.
+struct Server {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl Server {
+    fn start(flags: &[&str]) -> Server {
+        let source = r#"import "std/http"
+import "std/os"
+
+fn handle(req: Request) -> Response {
+    var r = http.text(200, "got {req.method} [{req.body}]")
+    if req.path == "/inject" {
+        r.headers.set("content-type", req.query.get("v") ?? "")
+        r.headers.set("x y", "1")
+        r.headers.set("x-ok", "yes")
+    }
+    return r
+}
+
+fn main() -> ! {
+    http.serve("127.0.0.1:{os.args()[0]}", handle)?
+}
+"#;
+        let path = program(&format!("server{}.lu", flags.len()), source);
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // Built first: `lu run` would leave the program running when it is killed.
+        let binary = path.with_extension("bin");
+        stdout_of(&Command::new(lu()).arg("build").args(flags).arg(&path).arg("-o").arg(&binary).output().unwrap());
+        let child = Command::new(binary).arg(port.to_string()).spawn().unwrap();
+        let start = Instant::now();
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(120), "the server did not start");
+            thread::sleep(Duration::from_millis(50));
+        }
+        Server { child, port }
+    }
+
+    fn send(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut out = Vec::new();
+        // A reset after the reply keeps what was read.
+        let _ = stream.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_server_reads_and_writes_strictly() {
+    let mut flags: Vec<&[&str]> = vec![&[]];
+    if common::llvm_unavailable().is_none() {
+        flags.push(&["--llvm"]);
+    }
+    for f in flags {
+        let server = Server::start(f);
+        let refused = [
+            "content-length: 5\r\ncontent-length: 0",
+            "content-length: 5\r\ncontent-length: 5",
+            "content-length : 5",
+            "transfer-encoding : chunked",
+            "transfer-encoding: chunked",
+            "transfer-encoding: gzip",
+            "content-length: 5\r\ntransfer-encoding: identity",
+            "x-a: 1\r\n content-length: 5",
+            "content-length: +5",
+            "content-length: 99999999999999999999",
+            "x-a: 1\ncontent-length: 5",
+            "no colon here",
+        ];
+        for headers in refused {
+            let out = server.send(&format!("POST / HTTP/1.1\r\nhost: x\r\n{headers}\r\n\r\nhello"));
+            assert!(out.starts_with("HTTP/1.1 400 ") && out.matches("HTTP/1.1").count() == 1, "{f:?} {headers:?}: {out}");
+        }
+        let out = server.send("GET / junk\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 400 "), "{f:?}: {out}");
+
+        let out = server.send("POST / HTTP/1.1\r\nhost: x\r\ncontent-length: 5\r\n\r\nhello");
+        assert!(out.ends_with("got POST [hello]"), "{f:?}: {out}");
+        let out = server.send("HEAD / HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(out.starts_with("HTTP/1.1 200 ") && out.contains("content-length: 11\r\n") && out.ends_with("\r\n\r\n"), "{f:?}: {out}");
+        let out = server.send("GET /inject?v=a%0d%0aset-cookie:%20evil=1 HTTP/1.1\r\nhost: x\r\n\r\n");
+        assert!(out.contains("x-ok: yes") && !out.contains("set-cookie") && !out.contains("x y"), "{f:?}: {out}");
     }
 }
 

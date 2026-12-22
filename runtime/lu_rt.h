@@ -6055,7 +6055,9 @@ static __thread uintptr_t lu_guard_low = 0;
 static void lu_overflow_handler(int sig, siginfo_t *info, void *context) {
     (void)context;
     uintptr_t at = (uintptr_t)info->si_addr;
-    if (lu_guard_low && at >= lu_guard_low - LU_GUARD_BELOW && at < lu_guard_low + LU_GUARD_ABOVE) {
+    /* A signal that was sent (`kill`) has a code of its own, and no fault address. */
+    bool sent = info->si_code <= 0 || info->si_code == SI_USER || info->si_code == SI_QUEUE;
+    if (!sent && lu_guard_low && at >= lu_guard_low - LU_GUARD_BELOW && at < lu_guard_low + LU_GUARD_ABOVE) {
         /* What was printed before must not be lost with the buffer. */
         if (ftrylockfile(stdout) == 0) {
             fflush(stdout);
@@ -6066,11 +6068,19 @@ static void lu_overflow_handler(int sig, siginfo_t *info, void *context) {
         (void)written;
         _exit(LU_PANIC_EXIT);
     }
-    signal(sig, SIG_DFL); /* the fault happens again, and is not ours */
+    /* Not ours: the default action, now. A signal that was sent does not happen again. */
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
-/* Called on each thread that runs Lu code, with memory for its handler's stack. */
-static void lu_guard_thread(void *signal_stack, bool main_thread) {
+static bool lu_guard_on = false;
+
+/* Called on each thread that runs Lu code, with memory for its handler's stack. True if
+ * that memory is in use, and `lu_unguard_thread` has to be called before it goes. A thread
+ * that already has a stack for its signals (a sanitizer's) keeps it. */
+static bool lu_guard_thread(void *signal_stack, bool main_thread) {
+    stack_t current;
+    if (!lu_guard_on || sigaltstack(NULL, &current) != 0 || !(current.ss_flags & SS_DISABLE)) return false;
 #ifdef __APPLE__
     uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
     size_t size = pthread_get_stacksize_np(pthread_self());
@@ -6084,7 +6094,7 @@ static void lu_guard_thread(void *signal_stack, bool main_thread) {
     pthread_attr_t attr;
     void *low = NULL;
     size_t size = 0;
-    if (pthread_getattr_np(pthread_self(), &attr) != 0) return;
+    if (pthread_getattr_np(pthread_self(), &attr) != 0) return false;
     if (pthread_attr_getstack(&attr, &low, &size) == 0) lu_guard_low = (uintptr_t)low;
     pthread_attr_destroy(&attr);
 #endif
@@ -6092,7 +6102,15 @@ static void lu_guard_thread(void *signal_stack, bool main_thread) {
     memset(&alternate, 0, sizeof alternate);
     alternate.ss_sp = signal_stack;
     alternate.ss_size = LU_SIGNAL_STACK;
-    sigaltstack(&alternate, NULL);
+    return sigaltstack(&alternate, NULL) == 0;
+}
+
+static void lu_unguard_thread(void) {
+    stack_t none;
+    memset(&none, 0, sizeof none);
+    none.ss_flags = SS_DISABLE;
+    none.ss_size = LU_SIGNAL_STACK; /* macOS wants a size even then */
+    sigaltstack(&none, NULL);
 }
 
 __attribute__((constructor)) static void lu_guard_init(void) {
@@ -6105,7 +6123,7 @@ __attribute__((constructor)) static void lu_guard_init(void) {
         memset(&ours, 0, sizeof ours);
         ours.sa_sigaction = lu_overflow_handler;
         ours.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        sigaction(faults[i], &ours, NULL);
+        if (sigaction(faults[i], &ours, NULL) == 0) lu_guard_on = true;
     }
     lu_guard_thread(signal_stack, true);
 }
@@ -6145,7 +6163,7 @@ static void *lu_pool_worker(void *first_arg) {
 #ifdef LU_HAVE_STACK_GUARD
     /* At the top of this thread's stack, far from the end that overflows. */
     char signal_stack[LU_SIGNAL_STACK];
-    lu_guard_thread(signal_stack, false);
+    bool guarded = lu_guard_thread(signal_stack, false);
 #endif
     for (;;) {
         if (boot) {
@@ -6171,7 +6189,7 @@ static void *lu_pool_worker(void *first_arg) {
         }
         if (lu_pool_idle >= LU_POOL_MAX_IDLE) {
             pthread_mutex_unlock(&lu_pool_mu);
-            return NULL;
+            break;
         }
         lu_pool_idle++;
         struct timespec ts;
@@ -6194,8 +6212,13 @@ static void *lu_pool_worker(void *first_arg) {
             continue;
         }
         pthread_mutex_unlock(&lu_pool_mu);
-        return NULL;
+        break;
     }
+#ifdef LU_HAVE_STACK_GUARD
+    /* The signal stack goes with this thread's: nothing may still point at it. */
+    if (guarded) lu_unguard_thread();
+#endif
+    return NULL;
 }
 #endif
 
@@ -7437,6 +7460,27 @@ static void lu_shell_quote(lu_buf *b, lu_str s) {
     lu_buf_cstr(b, "'");
 }
 
+/* Whether a "Name: value" line of a request can be sent: the name is a token and not one of
+ * the framing headers, which curl writes itself, and there is no control character. */
+static bool lu_http_header_ok(lu_str h) {
+    int64_t colon = 0;
+    while (colon < h.len && h.ptr[colon] != ':') colon++;
+    if (colon == 0 || colon == h.len) return false;
+    for (int64_t i = 0; i < h.len; i++) {
+        uint8_t c = (uint8_t)h.ptr[i];
+        if ((c < 32 && c != '\t') || c == 127) return false;
+        if (i < colon && (c > 126 || c == 0 || c == ' ' || strchr("\"(),/;<=>?@[\\]{}\t", c))) return false;
+    }
+    static const char *const framing[] = {"host", "connection", "content-length", "transfer-encoding"};
+    for (int k = 0; k < 4; k++) {
+        if ((int64_t)strlen(framing[k]) != colon) continue;
+        int64_t i = 0;
+        while (i < colon && (h.ptr[i] | 32) == framing[k][i]) i++;
+        if (i == colon) return false;
+    }
+    return true;
+}
+
 /* `method` is "GET" or "POST"; `headers` are "Name: value" lines. */
 static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64_t nheaders, lu_str body, bool has_body,
                     lu_str *out, lu_error *err) {
@@ -7444,6 +7488,12 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     if (denied) {
         *err = lu_caps_error(denied, "connect to", url, "`net(\"<host>\")`");
         return false;
+    }
+    for (int64_t i = 0; i < nheaders; i++) {
+        if (!lu_http_header_ok(headers[i])) {
+            *err = lu_error_msg("a header must be `name: value`, without control characters, and cannot set the framing or the host: ", headers[i]);
+            return false;
+        }
     }
     {
         int faked = lu_fake_http(method, url, body, has_body, out, err);
@@ -7470,11 +7520,6 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
     int64_t left_ms = lu_budget_left_ms();
     lu_buf hb = {0};
     for (int64_t i = 0; i < nheaders; i++) {
-        if (memchr(headers[i].ptr, '\n', (size_t)headers[i].len) || memchr(headers[i].ptr, '\r', (size_t)headers[i].len)) {
-            *err = lu_error_msg("a header cannot contain a line break: ", headers[i]);
-            lu_buf_free(&hb);
-            return false;
-        }
         lu_buf_raw(&hb, headers[i]);
         lu_buf_cstr(&hb, "\n");
     }
@@ -7622,6 +7667,11 @@ static bool lu_http(const char *method, lu_str url, const lu_str *headers, int64
         lu_buf_cstr(&m, ": ");
         lu_buf_raw(&m, content);
         *err = (lu_error){lu_buf_str(&m)};
+        lu_buf_free(&res);
+        return false;
+    }
+    if (!lu_utf8_valid((const uint8_t *)content.ptr, content.len)) {
+        *err = lu_error_msg("the body is not valid UTF-8, from ", url);
         lu_buf_free(&res);
         return false;
     }

@@ -128,8 +128,20 @@ fn answers_while_input_is_open_with_utf16_columns() {
     let edits = server.request("5", "textDocument/formatting", "file:///tmp/a.lu", 0, 0);
     assert!(edits.contains(r#""newText":"fn main() {\n    print(1)\n}\n""#), "{edits}");
 
-    let bye = server.request("6", "shutdown", "", 0, 0);
-    assert!(bye.contains(r#""result":null"#), "{bye}");
+    let unknown = server.request("6", "textDocument/completion", "file:///tmp/a.lu", 0, 0);
+    assert!(unknown.contains(r#""id":6"#) && unknown.contains("-32601"), "{unknown}");
+
+    // A closed document is forgotten: it gets no edits (a notification, then a request).
+    let close = r#"{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"file:///tmp/a.lu"}}}"#;
+    write!(server.stdin, "Content-Length: {}\r\n\r\n{close}", close.len()).unwrap();
+    server.open("file:///tmp/b.lu", r"fn main() {\n}\n");
+    let hover = server.request("7", "textDocument/formatting", "file:///tmp/a.lu", 0, 0);
+    assert!(hover.contains(r#""result":[]"#), "{hover}");
+
+    let bye = server.ask(r#"{"jsonrpc":"2.0","id":"s","method":"shutdown","params":[]}"#);
+    assert!(bye.contains(r#""id":"s""#) && bye.contains(r#""result":null"#), "{bye}");
+    let late = server.request("8", "textDocument/hover", "file:///tmp/b.lu", 0, 3);
+    assert!(late.contains(r#""id":8"#) && late.contains("-32600"), "{late}");
 }
 
 #[test]
@@ -151,6 +163,26 @@ fn diagnostics_follow_imports() {
     std::fs::write(dir.join("broken.lu"), "pub fn f() {\n    nope()\n}\n").unwrap();
     let found = server.open(&uri, r#"import \"./broken\"\n\nfn main() {\n    broken.f()\n}\n"#);
     assert!(found.contains("broken.lu:2:5: ") && found.contains(&range(0, 0, 0)), "{found}");
+}
+
+#[test]
+fn a_file_of_a_directory_module_is_checked_with_the_others() {
+    let dir = workspace("directory");
+    std::fs::write(dir.join("a.lu"), "fn helper() -> int {\n    return 1\n}\n").unwrap();
+    let file = dir.join("b.lu");
+    let source = "fn main() {\n    print(helper())\n}\n";
+    std::fs::write(&file, source).unwrap();
+    let mut server = Server::start();
+    let text = r#"fn main() {\n    print(helper())\n}\n"#;
+    let found = server.open(&uri_of(&file), text);
+    assert!(found.contains(r#""diagnostics":[]"#), "{found}");
+    let found = server.open(&uri_of(&file), r#"fn main() {\n    print(helpr())\n}\n"#);
+    assert!(found.contains(&range(1, 10, 15)), "{found}");
+
+    // Two programs side by side are not one module.
+    std::fs::write(dir.join("other.lu"), "fn main() {}\n").unwrap();
+    let found = server.open(&uri_of(&file), text);
+    assert!(found.contains("`helper` is not declared"), "{found}");
 }
 
 #[test]

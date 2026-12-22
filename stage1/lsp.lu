@@ -128,7 +128,8 @@ struct LspMessage {
     /// A number or a string, sent back as it came; a notification has none.
     id: ?Json
     method: ?str
-    params: ?LspParams
+    /// Decoded apart: parameters of an unexpected shape must not lose the `id`.
+    params: ?Json
 }
 
 fn hex_value(b: int) -> int {
@@ -255,22 +256,74 @@ fn lsp_read_message() -> ?str {
     return stdin_read_bytes(content_len)
 }
 
+/// The sources to check for an open buffer, and which of the files is the buffer.
+struct LspSources {
+    map: SourceMap
+    open: int
+}
+
 /// The sources of the open buffer of `path`, as `lu check` loads them, with the buffer in
-/// place of the file. What it imports is loaded by `check_module`, from disk.
-fn lsp_load(path: str, text: str) -> SourceMap {
-    return SourceMap{ files: [SourceFile{ path: path, src: text, base: 0 }] }
+/// place of the file: its directory when that is one module, and the file alone when not.
+/// What they import is loaded by `check_module`, from disk.
+fn lsp_load(path: str, text: str) -> LspSources {
+    let alone = LspSources{ map: SourceMap{ files: [SourceFile{ path: path, src: text, base: 0 }] }, open: 0 }
+    let parts = path.split("/")
+    if parts.len() < 2 {
+        return alone
+    }
+    let file = parts[parts.len() - 1]
+    var above: []str = []
+    for i in 0..parts.len() - 1 {
+        above.push(parts[i])
+    }
+    let module = load_module(above.join("/"), false, false) or err { return alone }
+    var names: []str = []
+    for f in module.files {
+        let segments = f.path.split("/")
+        names.push(segments[segments.len() - 1])
+    }
+    var map = SourceMap{}
+    var open = -1
+    var mains = 0
+    for i in 0..module.files.len() {
+        var src = module.files[i].src
+        if names[i] == file {
+            src = text
+            open = i
+        }
+        for line in src.split("\n") {
+            if line.starts_with("fn main(") {
+                mains += 1
+            }
+            // A file that imports a sibling makes each file a module of its own.
+            if line.starts_with("import \"./") {
+                let target = line.slice(10, line.len()).split("\"")[0]
+                if "{target}.lu" != names[i] && contains_name(names.clone(), "{target}.lu") {
+                    return alone
+                }
+            }
+        }
+        map.add(module.files[i].path, src)
+    }
+    // Several programs side by side are not one module.
+    if open < 0 || mains > 1 {
+        return alone
+    }
+    return LspSources{ map: map, open: open }
 }
 
 fn lsp_publish_diags(uri: str, src: str) {
     let path = uri_to_path(uri)
-    let c = check_module(lsp_load(path, src), path, false)
+    let sources = lsp_load(path, src)
+    let c = check_module(sources.map.clone(), path, false)
+    let base = sources.map.files[sources.open].base
     var items: []str = []
     for d in shown_diags(c) {
         let i = c.map.file_index(d.start)
         var message = d.message
-        var range = lsp_range(src, d.start, d.end)
-        // An error in another file (an imported module) is shown at the top of this one.
-        if i != 0 {
+        var range = lsp_range(src, d.start - base, d.end - base)
+        // An error in another file (of the module, or imported) is shown at the top of this one.
+        if i != sources.open {
             let f = c.map.files[i].clone()
             let (line, col) = line_col_pair(f.src, d.start - f.base)
             message = "{f.path}:{line}:{col}: {message}"
@@ -411,6 +464,10 @@ fn lsp_formatting(src: str) -> str {
     return "[\{\"range\":\{\"start\":\{\"line\":0,\"character\":0\},\"end\":\{\"line\":{lines.len()},\"character\":0\}\},\"newText\":{json_text(formatted)}\}]"
 }
 
+fn lsp_error(id: str, code: int, message: str) {
+    lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":{code},\"message\":{json_text(message)}\}\}")
+}
+
 fn lsp_command() {
     var docs: map[str]str = {}
     var shutdown_seen = false
@@ -428,7 +485,9 @@ fn lsp_command() {
         var text: ?str = none
         var line0 = 0
         var col0 = 0
-        if let params = msg.params {
+        if let raw = msg.params {
+            // Parameters that are not of this shape (`[]`) are as none.
+            let params = from_json[LspParams](to_json(raw)) or LspParams{ textDocument: none, position: none, contentChanges: [] }
             if let doc = params.textDocument {
                 uri = doc.uri
                 text = doc.text
@@ -449,7 +508,17 @@ fn lsp_command() {
                 docs.set(uri, source)
                 lsp_publish_diags(uri, source)
             }
+        } else if method == "textDocument/didClose" {
+            docs.remove(uri)
         } else if let id = msg.id {
+            // A reply of the client to the server has no method: it gets no answer.
+            if method == "" {
+                continue
+            }
+            if shutdown_seen {
+                lsp_error(to_json(id), -32600, "the server is shutting down")
+                continue
+            }
             var result = "null"
             if method == "initialize" {
                 result = "\{\"capabilities\":\{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentFormattingProvider\":true\},\"serverInfo\":\{\"name\":\"lu-lsp\",\"version\":\"0.1.0\"\}\}"
@@ -470,11 +539,11 @@ fn lsp_command() {
                 if let source = docs.get(uri) {
                     result = lsp_formatting(source)
                 }
+            } else {
+                lsp_error(to_json(id), -32601, "unknown method `{method}`")
+                continue
             }
-            // A reply of the client to the server has no method: it gets no answer.
-            if method != "" {
-                lsp_reply(id, result)
-            }
+            lsp_reply(id, result)
         }
     }
 }

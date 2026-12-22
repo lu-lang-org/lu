@@ -1,0 +1,76 @@
+// js: no, native gzip, sqlite, regex, crypto and sockets
+// wasm: no, uses libraries of the system and sockets
+// The edges of the built-in modules that call the system: what a NUL byte, a
+// tab in a value or a missing capability does.
+import "std/compress"
+import "std/crypto"
+import "std/net"
+import "std/regex"
+import "std/sqlite"
+
+fn attempt(path: str) -> str uses fs.read("run") {
+    let db = sqlite.open(path) or err { return err.message() }
+    return "opened"
+}
+
+fn attach() -> str uses fs.read("run") {
+    var db = sqlite.open(":memory:") or err { return err.message() }
+    db.exec("ATTACH DATABASE '/tmp/lu-never-written.db' AS other") or err { return err.message() }
+    return "attached"
+}
+
+fn datagram() -> str uses net("example.org") {
+    net.udp_bind("127.0.0.1:0") or err { return err.message() }
+    return "bound"
+}
+
+fn lookup() -> str uses net("example.org") {
+    net.resolve_host("localhost") or err { return err.message() }
+    return "resolved"
+}
+
+fn main() -> ! {
+    let nul = chr(0)
+    let found = regex.find("b", "a{nul}b") or err {
+        print(err.message())
+        none
+    }
+
+    var db = sqlite.open(":memory:")?
+    db.exec("CREATE TABLE t (\"a\tb\" TEXT)")?
+    db.exec("INSERT INTO t VALUES ('one\ttab'), ('two\nlines'), (''), ('back\\slash\\t'), (NULL)")?
+    for row in db.query("SELECT * FROM t")? {
+        if let value = row.get("a\tb") {
+            print("row: [{value.split("\t").join("<tab>").split("\n").join("<nl>")}]")
+        } else {
+            print("row: null")
+        }
+    }
+    let _ = db.exec("DELETE FROM t{nul} WHERE 0") or err {
+        print(err.message())
+        0
+    }
+
+    var both: []byte = []
+    for half in ["first ", "second"] {
+        for b in compress.gzip(half)? {
+            both.push(b)
+        }
+    }
+    print(compress.gunzip(both)?)
+
+    let pair = crypto.ed25519_keypair()?
+    let signature = crypto.ed25519_sign(pair.private_hex, "text")?
+    print("signed: {crypto.ed25519_verify(pair.public_hex, "text", signature)?}")
+    print("longer signature: {crypto.ed25519_verify(pair.public_hex, "text", signature + "00")?}")
+    let _ = crypto.ed25519_sign(pair.private_hex + "00", "text") or err {
+        print(err.message())
+        ""
+    }
+
+    print(attempt("/tmp/lu-never-written.db"))
+    print(attempt("run/native_std_edges.lu"))
+    print(attach())
+    print(datagram())
+    print(lookup())
+}

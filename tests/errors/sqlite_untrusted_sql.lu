@@ -1,0 +1,10 @@
+// error: expected `str`, found `Untrusted[str]`
+// A query built by someone else does not run, as with `os.run`.
+import "std/sqlite"
+
+fn run(db: mut SqliteDb, sql: Untrusted[str]) -> ! {
+    let _ = db.exec(sql)?
+}
+
+fn main() {
+}

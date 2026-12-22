@@ -50,21 +50,36 @@ fn (db: mut SqliteDb) query(sql: str) -> []map[str]str! {
     if lines.len() <= 1 {
         return []
     }
-    let headers = lines[0].split("\t")
+    var headers: []str = []
+    for name in lines[0].split("\t") {
+        headers.push(SqliteDb__unescape(name))
+    }
     var out: []map[str]str = []
-    for i in 1..lines.len() {
-        if lines[i] == "" {
-            continue
-        }
+    // The text ends with a newline, so the last item is not a row. A row may be
+    // empty: one column that holds "".
+    for i in 1..lines.len() - 1 {
         let cols = lines[i].split("\t")
         var row: map[str]str = {}
         for c in 0..headers.len() {
             let v = if c < cols.len() { cols[c] } else { "" }
             if v != chr(1) {
-                row.set(headers[c], v)
+                row.set(headers[c], SqliteDb__unescape(v))
             }
         }
         out.push(row)
     }
     return out
+}
+
+/// Undoes the escapes of the runtime: `\\`, `\t`, `\n` and `\1`, so that a value
+/// with a tab or a newline does not become another column or row.
+fn SqliteDb__unescape(cell: str) -> str {
+    if !cell.contains("\\") {
+        return cell
+    }
+    var parts: []str = []
+    for part in cell.split("\\\\") {
+        parts.push(part.split("\\t").join("\t").split("\\n").join("\n").split("\\1").join(chr(1)))
+    }
+    return parts.join("\\")
 }

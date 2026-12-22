@@ -7864,6 +7864,11 @@ static void lu_no_sigpipe(void) {
 
 /* Listening and connecting need `net("<host>")` inside a limited function. */
 static bool lu_sock_denied(lu_str addr, const char *what, lu_error *err) {
+    /* The resolver reads up to the first NUL, and the capability the whole text. */
+    if (addr.len > 0 && memchr(addr.ptr, 0, (size_t)addr.len)) {
+        *err = lu_error_msg("not an address, it has a NUL byte: ", addr);
+        return true;
+    }
     lu_buf url = {0};
     lu_buf_cstr(&url, "tcp://");
     lu_buf_raw(&url, addr);
@@ -8078,6 +8083,7 @@ static int lu_tls_alpn_select(void *ssl, const unsigned char **out, unsigned cha
 }
 
 static bool lu_tls_server_ctx(lu_str cert_path, lu_str key_path, int64_t *out, lu_error *err) {
+    if (lu_fs_denied("fs.read", cert_path, err) || lu_fs_denied("fs.read", key_path, err)) return false;
     if (!lu_tls_load(err)) return false;
     void *ctx = lu_tls_api.SSL_CTX_new(lu_tls_api.TLS_server_method());
     if (!ctx) {
@@ -8128,14 +8134,15 @@ static bool lu_tls_accept(int64_t fd, int64_t ctx_id, lu_error *err) {
         *err = lu_error_msg("invalid TLS socket or context", (lu_str){0});
         return false;
     }
+    /* The session takes its own reference under the lock, before a `ctx_free` can. */
     pthread_mutex_lock(&lu_tls_mu);
     void *ctx = lu_tls_ctxs[ctx_id];
+    void *ssl = ctx ? lu_tls_api.SSL_new(ctx) : NULL;
     pthread_mutex_unlock(&lu_tls_mu);
     if (!ctx) {
         *err = lu_error_msg("TLS context is closed", (lu_str){0});
         return false;
     }
-    void *ssl = lu_tls_api.SSL_new(ctx);
     if (!ssl) {
         *err = lu_error_msg("cannot create TLS session", (lu_str){0});
         return false;
@@ -9180,12 +9187,23 @@ static char *lu_str_cstr_alloc(lu_str s) {
     return p;
 }
 
+/* POSIX reads both up to the first NUL: the rest would be left unmatched, or lost. */
+static bool lu_regex_nul(lu_str pattern, lu_str text, lu_error *err) {
+    if ((pattern.len > 0 && memchr(pattern.ptr, 0, (size_t)pattern.len)) ||
+        (text.len > 0 && memchr(text.ptr, 0, (size_t)text.len))) {
+        *err = lu_error_msg("regex: the pattern and the text cannot have a NUL byte", (lu_str){0});
+        return true;
+    }
+    return false;
+}
+
 static bool lu_regex_is_match(lu_str pattern, lu_str text, bool *out, lu_error *err) {
 #ifdef LU_WASM
     (void)pattern; (void)text; (void)out;
     *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
     return false;
 #else
+    if (lu_regex_nul(pattern, text, err)) return false;
     char *cp = lu_str_cstr_alloc(pattern);
     regex_t re;
     int rc = regcomp(&re, cp, REG_EXTENDED | REG_NOSUB);
@@ -9211,6 +9229,7 @@ static bool lu_regex_find(lu_str pattern, lu_str text, bool *some, lu_str *out, 
     *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
     return false;
 #else
+    if (lu_regex_nul(pattern, text, err)) return false;
     char *cp = lu_str_cstr_alloc(pattern);
     regex_t re;
     int rc = regcomp(&re, cp, REG_EXTENDED);
@@ -9246,6 +9265,7 @@ static bool lu_regex_replace_all(lu_str pattern, lu_str text, lu_str repl, lu_st
     *err = lu_error_msg("regex is not available on wasm", (lu_str){0});
     return false;
 #else
+    if (lu_regex_nul(pattern, text, err)) return false;
     char *cp = lu_str_cstr_alloc(pattern);
     regex_t re;
     int rc = regcomp(&re, cp, REG_EXTENDED);
@@ -9368,7 +9388,6 @@ typedef int (*lu_inflate_fn)(lu_z_stream *, int);
 typedef int (*lu_inflateEnd_fn)(lu_z_stream *);
 
 static struct {
-    bool tried;
     bool ok;
     lu_deflateInit2_fn deflateInit2_;
     lu_deflate_fn deflate;
@@ -9378,13 +9397,11 @@ static struct {
     lu_inflateEnd_fn inflateEnd;
 } lu_zlib_api;
 
-static bool lu_zlib_load(void) {
-    if (lu_zlib_api.tried) return lu_zlib_api.ok;
-    lu_zlib_api.tried = true;
+static void lu_zlib_init(void) {
     const char *names[] = {"libz.1.dylib", "libz.dylib", "libz.so.1", "libz.so", NULL};
     void *h = NULL;
     for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return false;
+    if (!h) return;
     lu_zlib_api.deflateInit2_ = (lu_deflateInit2_fn)dlsym(h, "deflateInit2_");
     lu_zlib_api.deflate = (lu_deflate_fn)dlsym(h, "deflate");
     lu_zlib_api.deflateEnd = (lu_deflateEnd_fn)dlsym(h, "deflateEnd");
@@ -9393,6 +9410,11 @@ static bool lu_zlib_load(void) {
     lu_zlib_api.inflateEnd = (lu_inflateEnd_fn)dlsym(h, "inflateEnd");
     lu_zlib_api.ok = lu_zlib_api.deflateInit2_ && lu_zlib_api.deflate && lu_zlib_api.deflateEnd &&
                      lu_zlib_api.inflateInit2_ && lu_zlib_api.inflate && lu_zlib_api.inflateEnd;
+}
+
+static bool lu_zlib_load(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, lu_zlib_init);
     return lu_zlib_api.ok;
 }
 
@@ -9460,7 +9482,17 @@ static bool lu_gzip_decompress(const uint8_t *ptr, int64_t len, lu_str *out, lu_
         int ret = lu_zlib_api.inflate(&zs, 0);
         size_t got = sizeof chunk - zs.avail_out;
         if (got > 0) lu_buf_put(&b, chunk, (int64_t)got);
-        if (ret == 1 /* Z_STREAM_END */) break;
+        if (ret == 1 /* Z_STREAM_END */) {
+            /* A gzip file may be several members one after the other. */
+            if (!(zs.avail_in >= 2 && zs.next_in[0] == 0x1f && zs.next_in[1] == 0x8b)) break;
+            const uint8_t *rest = zs.next_in;
+            unsigned int left = zs.avail_in;
+            lu_zlib_api.inflateEnd(&zs);
+            memset(&zs, 0, sizeof zs);
+            ret = lu_zlib_api.inflateInit2_(&zs, 47, "1.2.11", (int)sizeof(lu_z_stream));
+            zs.next_in = rest;
+            zs.avail_in = left;
+        }
         if (ret != 0 /* Z_OK */) {
             lu_zlib_api.inflateEnd(&zs);
             lu_buf_free(&b);
@@ -9480,10 +9512,11 @@ typedef int (*lu_sq_exec_fn)(void *, const char *, int (*)(void *, int, char **,
 typedef void (*lu_sq_free_fn)(void *);
 typedef const char *(*lu_sq_errmsg_fn)(void *);
 typedef int (*lu_sq_changes_fn)(void *);
+typedef int (*lu_sq_auth_fn)(void *, int (*)(void *, int, const char *, const char *, const char *, const char *), void *);
 
 static struct {
-    bool tried;
     bool ok;
+    lu_sq_auth_fn authorizer;
     lu_sq_open_fn open;
     lu_sq_close_fn close;
     lu_sq_exec_fn exec;
@@ -9492,20 +9525,25 @@ static struct {
     lu_sq_changes_fn changes;
 } lu_sq_api;
 
-static bool lu_sq_load(void) {
-    if (lu_sq_api.tried) return lu_sq_api.ok;
-    lu_sq_api.tried = true;
+/* The libraries are loaded once, also when two tasks ask at the same time. */
+static void lu_sq_init(void) {
     const char *names[] = {"libsqlite3.dylib", "/usr/lib/libsqlite3.dylib", "libsqlite3.so.0", "libsqlite3.so", NULL};
     void *h = NULL;
     for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return false;
+    if (!h) return;
+    lu_sq_api.authorizer = (lu_sq_auth_fn)dlsym(h, "sqlite3_set_authorizer");
     lu_sq_api.open = (lu_sq_open_fn)dlsym(h, "sqlite3_open");
     lu_sq_api.close = (lu_sq_close_fn)dlsym(h, "sqlite3_close");
     lu_sq_api.exec = (lu_sq_exec_fn)dlsym(h, "sqlite3_exec");
     lu_sq_api.sqfree = (lu_sq_free_fn)dlsym(h, "sqlite3_free");
     lu_sq_api.errmsg = (lu_sq_errmsg_fn)dlsym(h, "sqlite3_errmsg");
     lu_sq_api.changes = (lu_sq_changes_fn)dlsym(h, "sqlite3_changes");
-    lu_sq_api.ok = lu_sq_api.open && lu_sq_api.close && lu_sq_api.exec && lu_sq_api.sqfree && lu_sq_api.errmsg;
+    lu_sq_api.ok = lu_sq_api.open && lu_sq_api.close && lu_sq_api.exec && lu_sq_api.sqfree && lu_sq_api.errmsg && lu_sq_api.authorizer;
+}
+
+static bool lu_sq_load(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, lu_sq_init);
     return lu_sq_api.ok;
 }
 
@@ -9513,7 +9551,35 @@ static bool lu_sq_load(void) {
 static void *lu_sq_dbs[LU_SQ_MAX];
 static pthread_mutex_t lu_sq_mu = PTHREAD_MUTEX_INITIALIZER;
 
+/* SQL is read up to the first NUL: the statements after it would be dropped. */
+static bool lu_sq_nul(lu_str sql, lu_error *err) {
+    if (!(sql.len > 0 && memchr(sql.ptr, 0, (size_t)sql.len))) return false;
+    *err = lu_error_msg("sqlite: the statement has a NUL byte", (lu_str){0});
+    return true;
+}
+
+/* `ATTACH` and `VACUUM INTO` open a file the program names in SQL, so a limited
+ * function needs the capability for it as for `sqlite.open`. 24 is
+ * SQLITE_ATTACH, and 1 SQLITE_DENY; a name that is not a literal comes as NULL. */
+static int lu_sq_authorize(void *ud, int action, const char *name, const char *b, const char *c, const char *d) {
+    (void)ud; (void)b; (void)c; (void)d;
+    if (action != 24 || !lu_caps_top) return 0;
+    if (!name) return 1;
+    if (!*name || strcmp(name, ":memory:") == 0) return 0;
+    lu_str path = {(const uint8_t *)name, (int64_t)strlen(name)};
+    return lu_caps_deny("fs.read", path) || lu_caps_deny("fs.write", path) ? 1 : 0;
+}
+
 static bool lu_sqlite_open(lu_str path, int64_t *out, lu_error *err) {
+    /* A database in a file is that file read and written; `""` is a temporary one. */
+    bool on_disk = path.len > 0 && !(path.len == 8 && memcmp(path.ptr, ":memory:", 8) == 0);
+    if (on_disk) {
+        if (path.len >= 5 && memcmp(path.ptr, "file:", 5) == 0) {
+            *err = lu_error_msg("sqlite: give the path of the file, not a `file:` URI: ", path);
+            return false;
+        }
+        if (lu_fs_denied("fs.read", path, err) || lu_fs_denied("fs.write", path, err)) return false;
+    }
     if (!lu_sq_load()) {
         *err = lu_error_msg("sqlite: libsqlite3 is not available on this system", (lu_str){0});
         return false;
@@ -9528,6 +9594,7 @@ static bool lu_sqlite_open(lu_str path, int64_t *out, lu_error *err) {
         if (db) lu_sq_api.close(db);
         return false;
     }
+    if (lu_sq_api.authorizer) lu_sq_api.authorizer(db, lu_sq_authorize, NULL);
     pthread_mutex_lock(&lu_sq_mu);
     int slot = -1;
     for (int i = 1; i < LU_SQ_MAX; i++) {
@@ -9557,6 +9624,7 @@ static bool lu_sqlite_exec(int64_t h, lu_str sql, int64_t *out, lu_error *err) {
         *err = lu_error_msg("sqlite: database is closed", (lu_str){0});
         return false;
     }
+    if (lu_sq_nul(sql, err)) return false;
     char *csql = lu_str_cstr_alloc(sql);
     char *emsg = NULL;
     int rc = lu_sq_api.exec(lu_sq_dbs[h], csql, NULL, NULL, &emsg);
@@ -9571,21 +9639,30 @@ static bool lu_sqlite_exec(int64_t h, lu_str sql, int64_t *out, lu_error *err) {
 }
 
 typedef struct { lu_buf *b; bool has_hdr; } lu_sq_qctx;
+/* A name or a value in the tab-separated text `std/sqlite` reads: what would
+ * split it is escaped, and a lone \x01 stays free to mean NULL. */
+static void lu_sq_cell(lu_buf *b, const char *s) {
+    for (; *s; s++) {
+        const char *esc = *s == '\\' ? "\\\\" : *s == '\t' ? "\\t" : *s == '\n' ? "\\n" : *s == '\x01' ? "\\1" : NULL;
+        if (esc) lu_buf_put(b, (const uint8_t *)esc, 2);
+        else lu_buf_put(b, (const uint8_t *)s, 1);
+    }
+}
+
 static int lu_sq_row_cb(void *ud, int ncols, char **vals, char **names) {
     lu_sq_qctx *q = (lu_sq_qctx *)ud;
     if (!q->has_hdr) {
         q->has_hdr = true;
         for (int i = 0; i < ncols; i++) {
             if (i > 0) lu_buf_put(q->b, (const uint8_t *)"\t", 1);
-            const char *nm = names[i] ? names[i] : "";
-            lu_buf_put(q->b, (const uint8_t *)nm, (int64_t)strlen(nm));
+            lu_sq_cell(q->b, names[i] ? names[i] : "");
         }
         lu_buf_put(q->b, (const uint8_t *)"\n", 1);
     }
     for (int i = 0; i < ncols; i++) {
         if (i > 0) lu_buf_put(q->b, (const uint8_t *)"\t", 1);
-        const char *v = vals[i] ? vals[i] : "\x01";
-        lu_buf_put(q->b, (const uint8_t *)v, (int64_t)strlen(v));
+        if (vals[i]) lu_sq_cell(q->b, vals[i]);
+        else lu_buf_put(q->b, (const uint8_t *)"\x01", 1);
     }
     lu_buf_put(q->b, (const uint8_t *)"\n", 1);
     return 0;
@@ -9596,6 +9673,7 @@ static bool lu_sqlite_query_tsv(int64_t h, lu_str sql, lu_str *out, lu_error *er
         *err = lu_error_msg("sqlite: database is closed", (lu_str){0});
         return false;
     }
+    if (lu_sq_nul(sql, err)) return false;
     char *csql = lu_str_cstr_alloc(sql);
     char *emsg = NULL;
     lu_buf b = {0};
@@ -9651,6 +9729,8 @@ static int lu_hex_nib(uint8_t c) {
 
 static size_t lu_hex_decode_bytes(lu_str hex, uint8_t *out, size_t cap) {
     size_t n = 0;
+    /* A key or a signature of another length is a mistake, not one to cut short. */
+    if (hex.len != (int64_t)(2 * cap)) return 0;
     for (int64_t i = 0; i + 1 < hex.len && n < cap; i += 2) {
         int hi = lu_hex_nib(hex.ptr[i]);
         int lo = lu_hex_nib(hex.ptr[i + 1]);
@@ -9682,7 +9762,6 @@ typedef int (*lu_evp_dverify_init_fn)(void *, void **, const void *, void *, voi
 typedef int (*lu_evp_dverify_fn)(void *, const uint8_t *, size_t, const uint8_t *, size_t);
 
 static struct {
-    bool tried;
     bool ok;
     lu_evp_ctx_new_fn ctx_new;
     lu_evp_ctx_free_fn ctx_free;
@@ -9711,9 +9790,7 @@ static struct {
     lu_evp_dverify_fn dverify;
 } lu_crypto_api;
 
-static bool lu_crypto_load(void) {
-    if (lu_crypto_api.tried) return lu_crypto_api.ok;
-    lu_crypto_api.tried = true;
+static void lu_crypto_init(void) {
     const char *names[] = {
         "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
         "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
@@ -9721,7 +9798,7 @@ static bool lu_crypto_load(void) {
     };
     void *h = NULL;
     for (int i = 0; names[i] && !h; i++) h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
-    if (!h) return false;
+    if (!h) return;
     lu_crypto_api.ctx_new = (lu_evp_ctx_new_fn)dlsym(h, "EVP_CIPHER_CTX_new");
     lu_crypto_api.ctx_free = (lu_evp_ctx_free_fn)dlsym(h, "EVP_CIPHER_CTX_free");
     lu_crypto_api.aes_256_gcm = (lu_evp_aes_256_gcm_fn)dlsym(h, "EVP_aes_256_gcm");
@@ -9750,6 +9827,11 @@ static bool lu_crypto_load(void) {
     lu_crypto_api.ok = lu_crypto_api.ctx_new && lu_crypto_api.ctx_free && lu_crypto_api.aes_256_gcm &&
                        lu_crypto_api.enc_init && lu_crypto_api.enc_upd && lu_crypto_api.enc_fin &&
                        lu_crypto_api.dec_init && lu_crypto_api.dec_upd && lu_crypto_api.dec_fin && lu_crypto_api.ctrl;
+}
+
+static bool lu_crypto_load(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, lu_crypto_init);
     return lu_crypto_api.ok;
 }
 
@@ -9902,8 +9984,21 @@ static bool lu_ed25519_verify(lu_str pub_hex, lu_str msg, lu_str sig_hex, bool *
     return true;
 }
 
-/* UDP sockets & DNS resolution (`std/net`). */
+/* UDP sockets & DNS resolution (`std/net`). Each needs what `sys.connect` needs:
+ * `net("<host>")` in a limited function, and `uses` in a test. */
+static bool lu_dgram_denied(lu_str addr, const char *what, lu_error *err) {
+    if (lu_sock_denied(addr, what, err)) return true;
+    lu_fake *fk = lu_fake_cur();
+    if (fk && !lu_fake_real_ok(fk, "net")) {
+        lu_fake_unfaked(fk, "network access", addr, "`uses net(\"...\")`");
+        *err = (lu_error){0};
+        return true;
+    }
+    return false;
+}
+
 static bool lu_net_resolve_host(lu_str host, lu_str *out, lu_error *err) {
+    if (lu_dgram_denied(host, "resolve", err)) return false;
     char *ch = lu_str_cstr_alloc(host);
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
@@ -9911,7 +10006,7 @@ static bool lu_net_resolve_host(lu_str host, lu_str *out, lu_error *err) {
     int rc = getaddrinfo(ch, NULL, &hints, &res);
     lu_free(ch);
     if (rc != 0 || !res) {
-        *err = lu_error_msg("net: cannot resolve host", host);
+        *err = lu_error_msg("net: cannot resolve host: ", host);
         return false;
     }
     lu_buf b = {0};
@@ -9928,20 +10023,18 @@ static bool lu_net_resolve_host(lu_str host, lu_str *out, lu_error *err) {
 }
 
 static bool lu_udp_bind(lu_str addr, int64_t *fd_out, lu_error *err) {
-    int64_t colon = -1;
-    for (int64_t i = addr.len - 1; i >= 0; i--) { if (addr.ptr[i] == ':') { colon = i; break; } }
-    if (colon < 0) { *err = lu_error_msg("udp: address must be host:port", addr); return false; }
-    char host[256], port[32];
-    int64_t hlen = colon < 255 ? colon : 255;
-    memcpy(host, addr.ptr, (size_t)hlen); host[hlen] = '\0';
-    int64_t plen = (addr.len - colon - 1) < 31 ? (addr.len - colon - 1) : 31;
-    memcpy(port, addr.ptr + colon + 1, (size_t)plen); port[plen] = '\0';
+    if (lu_dgram_denied(addr, "listen on", err)) return false;
+    char host[256], port[16];
+    if (!lu_split_addr(addr, host, sizeof host, port, sizeof port)) {
+        *err = lu_error_msg("udp: address must be host:port: ", addr);
+        return false;
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_DGRAM;
     hints.ai_flags = AI_PASSIVE;
-    if (getaddrinfo(hlen > 0 ? host : NULL, port, &hints, &res) != 0 || !res) {
+    if (getaddrinfo(host[0] ? host : NULL, port, &hints, &res) != 0 || !res) {
         *err = lu_error_msg("udp: cannot resolve bind address", addr);
         return false;
     }
@@ -9963,14 +10056,12 @@ static bool lu_udp_bind(lu_str addr, int64_t *fd_out, lu_error *err) {
 }
 
 static bool lu_udp_send_to(int64_t fd, lu_str addr, lu_str data, lu_error *err) {
-    int64_t colon = -1;
-    for (int64_t i = addr.len - 1; i >= 0; i--) { if (addr.ptr[i] == ':') { colon = i; break; } }
-    if (colon < 0) { *err = lu_error_msg("udp: address must be host:port", addr); return false; }
-    char host[256], port[32];
-    int64_t hlen = colon < 255 ? colon : 255;
-    memcpy(host, addr.ptr, (size_t)hlen); host[hlen] = '\0';
-    int64_t plen = (addr.len - colon - 1) < 31 ? (addr.len - colon - 1) : 31;
-    memcpy(port, addr.ptr + colon + 1, (size_t)plen); port[plen] = '\0';
+    if (lu_dgram_denied(addr, "send to", err)) return false;
+    char host[256], port[16];
+    if (!lu_split_addr(addr, host, sizeof host, port, sizeof port)) {
+        *err = lu_error_msg("udp: address must be host:port: ", addr);
+        return false;
+    }
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;

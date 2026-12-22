@@ -276,14 +276,36 @@ fn native_problems(program: Program, info: Info) -> []Diagnostic {
 }
 
 /// Whether a function of a built-in module has no WebAssembly version: the
-/// runtime panics when it runs (`lu_unavailable`). WASI preview 1 has no
-/// processes and no sockets, and the HTTP client and server use sockets.
+/// runtime panics or fails when it runs (`lu_unavailable`). WASI preview 1 has no
+/// processes, no sockets and no way to load a library, and the HTTP client and
+/// server use sockets.
 fn wasm_unavailable(what: str) -> bool {
-    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_send_bytes", "sys.ws_recv_bytes", "sys.ws_close", "sys.tls_server_ctx", "sys.tls_accept", "sys.tls_connect"], what)
+    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_send_bytes", "sys.ws_recv_bytes", "sys.ws_close", "sys.tls_server_ctx", "sys.tls_accept", "sys.tls_connect", "sys.net_resolve_host", "sys.udp_bind", "sys.udp_send_to", "sys.udp_recv_from"], what) || wasm_missing_library(what) != ""
 }
 
-/// What a program cannot do as WebAssembly: start processes (`os.run`) and
-/// use the network. It is reported at the user's call that reaches it, so the
+/// What a built-in function needs that WebAssembly does not have, or "".
+fn wasm_missing_library(what: str) -> str {
+    return match what {
+        "sys.regex_is_match" => "the regular expressions of the system"
+        "sys.regex_find" => "the regular expressions of the system"
+        "sys.regex_replace_all" => "the regular expressions of the system"
+        "sys.gzip_compress" => "libz"
+        "sys.gzip_decompress" => "libz"
+        "sys.sqlite_open" => "libsqlite3"
+        "sys.sqlite_exec" => "libsqlite3"
+        "sys.sqlite_query_tsv" => "libsqlite3"
+        "sys.aes_gcm_encrypt" => "libcrypto"
+        "sys.aes_gcm_decrypt" => "libcrypto"
+        "sys.ed25519_keypair" => "libcrypto"
+        "sys.ed25519_sign" => "libcrypto"
+        "sys.ed25519_verify" => "libcrypto"
+        "fs.chmod" => "file permissions"
+        _ => ""
+    }
+}
+
+/// What a program cannot do as WebAssembly: start processes (`os.run`), use
+/// the network, and what needs a library of the system. It is reported at the user's call that reaches it, so the
 /// code that is never reached does not count.
 fn wasm_problems(program: Program, info: Info) -> []Diagnostic {
     let r = reach(program, info, info.main_entry(), [])
@@ -304,6 +326,10 @@ fn wasm_problems(program: Program, info: Info) -> []Diagnostic {
         var help = "WebAssembly (WASI) has no sockets: build this program natively"
         if n.what == "os.run" {
             help = "WebAssembly (WASI) cannot start processes: build this program natively"
+        }
+        let missing = wasm_missing_library(n.what)
+        if missing != "" {
+            help = "WebAssembly (WASI) does not have {missing}: build this program natively"
         }
         diags.push(Diagnostic{ message: "`{site.what}` is not available in WebAssembly", help: help, start: site.span.start, end: site.span.end })
     }

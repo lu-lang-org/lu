@@ -202,6 +202,10 @@ struct Owner {
     sites: map[int]MoveSite
     /// The name of each variable, by key.
     names: map[int]str
+    /// The bindings something was moved out of, and those whose whole moved
+    /// while they were in scope (where): one binding cannot be both.
+    taken: map[int]bool
+    moved_under: map[int]Span
 }
 
 fn check_ownership(program: Program, info: own Info) -> []Diagnostic {
@@ -1070,11 +1074,7 @@ fn (o: mut Owner) closure(e: Expr, closure: Closure) {
             // A task owns what it does not borrow: the variable moves into it.
             if info.task && !info.by_ref[i] && !o.is_copy(cap.ty) {
                 o.move_into_task(key, cap.name, e.span)
-                if let b = o.bindings.get(key) {
-                    if let parent = b.parent {
-                        o.record_parts(parent, e.span, mut parts)
-                    }
-                }
+                o.take_from_parent(key, e.span, mut parts)
             }
             // What a task of a `scope` borrows cannot move until the scope ends.
             if info.task && info.by_ref[i] && o.scope_borrows.len() > 0 {
@@ -1412,9 +1412,8 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
                     }
                     o.record(key, path, e.span)
                     var moved = [Place{ key: key, name: root, path: path.clone() }]
-                    if let parent = binding.parent {
-                        o.record_parts(parent, e.span, mut moved)
-                    }
+                    o.take_from_parent(key, e.span, mut moved)
+                    o.note_moved_under(key, path, e.span)
                     if o.recording {
                         o.sites.set(e.id, MoveSite{ at: e.span.start, moved: moved })
                     }
@@ -1453,6 +1452,60 @@ fn (o: mut Owner) place(e: Expr, consume: bool) {
     o.error(e.span.start, key, Diagnostic{ message: message, help: help, start: e.span.start, end: e.span.end })
 }
 
+/// The binding `key` moved: what it is a part of is taken apart.
+fn (o: mut Owner) take_from_parent(key: int, span: Span, moved: mut []Place) {
+    if let b = o.bindings.get(key) {
+        if let parent = b.parent {
+            o.note_taken(key)
+            o.record_parts(parent, span, mut moved)
+        }
+    }
+}
+
+fn (o: mut Owner) note_taken(key: int) {
+    o.taken.set(key, true)
+    if let at = o.moved_under.get(key) {
+        o.taken_and_moved(key, at)
+    }
+}
+
+/// `key` at `path` moved while bindings that are parts of it are in scope.
+/// A branch that takes it apart owns it through them, so both cannot happen.
+fn (o: mut Owner) note_moved_under(key: int, path: []str, span: Span) {
+    var visible: []int = []
+    for s in o.scopes {
+        for name in s.keys() {
+            visible.push(s.get(name) ?? 0)
+        }
+    }
+    for b in visible {
+        var under = false
+        if let binding = o.bindings.get(b) {
+            if let parent = binding.parent {
+                under = parent.key == key && starts_with_path(parent.path, path)
+            }
+        }
+        // After an assignment the place holds another value.
+        if under && o.find_move(b, [REPLACED], false).is_none() {
+            o.moved_under.set(b, span)
+            if o.taken.has(b) {
+                o.taken_and_moved(b, span)
+            }
+        }
+    }
+}
+
+fn (o: mut Owner) taken_and_moved(binding: int, span: Span) {
+    var whole = ""
+    if let b = o.bindings.get(binding) {
+        if let parent = b.parent {
+            whole = o.name_of(parent.key)
+        }
+    }
+    let name = o.name_of(binding)
+    o.error(span.start, binding, Diagnostic{ message: "cannot move `{whole}`: this branch moves `{name}` out of it", help: "move `{name}` instead, or clone what one of the two needs", start: span.start, end: span.end })
+}
+
 /// A part of `parent` moved: so did a part of every value `parent` is itself
 /// a part of (`if let t = s { match t { A(g) => eat(g) } }` takes `s` apart).
 fn (o: mut Owner) record_parts(parent: PartOf, span: Span, moved: mut []Place) {
@@ -1460,11 +1513,7 @@ fn (o: mut Owner) record_parts(parent: PartOf, span: Span, moved: mut []Place) {
     parent_path.push(PART)
     o.record(parent.key, parent_path, span)
     moved.push(Place{ key: parent.key, name: o.name_of(parent.key), path: parent_path })
-    if let b = o.bindings.get(parent.key) {
-        if let up = b.parent {
-            o.record_parts(up, span, mut moved)
-        }
-    }
+    o.take_from_parent(parent.key, span, mut moved)
 }
 
 /// Moves a variable into a spawned task.
@@ -1475,6 +1524,7 @@ fn (o: mut Owner) move_into_task(key: int, name: str, span: Span) {
             return
         }
         o.record(key, [], span)
+        o.note_moved_under(key, [], span)
         return
     }
     var help = "a task owns what it uses; clone it first (`let copy = {name}.clone()`) and use the copy, or use a `scope` to borrow it"

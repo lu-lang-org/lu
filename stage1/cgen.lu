@@ -1955,6 +1955,8 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                 g.line("{c_type(opt_ty)} {t} = {cond_c};")
                 g.line("if ({t}.some) \{")
                 g.let_else = g.drop_lines(base)
+                // Asked before the binding exists: it may reuse the name.
+                let apart = g.taken_apart(cond)
                 g.scopes.push({})
                 // The binding owns the value of a temporary.
                 let owns = owned_rvalue(g.info, cond) && needs_drop(g.info, inner)
@@ -1967,7 +1969,7 @@ fn (g: mut Gen) open_if(e: Expr) -> bool {
                         g.indent -= 1
                     } else if g.binding_moves(b) {
                         // The branch takes the variable apart.
-                        if let flag = g.taken_apart(cond) {
+                        if let flag = apart {
                             g.line("    {flag} = false;")
                             g.indent += 1
                             g.own_local(b.span.start, c_name, inner)
@@ -3213,6 +3215,7 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
             g.lifted.push("static void lu_envdrop_{n}(void *e_) \{ struct {env} *e = e_; (void)e; {drops.join(" ")} lu_caps_release(e->caps); \}\n")
             init += "{t}->h = (lu_envh)\{1, lu_envdrop_{n}\}; {t}->caps = lu_caps_retain({t}->caps); "
         }
+        let taken = g.info.moves.get(e.id) ?? MoveSite{}
         for i in 0..names.len() {
             var value = ""
             if info.by_ref[i] {
@@ -3221,6 +3224,15 @@ fn (g: mut Gen) closure(e: Expr, closure: Closure, fn_ty: Ty) -> str {
                 let v = if ptrs[i] { "(*{names[i]})" } else { names[i] }
                 // A task takes another reference to a copy it shares with the code around it.
                 value = if info.task { g.copy_c(info.captures[i].ty, v) } else { g.clone_c(info.captures[i].ty, v) }
+                // What moves into a task is no longer dropped out here.
+                if info.task && i < taken.captures.len() && taken.captures[i].moved {
+                    if let j = g.find_cleanup(taken.captures[i].outer) {
+                        let flag = g.cleanups[j].flag
+                        if flag != "" {
+                            value = "({flag} = false, {value})"
+                        }
+                    }
+                }
             }
             init += "{t}->c{i} = {value}; "
         }

@@ -1,0 +1,36 @@
+// A binding that reuses the name of what it is a part of.
+
+struct D {
+    n: str
+}
+
+fn (d: mut D) drop() {
+    print("drop {d.n}")
+}
+
+fn mk(n: str) -> ?D {
+    return D{ n: n }
+}
+
+fn local() {
+    let y = mk("local{1}")
+    if let y = y {
+        let z = y
+        print("in {z.n}")
+    }
+    print("after")
+}
+
+fn param(y: own ?D) {
+    if let y = y {
+        let z = y
+        print("in {z.n}")
+    }
+    print("after")
+}
+
+fn main() {
+    local()
+    print("--")
+    param(mk("param{1}"))
+}

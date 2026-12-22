@@ -350,7 +350,7 @@ What can be moved:
 
 - **Variables the function owns:** `let` and `var` variables, `own` parameters, the variables of `for x in own list`, and `or err` / `catch err` bindings.
 - **Fields of an owned variable**, one at a time: `let items = bag.items` moves `bag.items`, and the rest of `bag` stays usable (but not `bag` as a whole).
-- **Bindings of a match on an owned value**, which move that part of it: `match tree { Node(l, v, r) => ... size(l) }`. A match on a temporary (`match parse(s) { ... }`) owns its bindings.
+- **Bindings of a match on an owned value**, which move that part of it: `match tree { Node(l, v, r) => ... size(l) }`. A match on a temporary (`match parse(s) { ... }`) owns its bindings. A branch that moves something out of a binding this way cannot also move the whole value (`if let a = c { if k { sink(c) } else { eat(a) } }` is an error).
 
 What cannot be moved, only borrowed (clone it to keep a copy):
 

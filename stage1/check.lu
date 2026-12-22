@@ -5918,7 +5918,10 @@ fn (c: Checker) held_types(t: Ty) -> []Ty {
         Struct(name, args) => {
             if let s = c.info.structs.get(name) {
                 for f in s.fields {
-                    parts.push(subst(f.ty, param_map(s.params, args)))
+                    // A generator's stand-in for its state, not a task (see gen.lu).
+                    if f.name != "#task" {
+                        parts.push(subst(f.ty, param_map(s.params, args)))
+                    }
                 }
             }
         }

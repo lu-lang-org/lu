@@ -496,6 +496,10 @@ fn build_checked(f: own Front) -> Checked {
                     let note = source_names(expanded.names, "in `{at.label}`, instantiated here")
                     found.push(Diagnostic{ message: message, help: d.help, start: d.start, end: d.end, note: note, note_at: at.at })
                 }
+            } else if d.message.starts_with("`gen ") && d.message.contains("cannot be cloned") {
+                // What a generator keeps between yields is only known here.
+                reported += 1
+                found.push(d.clone())
             }
         }
         if reported == again.diags.len() {

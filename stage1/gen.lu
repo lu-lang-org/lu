@@ -1685,17 +1685,19 @@ fn (m: mut Mono) gen_taken(e: Expr, bodies: []Block, env: map[str]Ty) -> Expr {
 /// The body goes back into the block of a pattern by matching the place again,
 /// so the block cannot change it.
 fn (m: mut Mono) gen_check_steady(e: Expr, body: Block) {
-    let root = root_of(e)
-    if m.block_changes(body, root) {
-        m.gen_refuse("cannot change `{root}` in a block that borrows a part of it across a `yield`", e.span, "clone the part before the block, or change `{root}` after it")
+    let path = place_path(e)
+    if !path.is_empty() && m.block_changes(body, path) {
+        let shown = show_path(path)
+        m.gen_refuse("cannot change `{shown}` in a block that borrows a part of it across a `yield`", e.span, "clone the part before the block, or change `{shown}` after it")
     }
 }
 
-fn (m: Mono) block_changes(b: Block, name: str) -> bool {
+/// Whether the block changes the place `path`, a part of it or what it is part of.
+fn (m: Mono) block_changes(b: Block, path: []str) -> bool {
     for s in b.stmts {
         match s {
             Assign(target, op, value) => {
-                if root_of(target) == name {
+                if touches(target, path) {
                     return true
                 }
             }
@@ -1708,7 +1710,7 @@ fn (m: Mono) block_changes(b: Block, name: str) -> bool {
                             Handle(handle, item) => false
                             _ => true
                         }
-                        if (mutable || advances) && root_of(iter) == name {
+                        if (mutable || advances) && touches(iter, path) {
                             return true
                         }
                     }
@@ -1717,54 +1719,54 @@ fn (m: Mono) block_changes(b: Block, name: str) -> bool {
             }
             _ => {}
         }
-        if m.parts_change(scoped_stmt_parts(s, name), name) {
+        if m.parts_change(scoped_stmt_parts(s, path[0]), path) {
             return true
         }
-        if declares(s, name) {
+        if declares(s, path[0]) {
             return false
         }
     }
     return false
 }
 
-fn (m: Mono) parts_change(p: Parts, name: str) -> bool {
+fn (m: Mono) parts_change(p: Parts, path: []str) -> bool {
     for e in p.exprs {
-        if m.expr_changes(e, name) {
+        if m.expr_changes(e, path) {
             return true
         }
     }
     for b in p.blocks {
-        if m.block_changes(b, name) {
+        if m.block_changes(b, path) {
             return true
         }
     }
     return false
 }
 
-fn (m: Mono) expr_changes(e: Expr, name: str) -> bool {
-    if root_of(e) == name && m.gen_moves(e.id) {
+fn (m: Mono) expr_changes(e: Expr, path: []str) -> bool {
+    if m.gen_moves(e.id) && touches(e, path) {
         return true
     }
     let here = match e.kind {
-        MethodCall(receiver, method, method_span, args) => root_of(receiver) == name && (m.info.arg_modes.get(receiver.id) ?? Mode.Read) == Mode.Mut
-        Spawn(c) => block_reads(c.body, name)
+        MethodCall(receiver, method, method_span, args) => (m.info.arg_modes.get(receiver.id) ?? Mode.Read) == Mode.Mut && touches(receiver, path)
+        Spawn(c) => block_reads(c.body, path[0])
         _ => false
     }
-    return here || m.args_change(e, name) || m.parts_change(scoped_parts(e, name), name)
+    return here || m.args_change(e, path) || m.parts_change(scoped_parts(e, path[0]), path)
 }
 
-fn (m: Mono) args_change(e: Expr, name: str) -> bool {
+fn (m: Mono) args_change(e: Expr, path: []str) -> bool {
     match e.kind {
         MethodCall(receiver, method, method_span, args) => {
             for a in args {
-                if a.mut_mark && root_of(a.e) == name {
+                if a.mut_mark && touches(a.e, path) {
                     return true
                 }
             }
         }
         Call(callee, callee_span, type_args, args) => {
             for a in args {
-                if a.mut_mark && root_of(a.e) == name {
+                if a.mut_mark && touches(a.e, path) {
                     return true
                 }
             }

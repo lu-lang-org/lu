@@ -142,6 +142,23 @@ gen fn nothing(n: int) -> int {
     }
 }
 
+struct Counted {
+    words: ?[]str
+    seen: int
+}
+
+// Borrows one field across a `yield` and changes the other.
+gen fn beside(c: own Counted) -> int {
+    var c = c
+    if let words = c.words {
+        for w in words {
+            c.seen += 1
+            yield c.seen * 10 + w.len()
+        }
+    }
+    yield c.seen
+}
+
 struct Holder {
     it: Iter[int]
     name: str
@@ -198,6 +215,9 @@ fn main() {
     }
     for x in nothing(1) {
         print("never {x}")
+    }
+    for x in beside(Counted{ words: ["a", "bcd"], seen: 0 }) {
+        print(x)
     }
 
     // Finished: `none` from then on.

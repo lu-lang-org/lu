@@ -1,0 +1,431 @@
+// lu doc: Markdown and HTML documentation generator from `///` doc comments (M50).
+
+struct DocItem {
+    kind: str
+    name: str
+    sig: str
+    doc: str
+    details: []str
+}
+
+fn doc_command(args: []str) -> ! {
+    var html = false
+    var out_path = ""
+    var target = ""
+    var i = 1
+    for i < args.len() {
+        let a = args[i]
+        if a == "--html" {
+            html = true
+        } else if a == "-o" {
+            if i + 1 >= args.len() {
+                return error("lu doc: `-o` expects an output path")
+            }
+            i += 1
+            out_path = args[i]
+        } else if target == "" {
+            target = a
+        } else {
+            return error("lu doc: unexpected argument `{a}`")
+        }
+        i += 1
+    }
+    if target == "" {
+        return error("usage: lu doc [--html] [-o <out>] <file.lu | dir | std/<module>>")
+    }
+
+    var sources: []SourceFile = []
+    var is_std = false
+    if target.starts_with("std/") {
+        if let src = std_source(target) {
+            sources.push(SourceFile{ path: target, src: src, base: 0 })
+            is_std = true
+        } else {
+            return error("lu doc: unknown standard module `{target}`")
+        }
+    } else {
+        let map = load_module(target, false, false)?
+        sources = map.files
+    }
+
+    var structs: []DocItem = []
+    var enums: []DocItem = []
+    var ifaces: []DocItem = []
+    var aliases: []DocItem = []
+    var consts: []DocItem = []
+    var funcs: []DocItem = []
+
+    for sf in sources {
+        let res = parse(sf.src)
+        if let d = res.error {
+            return error("lu doc: parse error in `{sf.path}`: {d.message}")
+        }
+        if let prog = res.program {
+            for item in prog.items {
+                match item {
+                    Struct(s) => {
+                        if is_std && doc_is_internal_std_name(s.name) {
+                            continue
+                        }
+                        var details: []str = []
+                        for fld in s.fields {
+                            let ft = doc_fmt_type(fld.ty)
+                            let fdoc = fld.doc ?? ""
+                            if fdoc != "" {
+                                details.push("`{fld.name}: {ft}` — {fdoc}")
+                            } else {
+                                details.push("`{fld.name}: {ft}`")
+                            }
+                        }
+                        let tp = doc_fmt_type_params(s.type_params)
+                        let cp = if s.is_copy { "copy " } else { "" }
+                        structs.push(DocItem{
+                            kind: "struct",
+                            name: s.name,
+                            sig: "{cp}struct {s.name}{tp}",
+                            doc: s.doc ?? "",
+                            details: details,
+                        })
+                    }
+                    Enum(e) => {
+                        if is_std && doc_is_internal_std_name(e.name) {
+                            continue
+                        }
+                        var details: []str = []
+                        for v in e.variants {
+                            if v.fields.len() == 0 {
+                                details.push("`{v.name}`")
+                            } else {
+                                var parts: []str = []
+                                for fld in v.fields {
+                                    let ft = doc_fmt_type(fld.ty)
+                                    parts.push("{fld.name}: {ft}")
+                                }
+                                let joined = parts.join(", ")
+                                details.push("`{v.name}({joined})`")
+                            }
+                        }
+                        let tp = doc_fmt_type_params(e.type_params)
+                        enums.push(DocItem{
+                            kind: "enum",
+                            name: e.name,
+                            sig: "enum {e.name}{tp}",
+                            doc: "",
+                            details: details,
+                        })
+                    }
+                    Interface(iface) => {
+                        if is_std && doc_is_internal_std_name(iface.name) {
+                            continue
+                        }
+                        var details: []str = []
+                        for m in iface.methods {
+                            let mtp = doc_fmt_type_params(m.type_params)
+                            let mp = doc_fmt_params(m.params)
+                            let mret = if let r = m.ret { " -> {doc_fmt_type(r)}" } else { "" }
+                            let mmode = doc_fmt_mode(m.mode)
+                            details.push("`fn {mmode}{m.name}{mtp}({mp}){mret}`")
+                        }
+                        let tp = doc_fmt_type_params(iface.type_params)
+                        ifaces.push(DocItem{
+                            kind: "interface",
+                            name: iface.name,
+                            sig: "interface {iface.name}{tp}",
+                            doc: "",
+                            details: details,
+                        })
+                    }
+                    TypeAlias(a) => {
+                        let at = doc_fmt_type(a.ty)
+                        aliases.push(DocItem{
+                            kind: "type",
+                            name: a.name,
+                            sig: "type {a.name} = {at}",
+                            doc: "",
+                            details: [],
+                        })
+                    }
+                    Const(c) => {
+                        if is_std && doc_is_internal_std_name(c.name) {
+                            continue
+                        }
+                        let ct = if let t = c.ty { ": {doc_fmt_type(t)}" } else { "" }
+                        consts.push(DocItem{
+                            kind: "const",
+                            name: c.name,
+                            sig: "const {c.name}{ct}",
+                            doc: "",
+                            details: [],
+                        })
+                    }
+                    Fn(f) => {
+                        if f.is_test {
+                            continue
+                        }
+                        if is_std && doc_is_internal_std_name(f.name) {
+                            continue
+                        }
+                        let display_name = doc_fn_display_name(f, is_std)
+                        let sig = doc_fmt_fn_sig(f, display_name)
+                        funcs.push(DocItem{
+                            kind: "fn",
+                            name: display_name,
+                            sig: sig,
+                            doc: f.doc ?? "",
+                            details: [],
+                        })
+                    }
+                    Import(_, _) => {}
+                }
+            }
+        }
+    }
+
+    let rendered = if html {
+        doc_render_html(target, structs, enums, ifaces, aliases, consts, funcs)
+    } else {
+        doc_render_md(target, structs, enums, ifaces, aliases, consts, funcs)
+    }
+
+    if out_path != "" {
+        fs.write_file(out_path, rendered)?
+        print("lu doc: wrote {out_path}")
+    } else {
+        io.write(rendered)
+    }
+}
+
+fn doc_is_internal_std_name(name: str) -> bool {
+    if name.len() == 0 {
+        return true
+    }
+    let c = name.byte(0)
+    // Internal std helpers use `Capitalized__name` (e.g., `Http__read`, `Crypto__hex`).
+    if c >= 65 && c <= 90 && name.contains("__") {
+        return true
+    }
+    return false
+}
+
+fn doc_fn_display_name(f: FnDecl, is_std: bool) -> str {
+    var name = f.name
+    if is_std && name.contains("__") {
+        name = name.split("__").join(".")
+    }
+    if let recv = f.receiver {
+        let rt = doc_fmt_type(recv.ty)
+        return "{rt}.{name}"
+    }
+    return name
+}
+
+fn doc_fmt_mode(m: Mode) -> str {
+    return match m {
+        Read => ""
+        Mut => "mut "
+        Own => "own "
+    }
+}
+
+fn doc_fmt_type_params(tps: []TypeParam) -> str {
+    if tps.len() == 0 {
+        return ""
+    }
+    var parts: []str = []
+    for tp in tps {
+        if tp.bounds.len() == 0 {
+            parts.push(tp.name)
+        } else {
+            var bs: []str = []
+            for b in tp.bounds {
+                bs.push(doc_fmt_type(b))
+            }
+            let bj = bs.join(" + ")
+            parts.push("{tp.name}: {bj}")
+        }
+    }
+    let joined = parts.join(", ")
+    return "[{joined}]"
+}
+
+fn doc_fmt_params(params: []Param) -> str {
+    var parts: []str = []
+    for p in params {
+        let m = doc_fmt_mode(p.mode)
+        let t = doc_fmt_type(p.ty)
+        parts.push("{p.name}: {m}{t}")
+    }
+    return parts.join(", ")
+}
+
+fn doc_fmt_fn_sig(f: FnDecl, display_name: str) -> str {
+    let pub_kw = if f.is_pub { "pub " } else { "" }
+    let gen_kw = if f.is_gen { "gen " } else { "" }
+    let tp = doc_fmt_type_params(f.type_params)
+    let ps = doc_fmt_params(f.params)
+    var recv_part = ""
+    if let r = f.receiver {
+        let rm = doc_fmt_mode(r.mode)
+        let rt = doc_fmt_type(r.ty)
+        recv_part = "({r.name}: {rm}{rt}) "
+    }
+    let fn_name = if f.receiver.is_some() { f.name } else { display_name }
+    let ret_part = if let r = f.ret { " -> {doc_fmt_type(r)}" } else { "" }
+    var caps_part = ""
+    if let caps = f.caps {
+        var cs: []str = []
+        for c in caps {
+            cs.push(show_cap(c))
+        }
+        let cj = cs.join(", ")
+        caps_part = " uses ({cj})"
+    }
+    return "{pub_kw}{gen_kw}fn {recv_part}{fn_name}{tp}({ps}){ret_part}{caps_part}"
+}
+
+fn doc_fmt_type(t: TypeExpr) -> str {
+    return match t.kind {
+        Named(name) => name
+        App(name, args) => {
+            var parts: []str = []
+            for a in args {
+                parts.push(doc_fmt_type(a))
+            }
+            let joined = parts.join(", ")
+            return "{name}[{joined}]"
+        }
+        List(inner) => "[]{doc_fmt_type(inner)}"
+        Array(n, inner) => "[{n}]{doc_fmt_type(inner)}"
+        Tuple(items) => {
+            var parts: []str = []
+            for it in items {
+                parts.push(doc_fmt_type(it))
+            }
+            let joined = parts.join(", ")
+            return "({joined})"
+        }
+        Optional(inner) => "?{doc_fmt_type(inner)}"
+        Map(k, v) => "map[{doc_fmt_type(k)}]{doc_fmt_type(v)}"
+        Result(val, err) => {
+            let vp = if let v = val { doc_fmt_type(v) } else { "" }
+            let ep = if let e = err { doc_fmt_type(e) } else { "" }
+            return "{vp}!{ep}"
+        }
+        Fn(params, ret) => {
+            var parts: []str = []
+            for p in params {
+                let pm = doc_fmt_mode(p.mode)
+                let pt = doc_fmt_type(p.ty)
+                parts.push("{pm}{pt}")
+            }
+            let pj = parts.join(", ")
+            let rp = if let r = ret { " -> {doc_fmt_type(r)}" } else { "" }
+            return "fn({pj}){rp}"
+        }
+    }
+}
+
+fn doc_render_md_section(title: str, items: []DocItem) -> str {
+    if items.len() == 0 {
+        return ""
+    }
+    var out = "## {title}\n\n"
+    for it in items {
+        out += "### `{it.name}`\n\n```lu\n{it.sig}\n```\n\n"
+        if it.doc != "" {
+            out += "{it.doc}\n\n"
+        }
+        if it.details.len() > 0 {
+            for d in it.details {
+                out += "- {d}\n"
+            }
+            out += "\n"
+        }
+    }
+    return out
+}
+
+fn doc_render_md(
+    target: str,
+    structs: []DocItem,
+    enums: []DocItem,
+    ifaces: []DocItem,
+    aliases: []DocItem,
+    consts: []DocItem,
+    funcs: []DocItem,
+) -> str {
+    var out = "# Documentation: `{target}`\n\n"
+    out += doc_render_md_section("Structs", structs)
+    out += doc_render_md_section("Enums", enums)
+    out += doc_render_md_section("Interfaces", ifaces)
+    out += doc_render_md_section("Type Aliases", aliases)
+    out += doc_render_md_section("Constants", consts)
+    out += doc_render_md_section("Functions & Methods", funcs)
+    return out
+}
+
+fn doc_html_escape(s: str) -> str {
+    var out = s.split("&").join("&amp;")
+    out = out.split("<").join("&lt;")
+    out = out.split(">").join("&gt;")
+    out = out.split("\"").join("&quot;")
+    return out
+}
+
+fn doc_render_html_section(title: str, id: str, items: []DocItem) -> str {
+    if items.len() == 0 {
+        return ""
+    }
+    var out = "<section id=\"{id}\"><h2>{title}</h2>\n"
+    for it in items {
+        let ename = doc_html_escape(it.name)
+        let esig = doc_html_escape(it.sig)
+        out += "<div class=\"item\"><h3><code>{ename}</code></h3><pre><code>{esig}</code></pre>"
+        if it.doc != "" {
+            let edoc = doc_html_escape(it.doc)
+            out += "<p>{edoc}</p>"
+        }
+        if it.details.len() > 0 {
+            out += "<ul>"
+            for d in it.details {
+                let ed = doc_html_escape(d)
+                out += "<li>{ed}</li>"
+            }
+            out += "</ul>"
+        }
+        out += "</div>\n"
+    }
+    out += "</section>\n"
+    return out
+}
+
+fn doc_render_html(
+    target: str,
+    structs: []DocItem,
+    enums: []DocItem,
+    ifaces: []DocItem,
+    aliases: []DocItem,
+    consts: []DocItem,
+    funcs: []DocItem,
+) -> str {
+    let etarget = doc_html_escape(target)
+    var out = "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+    out += "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
+    out += "<title>{etarget} — Lu Docs</title>\n<style>\n"
+    out += "body \{ font-family: system-ui, -apple-system, sans-serif; max-width: 920px; margin: 2rem auto; padding: 0 1.25rem; line-height: 1.6; color: #18181b; background: #fafafa; \}\n"
+    out += "h1 \{ border-bottom: 2px solid #e4e4e7; padding-bottom: .5rem; \}\n"
+    out += "h2 \{ margin-top: 2rem; color: #27272a; \}\n"
+    out += ".item \{ background: #fff; border: 1px solid #e4e4e7; border-radius: 8px; padding: 1rem 1.25rem; margin: 1rem 0; \}\n"
+    out += "pre \{ background: #18181b; color: #f4f4f5; padding: .75rem 1rem; border-radius: 6px; overflow-x: auto; \}\n"
+    out += "code \{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; \}\n"
+    out += "</style>\n</head>\n<body>\n"
+    out += "<h1>Lu Docs: <code>{etarget}</code></h1>\n"
+    out += doc_render_html_section("Structs", "structs", structs)
+    out += doc_render_html_section("Enums", "enums", enums)
+    out += doc_render_html_section("Interfaces", "interfaces", ifaces)
+    out += doc_render_html_section("Type Aliases", "aliases", aliases)
+    out += doc_render_html_section("Constants", "consts", consts)
+    out += doc_render_html_section("Functions &amp; Methods", "functions", funcs)
+    out += "</body>\n</html>\n"
+    return out
+}

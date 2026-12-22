@@ -4,7 +4,9 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu test [--js|--wasm|--llvm] [--json] [-j N] [--filter text] [path ...]\n                                 run the `test fn`s of the modules (a file, a\n                                 directory, or `dir/...` for every module below it);\n                                 each test runs in its own task; --json prints one\n                                 JSON object per line; exit code 1 if a test fails\n  lu fmt [--check | --stdout] [path ...]\n                                 format `.lu` files in place (a file, a directory, or\n                                 `dir/...`); --check lists the files that would change\n                                 and exits 1; --stdout prints one file formatted\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build; `*_test.lu` files only in `lu test`.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
+const LU_VERSION = "0.50.0"
+
+const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu version | --version | -V    print the Lu compiler version\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu doc [--html] [-o out] <target>\n                                 generate Markdown or HTML docs for a file, dir, or `std/*`\n  lu lint [--json] <file | dir>  run static lint checks on `.lu` files\n  lu test [--js|--wasm|--llvm] [--json] [-j N] [--filter text] [path ...]\n                                 run the `test fn`s of the modules (a file, a\n                                 directory, or `dir/...` for every module below it);\n                                 each test runs in its own task; --json prints one\n                                 JSON object per line; exit code 1 if a test fails\n  lu fmt [--check | --stdout] [path ...]\n                                 format `.lu` files in place (a file, a directory, or\n                                 `dir/...`); --check lists the files that would change\n                                 and exits 1; --stdout prints one file formatted\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build; `*_test.lu` files only in `lu test`.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
 
 /// Prints the usage and exits.
 fn usage() {
@@ -27,6 +29,21 @@ fn main() -> ! {
         }
         "-h" => {
             print(USAGE)
+        }
+        "version" => {
+            print("lu {LU_VERSION}")
+        }
+        "--version" => {
+            print("lu {LU_VERSION}")
+        }
+        "-V" => {
+            print("lu {LU_VERSION}")
+        }
+        "doc" => {
+            doc_command(args)?
+        }
+        "lint" => {
+            lint_command(args)?
         }
         "init" => {
             let name = if args.len() >= 2 { args[1] } else { "app" }

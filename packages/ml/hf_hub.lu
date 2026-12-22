@@ -1,0 +1,152 @@
+// packages/ml/hf_hub.lu: native HuggingFace Hub client over Lu's built-in HTTPS TLS 1.3
+// (`std/http`) with local disk caching and redirect handling. Zero Python or curl required.
+
+import "std/fs"
+import "std/http"
+import "std/os"
+
+/// A handle to a HuggingFace Hub repository (`"owner/model"`, e.g. `"Qwen/Qwen2.5-0.5B-Instruct"`).
+struct HfRepo {
+    repo_id: str
+    revision: str
+    cache_dir: str
+    token: str
+}
+
+fn hf_default_cache_dir() -> str {
+    if let h = os.env("HF_HOME") {
+        if h != "" {
+            return "{h}/lu-hub"
+        }
+    }
+    if let home = os.env("HOME") {
+        if home != "" {
+            return "{home}/.cache/huggingface/lu-hub"
+        }
+    }
+    return "{fs.temp_dir()}/lu-hf-cache"
+}
+
+fn hf_sanitize_id(repo_id: str) -> str {
+    return repo_id.split("/").join("--")
+}
+
+/// Opens a HuggingFace Hub repo handle using default cache (`$HF_HOME` or `~/.cache/huggingface/lu-hub`),
+/// `"main"` revision, and optional `$HF_TOKEN`.
+pub fn hf_repo(repo_id: str) -> HfRepo {
+    let tok = os.env("HF_TOKEN") ?? ""
+    return HfRepo{
+        repo_id: repo_id,
+        revision: "main",
+        cache_dir: hf_default_cache_dir(),
+        token: tok
+    }
+}
+
+/// Opens a HuggingFace Hub repo handle with explicit revision, cache directory, and auth token.
+pub fn hf_repo_with(repo_id: str, revision: str, cache_dir: str, token: str) -> HfRepo {
+    return HfRepo{
+        repo_id: repo_id,
+        revision: revision,
+        cache_dir: cache_dir,
+        token: token
+    }
+}
+
+fn hf_url_origin(url: str) -> str {
+    let scheme_len = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    if scheme_len == 0 {
+        return ""
+    }
+    let rest = url.slice(scheme_len, url.len())
+    let slash = rest.find("/") ?? rest.len()
+    return url.slice(0, scheme_len + slash)
+}
+
+fn hf_url_host(url: str) -> str {
+    let scheme_len = if url.starts_with("https://") { 8 } else if url.starts_with("http://") { 7 } else { 0 }
+    if scheme_len == 0 {
+        return ""
+    }
+    let rest = url.slice(scheme_len, url.len())
+    let slash = rest.find("/") ?? rest.len()
+    return rest.slice(0, slash)
+}
+
+/// Performs an HTTP/HTTPS GET following up to 10 redirects. Only sends `Authorization`
+/// to `huggingface.co`, stripping credentials on CDN/S3 redirects.
+fn hf_fetch_following(start_url: str, token: str) -> Response! {
+    var cur = start_url
+    for _ in 0..10 {
+        var hdrs: map[str]str = {}
+        hdrs.set("User-Agent", "lu-ml/0.1.0")
+        let host = hf_url_host(cur)
+        if token != "" && (host == "huggingface.co" || host.ends_with(".huggingface.co")) {
+            hdrs.set("Authorization", "Bearer {token}")
+        }
+        let resp = http.fetch("GET", cur, "", hdrs)?
+        if resp.status == 301 || resp.status == 302 || resp.status == 303 || resp.status == 307 || resp.status == 308 {
+            let loc = resp.headers.get("location") ?? ""
+            if loc == "" {
+                return error("hf_hub: HTTP {resp.status} redirect without Location header")
+            }
+            if loc.starts_with("http://") || loc.starts_with("https://") {
+                cur = loc
+            } else if loc.starts_with("/") {
+                cur = "{hf_url_origin(cur)}{loc}"
+            } else {
+                cur = "{hf_url_origin(cur)}/{loc}"
+            }
+            continue
+        }
+        return resp
+    }
+    return error("hf_hub: too many redirects fetching `{start_url}`")
+}
+
+/// Local snapshot directory for this repository revision.
+fn (r: HfRepo) local_dir() -> str {
+    return "{r.cache_dir}/{hf_sanitize_id(r.repo_id)}/{r.revision}"
+}
+
+/// Ensures `filename` is downloaded from HuggingFace Hub into the local cache and returns its path.
+fn (r: HfRepo) get(filename: str) -> str! {
+    let dir = r.local_dir()
+    let dst = "{dir}/{filename}"
+    if fs.exists(dst) {
+        return dst
+    }
+    fs.create_dir_all(dir)?
+    let url = "https://huggingface.co/{r.repo_id}/resolve/{r.revision}/{filename}"
+    let resp = hf_fetch_following(url, r.token)?
+    if resp.status != 200 {
+        return error("hf_hub: failed to download `{r.repo_id}/{filename}` (HTTP {resp.status})")
+    }
+    let tmp = "{dst}.part"
+    fs.write_bytes(tmp, resp.body.bytes())?
+    fs.rename(tmp, dst)?
+    return dst
+}
+
+/// Downloads `config.json`, `tokenizer.json`, and all `.safetensors` weights (single or sharded)
+/// for this repository into the local cache directory and returns the directory path.
+fn (r: HfRepo) download_model_dir() -> str! {
+    let _ = r.get("config.json")?
+    let _ = r.get("tokenizer.json")?
+    // Try single model.safetensors first; if 404, fall back to sharded index.
+    let single_ok = r.get("model.safetensors") or err { "" }
+    if single_ok == "" {
+        let idx_path = r.get("model.safetensors.index.json")?
+        let idx_text = fs.read_file(idx_path)?
+        let idx = from_json[SafetensorsIndex](idx_text)?
+        var seen: map[str]bool = {}
+        for k in idx.weight_map.keys() {
+            let fname = idx.weight_map.get(k) ?? ""
+            if fname != "" && !seen.has(fname) {
+                seen.set(fname, true)
+                let _ = r.get(fname)?
+            }
+        }
+    }
+    return r.local_dir()
+}

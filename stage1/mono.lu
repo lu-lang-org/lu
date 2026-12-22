@@ -76,6 +76,9 @@ struct Expanded {
     /// Where each instantiated function or method was first asked for, by
     /// its name in `program` (methods: `Type.method`).
     origins: map[str]Origin
+    /// Each instantiated type and function: the name it has in `program`, and
+    /// `name[args]`, as messages say it.
+    names: map[str]str
 }
 
 /// Where a generic function was first instantiated.
@@ -245,7 +248,7 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
     if m.runaway != "" {
         return Expanded{ program: Program{}, error: m.runaway }
     }
-    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }, hints: m.hints, origins: m.origins.clone() }
+    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }, hints: m.hints, origins: m.origins.clone(), names: instance_names(m.queue) }
 }
 
 /// What `from` asked for (the requests from `queued` on) without a call to
@@ -260,6 +263,16 @@ fn (m: mut Mono) inherit_origin(from: Request, queued: int) {
             }
         }
     }
+}
+
+fn instance_names(requests: []Request) -> map[str]str {
+    var names: map[str]str = {}
+    for r in requests {
+        if r.method == "" {
+            names.set(mangle_name(r.name, r.args), instance_label(r.name, r.args))
+        }
+    }
+    return names
 }
 
 /// The name the checker gives the code a request expands.

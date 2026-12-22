@@ -424,7 +424,9 @@ fn compile(f: own Front) -> Checked {
                     }
                 }
                 if !repeated {
-                    found.push(Diagnostic{ message: d.message, help: d.help, start: d.start, end: d.end, note: "in `{at.label}`, instantiated here", note_at: at.at })
+                    let message = source_names(expanded.names, d.message)
+                    let note = source_names(expanded.names, "in `{at.label}`, instantiated here")
+                    found.push(Diagnostic{ message: message, help: d.help, start: d.start, end: d.end, note: note, note_at: at.at })
                 }
             }
         }
@@ -447,6 +449,28 @@ fn compile(f: own Front) -> Checked {
     }
     info.moves = recorded.moves
     return Checked{ map: map, program: expanded.program, info: info }
+}
+
+/// `text` with the names of the expansion as the program writes them. An
+/// argument of an instantiation may be an instance itself.
+fn source_names(names: map[str]str, text: str) -> str {
+    var out = text
+    for round in 0..8 {
+        var changed = false
+        for name in names.keys() {
+            let shown = "`{name}`"
+            for pair in [(shown, "`{names.get(name) ?? name}`"), ("[{name}]", "[{names.get(name) ?? name}]")] {
+                if out.contains(pair.0) {
+                    out = out.split(pair.0).join(pair.1)
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    return out
 }
 
 /// The instantiation whose code an error of the expansion is in, when the

@@ -263,7 +263,7 @@ for path in paths {
 - A block's deferred statements run **before** the locals declared before them are dropped, so they can use them.
 - The value of a `return`, or of a block, is computed **before** the deferred statements run: a `defer` that changes a copy-type variable does not change the value already given.
 - From the `defer` line to the end of its block, a local that the deferred statement mentions and that is not a copy type **cannot be moved**: not by assignment, to an `own` parameter, by `return`, as the value of the block, or into a task. It can still be borrowed and modified. To give the value away, clone it.
-- A pending `defer` **borrows** what it mentions, until the block ends. For a `match` or `if let` binding that is the place the binding points into: reassigning it, changing it through `mut`, or moving it is an error. A local that owns its value can be reassigned or changed (but not moved), and the deferred statement sees what it holds when the block ends.
+- A pending `defer` **borrows** what it mentions, until the block ends. For a `match` or `if let` binding that is the place the binding points into: reassigning it, changing it through `mut`, or moving it is an error. A binding of a copy type with no heap data (`int`, `bool`) is a copy and borrows nothing. A local that owns its value can be reassigned or changed (but not moved), and the deferred statement sees what it holds when the block ends.
 - A deferred statement runs **at most once**. One that panics is not run again: in a task, the panic unwinds it like any other, running the statements deferred before it. If it panics while the task is already unwinding, the program ends with both messages, as for a `drop`.
 - A panic in `main` and `os.exit` end the program without running deferred statements, on every backend.
 
@@ -375,7 +375,7 @@ let n = user.name         // ok: `str` is a copy type
 
 Slicing a list, `nums[1..3]`, makes a **new list** that owns clones of the items in that range; it can be kept, moved and changed like any other list. So the items must be cloneable without saying so: a list whose items hold a `Task` cannot be sliced, and neither can one whose items have a `drop` method (it would run again for each copy). Slicing a `str` shares its buffer (§4).
 
-A `Task` is waited for once, so nothing may duplicate it: `clone()`, a slice, and the methods that give copies (`get`, `values`, `filter`, `find`) are errors on any type that holds one, also inside a generic instance; such a value cannot be an interface value (which `clone()` copies), and a closure that escapes cannot capture it (it keeps a copy).
+A `Task` is waited for once, so nothing may duplicate it: `clone()`, a slice, and the methods that give copies (`get`, `values`, `filter`, `find`) are errors on any type that holds one, also inside a generic instance; such a value cannot be an interface value (which `clone()` copies; a generic instance may make one of an interface type that the program never clones, as `iter.of(tasks)` does), and a closure that escapes cannot capture it (it keeps a copy).
 
 A value with a `drop` method is different: `clone()`, and a closure that escapes and captures it, make copies, and `drop` runs once for each of them.
 

@@ -38,7 +38,19 @@ struct IterBorrow {
     deferred: str
 }
 
+/// A value made into an interface value, in the expansion of generics.
+struct Boxing {
+    /// The interface type, as it is shown.
+    iface: str
+    ty: Ty
+    span: Span
+    owner: str
+}
+
 struct Checker {
+    /// What the program duplicates (`clone` and what clones for it).
+    cloned: []Ty
+    boxings: []Boxing
     info: Info
     diags: []Diagnostic
     scopes: []map[str]Local
@@ -208,6 +220,7 @@ fn check_with(program: Program, allow_reserved: bool, hints: own Hints) -> Check
             _ => {}
         }
     }
+    c.check_cloned_boxes()
     return CheckResult{ info: c.info, diags: sort_diags(c.diags) }
 }
 
@@ -1791,30 +1804,42 @@ fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
     c.scopes[last].set(name, local)
 }
 
-/// The bindings just declared in the innermost scope point into the place
-/// `path`, whose root is declared in scope `index`.
-fn (c: mut Checker) point_bindings(path: []str, index: int) {
+/// The place behind `path`: a part of a binding is a part of what that binding
+/// points into. It is asked before the new bindings exist, as one of them may
+/// reuse the name of the root.
+fn (c: Checker) place_behind(path: []str) -> IterBorrow {
+    var place = IterBorrow{ path: path.clone(), scope_index: -1 }
     if path.len() == 0 {
-        return
+        return place
     }
-    var place = path.clone()
-    var scope_index = index
-    // A part of a binding is a part of what that binding points into.
+    place.scope_index = c.binding_scope(path[0])
     if let root = c.lookup(path[0]) {
         if root.source.len() > 0 {
-            place = root.source.clone()
-            scope_index = root.source_scope
+            var source = root.source.clone()
             for i in 1..path.len() {
-                place.push(path[i])
+                source.push(path[i])
             }
+            place = IterBorrow{ path: source, scope_index: root.source_scope }
         }
+    }
+    return place
+}
+
+/// The bindings just declared in the innermost scope point into `place`. A
+/// value without heap data is a copy, which points nowhere.
+fn (c: mut Checker) point_bindings(place: IterBorrow) {
+    if place.path.len() == 0 {
+        return
     }
     let last = c.scopes.len() - 1
     for name in c.scopes[last].keys() {
         if let local = c.scopes[last].get(name) {
+            if c.info.is_copy(local.ty) && !needs_drop(c.info, local.ty) {
+                continue
+            }
             var pointing = local
-            pointing.source = place.clone()
-            pointing.source_scope = scope_index
+            pointing.source = place.path.clone()
+            pointing.source_scope = place.scope_index
             c.scopes[last].set(name, pointing)
         }
     }
@@ -3107,10 +3132,11 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
             // rules below decide.
             if !is_bad(ty) && !already_boxed(kind, target, ty) {
                 // The type parameter is a type now.
-                if kind.starts_with("Dyn") {
-                    c.check_boxed(ty, e.span)
+                let coercion = make_coercion(kind, target)
+                if let iface = coercion_iface(coercion) {
+                    c.check_boxed(ty, iface, e.span)
                 }
-                c.set_coercion(e.id, make_coercion(kind, target))
+                c.set_coercion(e.id, coercion)
                 return target.clone()
             }
         }
@@ -3152,7 +3178,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                 }
                 return target.clone()
             }
-            c.check_boxed(ty, e.span)
+            c.check_boxed(ty, wrapped, e.span)
             c.set_coercion(e.id, if is_optional(target) { Coercion.DynSome(target.clone()) } else if is_result(target) { Coercion.DynOk(target.clone()) } else { Coercion.Dyn(target.clone()) })
             return target.clone()
         }
@@ -3162,7 +3188,7 @@ fn (c: mut Checker) check_value(e: Expr, expected: ?Ty) -> Ty {
                     if let reason = c.meets(ty, err) {
                         c.error("`{show(ty)}` cannot be used as `{show(err)}`: {reason}", e.span)
                     } else {
-                        c.check_boxed(ty, e.span)
+                        c.check_boxed(ty, err, e.span)
                         c.set_coercion(e.id, Coercion.DynErr(target.clone()))
                     }
                     return target.clone()
@@ -4134,6 +4160,9 @@ fn (c: mut Checker) check_closure(e: Expr, closure: Closure, expected: ?Ty, task
         by_ref.push(borrows)
         // A closure that escapes keeps its own copy, and a `Task` has none.
         let held = c.resolve_vars(cap.ty)
+        if !task && ctx.escaping {
+            c.cloned.push(held.clone())
+        }
         if !task && ctx.escaping && c.holds_task(held) {
             c.error_help("`{cap.name}` cannot be cloned into a closure that escapes: it holds a `Task`, which is waited for once", e.span, "use `{cap.name}` outside the closure and capture what it gives, or pass the closure directly to a function-typed parameter, which only borrows it")
         }
@@ -5350,11 +5379,39 @@ fn (c: mut Checker) check_run_method(e: Expr, receiver: Expr, method: str, span:
 /// duplicated; what a handle holds is shared, not duplicated. A type parameter
 /// says nothing: the expansion of generics is checked again.
 fn (c: Checker) duplicate_holds(t: Ty, task: bool, seen: mut map[str]bool) -> bool {
-    var parts: []Ty = []
     match t {
         Handle(kind, inner) => {
             return task && kind == HandleKind.Task
         }
+        Struct(name, args) => {
+            if !task && c.info.method(name, "drop").is_some() {
+                return true
+            }
+        }
+        Enum(name, args) => {
+            if !task && c.info.method(name, "drop").is_some() {
+                return true
+            }
+        }
+        _ => {}
+    }
+    let key = show(t)
+    if seen.has(key) {
+        return false
+    }
+    seen.set(key, true)
+    for p in c.held_types(t) {
+        if c.duplicate_holds(p, task, mut seen) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The types of the values a value of `t` owns itself.
+fn (c: Checker) held_types(t: Ty) -> []Ty {
+    var parts: []Ty = []
+    match t {
         List(item) => {
             parts = [item.clone()]
         }
@@ -5377,9 +5434,6 @@ fn (c: Checker) duplicate_holds(t: Ty, task: bool, seen: mut map[str]bool) -> bo
             parts = items.clone()
         }
         Struct(name, args) => {
-            if !task && c.info.method(name, "drop").is_some() {
-                return true
-            }
             if let s = c.info.structs.get(name) {
                 for f in s.fields {
                     parts.push(subst(f.ty, param_map(s.params, args)))
@@ -5387,9 +5441,6 @@ fn (c: Checker) duplicate_holds(t: Ty, task: bool, seen: mut map[str]bool) -> bo
             }
         }
         Enum(name, args) => {
-            if !task && c.info.method(name, "drop").is_some() {
-                return true
-            }
             if let en = c.info.enums.get(name) {
                 for v in en.variants {
                     for f in v.fields {
@@ -5400,17 +5451,7 @@ fn (c: Checker) duplicate_holds(t: Ty, task: bool, seen: mut map[str]bool) -> bo
         }
         _ => {}
     }
-    let key = show(t)
-    if seen.has(key) {
-        return false
-    }
-    seen.set(key, true)
-    for p in parts {
-        if c.duplicate_holds(p, task, mut seen) {
-            return true
-        }
-    }
-    return false
+    return parts
 }
 
 fn (c: Checker) holds_task(t: Ty) -> bool {
@@ -5447,6 +5488,7 @@ fn (c: mut Checker) check_duplicated(recv: Ty, method: str, span: Span) {
         }
     }
     if let t = copied {
+        c.cloned.push(c.resolve_vars(t))
         if c.holds_task(t) {
             c.error_help("`{show(t)}` cannot be cloned: it holds a `Task`, which is waited for once", span, "move the value instead, or keep what `wait()` gives and copy that")
         }
@@ -5464,6 +5506,7 @@ fn (c: mut Checker) check_sliced(list: Ty, span: Span) {
         _ => {}
     }
     var seen: map[str]bool = {}
+    c.cloned.push(item.clone())
     if c.holds_task(item) {
         c.error_help("`{show(item)}` cannot be cloned: it holds a `Task`, which is waited for once, and a slice clones the items", span, "move the items with `for x in own xs`")
     } else if c.duplicate_holds(item, false, mut seen) {
@@ -5472,10 +5515,54 @@ fn (c: mut Checker) check_sliced(list: Ty, span: Span) {
 }
 
 /// Rejects a value that holds a `Task` as an interface value, which `clone`
-/// duplicates without knowing what is inside.
-fn (c: mut Checker) check_boxed(t: Ty, span: Span) {
-    if c.holds_task(t) {
-        c.error_help("`{show(t)}` cannot be an interface value: it holds a `Task`, which cannot be cloned, and an interface value can be", span, "keep the task outside the value, and give it what `wait()` returns")
+/// duplicates without knowing what is inside. In the expansion of generics
+/// the whole program is known, so only the values of an interface type that
+/// is cloned somewhere are refused, once it is all checked.
+fn (c: mut Checker) check_boxed(t: Ty, iface: Ty, span: Span) {
+    if c.allow_reserved {
+        let solved = c.resolve_vars(iface)
+        c.boxings.push(Boxing{ iface: show(peel_wrapper(solved)), ty: c.resolve_vars(t), span: span, owner: c.owner })
+    } else if c.holds_task(t) {
+        c.task_boxed(t, span)
+    }
+}
+
+fn (c: mut Checker) task_boxed(t: Ty, span: Span) {
+    c.error_help("`{show(t)}` cannot be an interface value: it holds a `Task`, which cannot be cloned, and an interface value can be", span, "keep the task outside the value, and give it what `wait()` returns")
+}
+
+/// Refuses the boxings whose value a `clone` of the program can reach: what
+/// is cloned, what it holds, and what the values behind its interfaces hold.
+fn (c: mut Checker) check_cloned_boxes() {
+    var seen: map[str]bool = {}
+    var work = c.cloned.clone()
+    for work.len() > 0 {
+        let t = work.pop() ?? Ty.Bad
+        let key = show(t)
+        if seen.has(key) {
+            continue
+        }
+        seen.set(key, true)
+        match t {
+            Iface(name, args) => {
+                for i in 0..c.boxings.len() {
+                    let boxing = c.boxings[i].clone()
+                    if boxing.iface != key {
+                        continue
+                    }
+                    if c.holds_task(boxing.ty) {
+                        c.owner = boxing.owner
+                        c.task_boxed(boxing.ty, boxing.span)
+                    }
+                    work.push(boxing.ty.clone())
+                }
+            }
+            _ => {
+                for part in c.held_types(t) {
+                    work.push(part.clone())
+                }
+            }
+        }
     }
 }
 
@@ -6154,7 +6241,7 @@ fn (c: mut Checker) check_args(callee: str, span: Span, params: []ParamSig, borr
                 c.infer_iface_args(t, pty)
                 let solved = c.resolve_vars(pty)
                 if !has_vars(solved) && c.meets(t, solved).is_none() {
-                    c.check_boxed(t, args[i].e.span)
+                    c.check_boxed(t, solved, args[i].e.span)
                     c.set_coercion(args[i].e.id, Coercion.Dyn(solved.clone()))
                     boxed = true
                 }
@@ -6453,16 +6540,12 @@ fn alias_args(t: Ty) -> []Ty {
 
 /// Checks the `then` block of an `if`, with the `if let` binding in scope.
 fn (c: mut Checker) check_then(binding: ?Binding, cond: Expr, bound: Ty, then: Block, want_value: bool, expected: ?Ty) -> Ty {
-    let path = place_path(cond)
-    var root = -1
-    if path.len() > 0 {
-        root = c.binding_scope(path[0])
-    }
+    let place = c.place_behind(place_path(cond))
     c.scopes.push({})
     if let b = binding {
         if b.name != "_" {
             c.declare_local(b.name, b.span, Local{ ty: bound.clone(), kind: LocalKind.MatchBinding, mode: Mode.Read })
-            c.point_bindings(path, root)
+            c.point_bindings(place)
         }
     }
     var ty = Ty.Unit
@@ -6574,14 +6657,10 @@ fn (c: mut Checker) check_match(e: Expr, want_value: bool, expected: ?Ty) -> Ty 
                 if exhausted {
                     c.error_help("this arm is unreachable", arm.pattern.span, "the arms above already cover every case")
                 }
-                let path = place_path(scrutinee)
-                var root = -1
-                if path.len() > 0 {
-                    root = c.binding_scope(path[0])
-                }
+                let place = c.place_behind(place_path(scrutinee))
                 c.scopes.push({})
                 c.check_pattern(arm.pattern, scrut_ty, enum_name, variants, matchable, mut cover)
-                c.point_bindings(path, root)
+                c.point_bindings(place)
                 // Without a type from the context, earlier arms type later ones.
                 var arm_expected = expected.clone()
                 if arm_expected.is_none() {

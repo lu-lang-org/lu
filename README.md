@@ -18,7 +18,7 @@
 - **Safety by construction** — compile-time capability checks (`uses net`, `uses fs.read`, `uses ffi`), `Untrusted[T]` taint tracking, scoped `unsafe { ... }` blocks, and `lu.pkg` capability-gated dependencies.
 - **High-performance networking** — Thread-per-Core sharded `kqueue`/`epoll` HTTP/1.1 server, chunked streaming (`http.stream`), SSE, text &amp; binary WebSockets, native TLS 1.2/1.3 (`http.serve_tls`, `https://`, `wss://`), and native HTTP/2 (`h2` ALPN &amp; `h2c`).
 - **Batteries included** — `std/` covers AI agents, durable execution, budgets, structured concurrency, crypto (SHA-256, HMAC, AES-256-GCM, Ed25519, JWT), regex, URL, CLI, CSV, collections, SQLite, gzip, metrics, and sync primitives; `packages/` includes `pg`, `redis`, `s3`, `toml`, `yaml`, `protobuf`, and `archive`.
-- **Built-in tooling** — `lu run`, `lu build`, `lu test`, `lu fmt`, `lu bench`, `lu check --json`, `lu caps`, `lu pkg`, `lu lsp`, and a VS Code extension in `editors/vscode/`.
+- **Built-in tooling** — `lu run`, `lu build`, `lu test`, `lu fmt`, `lu doc`, `lu lint`, `lu bench`, `lu check --json`, `lu caps`, `lu pkg`, `lu lsp`, and a VS Code extension in `editors/vscode/`.
 
 ## HTTP/1.1 Benchmark
 
@@ -30,31 +30,54 @@
 | Rust 1.94 + Axum 0.8 | 33,602 | 2.36 ms | 12.49 ms | 26.81 ms | 7.5 MB | 1.5 MB |
 | **Lu (M37, C11 `-O3` + sharded `kqueue`)** | **36,597** *(peak 44,775)* | **2.10 ms** *(peak 1.66 ms)* | **11.66 ms** *(peak 9.82 ms)* | **24.93 ms** | **2.5 MB** | **~115 KB** |
 
-## Quick Start
+## Install
 
-Build the compiler from the fixed-point bootstrap seed:
+**macOS & Linux:**
 
-```bash
-cc -std=gnu11 -O2 -pthread bootstrap/lu.c -lm -o lu
-./lu run examples/hola.lu
+```sh
+curl -fsSL https://raw.githubusercontent.com/lu-lang-org/lu/main/install.sh | sh
 ```
 
-Check, format, test, or compile to another target:
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/lu-lang-org/lu/main/install.ps1 | iex
+```
+
+**Homebrew (macOS & Linux):**
+
+```sh
+brew install lu-lang-org/tap/lu
+```
+
+**Build from source (requires only a C11 compiler, no Rust):**
+
+```sh
+./install.sh --from-source
+# or directly:
+cc -std=gnu11 -O2 -pthread bootstrap/lu.c -lm -o lu
+```
+
+## Quick Start
 
 ```bash
-./lu check path/to/app.lu
-./lu build --llvm path/to/app.lu -o app
-./lu build --wasm path/to/app.lu -o app.wasm
-./lu build --js path/to/app.lu -o app.js
-./lu test path/to/tests
-./lu fmt path/to/src
+lu --version
+lu run examples/hola.lu
+lu check path/to/app.lu
+lu build --llvm path/to/app.lu -o app
+lu build --wasm path/to/app.lu -o app.wasm
+lu build --js path/to/app.lu -o app.js
+lu test path/to/tests
+lu fmt path/to/src
+lu doc std/http
+lu lint path/to/src
 ```
 
 ## Repository Layout
 
 | Path | Description |
 | --- | --- |
-| [`SPEC.md`](SPEC.md) | Complete language specification and milestone log (M0–M50) |
+| [`SPEC.md`](SPEC.md) | Complete language specification and milestone log (M0–M52) |
 | [`stage1/`](stage1/) | Self-hosted Lu compiler (lexer, parser, checker, mono, C/LLVM/JS/Wasm codegen, LSP, formatter, test runner) |
 | [`runtime/`](runtime/) | C11 and JS runtimes (`lu_rt.h`, `lu_rt.js`) |
 | [`bootstrap/`](bootstrap/) | Fixed-point C bootstrap seed (`lu.c`) |

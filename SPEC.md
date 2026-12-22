@@ -2421,6 +2421,22 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | | `text(opts)`, `json_format(opts)`, `pretty(opts)`; `stderr()`, `stdout()`, `to_chan(c)`, `to_fn(f)`; `handler(formatter, sink)`, `fanout(handlers)`, `memory()` | the pieces of a pipeline |
 | | `filter(spec)`, `level_name(level)`, `resolve(attrs)` | a `LogFilter!` from `"info,db=debug,http=off"`; the name of a level; the attributes with `Lazy` values worked out (for a handler of your own) |
 
+### Allocators
+
+`std/mem` has `Arena[T]` (`mem.arena()`), `Pool[T]` (`mem.pool()`) and `ByteArena` (`mem.byte_arena(cap)`). `alloc` of an arena or a pool moves the value in and gives a `Slot`, a copy type. A `Slot` names that one allocation: after the value is gone (`reset`, `free`, `take`), and on any other arena or pool, it gives `none` or `false`, and no later allocation gets an equal one. A clone of an arena or pool has its own copies of the values, and the handles made before the clone work on both; those made afterwards work only where they were made. Only `alloc` makes a `Slot`: writing one as a literal, or reading or writing its fields, is a compile error; `slot.index()` is the position of the value.
+
+| Method | On | |
+|---|---|---|
+| `with(slot, f)` | both | calls `f(value)` with the value borrowed, not copied, and returns its result (`f` must return a value) in a `?U`; `none` without calling `f` for a dead or foreign handle |
+| `cloned(slot)` | both | `?T`: a clone, while the value stays. A type with `drop` then has two values, and each is dropped |
+| `set(slot, value)` | `Arena` | replaces the value and drops the old one; `false` (and `value` is dropped) for a dead or foreign handle |
+| `take(slot)` | `Pool` | `?T`: moves the value out and frees the slot. It is dropped by whoever gets it |
+| `free(slot)` | `Pool` | drops the value and frees the slot; `false`, and nothing happens, for a dead or foreign handle |
+| `reset()` | `Arena` | drops all the values |
+| `len()` / `live()` | `Arena` / `Pool` | the number of values |
+
+A `ByteArena` is a fixed slab of bytes: `alloc(n)` reserves `n` bytes at an offset that is a multiple of 8 (`?int`, `none` if `n` is negative or does not fit), `write(off, data)` is `false` outside what was reserved, `slice(off, len)` copies bytes (it panics out of the slab), `used()`, `remaining()` and `reset()`.
+
 ### Files
 
 `std/fs` also has types, written in Lu: `FileKind` (`File`, `Dir`, `Link`, `Other`), `Metadata` (a `copy struct` with `kind`, `size` in bytes and `modified_ms`), and `File`, an open file. Their names are global like `Request`'s, so a program that imports `std/fs` cannot declare its own `File`, `Metadata` or `FileKind`.

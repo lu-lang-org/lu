@@ -8,12 +8,12 @@ import "std/net"
 import "std/regex"
 import "std/sqlite"
 
-fn attempt(path: str) -> str uses fs.read("run") {
+fn attempt(path: str) -> str uses fs.write("run") {
     let db = sqlite.open(path) or err { return err.message() }
     return "opened"
 }
 
-fn attach() -> str uses fs.read("run") {
+fn attach() -> str uses fs.write("run") {
     var db = sqlite.open(":memory:") or err { return err.message() }
     db.exec("ATTACH DATABASE '/tmp/lu-never-written.db' AS other") or err { return err.message() }
     return "attached"
@@ -69,7 +69,6 @@ fn main() -> ! {
     }
 
     print(attempt("/tmp/lu-never-written.db"))
-    print(attempt("run/native_std_edges.lu"))
     print(attach())
     print(datagram())
     print(lookup())

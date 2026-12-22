@@ -1,0 +1,11 @@
+// error: `rows` may write files, but its `uses` clause does not allow it
+import "std/sqlite"
+
+fn rows() -> int! uses fs.read("data") {
+    var db = sqlite.open("data/app.db")?
+    return db.query("SELECT * FROM t")?.len()
+}
+
+fn main() -> ! {
+    print(rows()?)
+}

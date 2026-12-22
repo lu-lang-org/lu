@@ -118595,7 +118595,7 @@ function f_main() {
     $print(t3);
     let t4;
     if (l_c_1) {
-        t4 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:35");
+        t4 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:43");
     } else {
         t4 = "";
     }
@@ -118619,21 +118619,21 @@ function f_main() {
         t8 = f_ms().name;
     $print(t8);
     let t9;
-        t9 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:42");
+        t9 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:50");
     $print(t9);
     let t10;
         t10 = f_ms();
     $print(t10.name);
-    const l_a_11 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:44");
+    const l_a_11 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:52");
     let t12;
     if (l_c_1) {
-        t12 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:45");
+        t12 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:53");
     } else {
         t12 = "";
     }
     const l_b_13 = t12;
     $print((l_a_11 + l_b_13));
-    f_keep($at(f_ms().l, 0, "tests/run/branch_temps.lu:47"));
+    f_keep($at(f_ms().l, 0, "tests/run/branch_temps.lu:55"));
     let t14;
         t14 = l_s_2.name;
     f_keep(t14);
@@ -118662,13 +118662,32 @@ function f_main() {
     } else {
         $print("?");
     }
-    const t18 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:61");
+    const t18 = $at(f_ms().l, 0, "tests/run/branch_temps.lu:69");
     if (t18 === "n2") {
         $print("item");
     } else {
         $print("?");
     }
     $print(l_s_2.name);
+    const t19 = f_opt().v;
+    if (t19 !== null) {
+        const l_v_20 = t19;
+        $print((l_v_20 + "!"));
+    }
+    const t21 = f_opt().v;
+    if (t21 !== null) {
+        $print("some");
+    }
+    let l_kept_22 = [];
+    const t23 = f_opt().v;
+    if (t23 !== null) {
+        const l_v_24 = t23;
+        l_kept_22.push(l_v_24);
+    }
+    $print($at(l_kept_22, 0, "tests/run/branch_temps.lu:85"));
+    let l_n_25 = 0;
+        l_n_25 = f_same(9);
+    $print(String(l_n_25));
     $print(String(f_same(7)));
         try {
             $print("in");
@@ -118678,20 +118697,24 @@ function f_main() {
     $print("after");
 }
 
-function f_mk(l_n_19) {
-    return ("n" + String(l_n_19));
+function f_mk(l_n_26) {
+    return ("n" + String(l_n_26));
 }
 
 function f_ms() {
     return ({ name: f_mk(1), l: [f_mk(2)] });
 }
 
-function f_keep(l_s_20) {
-    $print(l_s_20);
+function f_keep(l_s_27) {
+    $print(l_s_27);
 }
 
-function f_same(l_x_21) {
-        return l_x_21;
+function f_opt() {
+    return ({ v: f_mk(3) });
+}
+
+function f_same(l_x_28) {
+        return l_x_28;
 }
 
 function f_later() {

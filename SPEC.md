@@ -2,6 +2,43 @@
 
 > Go's simplicity and native concurrency. Rust's memory safety, without a garbage collector and without lifetime annotations.
 
+## Contents
+
+- [0. Vision](#0-vision)
+- [1. Goals and non-goals](#1-goals-and-non-goals)
+- [2. The core model: three rules](#2-the-core-model-three-rules)
+- [3. Lexical structure](#3-lexical-structure)
+  - [Notation](#notation)
+  - [Source code representation](#source-code-representation)
+  - [Characters](#characters)
+  - [Letters and digits](#letters-and-digits)
+  - [Comments](#comments)
+  - [Tokens](#tokens)
+  - [Automatic semicolon insertion](#automatic-semicolon-insertion)
+  - [Identifiers](#identifiers)
+  - [Keywords](#keywords)
+  - [Operators and punctuation](#operators-and-punctuation)
+  - [Integer literals](#integer-literals)
+  - [Floating-point literals](#floating-point-literals)
+  - [Duration literals](#duration-literals)
+  - [Rune literals](#rune-literals)
+  - [String literals](#string-literals)
+- [4. Types](#4-types)
+- [5. Bindings and functions](#5-bindings-and-functions)
+- [6. Ownership and borrowing](#6-ownership-and-borrowing)
+- [7. Structs, methods, enums, interfaces, generics](#7-structs-methods-enums-interfaces-generics)
+- [8. Errors](#8-errors)
+- [9. Concurrency](#9-concurrency)
+- [10. Agents](#10-agents)
+- [11. Modules and visibility](#11-modules-and-visibility)
+- [12. Unsafe and FFI](#12-unsafe-and-ffi)
+- [13. Tooling](#13-tooling)
+- [14. Known tradeoffs](#14-known-tradeoffs)
+- [15. Full example: parallel word counter](#15-full-example-parallel-word-counter)
+- [16. Open questions](#16-open-questions)
+- [17. Bootstrapping](#17-bootstrapping)
+- [18. Implementation roadmap](#18-implementation-roadmap)
+
 ---
 
 ## 0. Vision
@@ -63,20 +100,264 @@ This model is known as *mutable value semantics* (see Hylo, Swift's `inout`, Moj
 
 ## 3. Lexical structure
 
-- Source files are UTF-8 with the `.lu` extension.
-- Comments: `// line`, `/* block */`, `/// doc comment`.
-- Statements end at a newline. No semicolons (automatic insertion, like Go).
-- Identifiers: `snake_case` for values and functions, `PascalCase` for types.
+This section specifies the exact lexical rules accepted by the self-hosted Lu lexer (`stage1/lexer.lu`, `stage1/token.lu`). Source files are UTF-8 text with the `.lu` extension.
+
+### Notation
+
+The syntax is specified using a variant of Extended Backus-Naur Form (EBNF):
+
+```ebnf
+Syntax      = { Production } .
+Production  = production_name "=" [ Expression ] "." .
+Expression  = Term { "|" Term } .
+Term        = Factor { Factor } .
+Factor      = production_name | token [ "…" token ] | Group | Option | Repetition .
+Group       = "(" Expression ")" .
+Option      = "[" Expression "]" .
+Repetition  = "{" Expression "}" .
+```
+
+Productions are expressions constructed from terms and the following operators, in increasing precedence:
+
+| Operator | Meaning |
+| --- | --- |
+| `\|` | alternation |
+| `()` | grouping |
+| `[]` | option (0 or 1 times) |
+| `{}` | repetition (0 to n times) |
+
+Lowercase production names identify lexical (terminal) tokens. Non-terminals are in CamelCase. Lexical tokens are enclosed in double quotes `""` or back quotes `` `` ``.
+
+The form `a … b` represents the set of characters from `a` through `b` as alternatives. The horizontal ellipsis `…` is also used elsewhere in the spec to informally denote various enumerations or code snippets that are not further specified. The character *…* (as opposed to the three characters `...`) is not a token of the Lu language.
+
+### Source code representation
+
+Source code is Unicode text encoded in UTF-8. The text is not canonicalized, so a single accented code point is distinct from the same character constructed from combining an accent and a letter; those are treated as two distinct code points. For simplicity, this document uses the unqualified term *character* to refer to a Unicode code point in the source text.
+
+Each code point is distinct; for instance, uppercase and lowercase letters are different characters.
+
+Implementation restriction: for compatibility with other tools, a compiler may disallow the NUL character (`U+0000`) in source text. Source files use the `.lu` file extension.
+
+### Characters
+
+The following terms are used to denote specific Unicode character classes:
+
+```ebnf
+newline        = /* the Unicode code point U+000A */ .
+unicode_char   = /* an arbitrary Unicode code point except newline */ .
+utf8_scalar    = /* U+0000 … U+D7FF | U+E000 … U+10FFFF */ .
+```
+
+In Lu's lexer, horizontal whitespace consists of the ASCII space (`U+0020`), horizontal tab (`U+0009`), and carriage return (`U+000D`). The newline character (`U+000A`) terminates line comments and triggers automatic semicolon insertion.
+
+Outside comments, string literals, and rune literals, Lu source tokens are formed exclusively from printable ASCII characters.
+
+### Letters and digits
+
+Identifiers and numeric literals use the ASCII character classes below:
+
+```ebnf
+ascii_letter   = "A" … "Z" | "a" … "z" .
+letter         = ascii_letter | "_" .
+decimal_digit  = "0" … "9" .
+hex_digit      = "0" … "9" | "A" … "F" | "a" … "f" .
+```
+
+The underscore character `U+005F` (`_`) is considered a letter for identifier formation and also serves as a visual separator inside numeric literals.
+
+### Comments
+
+Comments serve as program documentation and are ignored during compilation, except for doc comments and newline-triggered semicolon insertion:
+
+```ebnf
+line_comment   = "//" { unicode_char } .
+doc_comment    = "///" { unicode_char } .
+block_comment  = "/*" { unicode_char | newline } "*/" .
+```
+
+- **Line comments** start with `//` and stop at the end of the line (`U+000A`).
+- **Doc comments** start with `///` and attach to the following declaration; `lu doc` and `lu lsp` extract them as API documentation.
+- **Block comments** start with `/*` and stop at the first `*/`. Block comments do **not** nest. An unterminated block comment is a lexical error. If a block comment contains one or more newline characters, it acts like a newline for automatic semicolon insertion.
+
+### Tokens
+
+Tokens form the vocabulary of the Lu language. There are four classes: *identifiers*, *keywords*, *operators and punctuation*, and *literals*. Whitespace (space `U+0020`, horizontal tab `U+0009`, carriage return `U+000D`, and newline `U+000A`) is ignored except as it separates tokens that would otherwise combine into a single token. While breaking the input into tokens, the next token is the longest sequence of characters that form a valid token.
+
+### Automatic semicolon insertion
+
+Like Go, Lu's formal grammar uses semicolons `;` as terminators in statements, but programmers rarely need to write them. When the input is broken into tokens, a semicolon is automatically inserted into the token stream immediately after a line's final token (or at end of file) if that token is one of:
+
+- an identifier (`Ident`)
+- an integer, floating-point, duration, rune, or string literal (`Int`, `Float`, `Duration`, `Rune`, `Str`)
+- one of the keywords `true`, `false`, `none`, `return`, `break`, `continue`
+- one of the punctuation tokens `)`, `]`, `}`, `?`, `!`
+
+Automatic semicolon insertion is **suppressed** while inside parentheses `(...)` or square brackets `[...]`. It remains active inside braces `{...}`.
+
+If a block comment contains at least one newline, the lexer applies the same rule at the start of the comment.
+
+### Identifiers
+
+Identifiers name program entities such as variables, functions, types, and modules.
+
+```ebnf
+identifier = letter { letter | decimal_digit } .
+```
+
+```lu
+a
+_x9
+ThisVariableIsExported
+http_server
+```
+
+- Identifiers are **case-sensitive** and strictly **ASCII**.
+- By convention, Lu uses `snake_case` for values, functions, and methods, and `PascalCase` for structs, enums, interfaces, and type aliases (`lu fmt` preserves identifier casing).
+- Identifiers containing double underscores (`__`) are reserved for compiler-generated symbols and standard-library internals outside `<std>`.
 
 ### Keywords
 
+The following 36 keywords are reserved and may not be used as identifiers:
+
+```text
+as        break     catch     chan      const     continue
+copy      defer     else      enum      false     fn
+for       if        import    in        interface let
+match     mut       none      or        own       pub
+return    scope     select    spawn     struct    test
+true      try       type      unsafe    uses      var
 ```
-fn      let     var     const   struct  enum    interface  type
-pub     import  if      else    for     in      match      return
-break   continue defer  spawn   scope   select  chan       own
-mut     copy    unsafe  or      true    false   none       uses
-test    try     catch
+
+Two additional words are **contextual keywords** recognized by the parser without reserving them globally:
+
+| Word | Context |
+| --- | --- |
+| `gen` | Generator function declaration: `gen fn name(...) -> T` (§6, "Generators") |
+| `yield` | Yield statement inside a generator function: `yield expr` (when not followed by `=`, `.`, or an adjacent `(`) |
+
+### Operators and punctuation
+
+The following character sequences represent operators and punctuation:
+
+| Category | Tokens |
+| --- | --- |
+| Arithmetic | `+` `-` `*` `/` `%` |
+| Assignment | `=` `+=` `-=` `*=` `/=` `%=` |
+| Comparison | `==` `!=` `<` `<=` `>` `>=` |
+| Logical | `&&` `\|\|` `!` |
+| Optional / error | `?` `??` |
+| Channels | `<-` |
+| Ranges / arrows | `..` `->` `=>` |
+| Delimiters | `(` `)` `[` `]` `{` `}` `,` `:` `;` `.` |
+
+### Integer literals
+
+An integer literal is a sequence of digits representing an integer constant. Decimal literals have no prefix; hexadecimal literals begin with `0x` or `0X`.
+
+```ebnf
+int_lit        = decimal_lit | hex_lit .
+decimal_lit    = decimal_digit { [ "_" ] decimal_digit } .
+hex_lit        = "0" ( "x" | "X" ) hex_digit { [ "_" ] hex_digit } .
 ```
+
+Underscores `_` may appear between digits for readability and are ignored when computing the value:
+
+```lu
+42
+1_000_000
+0xDEAD_BEEF
+0x10_ff
+```
+
+An integer literal must fit in the target integer type (`int` / `i64` by default, or the expected contextual numeric type such as `u8`, `i32`, or `uint`). The magnitude `2^63` is accepted so that `-9223372036854775808` (`MIN_INT`) can be represented cleanly. Overflowing literals are compile-time errors. Binary (`0b`) and octal (`0o`) prefixes are not part of the lexer grammar.
+
+### Floating-point literals
+
+A floating-point literal is a decimal representation of a floating-point constant. It has an integer part, a decimal point, a fractional part, and/or an exponent part:
+
+```ebnf
+float_lit      = decimal_digits "." decimal_digits [ exponent ]
+               | decimal_digits exponent .
+decimal_digits = decimal_digit { [ "_" ] decimal_digit } .
+exponent       = ( "e" | "E" ) [ "+" | "-" ] decimal_digits .
+```
+
+```lu
+0.0
+3.141_592_653
+1e6
+2.5e-3
+6.022E+23
+```
+
+Because `.` followed by digits after a dot denotes nested tuple element access (`t.0.1`), a token sequence immediately following `.` is never lexed as a floating-point literal.
+
+### Duration literals
+
+A duration literal is a decimal integer followed immediately (with no whitespace) by a time unit suffix:
+
+```ebnf
+duration_lit   = decimal_digits duration_unit .
+duration_unit  = "ms" | "s" | "m" | "h" .
+```
+
+| Suffix | Meaning | Factor |
+| --- | --- | --- |
+| `ms` | milliseconds | 1 |
+| `s` | seconds | 1,000 ms |
+| `m` | minutes | 60,000 ms |
+| `h` | hours | 3,600,000 ms |
+
+```lu
+250ms
+5s
+2m
+1h
+```
+
+A duration literal must fit in a signed 64-bit millisecond count. An unknown 1–2 letter suffix after a decimal integer (such as `5d` or `10x`) is reported as an invalid duration unit.
+
+### Rune literals
+
+A rune literal represents a single Unicode scalar value (`rune`), enclosed in single quotes `'…'`:
+
+```ebnf
+rune_lit       = "'" ( utf8_scalar_except_quote_backslash_nl | rune_escape ) "'" .
+rune_escape    = "\\" ( "n" | "t" | "r" | "0" | "\\" | "'" | "\"" ) .
+```
+
+| Escape | Unicode | Meaning |
+| --- | --- | --- |
+| `\n` | `U+000A` | newline (LF) |
+| `\t` | `U+0009` | horizontal tab (HT) |
+| `\r` | `U+000D` | carriage return (CR) |
+| `\0` | `U+0000` | NUL |
+| `\\` | `U+005C` | backslash |
+| `\'` | `U+0027` | single quote |
+| `\"` | `U+0022` | double quote |
+
+Empty rune literals (`''`), multi-character rune literals, newlines, and invalid UTF-8 byte sequences are lexical errors.
+
+### String literals
+
+A string literal represents a UTF-8 string value, enclosed in double quotes `"…"`. String literals occupy a single source line and support embedded `{ expression }` interpolation:
+
+```ebnf
+string_lit     = '"' { string_char | string_escape | interpolation } '"' .
+string_escape  = "\\" ( "n" | "t" | "r" | "0" | "\\" | '"' | "'" | "{" | "}" ) .
+interpolation  = "{" expression "}" .
+```
+
+String literals accept all rune escapes plus `\{` (literal `{`) and `\}` (literal `}`):
+
+```lu
+"hello"
+"line 1\nline 2"
+"user {user.name} is {user.age}"
+"literal braces: \{ok\}"
+```
+
+An unmatched `}` or an empty interpolation `{}` is a lexical error. String literals cannot span raw newlines; use `\n` or string concatenation for multi-line text. Nested string literals and balanced braces are permitted inside `{ ... }`.
 
 ---
 
@@ -231,20 +512,22 @@ String interpolation uses braces: `"user {user.name} is {user.age}"`. A literal 
 
 ### Operators
 
-From lowest to highest precedence:
+From lowest to highest precedence (matching `stage1/parser.lu`):
 
-| Precedence | Operators |
-|---|---|
-| 0 | `or` |
-| 1 | `\|\|` |
-| 2 | `&&` |
-| 3 | `==` `!=` `<` `<=` `>` `>=` |
-| 4 | `??` |
-| 5 | `+` `-` |
-| 6 | `*` `/` `%` |
-| unary | `-` `!` |
+| Precedence | Category | Operators | Associativity |
+| --- | --- | --- | --- |
+| 0 | Fallback | `or` | left |
+| 1 | Logical OR | `\|\|` | left |
+| 2 | Logical AND | `&&` | left |
+| 3 | Comparison | `==` `!=` `<` `<=` `>` `>=` | left |
+| 4 | Null-coalescing | `??` | left |
+| 5 | Additive | `+` `-` | left |
+| 6 | Multiplicative | `*` `/` `%` | left |
+| 7 | Type cast | `as` | left |
+| 8 | Unary | `-` `!` | right |
+| 9 | Postfix | `()` `[]` `[a..b]` `.field` `.method()` `?` | left |
 
-`+` also concatenates strings. `&&` and `||` short-circuit. Compound assignment: `+=` `-=` `*=` `/=` `%=`.
+`+` also concatenates strings. `&&` and `||` short-circuit. Compound assignment operators are `+=`, `-=`, `*=`, `/=`, and `%=`.
 
 Operands and arguments are evaluated left to right. In an assignment (`place = value`, `place += value`), the value is evaluated first, then the place.
 

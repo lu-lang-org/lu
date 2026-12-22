@@ -77,32 +77,35 @@ fn pages() {
 
 #[test]
 fn page_and_server() {
-    serve_and_browse("fullstack/app.lu", "127.0.0.1:18960", "steps.txt", "expected.out");
+    serve_and_browse("fullstack/app.lu", "steps.txt", "expected.out");
 }
 
 #[test]
 fn agent_with_approvals() {
-    serve_and_browse("../examples/agent_ui.lu", "127.0.0.1:18961", "agent_ui.steps", "agent_ui.out");
+    serve_and_browse("../examples/agent_ui.lu", "agent_ui.steps", "agent_ui.out");
 }
 
 /// Builds and starts the program at `program` (relative to `tests`), which
-/// listens on `addr`, and runs its page with `steps`, comparing with `expected`.
-fn serve_and_browse(program: &str, addr: &str, steps: &str, expected: &str) {
+/// listens on the port in `PORT`, and runs its page with `steps`, comparing with
+/// `expected`.
+fn serve_and_browse(program: &str, steps: &str, expected: &str) {
     if !has_node() {
         return;
     }
+    let port = common::free_port().to_string();
+    let addr = format!("127.0.0.1:{port}");
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let dir = root.join("fullstack");
-    let work = std::env::temp_dir().join(format!("lu-fullstack-{}-{}", std::process::id(), addr.replace([':', '.'], "-")));
+    let work = std::env::temp_dir().join(format!("lu-fullstack-{}-{}", std::process::id(), port));
     std::fs::create_dir_all(&work).unwrap();
     let exe = work.join("app");
     let build = Command::new(common::lu()).arg("build").arg(root.join(program)).arg("-o").arg(&exe).output().unwrap();
     assert!(build.status.success(), "build failed:\n{}", String::from_utf8_lossy(&build.stderr));
 
-    let _server = Server(Command::new(&exe).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+    let _server = Server(Command::new(&exe).env("PORT", &port).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
     let mut listening = false;
     for _ in 0..200 {
-        if TcpStream::connect(addr).is_ok() {
+        if TcpStream::connect(&addr).is_ok() {
             listening = true;
             break;
         }

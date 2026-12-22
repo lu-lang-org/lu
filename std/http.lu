@@ -29,9 +29,14 @@ struct Response {
     status: int
     headers: map[str]str
     body: str
+    /// The content type, when set: it takes the place of a `content-type` header.
+    content_type: str
     /// Server-sent events: each value received becomes an event, until the
     /// channel is closed.
     events: ?chan[str]
+    /// Chunked HTTP/1.1 streaming response body: each string received is sent as
+    /// an HTTP chunk until the channel is closed.
+    chunks: ?chan[str]
     /// A WebSocket: after the upgrade, this runs with the connection.
     websocket: ?fn(WebSocket)
 }
@@ -67,6 +72,30 @@ fn (ws: WebSocket) receive() -> ?str! {
         return none
     }
     return sys.ws_recv(ws.socket, ws.client)
+}
+
+/// Sends a binary WebSocket message (RFC 6455 opcode 2).
+fn (ws: WebSocket) send_bytes(data: []byte) -> ! {
+    let socket = ws.socket
+    let client = ws.client
+    let sent = ws.open.with(fn(open: mut bool) -> str {
+        if !open {
+            return "the WebSocket is closed"
+        }
+        sys.ws_send_bytes(socket, data, client) or err { return err.message() }
+        return ""
+    })
+    if sent != "" {
+        return error(sent)
+    }
+}
+
+/// The next binary (or text) WebSocket message as raw bytes; `none` once closed.
+fn (ws: WebSocket) receive_bytes() -> ?[]byte! {
+    if !ws.open.get() {
+        return none
+    }
+    return sys.ws_recv_bytes(ws.socket, ws.client)
 }
 
 /// Closes the connection. On a server, the connection itself ends when the
@@ -116,6 +145,12 @@ fn http__sse(events: own chan[str]) -> Response {
     return Response{ status: 200, headers: {"content-type": "text/event-stream"}, body: "", events: events, websocket: none }
 }
 
+/// A chunked HTTP/1.1 streaming response: each value received from `chunks`
+/// is written as an HTTP/1.1 chunk until the channel is closed.
+fn http__stream(status: int, content_type: str, chunks: own chan[str]) -> Response {
+    return Response{ status: status, headers: {}, body: "", content_type: content_type, events: none, chunks: chunks, websocket: none }
+}
+
 /// An event with a name, to send through `sse`: the browser's
 /// `addEventListener(name, ...)` receives it.
 fn http__event(name: str, data: str) -> str {
@@ -142,23 +177,90 @@ fn http__upgrade(req: Request, handler: own fn(WebSocket)) -> Response {
 // --------------------------------------------------------------------- server
 
 /// Serves HTTP on `addr` ("127.0.0.1:8080", or ":8080" for every interface).
-/// Each connection runs in its own task. It only returns if it cannot listen.
+/// Each connection has a task of its own, which reads, runs the handler and
+/// writes: a slow client or handler holds up no other. It only returns if it
+/// cannot listen, or when the task serving is cancelled, which also ends the
+/// connections.
 fn http__serve(addr: str, handler: own fn(Request) -> Response) -> ! {
     let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
     let active = Atomic(0)
     for {
-        let socket = sys.accept(listener) or err { continue }
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
         // Each connection takes a thread: past the limit, new ones are turned away.
         if active.add(1) > Http__max_connections() {
             active.add(-1)
             sys.timeout(socket, 1000)
-            Http__respond(socket, http__text(503, "too many connections"))
+            Http__respond(socket, http__text(503, "too many connections"), false, false, false)
             sys.close(socket)
             continue
         }
+        let h = handler.clone()
+        let act = active.clone()
         spawn {
-            Http__connection(socket, handler)
+            defer { act.add(-1) }
+            Http__connection(socket, 0, h)
+        }
+    }
+}
+
+/// Serves HTTPS (TLS 1.2/1.3) on `addr` using PEM certificate and private key files.
+fn http__serve_tls(addr: str, cert_path: str, key_path: str, handler: own fn(Request) -> Response) -> ! {
+    let ctx = sys.tls_server_ctx(cert_path, key_path)?
+    defer { sys.tls_ctx_free(ctx) }
+    let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
+    let active = Atomic(0)
+    for {
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
+        if active.add(1) > Http__max_connections() {
             active.add(-1)
+            sys.close(socket)
+            continue
+        }
+        let h = handler.clone()
+        let act = active.clone()
+        spawn {
+            defer { act.add(-1) }
+            Http__connection(socket, ctx, h)
+        }
+    }
+}
+
+/// Serves cleartext HTTP/2 (h2c prior knowledge, RFC 9113) on `addr`.
+fn http__serve_h2c(addr: str, handler: own fn(Request) -> Response) -> ! {
+    let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
+    let active = Atomic(0)
+    for {
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
+        if active.add(1) > Http__max_connections() {
+            active.add(-1)
+            sys.close(socket)
+            continue
+        }
+        let h = handler.clone()
+        let act = active.clone()
+        spawn {
+            defer { act.add(-1) }
+            defer sys.close(socket)
+            sys.timeout(socket, 30000)
+            Http__h2_connection(socket, h)
         }
     }
 }
@@ -171,7 +273,7 @@ fn http__serve_n(addr: str, count: int, handler: own fn(Request) -> Response) ->
         for i in 0..count {
             let socket = sys.accept(listener) or err { continue }
             spawn {
-                Http__connection(socket, handler)
+                Http__connection(socket, 0, handler)
             }
         }
     }
@@ -182,50 +284,75 @@ fn Http__max_connections() -> int {
     return 1024
 }
 
-fn Http__connection(socket: int, handler: own fn(Request) -> Response) {
+/// Serves one connection and closes it; `tls` is the context of a TLS server,
+/// or 0.
+fn Http__connection(socket: int, tls: int, handler: own fn(Request) -> Response) {
+    // Deferred, so that a cancel closes the connection wherever it finds the task.
+    defer sys.close(socket)
     // A client that sends nothing for 30 seconds is let go.
     sys.timeout(socket, 30000)
-    let read = Http__read(socket) or err {
-        Http__respond(socket, http__text(400, "bad request: {err.message()}"))
-        sys.close(socket)
+    if tls > 0 {
+        // The whole handshake, not each of its reads.
+        sys.deadline(30000)
+        defer sys.deadline(0)
+        sys.tls_accept(socket, tls) or err { return }
+    }
+    if tls > 0 && sys.tls_alpn(socket) == "h2" {
+        Http__h2_connection(socket, handler)
         return
     }
-    if let req = read {
-        // The handler runs in a task of its own: if it panics the client gets a 500
-        // and the connection ends as any other (the socket is closed, and the caller
-        // gives the connection back), instead of the panic ending this task halfway.
-        //
-        // While it runs, the connection watches the client: one that hangs up cancels the
-        // handler (it stops at its next wait, and its drops run), and gets no answer.
-        let done = chan[int](1)
-        let request = spawn {
-            let call = spawn { return handler(req) }
-            let response = call.join() or err { Http__failed(err.message()) }
-            done <- 1
-            return response
-        }
-        var waiting = true
-        var hung = false
-        for waiting {
-            select {
-                v = <-done => {
-                    waiting = false
-                }
-                after(100) => {
-                    if sys.hung_up(socket) {
-                        request.cancel()
-                        hung = true
-                        waiting = false
+    var open = true
+    for open {
+        // Each request has a task, so a cancel token, of its own: a client that hangs
+        // up cancels the handler of that request and nothing that an earlier one left
+        // running. The scope waits for the task, so the socket outlives it.
+        scope {
+            let in_handler = Atomic(0)
+            let flag = in_handler.clone()
+            let h = handler.clone()
+            let request = spawn { return Http__serve_request(socket, h, flag) }
+            open = request.join() or err {
+                // A handler that panicked. A cancelled one gets no answer.
+                if !err.message().starts_with("task cancelled") {
+                    let failed = Http__failed(err.message())
+                    if in_handler.get() == 1 && !sys.hung_up(socket) {
+                        Http__respond(socket, failed, false, false, false)
                     }
                 }
+                false
             }
         }
-        let response = request.join() or err { Http__failed(err.message()) }
-        if !hung {
-            Http__respond(socket, response)
-        }
     }
-    sys.close(socket)
+}
+
+/// Reads one request, runs the handler and writes the answer. Whether the
+/// connection stays open for another one.
+fn Http__serve_request(socket: int, handler: own fn(Request) -> Response, in_handler: Atomic[int]) -> bool {
+    // A client has 30 seconds to send a request, however it spaces the bytes, the
+    // wait for it included: a connection that stays idle that long is closed.
+    let until = sys.real_ms() + 30000
+    sys.deadline(30000)
+    defer sys.deadline(0)
+    let read = Http__read(socket) or err {
+        sys.deadline(0)
+        if sys.real_ms() < until && !sys.task_cancelled() {
+            Http__respond(socket, http__text(400, "bad request: {err.message()}"), false, false, false)
+        }
+        return false
+    }
+    sys.deadline(0)
+    if let incoming = read {
+        let keep_alive = incoming.keep_alive
+        let old = incoming.old
+        let req = incoming.request.clone()
+        let head_only = req.method == "HEAD"
+        in_handler.set(1)
+        let response = handler(req)
+        in_handler.set(0)
+        let can_keep = keep_alive && response.websocket.is_none() && response.events.is_none() && response.chunks.is_none()
+        return Http__respond(socket, response, can_keep, head_only, old) && can_keep
+    }
+    return false
 }
 
 /// The answer to a request whose handler panicked (`why` is what `join()` said).
@@ -238,8 +365,36 @@ fn Http__failed(why: str) -> Response {
     return http__text(500, "internal server error")
 }
 
+/// Fast header name normalization without allocating for common HTTP/1.1 headers.
+/// Dispatches by length first to avoid sequential memcmp chains.
+fn Http__norm_header(raw: str) -> str {
+    return match raw.len() {
+        4 => if raw == "Host" || raw == "host" { "host" } else { sys.lower(raw) }
+        6 => if raw == "Accept" || raw == "accept" { "accept" } else { sys.lower(raw) }
+        10 => match raw {
+            "User-Agent" => "user-agent"
+            "user-agent" => "user-agent"
+            "Connection" => "connection"
+            "connection" => "connection"
+            _ => sys.lower(raw)
+        }
+        12 => if raw == "Content-Type" || raw == "content-type" { "content-type" } else { sys.lower(raw) }
+        14 => if raw == "Content-Length" || raw == "content-length" { "content-length" } else { sys.lower(raw) }
+        15 => if raw == "Accept-Encoding" || raw == "accept-encoding" { "accept-encoding" } else { sys.lower(raw) }
+        _ => sys.lower(raw)
+    }
+}
+
+/// A request, and what its version and `connection` header say about the connection.
+struct Http__Incoming {
+    request: Request
+    keep_alive: bool
+    /// HTTP/1.0: the connection closes, and it takes no chunked answer.
+    old: bool
+}
+
 /// The next request; `none` when the client closed the connection first.
-fn Http__read(socket: int) -> ?Request! {
+fn Http__read(socket: int) -> ?Http__Incoming! {
     let head = sys.read_until(socket, "\r\n\r\n", 65536)?
     if head == "" {
         return none
@@ -247,9 +402,19 @@ fn Http__read(socket: int) -> ?Request! {
     if !sys.utf8_valid(head) {
         return error("the request is not valid UTF-8")
     }
-    let lines = head.split("\r\n")
+    if !head.ends_with("\r\n\r\n") {
+        return error("the headers do not end")
+    }
+    // A line that another server reads differently could hide a second request in
+    // this one, so what is not strictly HTTP is refused.
+    let lines = head.slice(0, head.len() - 4).split("\r\n")
+    for line in lines {
+        if line.contains("\r") || line.contains("\n") || line.contains(chr(0)) {
+            return error("a line has a bare CR, LF or NUL")
+        }
+    }
     let first = lines[0].split(" ")
-    if first.len() != 3 {
+    if first.len() != 3 || !Http__token(first[0]) || first[2].len() != 8 || !first[2].starts_with("HTTP/1.") {
         return error("the request line is `{lines[0]}`")
     }
     let target = first[1]
@@ -273,65 +438,158 @@ fn Http__read(socket: int) -> ?Request! {
     var headers: map[str]str = {}
     for i in 1..lines.len() {
         let line = lines[i]
-        if let colon = line.find(":") {
-            headers.set(sys.lower(line.slice(0, colon)), line.slice(colon + 1, line.len()).trim())
+        // A name that is not a token also covers a space before the colon and a
+        // header folded onto a second line.
+        let colon = line.find(":") ?? 0
+        let name = sys.lower(line.slice(0, colon))
+        if !Http__token(name) {
+            return error("a header line is not `name: value`")
         }
+        var value = line.slice(colon + 1, line.len()).trim()
+        if let before = headers.get(name) {
+            if name == "content-length" || name == "transfer-encoding" {
+                return error("more than one {name} header")
+            }
+            if name == "connection" {
+                value = "{before}, {value}"
+            }
+        }
+        headers.set(name, value)
     }
-    if headers.has("transfer-encoding") {
-        return error("chunked requests are not supported: send a content-length")
-    }
-    let length = (headers.get("content-length") ?? "0").parse_int() ?? -1
-    if length < 0 || length > 16777216 {
-        return error("the content-length is not valid")
-    }
+    let old = first[2] != "HTTP/1.1"
     var body = ""
-    if length > 0 {
-        body = sys.read_n(socket, length)?
-        if !sys.utf8_valid(body) {
-            return error("the body is not valid UTF-8")
+    if let coding = headers.get("transfer-encoding") {
+        // Only what every server reads the same way: `chunked`, alone.
+        if old || headers.has("content-length") || sys.lower(coding) != "chunked" {
+            return error("the transfer-encoding is not supported: send `chunked` alone, or a content-length")
+        }
+        body = Http__chunked(socket, "bad chunked body")?
+    } else {
+        let length = Http__decimal(headers.get("content-length") ?? "0") ?? -1
+        if length < 0 || length > Http__max_body() {
+            return error("the content-length is not valid")
+        }
+        if length > 0 {
+            body = sys.read_n(socket, length)?
         }
     }
-    return Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
+    if !sys.utf8_valid(body) {
+        return error("the body is not valid UTF-8")
+    }
+    var keep_alive = !old
+    for option in sys.lower(headers.get("connection") ?? "").split(",") {
+        if option.trim() == "close" {
+            keep_alive = false
+        }
+    }
+    let request = Request{ method: first[0], path: path, query: query, headers: headers, body: body, socket: socket }
+    return Http__Incoming{ request: request, keep_alive: keep_alive, old: old }
 }
 
-fn Http__respond(socket: int, response: own Response) {
+/// Writes the answer. `head_only`: the request was a `HEAD`, whose answer has no
+/// body; `old`: it was HTTP/1.0. Whether the connection can take another one.
+fn Http__respond(socket: int, response: own Response, keep_alive: bool, head_only: bool, old: bool) -> bool {
+    var chosen = response.content_type
+    if !Http__header_value(chosen) {
+        chosen = ""
+    }
+    // The common text, JSON and HTML answers are written without building a string.
+    if !head_only && response.websocket.is_none() && response.events.is_none() && response.chunks.is_none() {
+        let only = response.headers.len() == 0 || (response.headers.len() == 1 && response.headers.has("content-type"))
+        var content_type = chosen
+        if content_type == "" {
+            content_type = response.headers.get("content-type") ?? ""
+        }
+        // The runtime writes it in a buffer of its own, which a long value does not fit.
+        if only && content_type != "" && content_type.len() <= 512 && Http__header_value(content_type) {
+            return sys.http_write_fast(socket, response.status, Http__reason(response.status), content_type, response.body, keep_alive)
+        }
+    }
     var head = "HTTP/1.1 {response.status} {Http__reason(response.status)}\r\n"
+    if chosen != "" {
+        head += "content-type: {chosen}\r\n"
+    }
     for key in response.headers.keys() {
         let name = sys.lower(key)
         let value = response.headers.get(key) ?? ""
         // A line break would start a header (or the body) of its own; the
         // server writes the framing headers itself.
-        let unsafe_text = name.contains("\r") || name.contains("\n") || value.contains("\r") || value.contains("\n")
         let framing = name == "content-length" || name == "connection" || name == "transfer-encoding"
-        if !unsafe_text && !framing && name != "" {
+        let replaced = name == "content-type" && chosen != ""
+        if Http__token(name) && Http__header_value(value) && !framing && !replaced {
             head += "{name}: {value}\r\n"
         }
     }
     if let websocket = response.websocket {
         head += "connection: Upgrade\r\n\r\n"
-        sys.write(socket, head) or err { return }
+        sys.write(socket, head) or err { return false }
         sys.timeout(socket, 0)
         let ws = WebSocket{ socket: socket, client: false, open: Mutex(true) }
         websocket(ws.clone())
         // The client hears that the connection ends, and copies of the
         // WebSocket kept elsewhere can no longer use it.
         ws.close()
-        return
+        return false
     }
     if let events = response.events {
         head += "cache-control: no-cache\r\nconnection: close\r\n\r\n"
         var open = true
         sys.write(socket, head) or err { open = false }
+        if head_only {
+            open = false
+        }
         // A client that left stops the writing, not the sender.
         for event in events {
             if open {
                 sys.write(socket, Http__event_text(event)) or err { open = false }
             }
         }
-        return
+        return false
     }
-    head += "content-length: {response.body.len()}\r\nconnection: close\r\n\r\n"
-    sys.write(socket, head + response.body) or err { return }
+    if let chunks = response.chunks {
+        // To HTTP/1.0 the body goes as it is, and ends with the connection.
+        if !old {
+            head += "transfer-encoding: chunked\r\n"
+        }
+        head += "connection: close\r\n\r\n"
+        var open = true
+        sys.write(socket, head) or err { open = false }
+        if head_only {
+            open = false
+        }
+        for chunk in chunks {
+            if open && chunk.len() > 0 {
+                var framed = chunk
+                if !old {
+                    framed = "{Http__to_hex(chunk.len())}\r\n{chunk}\r\n"
+                }
+                sys.write(socket, framed) or err { open = false }
+            }
+        }
+        if open && !old {
+            sys.write(socket, "0\r\n\r\n") or err {}
+        }
+        return false
+    }
+    let connection = if keep_alive { "keep-alive" } else { "close" }
+    head += "content-length: {response.body.len()}\r\nconnection: {connection}\r\n\r\n"
+    // Not `if` as the argument: the string one of its branches makes is not freed.
+    if !head_only {
+        head += response.body
+    }
+    sys.write(socket, head) or err { return false }
+    return true
+}
+
+/// Whether `text` can be the value of a header: no control characters but tabs.
+fn Http__header_value(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if (c < 32 && c != 9) || c == 127 {
+            return false
+        }
+    }
+    return true
 }
 
 /// `data: ` before every line (`\r\n`, `\r` or `\n`), and an `event: `
@@ -384,9 +642,7 @@ fn http__script() -> Response {
 /// `sse` sent them (a named event as `event` makes it), until the server
 /// ends the stream.
 fn http__events(url: str) -> chan[str]! {
-    if !url.starts_with("http://") {
-        return error("only http:// addresses are supported: `{url}`")
-    }
+    let target = Http__url(url, "http://", "https://")?
     // A budget that has run out stops the request before it starts, and the time it
     // has left ends the wait for the server (SPEC §10, "Budgets").
     let spent = sys.budget_check()
@@ -394,16 +650,17 @@ fn http__events(url: str) -> chan[str]! {
         return error(spent)
     }
     let left = sys.budget_left(2)
-    let rest = url.slice(7, url.len())
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
-    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
-    let socket = sys.connect(addr)?
+    let socket = sys.connect(target.addr)?
     if left >= 0 {
         sys.timeout(socket, if left < 1 { 1 } else { left })
     }
-    let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
+    if target.tls {
+        sys.tls_connect(socket, target.name) or err {
+            sys.close(socket)
+            return err
+        }
+    }
+    let request = "GET {target.path} HTTP/1.1\r\nhost: {target.host}\r\naccept: text/event-stream\r\nconnection: close\r\n\r\n"
     sys.write(socket, request) or err {
         sys.close(socket)
         return err
@@ -532,6 +789,22 @@ fn Http__next_line(socket: int, chunked: bool, buffer: mut str) -> ?str! {
     }
 }
 
+/// Lowercase hexadecimal representation of a non-negative integer (for HTTP chunk sizes).
+fn Http__to_hex(n: int) -> str {
+    if n <= 0 {
+        return "0"
+    }
+    let digits = "0123456789abcdef"
+    var v = n
+    var out = ""
+    for v > 0 {
+        let d = v % 16
+        out = "{digits.slice(d, d + 1)}{out}"
+        v = v / 16
+    }
+    return out
+}
+
 /// A hexadecimal number, such as a chunk size ("1a" is 26).
 fn Http__hex(text: str) -> ?int {
     if text == "" || text.len() > 12 {
@@ -556,20 +829,18 @@ fn Http__hex(text: str) -> ?int {
     return n
 }
 
-/// Connects to a WebSocket server: "ws://host:port/path" (`wss://` needs TLS,
-/// which it does not have).
+/// Connects to a WebSocket server: "ws://host:port/path" or "wss://host:port/path".
 fn http__connect_ws(url: str) -> WebSocket! {
-    if !url.starts_with("ws://") {
-        return error("only ws:// addresses are supported: `{url}`")
+    let target = Http__url(url, "ws://", "wss://")?
+    let socket = sys.connect(target.addr)?
+    if target.tls {
+        sys.tls_connect(socket, target.name) or err {
+            sys.close(socket)
+            return err
+        }
     }
-    let rest = url.slice(5, url.len())
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
-    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
-    let socket = sys.connect(addr)?
     let key = sys.ws_new_key()
-    let request = "GET {path} HTTP/1.1\r\nhost: {host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
+    let request = "GET {target.path} HTTP/1.1\r\nhost: {target.host}\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: {key}\r\nsec-websocket-version: 13\r\n\r\n"
     sys.write(socket, request) or err {
         sys.close(socket)
         return err
@@ -586,78 +857,1067 @@ fn http__connect_ws(url: str) -> WebSocket! {
     return WebSocket{ socket: socket, client: true, open: Mutex(true) }
 }
 
-/// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports
-/// `http://host[:port]/path`, custom headers, Content-Length and chunked bodies.
+/// Native HTTP/1.1 client over Lu sockets (no subprocesses): supports `http://` and
+/// `https://` URLs, custom headers, Content-Length and chunked bodies. Any status
+/// is a `Response`; a reply that is cut short or not HTTP, or whose body is not
+/// UTF-8, is an error. The whole exchange has 30 seconds (less under a time
+/// budget). `host`, `connection`, `content-length` and `transfer-encoding` are
+/// written by `fetch`: the caller cannot set them.
 fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Response! {
-    if !url.starts_with("http://") {
-        return error("http.fetch supports http:// URLs: `{url}`")
+    if !Http__token(method) {
+        return error("http.fetch: the method is not an HTTP token")
     }
+    for key in headers.keys() {
+        let name = sys.lower(key)
+        if !Http__token(name) || !Http__header_value(headers.get(key) ?? "") {
+            return error("http.fetch: a header name is not a token, or a value has a control character")
+        }
+        if name == "host" || name == "connection" || name == "content-length" || name == "transfer-encoding" {
+            return error("http.fetch: the header `{name}` cannot be set")
+        }
+    }
+    let target = Http__url(url, "http://", "https://")?
     let spent = sys.budget_check()
     if !spent.is_empty() {
         return error(spent)
     }
-    let left = sys.budget_left(2)
-    let rest = url.slice(7, url.len())
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest.slice(0, slash)
-    let addr = if host.contains(":") { host } else { "{host}:80" }
-    let path = if slash < rest.len() { rest.slice(slash, rest.len()) } else { "/" }
-    let socket = sys.connect(addr)?
-    defer sys.close(socket)
-    if left >= 0 {
-        sys.timeout(socket, if left < 1 { 1 } else { left })
+    // Under `lu test`, a fake answers before there is a connection.
+    let faked = sys.http_fake(method, url, body)?
+    if faked != "" {
+        let space = faked.find(" ") ?? faked.len() - 1
+        let status = faked.slice(0, space).parse_int() ?? 0
+        let reply = faked.slice(space + 1, faked.len())
+        return Response{ status: status, headers: {}, body: reply, events: none, websocket: none }
     }
-    var req = "{method} {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n"
+    var limit = 30000
+    let left = sys.budget_left(2)
+    if left >= 0 && left < limit {
+        limit = if left < 1 { 1 } else { left }
+    }
+    let until = sys.real_ms() + limit
+    sys.deadline(limit)
+    defer sys.deadline(0)
+    let response = Http__exchange(method, target, body, headers) or err {
+        let now_spent = sys.budget_check()
+        if !now_spent.is_empty() {
+            return error(now_spent)
+        }
+        if sys.real_ms() >= until {
+            return error("http.fetch: timed out after {limit} ms: {url}")
+        }
+        return err
+    }
+    return response
+}
+
+/// The parts of a URL, such as "http://host:port/path?query".
+struct Http__Url {
+    /// The host and port as written, for the `host` header.
+    host: str
+    /// The host alone, for TLS.
+    name: str
+    /// "https://" or "wss://".
+    tls: bool
+    /// "host:port", for the socket.
+    addr: str
+    /// The path and query, which start with `/`.
+    path: str
+}
+
+/// Splits a URL of `scheme` ("http://" or "ws://") or of `secure`, its TLS form.
+/// Nothing that could end the request line or a header gets through.
+fn Http__url(url: str, scheme: str, secure: str) -> Http__Url! {
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= 32 || c == 127 || c == 92 {
+            return error("the URL has a space, a control character or a backslash (percent-encode it)")
+        }
+    }
+    let lower = sys.lower(url)
+    let tls = lower.starts_with(secure)
+    if !tls && !lower.starts_with(scheme) {
+        return error("only {scheme} and {secure} addresses are supported: `{url}`")
+    }
+    var rest = url.slice(if tls { secure.len() } else { scheme.len() }, url.len())
+    if let hash = rest.find("#") {
+        rest = rest.slice(0, hash)
+    }
+    var end = rest.find("/") ?? rest.len()
+    if let question = rest.find("?") {
+        if question < end {
+            end = question
+        }
+    }
+    let host = rest.slice(0, end)
+    var path = rest.slice(end, rest.len())
+    if !path.starts_with("/") {
+        path = "/{path}"
+    }
+    let bracketed = host.starts_with("[")
+    var name_end = host.find(":") ?? host.len()
+    if bracketed {
+        name_end = (host.find("]") ?? -1) + 1
+    }
+    let name = if bracketed && name_end > 1 { host.slice(1, name_end - 1) } else { host.slice(0, name_end) }
+    var valid = Http__host_name(name, bracketed)
+    let default_port = if tls { 443 } else { 80 }
+    var port = default_port
+    if name_end < host.len() {
+        valid = valid && host.byte(name_end) == 58
+        if valid {
+            port = Http__decimal(host.slice(name_end + 1, host.len())) ?? 0
+        }
+    }
+    if !valid || port < 1 || port > 65535 {
+        return error("the URL has no valid host and port: `{url}`")
+    }
+    let addr = if name_end < host.len() { host } else { "{host}:{default_port}" }
+    return Http__Url{ host: host, name: name, tls: tls, addr: addr, path: path }
+}
+
+/// A host name or IPv4 address; in brackets, an IPv6 address.
+fn Http__host_name(name: str, bracketed: bool) -> bool {
+    if name == "" {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let hex = (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+        let word = hex || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || c == 95
+        let allowed = if bracketed { hex || c == 58 || c == 46 } else { word || c == 46 }
+        if !allowed {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether `text` is an HTTP token, as a method has to be.
+fn Http__token(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let alnum = (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+        if !alnum && !"!#$%&'*+-.^_`|~".contains(chr(c)) {
+            return false
+        }
+    }
+    return text != ""
+}
+
+/// A number written with digits only.
+fn Http__decimal(text: str) -> ?int {
+    if text == "" || text.len() > 15 {
+        return none
+    }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < 48 || c > 57 {
+            return none
+        }
+    }
+    return text.parse_int()
+}
+
+/// The status line and headers of a reply.
+struct Http__Head {
+    status: int
+    headers: map[str]str
+}
+
+fn Http__max_head() -> int {
+    return 65536
+}
+
+/// The largest body `fetch` takes, as large as the server takes in a request.
+fn Http__max_body() -> int {
+    return 16777216
+}
+
+/// Sends the request and reads the reply.
+fn Http__exchange(method: str, target: Http__Url, body: str, headers: map[str]str) -> Response! {
+    let socket = sys.connect(target.addr)?
+    defer sys.close(socket)
+    if target.tls {
+        sys.tls_connect(socket, target.name)?
+    }
+    var req = "{method} {target.path} HTTP/1.1\r\nhost: {target.host}\r\nconnection: close\r\n"
     if body.len() > 0 {
         req += "content-length: {body.len()}\r\n"
     }
     for k in headers.keys() {
         if let v = headers.get(k) {
-            req += "{Http__one_line(k)}: {Http__one_line(v)}\r\n"
+            req += "{k}: {v}\r\n"
         }
     }
     req += "\r\n" + body
     sys.write(socket, req)?
-    let head = sys.read_until(socket, "\r\n\r\n", 65536)?
-    let lines = head.split("\r\n")
-    let status_parts = lines[0].split(" ")
-    let status = if status_parts.len() > 1 { status_parts[1].parse_int() ?? 0 } else { 0 }
-    var resp_headers: map[str]str = {}
+    var head = Http__head(socket)?
+    // Interim replies (100 Continue, 103 Early Hints) come before the real one.
+    var interim = 0
+    for head.status < 200 && head.status != 101 {
+        interim += 1
+        if interim > 8 {
+            return error("bad HTTP reply: too many interim replies")
+        }
+        head = Http__head(socket)?
+    }
+    let status = head.status
+    var reply = ""
+    // These replies have no body, whatever their headers say.
+    if method != "HEAD" && status != 101 && status != 204 && status != 304 {
+        reply = Http__body(socket, head.headers)?
+    }
+    if !sys.utf8_valid(reply) {
+        return error("http.fetch: the body is not valid UTF-8")
+    }
+    return Response{ status: status, headers: head.headers.clone(), body: reply, events: none, websocket: none }
+}
+
+fn Http__head(socket: int) -> Http__Head! {
+    let text = sys.read_until(socket, "\r\n\r\n", Http__max_head())?
+    if text == "" {
+        return error("bad HTTP reply: the connection closed without one")
+    }
+    if !sys.utf8_valid(text) {
+        return error("bad HTTP reply: the headers are not valid UTF-8")
+    }
+    let lines = text.split("\r\n")
+    let parts = lines[0].split(" ")
+    var status = 0
+    if parts.len() > 1 && parts[0].len() == 8 && parts[0].starts_with("HTTP/1.") && parts[1].len() == 3 {
+        status = Http__decimal(parts[1]) ?? 0
+    }
+    if status < 100 {
+        return error("bad HTTP reply: no valid status line")
+    }
+    var headers: map[str]str = {}
     for i in 1..lines.len() {
         let line = lines[i]
         if let colon = line.find(":") {
-            let hk = sys.lower(line.slice(0, colon).trim())
-            let hv = line.slice(colon + 1, line.len()).trim()
-            if hk != "" {
-                resp_headers.set(hk, hv)
+            let name = sys.lower(line.slice(0, colon).trim())
+            var value = line.slice(colon + 1, line.len()).trim()
+            if let before = headers.get(name) {
+                if name == "content-length" && before != value {
+                    return error("bad HTTP reply: two different content-length headers")
+                }
+                if name == "transfer-encoding" {
+                    value = "{before}, {value}"
+                }
+            }
+            if name != "" {
+                headers.set(name, value)
             }
         }
     }
-    var resp_body = ""
-    let te = sys.lower(resp_headers.get("transfer-encoding") ?? "")
-    if te.contains("chunked") {
-        for {
-            let size_line = sys.read_until(socket, "\r\n", 4096)?
-            let size = Http__hex(size_line.split(";")[0].trim()) ?? 0
-            if size == 0 {
-                break
+    return Http__Head{ status: status, headers: headers }
+}
+
+/// The body, framed as the headers say.
+fn Http__body(socket: int, headers: map[str]str) -> str! {
+    let coding = sys.lower(headers.get("transfer-encoding") ?? "")
+    if coding != "" {
+        let codings = coding.split(",")
+        if codings[codings.len() - 1].trim() == "chunked" {
+            return Http__chunked(socket, "bad HTTP reply")
+        }
+        return Http__rest(socket)
+    }
+    if let text = headers.get("content-length") {
+        let length = Http__decimal(text) ?? -1
+        if length < 0 {
+            return error("bad HTTP reply: the content-length is not a number")
+        }
+        if length > Http__max_body() {
+            return error("bad HTTP reply: the body is too large")
+        }
+        return Http__exactly(socket, length, "bad HTTP reply")
+    }
+    return Http__rest(socket)
+}
+
+/// `n` bytes of a body: a connection that ends before them cut it short.
+fn Http__exactly(socket: int, n: int, what: str) -> str! {
+    var pieces: []str = []
+    var left = n
+    for left > 0 {
+        let piece = sys.read_some(socket, left)?
+        if piece == "" {
+            return error("{what}: the connection closed in the middle of the body")
+        }
+        left -= piece.len()
+        pieces.push(piece)
+    }
+    return pieces.join("")
+}
+
+/// A body that ends with the connection.
+fn Http__rest(socket: int) -> str! {
+    var pieces: []str = []
+    var total = 0
+    for {
+        let piece = sys.read_some(socket, 65536)?
+        if piece == "" {
+            break
+        }
+        total += piece.len()
+        if total > Http__max_body() {
+            return error("bad HTTP reply: the body is too large")
+        }
+        pieces.push(piece)
+    }
+    return pieces.join("")
+}
+
+/// A chunked body, and the trailers after it, which are read and left out.
+/// `what` starts the errors.
+fn Http__chunked(socket: int, what: str) -> str! {
+    var pieces: []str = []
+    var total = 0
+    for {
+        let line = sys.read_until(socket, "\r\n", 4096)?
+        if line == "" {
+            return error("{what}: the connection closed in the middle of the body")
+        }
+        var size = -1
+        if line.ends_with("\r\n") {
+            let text = line.slice(0, line.len() - 2)
+            if !text.contains("\r") && !text.contains("\n") {
+                size = Http__hex(text.split(";")[0].trim()) ?? -1
             }
-            resp_body += sys.read_n(socket, size)?
-            sys.read_n(socket, 2)?
         }
-    } else if let cl_str = resp_headers.get("content-length") {
-        let cl = cl_str.parse_int() ?? 0
-        if cl > 0 {
-            resp_body = sys.read_n(socket, cl)?
+        if size < 0 {
+            return error("{what}: a chunk size is missing or not valid")
         }
+        if size == 0 {
+            break
+        }
+        total += size
+        if total > Http__max_body() {
+            return error("{what}: the body is too large")
+        }
+        pieces.push(Http__exactly(socket, size, what)?)
+        if Http__exactly(socket, 2, what)? != "\r\n" {
+            return error("{what}: a chunk is longer than its size")
+        }
+    }
+    var trailers = 0
+    for {
+        let line = sys.read_until(socket, "\r\n", Http__max_head())?
+        if line == "\r\n" {
+            break
+        }
+        trailers += line.len()
+        if line == "" || trailers > Http__max_head() {
+            return error("{what}: the trailers do not end")
+        }
+    }
+    return pieces.join("")
+}
+
+// --------------------------------------------------------------------- HTTP/2
+// Native RFC 9113 HTTP/2 server (h2 over TLS ALPN and h2c prior knowledge) with
+// RFC 7541 HPACK static+dynamic tables, Huffman decoding, multiplexed concurrent
+// streams, and HTTP/2 DATA streaming for `http.stream` / `http.sse`.
+
+struct H2__Header {
+    name: str
+    value: str
+}
+
+struct H2__Pending {
+    method: str
+    raw_path: str
+    headers: map[str]str
+    body: []byte
+}
+
+fn Http__h2_bytes_to_str(bs: []byte, start: int, end: int) -> str {
+    var out = ""
+    var i = start
+    for i < end {
+        out += chr(bs[i] as int)
+        i += 1
+    }
+    return out
+}
+
+fn Http__h2_str_push(dst: mut []byte, s: str) {
+    for i in 0..s.len() {
+        dst.push(s.byte(i) as byte)
+    }
+}
+
+fn Http__h2_send_frame(socket: int, write_mu: Mutex[int], ftype: int, flags: int, sid: int, payload: []byte) -> bool {
+    let plen = payload.len()
+    var frame: []byte = [
+        ((plen / 65536) % 256) as byte,
+        ((plen / 256) % 256) as byte,
+        (plen % 256) as byte,
+        (ftype % 256) as byte,
+        (flags % 256) as byte,
+        ((sid / 16777216) % 128) as byte,
+        ((sid / 65536) % 256) as byte,
+        ((sid / 256) % 256) as byte,
+        (sid % 256) as byte
+    ]
+    for b in payload {
+        frame.push(b)
+    }
+    let ok = write_mu.with(fn(guard: mut int) -> bool {
+        guard += 1
+        sys.write_bytes(socket, frame) or err { return false }
+        return true
+    })
+    return ok
+}
+
+fn Http__h2_window_update(socket: int, write_mu: Mutex[int], sid: int, inc: int) {
+    if inc <= 0 {
+        return
+    }
+    let payload: []byte = [
+        ((inc / 16777216) % 128) as byte,
+        ((inc / 65536) % 256) as byte,
+        ((inc / 256) % 256) as byte,
+        (inc % 256) as byte
+    ]
+    let _ = Http__h2_send_frame(socket, write_mu, 8, 0, sid, payload)
+}
+
+fn Http__h2_static(idx: int) -> H2__Header {
+    return match idx {
+        1 => H2__Header{ name: ":authority", value: "" }
+        2 => H2__Header{ name: ":method", value: "GET" }
+        3 => H2__Header{ name: ":method", value: "POST" }
+        4 => H2__Header{ name: ":path", value: "/" }
+        5 => H2__Header{ name: ":path", value: "/index.html" }
+        6 => H2__Header{ name: ":scheme", value: "http" }
+        7 => H2__Header{ name: ":scheme", value: "https" }
+        8 => H2__Header{ name: ":status", value: "200" }
+        9 => H2__Header{ name: ":status", value: "204" }
+        10 => H2__Header{ name: ":status", value: "206" }
+        11 => H2__Header{ name: ":status", value: "304" }
+        12 => H2__Header{ name: ":status", value: "400" }
+        13 => H2__Header{ name: ":status", value: "404" }
+        14 => H2__Header{ name: ":status", value: "500" }
+        15 => H2__Header{ name: "accept-charset", value: "" }
+        16 => H2__Header{ name: "accept-encoding", value: "gzip, deflate" }
+        17 => H2__Header{ name: "accept-language", value: "" }
+        18 => H2__Header{ name: "accept-ranges", value: "" }
+        19 => H2__Header{ name: "accept", value: "" }
+        20 => H2__Header{ name: "access-control-allow-origin", value: "" }
+        21 => H2__Header{ name: "age", value: "" }
+        22 => H2__Header{ name: "allow", value: "" }
+        23 => H2__Header{ name: "authorization", value: "" }
+        24 => H2__Header{ name: "cache-control", value: "" }
+        25 => H2__Header{ name: "content-disposition", value: "" }
+        26 => H2__Header{ name: "content-encoding", value: "" }
+        27 => H2__Header{ name: "content-language", value: "" }
+        28 => H2__Header{ name: "content-length", value: "" }
+        29 => H2__Header{ name: "content-location", value: "" }
+        30 => H2__Header{ name: "content-range", value: "" }
+        31 => H2__Header{ name: "content-type", value: "" }
+        32 => H2__Header{ name: "cookie", value: "" }
+        33 => H2__Header{ name: "date", value: "" }
+        34 => H2__Header{ name: "etag", value: "" }
+        35 => H2__Header{ name: "expect", value: "" }
+        36 => H2__Header{ name: "expires", value: "" }
+        37 => H2__Header{ name: "from", value: "" }
+        38 => H2__Header{ name: "host", value: "" }
+        39 => H2__Header{ name: "if-match", value: "" }
+        40 => H2__Header{ name: "if-modified-since", value: "" }
+        41 => H2__Header{ name: "if-none-match", value: "" }
+        42 => H2__Header{ name: "if-range", value: "" }
+        43 => H2__Header{ name: "if-unmodified-since", value: "" }
+        44 => H2__Header{ name: "last-modified", value: "" }
+        45 => H2__Header{ name: "link", value: "" }
+        46 => H2__Header{ name: "location", value: "" }
+        47 => H2__Header{ name: "max-forwards", value: "" }
+        48 => H2__Header{ name: "proxy-authenticate", value: "" }
+        49 => H2__Header{ name: "proxy-authorization", value: "" }
+        50 => H2__Header{ name: "range", value: "" }
+        51 => H2__Header{ name: "referer", value: "" }
+        52 => H2__Header{ name: "refresh", value: "" }
+        53 => H2__Header{ name: "retry-after", value: "" }
+        54 => H2__Header{ name: "server", value: "" }
+        55 => H2__Header{ name: "set-cookie", value: "" }
+        56 => H2__Header{ name: "strict-transport-security", value: "" }
+        57 => H2__Header{ name: "transfer-encoding", value: "" }
+        58 => H2__Header{ name: "user-agent", value: "" }
+        59 => H2__Header{ name: "vary", value: "" }
+        60 => H2__Header{ name: "via", value: "" }
+        61 => H2__Header{ name: "www-authenticate", value: "" }
+        _ => H2__Header{ name: "", value: "" }
+    }
+}
+
+/// RFC 7541 Appendix B Huffman code lookup for printable ASCII (and HTAB).
+/// Returns the decoded byte (0..127) or -1 if `(bits, code)` is not a complete code.
+fn Http__h2_huff_sym(bits: int, code: int) -> int {
+    if bits == 5 {
+        return match code {
+            0 => 48
+            1 => 49
+            2 => 50
+            3 => 97
+            4 => 99
+            5 => 101
+            6 => 105
+            7 => 111
+            8 => 115
+            9 => 116
+            _ => -1
+        }
+    }
+    if bits == 6 {
+        return match code {
+            20 => 32
+            21 => 37
+            22 => 45
+            23 => 46
+            24 => 47
+            25 => 51
+            26 => 52
+            27 => 53
+            28 => 54
+            29 => 55
+            30 => 56
+            31 => 57
+            32 => 61
+            33 => 65
+            34 => 95
+            35 => 98
+            36 => 100
+            37 => 102
+            38 => 103
+            39 => 104
+            40 => 108
+            41 => 109
+            42 => 110
+            43 => 112
+            44 => 114
+            45 => 117
+            _ => -1
+        }
+    }
+    if bits == 7 {
+        return match code {
+            92 => 58
+            93 => 66
+            94 => 67
+            95 => 68
+            96 => 69
+            97 => 70
+            98 => 71
+            99 => 72
+            100 => 73
+            101 => 74
+            102 => 75
+            103 => 76
+            104 => 77
+            105 => 78
+            106 => 79
+            107 => 80
+            108 => 81
+            109 => 82
+            110 => 83
+            111 => 84
+            112 => 85
+            113 => 86
+            114 => 87
+            115 => 89
+            116 => 106
+            117 => 107
+            118 => 113
+            119 => 118
+            120 => 119
+            121 => 120
+            122 => 121
+            123 => 122
+            _ => -1
+        }
+    }
+    if bits == 8 {
+        return match code {
+            248 => 38
+            249 => 42
+            250 => 44
+            251 => 59
+            252 => 88
+            253 => 90
+            _ => -1
+        }
+    }
+    if bits == 10 {
+        return match code {
+            1016 => 33
+            1017 => 34
+            1018 => 40
+            1019 => 41
+            1020 => 63
+            _ => -1
+        }
+    }
+    if bits == 11 {
+        return match code {
+            2042 => 39
+            2043 => 43
+            2044 => 124
+            _ => -1
+        }
+    }
+    if bits == 12 {
+        return match code {
+            4090 => 35
+            4091 => 62
+            _ => -1
+        }
+    }
+    if bits == 13 {
+        return match code {
+            8184 => 0
+            8185 => 36
+            8186 => 64
+            8187 => 91
+            8188 => 93
+            8189 => 126
+            _ => -1
+        }
+    }
+    if bits == 14 {
+        return match code {
+            16380 => 94
+            16381 => 125
+            _ => -1
+        }
+    }
+    if bits == 15 {
+        return match code {
+            32764 => 60
+            32765 => 96
+            32766 => 123
+            _ => -1
+        }
+    }
+    if bits == 19 && code == 524272 {
+        return 92
+    }
+    if bits == 24 && code == 16777194 {
+        return 9
+    }
+    return -1
+}
+
+fn Http__h2_pow2(n: int) -> int {
+    var r = 1
+    for i in 0..n {
+        r = r * 2
+    }
+    return r
+}
+
+fn Http__h2_has_flag(flags: int, bit: int) -> bool {
+    return (flags / bit) % 2 == 1
+}
+
+fn Http__h2_huffman_decode(bs: []byte, start: int, end: int) -> str {
+    var out = ""
+    var code = 0
+    var bits = 0
+    var i = start
+    for i < end {
+        let cur = bs[i] as int
+        var div = 128
+        for div >= 1 {
+            let b = (cur / div) % 2
+            code = code * 2 + b
+            bits += 1
+            if bits >= 5 {
+                let sym = Http__h2_huff_sym(bits, code)
+                if sym >= 0 {
+                    out += chr(sym)
+                    code = 0
+                    bits = 0
+                }
+            }
+            div = div / 2
+        }
+        i += 1
+    }
+    return out
+}
+
+fn Http__h2_read_int(bs: []byte, pos: mut int, end: int, prefix_bits: int) -> int {
+    if pos >= end {
+        return 0
+    }
+    let modv = Http__h2_pow2(prefix_bits)
+    let mask = modv - 1
+    var val = (bs[pos] as int) % modv
+    pos += 1
+    if val < mask {
+        return val
+    }
+    var mult = 1
+    for pos < end {
+        let b = bs[pos] as int
+        pos += 1
+        val += (b % 128) * mult
+        if b < 128 {
+            break
+        }
+        mult = mult * 128
+    }
+    return val
+}
+
+fn Http__h2_read_str(bs: []byte, pos: mut int, end: int) -> str {
+    if pos >= end {
+        return ""
+    }
+    let huff = (bs[pos] as int) >= 128
+    let slen = Http__h2_read_int(bs, mut pos, end, 7)
+    let send = if pos + slen <= end { pos + slen } else { end }
+    let s = if huff { Http__h2_huffman_decode(bs, pos, send) } else { Http__h2_bytes_to_str(bs, pos, send) }
+    pos = send
+    return s
+}
+
+fn Http__h2_lookup(idx: int, dyn_table: []H2__Header) -> H2__Header {
+    if idx >= 1 && idx <= 61 {
+        return Http__h2_static(idx)
+    }
+    let di = idx - 62
+    if di >= 0 && di < dyn_table.len() {
+        return dyn_table[dyn_table.len() - 1 - di].clone()
+    }
+    return H2__Header{ name: "", value: "" }
+}
+
+fn Http__h2_decode_headers(bs: []byte, start: int, end: int, dyn_table: mut []H2__Header) -> []H2__Header {
+    var out: []H2__Header = []
+    var pos = start
+    for pos < end {
+        let b = bs[pos] as int
+        if b >= 128 {
+            // Indexed Header Field (1xxxxxxx)
+            let idx = Http__h2_read_int(bs, mut pos, end, 7)
+            let h = Http__h2_lookup(idx, dyn_table)
+            if h.name != "" {
+                out.push(h)
+            }
+        } else if b >= 64 {
+            // Literal Header Field with Incremental Indexing (01xxxxxx)
+            let idx = Http__h2_read_int(bs, mut pos, end, 6)
+            let name = if idx > 0 { Http__h2_lookup(idx, dyn_table).name } else { Http__h2_read_str(bs, mut pos, end) }
+            let val = Http__h2_read_str(bs, mut pos, end)
+            let h = H2__Header{ name: name, value: val }
+            dyn_table.push(h.clone())
+            if dyn_table.len() > 256 {
+                dyn_table = dyn_table[dyn_table.len() - 256..dyn_table.len()]
+            }
+            out.push(h)
+        } else if b >= 32 {
+            // Dynamic Table Size Update (001xxxxx)
+            let _ = Http__h2_read_int(bs, mut pos, end, 5)
+        } else {
+            // Literal Header Field without Indexing / Never Indexed (0000xxxx / 0001xxxx)
+            let idx = Http__h2_read_int(bs, mut pos, end, 4)
+            let name = if idx > 0 { Http__h2_lookup(idx, dyn_table).name } else { Http__h2_read_str(bs, mut pos, end) }
+            let val = Http__h2_read_str(bs, mut pos, end)
+            out.push(H2__Header{ name: name, value: val })
+        }
+    }
+    return out
+}
+
+fn Http__h2_enc_int(dst: mut []byte, first_mask: int, prefix_bits: int, val: int) {
+    let max_p = Http__h2_pow2(prefix_bits) - 1
+    if val < max_p {
+        dst.push((first_mask + val) as byte)
+        return
+    }
+    dst.push((first_mask + max_p) as byte)
+    var rem = val - max_p
+    for rem >= 128 {
+        dst.push(((rem % 128) + 128) as byte)
+        rem = rem / 128
+    }
+    dst.push(rem as byte)
+}
+
+fn Http__h2_enc_str(dst: mut []byte, s: str) {
+    Http__h2_enc_int(mut dst, 0, 7, s.len())
+    Http__h2_str_push(mut dst, s)
+}
+
+fn Http__h2_enc_literal(dst: mut []byte, name: str, val: str) {
+    dst.push(0 as byte)
+    Http__h2_enc_str(mut dst, name)
+    Http__h2_enc_str(mut dst, val)
+}
+
+fn Http__h2_encode_response_headers(response: Response, streaming: bool) -> []byte {
+    var block: []byte = []
+    // :status
+    let sidx = match response.status {
+        200 => 8
+        204 => 9
+        206 => 10
+        304 => 11
+        400 => 12
+        404 => 13
+        500 => 14
+        _ => 0
+    }
+    if sidx > 0 {
+        block.push((128 + sidx) as byte)
     } else {
-        for {
-            let chunk = sys.read_n(socket, 4096) or err { break }
-            if chunk.len() == 0 {
-                break
-            }
-            resp_body += chunk
+        Http__h2_enc_literal(mut block, ":status", "{response.status}")
+    }
+    if response.content_type != "" && !response.headers.has("content-type") {
+        Http__h2_enc_literal(mut block, "content-type", response.content_type)
+    }
+    for k in response.headers.keys() {
+        let name = sys.lower(k)
+        let val = response.headers.get(k) ?? ""
+        if name != "" && name != "connection" && name != "transfer-encoding" && name != "content-length" {
+            Http__h2_enc_literal(mut block, name, val)
         }
     }
-    return Response{ status: status, headers: resp_headers, body: resp_body, events: none, websocket: none }
+    if !streaming {
+        Http__h2_enc_literal(mut block, "content-length", "{response.body.len()}")
+    }
+    return block
+}
+
+fn Http__h2_send_data_chunks(socket: int, write_mu: Mutex[int], sid: int, data: str, end_stream: bool) -> bool {
+    let total = data.len()
+    if total == 0 {
+        if end_stream {
+            return Http__h2_send_frame(socket, write_mu, 0, 1, sid, [])
+        }
+        return true
+    }
+    var off = 0
+    for off < total {
+        let chunk_end = if off + 16384 < total { off + 16384 } else { total }
+        var chunk: []byte = []
+        for i in off..chunk_end {
+            chunk.push(data.byte(i) as byte)
+        }
+        let is_last = chunk_end == total
+        let flags = if is_last && end_stream { 1 } else { 0 }
+        if !Http__h2_send_frame(socket, write_mu, 0, flags, sid, chunk) {
+            return false
+        }
+        off = chunk_end
+    }
+    return true
+}
+
+fn Http__h2_dispatch(socket: int, write_mu: Mutex[int], sid: int, method: str, raw_path: str, headers: own map[str]str, body_bytes: []byte, handler: own fn(Request) -> Response) {
+    var path = raw_path
+    var query: map[str]str = {}
+    if let q = raw_path.find("?") {
+        path = raw_path.slice(0, q)
+        for pair in raw_path.slice(q + 1, raw_path.len()).split("&") {
+            if pair == "" {
+                continue
+            }
+            let eq = pair.find("=") ?? pair.len()
+            let name = sys.percent_decode(pair.slice(0, eq))
+            let val = if eq < pair.len() { sys.percent_decode(pair.slice(eq + 1, pair.len())) } else { "" }
+            query.set(name, val)
+        }
+    }
+    let body = Http__h2_bytes_to_str(body_bytes, 0, body_bytes.len())
+    let req = Request{ method: method, path: path, query: query, headers: headers, body: body, socket: socket }
+    let response = handler(req)
+    let is_stream = response.chunks.is_some() || response.events.is_some()
+    let hblock = Http__h2_encode_response_headers(response, is_stream)
+    if let chunks = response.chunks {
+        if !Http__h2_send_frame(socket, write_mu, 1, 4, sid, hblock) {
+            return
+        }
+        for ch in chunks {
+            if ch.len() > 0 {
+                if !Http__h2_send_data_chunks(socket, write_mu, sid, ch, false) {
+                    return
+                }
+            }
+        }
+        let _ = Http__h2_send_frame(socket, write_mu, 0, 1, sid, [])
+        return
+    }
+    if let events = response.events {
+        if !Http__h2_send_frame(socket, write_mu, 1, 4, sid, hblock) {
+            return
+        }
+        for ev in events {
+            if !Http__h2_send_data_chunks(socket, write_mu, sid, Http__event_text(ev), false) {
+                return
+            }
+        }
+        let _ = Http__h2_send_frame(socket, write_mu, 0, 1, sid, [])
+        return
+    }
+    if response.body.len() == 0 {
+        // END_STREAM (0x1) | END_HEADERS (0x4) = 0x5
+        let _ = Http__h2_send_frame(socket, write_mu, 1, 5, sid, hblock)
+    } else {
+        if Http__h2_send_frame(socket, write_mu, 1, 4, sid, hblock) {
+            let _ = Http__h2_send_data_chunks(socket, write_mu, sid, response.body, true)
+        }
+    }
+}
+
+/// Serves a single HTTP/2 connection (h2 or h2c) with multiplexed concurrent streams.
+fn Http__h2_connection(socket: int, handler: own fn(Request) -> Response) {
+    // Verify 24-byte client connection preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    let preface = sys.read_n(socket, 24) or err { return }
+    if preface != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" {
+        return
+    }
+    let write_mu = Mutex(0)
+    // Send server SETTINGS: MAX_CONCURRENT_STREAMS=128, INITIAL_WINDOW_SIZE=65535
+    let settings_payload: []byte = [
+        0, 3, 0, 0, 0, 128,
+        0, 4, 0, 0, 255, 255
+    ]
+    if !Http__h2_send_frame(socket, write_mu, 4, 0, 0, settings_payload) {
+        return
+    }
+    var dyn_table: []H2__Header = []
+    var pending: map[int]H2__Pending = {}
+    scope {
+        for {
+            let hdr = sys.read_bytes(socket, 9) or err { break }
+            if hdr.len() < 9 {
+                break
+            }
+            let flen = (hdr[0] as int) * 65536 + (hdr[1] as int) * 256 + (hdr[2] as int)
+            let ftype = hdr[3] as int
+            let fflags = hdr[4] as int
+            let sid = ((hdr[5] as int) % 128) * 16777216 + (hdr[6] as int) * 65536 + (hdr[7] as int) * 256 + (hdr[8] as int)
+            var payload: []byte = []
+            if flen > 0 {
+                payload = sys.read_bytes(socket, flen) or err { break }
+            }
+            if ftype == 4 {
+                // SETTINGS: reply with ACK unless already ACK
+                if !Http__h2_has_flag(fflags, 1) {
+                    if !Http__h2_send_frame(socket, write_mu, 4, 1, 0, []) {
+                        break
+                    }
+                }
+            } else if ftype == 6 {
+                // PING: reply with ACK echoing 8-byte payload
+                if !Http__h2_has_flag(fflags, 1) && payload.len() == 8 {
+                    if !Http__h2_send_frame(socket, write_mu, 6, 1, 0, payload) {
+                        break
+                    }
+                }
+            } else if ftype == 7 {
+                // GOAWAY
+                break
+            } else if ftype == 3 {
+                // RST_STREAM
+                pending.remove(sid)
+            } else if ftype == 1 && sid > 0 {
+                // HEADERS
+                var off = 0
+                var hend = payload.len()
+                if Http__h2_has_flag(fflags, 8) && off < hend {
+                    let pad = payload[off] as int
+                    off += 1
+                    if pad <= hend - off {
+                        hend -= pad
+                    }
+                }
+                if Http__h2_has_flag(fflags, 32) && off + 5 <= hend {
+                    off += 5
+                }
+                var hblock: []byte = []
+                for i in off..hend {
+                    hblock.push(payload[i])
+                }
+                var end_headers = Http__h2_has_flag(fflags, 4)
+                for !end_headers {
+                    let chdr = sys.read_bytes(socket, 9) or err { break }
+                    if chdr.len() < 9 {
+                        break
+                    }
+                    let cflen = (chdr[0] as int) * 65536 + (chdr[1] as int) * 256 + (chdr[2] as int)
+                    let cflags = chdr[4] as int
+                    if cflen > 0 {
+                        let cpay = sys.read_bytes(socket, cflen) or err { break }
+                        for b in cpay {
+                            hblock.push(b)
+                        }
+                    }
+                    end_headers = Http__h2_has_flag(cflags, 4)
+                }
+                let decoded = Http__h2_decode_headers(hblock, 0, hblock.len(), mut dyn_table)
+                var method = "GET"
+                var raw_path = "/"
+                var req_headers: map[str]str = {}
+                for h in decoded {
+                    if h.name == ":method" {
+                        method = h.value
+                    } else if h.name == ":path" {
+                        raw_path = h.value
+                    } else if h.name == ":authority" {
+                        req_headers.set("host", h.value)
+                    } else if !h.name.starts_with(":") {
+                        req_headers.set(sys.lower(h.name), h.value)
+                    }
+                }
+                if Http__h2_has_flag(fflags, 1) {
+                    // END_STREAM: dispatch immediately in parallel task
+                    let wh = handler.clone()
+                    let wmu = write_mu.clone()
+                    spawn {
+                        Http__h2_dispatch(socket, wmu, sid, method, raw_path, req_headers, [], wh)
+                    }
+                } else {
+                    pending.set(sid, H2__Pending{ method: method, raw_path: raw_path, headers: req_headers, body: [] })
+                }
+            } else if ftype == 0 && sid > 0 {
+                // DATA
+                var off = 0
+                var dend = payload.len()
+                if Http__h2_has_flag(fflags, 8) && off < dend {
+                    let pad = payload[off] as int
+                    off += 1
+                    if pad <= dend - off {
+                        dend -= pad
+                    }
+                }
+                if flen > 0 {
+                    Http__h2_window_update(socket, write_mu, 0, flen)
+                    Http__h2_window_update(socket, write_mu, sid, flen)
+                }
+                if let p = pending.get(sid) {
+                    var body = p.body.clone()
+                    for i in off..dend {
+                        body.push(payload[i])
+                    }
+                    if Http__h2_has_flag(fflags, 1) {
+                        pending.remove(sid)
+                        let pm = p.method.clone()
+                        let pp = p.raw_path.clone()
+                        let ph = p.headers.clone()
+                        let wh = handler.clone()
+                        let wmu = write_mu.clone()
+                        spawn {
+                            Http__h2_dispatch(socket, wmu, sid, pm, pp, ph, body, wh)
+                        }
+                    } else {
+                        pending.set(sid, H2__Pending{ method: p.method, raw_path: p.raw_path, headers: p.headers, body: body })
+                    }
+                }
+            }
+        }
+    }
 }

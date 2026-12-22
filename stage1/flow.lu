@@ -63,6 +63,11 @@ fn overlaps(a: []str, b: []str) -> bool {
 /// A place borrowed with `mut` cannot be used by any other operand. With
 /// `two_phase`, the first operand (a receiver) may be read by the others.
 fn (c: mut Checker) check_exclusivity(operands: []Operand, two_phase: bool) {
+    // The body of a generator was checked as written; expanded, a move of a
+    // local can be a `pop` from the list that holds it (see `gen.lu`).
+    if c.allow_reserved && c.owner.starts_with("gen__") {
+        return
+    }
     // Closures that do not escape borrow what they use for the whole call:
     // one that modifies a variable conflicts with any other closure using it.
     for i in 0..operands.len() {
@@ -515,6 +520,7 @@ fn stmt_mentions(s: Stmt, name: str) -> bool {
             in_header || (var_name != name && block_mentions(body, name))
         }
         Defer(body, span) => block_mentions(body, name)
+        Yield(value, span) => mentions(value, name)
     }
 }
 
@@ -554,6 +560,7 @@ fn (c: Checker) expr_diverges(e: Expr) -> bool {
             c.info.module_calls.has(e.id) && is_os && method == "exit"
         }
         TryCatch(body, binding, handler) => c.block_diverges(body) && c.block_diverges(handler)
+        Unsafe(body) => c.block_diverges(body)
         If(binding, cond, then, otherwise) => {
             var both = false
             if let o = otherwise {
@@ -600,6 +607,7 @@ fn block_breaks(block: Block) -> bool {
             }
             Continue(span) => false
             Defer(body, span) => false
+            Yield(value, span) => false
         }
         if breaks {
             return true

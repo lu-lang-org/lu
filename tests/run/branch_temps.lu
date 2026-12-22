@@ -1,0 +1,96 @@
+// A branch whose last expression is a field or item of a temporary, read or
+// matched without being kept: nothing leaks and nothing is freed twice. An
+// `unsafe` block may also end in a jump, or hold only statements.
+struct S {
+    name: str
+    l: []str
+}
+
+fn mk(n: int) -> str {
+    return "n{n}"
+}
+
+fn ms() -> S {
+    return S{ name: mk(1), l: [mk(2)] }
+}
+
+struct O {
+    v: ?str
+}
+
+fn opt() -> O {
+    return O{ v: mk(3) }
+}
+
+fn keep(s: own str) {
+    print(s)
+}
+
+fn same(x: int) -> int {
+    unsafe {
+        return x
+    }
+}
+
+fn later() {
+    print("deferred")
+}
+
+fn main() {
+    let c = mk(0) == "n0"
+    let s = ms()
+    print(if c { ms().name } else { "" })
+    print(if c { ms().l[0] } else { "" })
+    print(if c { ms().name } else { s.name })
+    print(match c {
+        true => ms().name
+        _ => ""
+    })
+    print(unsafe { ms().name })
+    print(unsafe { ms().l[0] })
+    print(unsafe { ms() }.name)
+    let a = ms().l[0]
+    let b = if c { ms().l[0] } else { "" }
+    print(a + b)
+    keep(ms().l[0])
+    keep(unsafe { s.name })
+    match if c { s.name } else { "" } {
+        "n1" => print("if")
+        _ => print("?")
+    }
+    match unsafe { s.name } {
+        "n1" => print("unsafe")
+        _ => print("?")
+    }
+    match unsafe { ms().name } {
+        "n1" => print("temporary")
+        _ => print("?")
+    }
+    match ms().l[0] {
+        "n2" => print("item")
+        _ => print("?")
+    }
+    print(s.name)
+    // `if let` reads an optional field of a temporary.
+    if let v = opt().v {
+        print(v + "!")
+    }
+    if let _ = opt().v {
+        print("some")
+    }
+    var kept: []str = []
+    if let v = opt().v {
+        kept.push(v)
+    }
+    print(kept[0])
+    // An assignment may be all an `unsafe` statement holds.
+    var n = 0
+    unsafe { n = same(9) }
+    print(n)
+    print(same(7))
+    unsafe {
+        defer later()
+        print("in")
+    }
+    print("after")
+}

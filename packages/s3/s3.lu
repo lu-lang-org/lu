@@ -1,0 +1,90 @@
+// packages/s3: native S3 / Cloudflare R2 / MinIO client with AWS Signature Version 4
+// (`AWS4-HMAC-SHA256`) written in pure Lu over `std/http`, `std/crypto`, and `std/time`.
+
+import "std/crypto"
+import "std/http"
+import "std/time"
+import "std/url"
+
+struct S3Client {
+    endpoint: str
+    region: str
+    bucket: str
+    access_key: str
+    secret_key: str
+}
+
+/// Creates an S3-compatible client (AWS S3, Cloudflare R2, MinIO, Tigris).
+pub fn client(endpoint: str, region: str, bucket: str, access_key: str, secret_key: str) -> S3Client {
+    return S3Client{
+        endpoint: endpoint,
+        region: region,
+        bucket: bucket,
+        access_key: access_key,
+        secret_key: secret_key
+    }
+}
+
+fn format_amz_date(unix_ms: int) -> str {
+    // Converts "2026-12-22T08:10:00.000Z" -> "20261222T081000Z"
+    let iso = time.format_iso(unix_ms)
+    let y = iso.slice(0, 4)
+    let mo = iso.slice(5, 7)
+    let d = iso.slice(8, 10)
+    let hh = iso.slice(11, 13)
+    let mm = iso.slice(14, 16)
+    let ss = iso.slice(17, 19)
+    return "{y}{mo}{d}T{hh}{mm}{ss}Z"
+}
+
+/// Computes AWS Signature Version 4 headers (`Authorization`, `x-amz-date`, `x-amz-content-sha256`).
+fn (c: S3Client) sign_headers(method: str, key: str, payload: str, amz_date: str) -> []str! {
+    let parsed = url.parse(c.endpoint)?
+    let host = if parsed.port > 0 { "{parsed.host}:{parsed.port}" } else { parsed.host }
+    let date8 = amz_date.slice(0, 8)
+    let clean_key = if key.starts_with("/") { key.slice(1, key.len()) } else { key }
+    let canonical_uri = "/{c.bucket}/{clean_key}"
+    let payload_hash = crypto.sha256_hex(payload)
+    let canonical_headers = "host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    let canonical_req = "{method}\n{canonical_uri}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    let cred_scope = "{date8}/{c.region}/s3/aws4_request"
+    let cr_hash = crypto.sha256_hex(canonical_req)
+    let sts = "AWS4-HMAC-SHA256\n{amz_date}\n{cred_scope}\n{cr_hash}"
+    let sig = crypto.aws_sigv4_sign(c.secret_key, date8, c.region, "s3", sts)
+    let auth = "AWS4-HMAC-SHA256 Credential={c.access_key}/{cred_scope}, SignedHeaders={signed_headers}, Signature={sig}"
+    return [
+        "x-amz-date: {amz_date}",
+        "x-amz-content-sha256: {payload_hash}",
+        "Authorization: {auth}"
+    ]
+}
+
+fn (c: S3Client) object_url(key: str) -> str {
+    let clean_key = if key.starts_with("/") { key.slice(1, key.len()) } else { key }
+    return "{c.endpoint}/{c.bucket}/{clean_key}"
+}
+
+/// Fetches an object from S3/R2/MinIO using AWS SigV4 authentication.
+fn (c: S3Client) get_object(key: str) -> str! {
+    let amz_date = format_amz_date(time.unix_ms())
+    let headers = c.sign_headers("GET", key, "", amz_date)?
+    return http.fetch("GET", c.object_url(key), headers, "")
+}
+
+/// Uploads an object to S3/R2/MinIO using AWS SigV4 authentication.
+fn (c: S3Client) put_object(key: str, body: str, content_type: str) -> str! {
+    let amz_date = format_amz_date(time.unix_ms())
+    var headers = c.sign_headers("PUT", key, body, amz_date)?
+    if content_type != "" {
+        headers.push("Content-Type: {content_type}")
+    }
+    return http.fetch("PUT", c.object_url(key), headers, body)
+}
+
+/// Deletes an object from S3/R2/MinIO using AWS SigV4 authentication.
+fn (c: S3Client) delete_object(key: str) -> str! {
+    let amz_date = format_amz_date(time.unix_ms())
+    let headers = c.sign_headers("DELETE", key, "", amz_date)?
+    return http.fetch("DELETE", c.object_url(key), headers, "")
+}

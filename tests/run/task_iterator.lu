@@ -1,0 +1,44 @@
+// A task owns the variables it captures, so it can advance an iterator that was
+// declared outside it, or change it in another way.
+
+struct Count {
+    i: int
+}
+
+fn (c: mut Count) next() -> ?int {
+    if c.i == 3 {
+        return none
+    }
+    c.i += 1
+    return c.i
+}
+
+gen fn squares(n: int) -> int {
+    for i in 1..n {
+        yield i * i
+    }
+}
+
+fn main() {
+    var c = Count{ i: 0 }
+    let a = spawn {
+        for x in c {
+            print(x)
+        }
+        return c.i
+    }
+    print(a.join() or -1)
+
+    var s = squares(5)
+    print(s.next() ?? 0)
+    let b = spawn {
+        for x in s {
+            if x == 9 {
+                break
+            }
+            print(x)
+        }
+        return s.next() ?? 0
+    }
+    print(b.join() or -1)
+}

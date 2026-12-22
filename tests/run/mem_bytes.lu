@@ -1,0 +1,16 @@
+// js: no, the sizes are past 2^53, which JavaScript's `int` cannot hold
+// A `ByteArena` refuses a huge size or offset (SPEC §11, "Allocators") instead
+// of overflowing while it checks it.
+import "std/mem"
+
+fn main() {
+    var bytes = mem.byte_arena(32)
+    print(bytes.alloc(8) ?? -1)
+    print(bytes.alloc(9223372036854775807) ?? -99)
+    print(bytes.used())
+    print(bytes.write(9223372036854775807, [1, 2]))
+    print(bytes.write(7, [1, 2]))
+    print(bytes.alloc(24) ?? -1)
+    print(bytes.alloc(1) ?? -1)
+    print(bytes.remaining())
+}

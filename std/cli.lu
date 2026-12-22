@@ -1,0 +1,107 @@
+// std/cli: CLI argument/flag parser and `.env` loader.
+
+import "std/fs"
+
+/// Parsed CLI flags, boolean switches, and positional arguments.
+struct ParsedArgs {
+    flags: map[str]str
+    bools: map[str]bool
+    positional: []str
+}
+
+/// Parses `args` (typically `os.args()`) supporting `--key value`, `--key=value`,
+/// `-k value`, boolean switches (`--verbose`, `-v`), and `--` end-of-flags marker.
+fn cli__parse(args: []str) -> ParsedArgs {
+    var flags: map[str]str = {}
+    var bools: map[str]bool = {}
+    var pos: []str = []
+    var i = 0
+    var rest_pos = false
+    for i < args.len() {
+        let a = args[i]
+        if rest_pos {
+            pos.push(a)
+            i += 1
+            continue
+        }
+        if a == "--" {
+            rest_pos = true
+            i += 1
+            continue
+        }
+        if a.starts_with("--") && a.len() > 2 {
+            let body = a.slice(2, a.len())
+            if let eq = body.find("=") {
+                flags.set(body.slice(0, eq), body.slice(eq + 1, body.len()))
+                i += 1
+            } else if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                flags.set(body, args[i + 1])
+                i += 2
+            } else {
+                bools.set(body, true)
+                i += 1
+            }
+            continue
+        }
+        if a.starts_with("-") && a.len() == 2 {
+            let k = a.slice(1, 2)
+            if i + 1 < args.len() && !args[i + 1].starts_with("-") {
+                flags.set(k, args[i + 1])
+                i += 2
+            } else {
+                bools.set(k, true)
+                i += 1
+            }
+            continue
+        }
+        pos.push(a)
+        i += 1
+    }
+    return ParsedArgs{ flags: flags, bools: bools, positional: pos }
+}
+
+fn (a: ParsedArgs) flag(name: str, default: str) -> str {
+    return a.flags.get(name) ?? default
+}
+
+fn (a: ParsedArgs) flag_int(name: str, default: int) -> int {
+    if let v = a.flags.get(name) {
+        return v.parse_int() ?? default
+    }
+    return default
+}
+
+fn (a: ParsedArgs) has(name: str) -> bool {
+    return a.bools.has(name) || a.flags.has(name)
+}
+
+/// Parses `.env` text (`KEY=VALUE`, optional `export `, quotes, `# comments`).
+fn cli__parse_dotenv(text: str) -> map[str]str {
+    var out: map[str]str = {}
+    for raw in text.split("\n") {
+        var line = raw.trim()
+        if line == "" || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("export ") {
+            line = line.slice(7, line.len()).trim()
+        }
+        if let eq = line.find("=") {
+            let k = line.slice(0, eq).trim()
+            var v = line.slice(eq + 1, line.len()).trim()
+            if v.len() >= 2 && ((v.starts_with("\"") && v.ends_with("\"")) || (v.starts_with("'") && v.ends_with("'"))) {
+                v = v.slice(1, v.len() - 1)
+            }
+            if k != "" {
+                out.set(k, v)
+            }
+        }
+    }
+    return out
+}
+
+/// Reads and parses a `.env` file at `path`. Needs `fs.read`.
+fn cli__load_dotenv(path: str) -> map[str]str! {
+    let text = fs.read_file(path)?
+    return cli__parse_dotenv(text)
+}

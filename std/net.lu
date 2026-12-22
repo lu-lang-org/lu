@@ -1,0 +1,93 @@
+// std/net: native TCP sockets and binary framing helpers for network protocols
+// (PostgreSQL, Redis, custom RPC, etc.), written over `std/sys`.
+
+import "std/sys"
+
+/// Connects a TCP client socket to `"host:port"`. Needs `net`.
+fn net__connect(addr: str) -> int! {
+    return sys.connect(addr)
+}
+
+/// Listens for TCP connections on `"host:port"` or `":port"`. Needs `net`.
+fn net__listen(addr: str) -> int! {
+    return sys.listen(addr)
+}
+
+/// Accepts the next incoming TCP connection on `listener`. Needs `net`.
+fn net__accept(listener: int) -> int! {
+    return sys.accept(listener)
+}
+
+/// Writes UTF-8 text to `socket`. Needs `net`.
+fn net__write(socket: int, data: str) -> ! {
+    return sys.write(socket, data)
+}
+
+/// Writes raw bytes to `socket`. Needs `net`.
+fn net__write_bytes(socket: int, data: []byte) -> ! {
+    return sys.write_bytes(socket, data)
+}
+
+/// Reads exactly `n` raw bytes from `socket`. Needs `net`.
+fn net__read_bytes(socket: int, n: int) -> []byte! {
+    return sys.read_bytes(socket, n)
+}
+
+/// Reads exactly `n` bytes as `str` from `socket`. Needs `net`.
+fn net__read_n(socket: int, n: int) -> str! {
+    return sys.read_n(socket, n)
+}
+
+/// Sets the read timeout on `socket` in milliseconds (`0` disables it). Needs `net`.
+fn net__timeout(socket: int, ms: int) {
+    sys.timeout(socket, ms)
+}
+
+/// Closes `socket`.
+fn net__close(socket: int) {
+    sys.close(socket)
+}
+
+/// RFC 1321 MD5 hex digest (32 lowercase hex chars), useful for auth protocols such as PostgreSQL MD5.
+fn net__md5_hex(data: str) -> str {
+    return sys.md5_hex(data)
+}
+
+/// Computes the base64 SCRAM-SHA-256 ClientProof (RFC 7677) for PostgreSQL 14+ authentication.
+fn net__scram_sha256_proof(password: str, salt_b64: str, iterations: int, auth_msg: str) -> str {
+    return sys.scram_sha256_proof(password, salt_b64, iterations, auth_msg)
+}
+
+/// Resolves a hostname via DNS to a list of IPv4/IPv6 address strings. Needs `net`.
+fn net__resolve_host(host: str) -> []str! {
+    let raw = sys.net_resolve_host(host)?
+    if raw == "" {
+        return []
+    }
+    return raw.split("\n")
+}
+
+/// A received UDP datagram and its sender `"ip:port"`.
+struct Datagram {
+    from: str
+    data: str
+}
+
+/// Binds a UDP socket on `"host:port"` (use `"127.0.0.1:0"` for an ephemeral port). Needs `net`.
+fn net__udp_bind(addr: str) -> int! {
+    return sys.udp_bind(addr)
+}
+
+/// Sends a UDP datagram to `"host:port"`. Needs `net`.
+fn net__udp_send_to(socket: int, addr: str, data: str) -> ! {
+    return sys.udp_send_to(socket, addr, data)
+}
+
+/// Receives a UDP datagram (up to `max` bytes) and returns `Datagram{ from, data }`. Needs `net`.
+fn net__udp_recv_from(socket: int, max: int) -> Datagram! {
+    let raw = sys.udp_recv_from(socket, max)?
+    let nl = raw.find("\n") ?? 0
+    let from = raw.slice(0, nl)
+    let data = if nl + 1 <= raw.len() { raw.slice(nl + 1, raw.len()) } else { "" }
+    return Datagram{ from: from, data: data }
+}

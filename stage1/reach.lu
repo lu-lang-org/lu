@@ -65,6 +65,9 @@ fn split_dunder(name: str) -> ?[]str {
 /// A function as the user writes it: `http.serve` for `http__serve`, `max`
 /// for the instance `max__i`, `Agent.ask` for `Agent__s.ask`.
 fn shown_key(key: str) -> str {
+    if key.starts_with("gen__") {
+        return shown_gen(key)
+    }
     if let dot = key.find(".") {
         let type_name = key.slice(0, dot)
         let method = key.slice(dot + 1, key.len())
@@ -276,7 +279,7 @@ fn native_problems(program: Program, info: Info) -> []Diagnostic {
 /// runtime panics when it runs (`lu_unavailable`). WASI preview 1 has no
 /// processes and no sockets, and the HTTP client and server use sockets.
 fn wasm_unavailable(what: str) -> bool {
-    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_close"], what)
+    return contains_name(["os.run", "http.get", "http.post", "sys.listen", "sys.connect", "sys.accept", "sys.read_until", "sys.read_n", "sys.read_some", "sys.write", "sys.ws_send", "sys.ws_recv", "sys.ws_send_bytes", "sys.ws_recv_bytes", "sys.ws_close", "sys.tls_server_ctx", "sys.tls_accept", "sys.tls_connect"], what)
 }
 
 /// What a program cannot do as WebAssembly: start processes (`os.run`) and
@@ -355,6 +358,9 @@ fn (w: mut RefWalker) block(b: Block) {
             }
             Defer(body, span) => {
                 w.block(body)
+            }
+            Yield(value, span) => {
+                w.expr(value)
             }
         }
     }

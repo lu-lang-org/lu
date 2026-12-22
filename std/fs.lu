@@ -94,6 +94,11 @@ fn (f: mut File) sync() -> ! {
     return sys.file_sync(f.h, f.at)
 }
 
+/// Moves the file position (`whence`: 0 = start, 1 = current, 2 = end) and returns the new offset.
+fn (f: mut File) seek(offset: int, whence: int) -> int! {
+    return sys.file_seek(f.h, f.at, offset, whence)
+}
+
 /// Flushes and closes, and says what that found. Closing twice is fine, and every other
 /// operation on a closed file is an error. Needs no capability.
 fn (f: mut File) close() -> ! {

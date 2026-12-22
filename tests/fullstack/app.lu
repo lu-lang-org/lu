@@ -1,6 +1,7 @@
 // One program, two sides: the server (`main`) and the page (`browser`) share
 // `Count` and `Note`, and talk over JSON, server-sent events and a WebSocket.
 import "std/http"
+import "std/os"
 import "std/ui"
 
 struct Count {
@@ -16,7 +17,11 @@ struct Note {
 // ------------------------------------------------------------------ server
 
 fn main() -> ! {
-    http.serve("127.0.0.1:18960", route)?
+    http.serve(host(), route)?
+}
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18960"}"
 }
 
 fn route(req: Request) -> Response {
@@ -25,6 +30,9 @@ fn route(req: Request) -> Response {
     }
     if req.path == "/app.js" {
         return http.script()
+    }
+    if req.path == "/host" {
+        return http.text(200, host())
     }
     if req.path == "/count" {
         return http.json(Count{ text: req.body, words: req.body.split(" ").len() })
@@ -102,7 +110,7 @@ fn browser() -> ! {
                 }
             }
             Echo => {
-                let ws = http.connect_ws("ws://127.0.0.1:18960/ws")?
+                let ws = http.connect_ws("ws://{http.get("/host", [])?}/ws")?
                 ws.send("ping")?
                 state.echo = ws.receive()? ?? "closed"
                 ws.close()

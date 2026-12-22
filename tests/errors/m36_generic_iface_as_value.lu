@@ -1,0 +1,18 @@
+// error: cannot be used as a value
+
+interface Mapper {
+    fn map_val[U](f: fn(int) -> U) -> U
+}
+
+struct BoxedInt {
+    value: int
+}
+
+fn (b: BoxedInt) map_val[R](f: fn(int) -> R) -> R {
+    return f(b.value)
+}
+
+fn main() {
+    let m: Mapper = BoxedInt{ value: 1 }
+    print(m.map_val(fn(n: int) -> int { return n }))
+}

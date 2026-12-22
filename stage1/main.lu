@@ -4,7 +4,13 @@ import "std/fs"
 import "std/io"
 import "std/os"
 
-const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu test [--js|--wasm|--llvm] [--json] [-j N] [--filter text] [path ...]\n                                 run the `test fn`s of the modules (a file, a\n                                 directory, or `dir/...` for every module below it);\n                                 each test runs in its own task; --json prints one\n                                 JSON object per line; exit code 1 if a test fails\n  lu fmt [--check | --stdout] [path ...]\n                                 format `.lu` files in place (a file, a directory, or\n                                 `dir/...`); --check lists the files that would change\n                                 and exits 1; --stdout prints one file formatted\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build; `*_test.lu` files only in `lu test`.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
+const LU_VERSION = "0.50.0"
+
+const USAGE = "lu - the Lu compiler (stage1)\n\nusage:\n  lu version | --version | -V    print the Lu compiler version\n  lu run <module> [args...]      compile and run, passing the arguments\n  lu run --js <module> [args]    compile to JavaScript and run it with Node\n  lu run --wasm <module> [args]  compile to WebAssembly and run it (wasmtime or Node)\n  lu build <module> [-o out]     compile to a native binary\n  lu build --js <module> [-o out.js]\n                                 compile to JavaScript: the browser part\n  lu build --wasm <module> [-o out.wasm]\n                                 compile to WebAssembly (wasm32-wasip1)\n  lu emit-c <module> [<lu_rt.h> [<lu_rt.js>]]\n                                 print the generated C (with the runtimes,\n                                 which are embedded unless given)\n  lu emit-js <module> [<lu_rt.js>]\n                                 print the generated JavaScript\n  lu emit-ll [--shim] <module>   print the generated LLVM IR (--shim: the C file it\n                                 is linked with)\n  lu build --llvm <module> [-o out]\n  lu run --llvm <module> [args]  compile through LLVM IR (line tables for debuggers)\n  lu check [--wasm] <module>     check for errors only (--wasm: as a WebAssembly\n                                 program, which cannot start processes or use sockets)\n  lu caps <module>               list what each limited function and tool may touch\n  lu doc [--html] [-o out] <target>\n                                 generate Markdown or HTML docs for a file, dir, or `std/*`\n  lu lint [--json] <file | dir>  run static lint checks on `.lu` files\n  lu test [--js|--wasm|--llvm] [--json] [-j N] [--filter text] [path ...]\n                                 run the `test fn`s of the modules (a file, a\n                                 directory, or `dir/...` for every module below it);\n                                 each test runs in its own task; --json prints one\n                                 JSON object per line; exit code 1 if a test fails\n  lu fmt [--check | --stdout] [path ...]\n                                 format `.lu` files in place (a file, a directory, or\n                                 `dir/...`); --check lists the files that would change\n                                 and exits 1; --stdout prints one file formatted\n  lu lex <file.lu>               print the tokens of a file\n  lu parse <file.lu>             print the syntax tree of a file\n\nA module is a `.lu` file or a directory of `.lu` files. Its browser part\nstarts at `fn browser()` (or at `main` when it has none). In a directory,\n`*_wasm.lu` files are part of the program only with --wasm, and\n`*_native.lu` files in every other build; `*_test.lu` files only in `lu test`.\n\nenvironment:\n  CC               C compiler to use (default: cc)\n  LU_LLVM_CC       clang for --llvm (default: CC if it is clang, else clang)\n  LU_WASM_CC       clang with a wasm32 target, for --wasm\n  LU_WASI_SYSROOT  WASI sysroot, for --wasm"
+
+// The passes of the compiler recurse as deep as the source nests (the parser
+// refuses nesting beyond `MAX_NESTING`), far more than the default stack holds.
+const LU_MAIN_STACK_MB = 512
 
 /// Prints the usage and exits.
 fn usage() {
@@ -28,9 +34,31 @@ fn main() -> ! {
         "-h" => {
             print(USAGE)
         }
+        "version" => {
+            print("lu {LU_VERSION}")
+        }
+        "--version" => {
+            print("lu {LU_VERSION}")
+        }
+        "-V" => {
+            print("lu {LU_VERSION}")
+        }
+        "doc" => {
+            doc_command(args)?
+        }
+        "lint" => {
+            lint_command(args)?
+        }
         "init" => {
             let name = if args.len() >= 2 { args[1] } else { "app" }
-            init_lu_mod(name)?
+            init_lu_pkg(name)?
+        }
+        "pkg" => {
+            pkg_command(args)?
+        }
+        "bench" => {
+            let path = one_path(args)
+            bench_command(path)?
         }
         "lex" => {
             let path = one_path(args)
@@ -56,14 +84,9 @@ fn main() -> ! {
                 usage()
             }
             if as_json {
-                check_json_command(path, wasm)?
+                check_json_command(path, wasm)
             } else {
-                let f = front(path, wasm)?
-                let checked = compile(f)
-                check_sides(checked)
-                if wasm && checked.info.has_main() {
-                    wasm_checks(checked)
-                }
+                stop_on_errors(check_module(load_module(path, wasm, false)?, path, wasm))
             }
         }
         "lsp" => {
@@ -122,14 +145,21 @@ fn main() -> ! {
                 for cap in l.caps {
                     shown.push(show_cap(cap))
                 }
-                let what = if l.is_tool { "tool" } else { "fn" }
+                var what = if l.is_tool { "tool" } else { "fn" }
+                var name = l.name
+                if name.starts_with("gen__") {
+                    // The clause of a `gen fn f` limits its `next`: `gen f.next`.
+                    what = "gen fn"
+                    name = shown_gen(name)
+                    name = name.slice(4, name.len() - 5)
+                }
                 let caps = if shown.len() == 0 { "nothing (pure)" } else { shown.join(", ") }
                 // What a tool is for an agent: a source, a reader of private data, a way out.
                 var labels = ""
                 if let t = facts.get(l.name) {
                     labels = tool_labels(t)
                 }
-                print("{what} {l.name}: {caps}{labels}")
+                print("{what} {name}: {caps}{labels}")
             }
             for line in audit_lines(f.map, f.program, f.limited) {
                 print(line)
@@ -235,6 +265,12 @@ struct Checked {
     map: SourceMap
     program: Program
     info: Info
+    /// The errors found; when there are any, `program` and `info` are not usable.
+    diags: []Diagnostic
+    /// Whether their report ends with a count (a syntax error is reported alone).
+    count: bool
+    /// What is said before them, or instead of them: a failure of the compiler itself.
+    note: str
 }
 
 /// A parsed module, with `uses` and tools expanded.
@@ -242,6 +278,9 @@ struct Front {
     map: SourceMap
     program: Program
     limited: []Limited
+    /// As in `Checked`.
+    diags: []Diagnostic
+    count: bool
 }
 
 /// Loads and parses a module and expands `uses` (and tools). Reports the
@@ -250,22 +289,33 @@ struct Front {
 fn front(path: str, wasm: bool) -> Front! {
     // Under `lu test` the program also has its `*_test.lu` files, its tests and the runner.
     let testing = testing_mode()
-    var map = load_module(path, wasm, testing)?
+    let f = build_front(load_module(path, wasm, testing)?, path, wasm, testing)
+    if f.diags.len() > 0 {
+        report(f.map, f.diags, f.count)
+        os.exit(1)
+    }
+    return f
+}
+
+fn front_errors(map: own SourceMap, diags: own []Diagnostic, count: bool) -> Front {
+    return Front{ map: map, program: Program{}, limited: [], diags: diags, count: count }
+}
+
+/// `front` for sources that are already read: the errors are returned, not reported.
+fn build_front(sources: own SourceMap, path: str, wasm: bool, testing: bool) -> Front {
+    var map = sources
     var parsed = parse_module(map)
     if let d = parsed.error {
-        report(map, [d.clone()], false)
-        os.exit(1)
+        return front_errors(map, [d.clone()], false)
     }
     // `std/fake` and `fake.of` are for tests: every other command refuses them.
     let fake_sites_found = fake_sites(map)
     if !testing {
         if let at = fake_import(parsed.program.clone() ?? Program{}) {
-            report(map, [Diagnostic{ message: "`std/fake` is only available under `lu test`", help: "fakes are for tests: put the test in a `*_test.lu` file, which only `lu test` builds", start: at.start, end: at.end }], true)
-            os.exit(1)
+            return front_errors(map, [Diagnostic{ message: "`std/fake` is only available under `lu test`", help: "fakes are for tests: put the test in a `*_test.lu` file, which only `lu test` builds", start: at.start, end: at.end }], true)
         }
         if fake_sites_found.len() > 0 {
-            report(map, [Diagnostic{ message: "`fake` is only available under `lu test`", start: fake_sites_found[0].start, end: fake_sites_found[0].end }], true)
-            os.exit(1)
+            return front_errors(map, [Diagnostic{ message: "`fake` is only available under `lu test`", start: fake_sites_found[0].start, end: fake_sites_found[0].end }], true)
         }
     }
     // The standard modules written in Lu that the program imports (and that
@@ -281,7 +331,7 @@ fn front(path: str, wasm: bool) -> Front! {
             }
         }
         var added = false
-        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing", "std/log", "std/filepath", "std/iter", "std/fs", "std/fake"] {
+        for module in ["std/http", "std/ai", "std/ui", "std/durable", "std/budget", "std/task", "std/assert", "std/testing", "std/log", "std/filepath", "std/iter", "std/fs", "std/fake", "std/mem", "std/net", "std/crypto", "std/math", "std/regex", "std/url", "std/cli", "std/collections", "std/csv", "std/compress", "std/sqlite", "std/sync", "std/metrics"] {
             var needed = false
             for i in imports {
                 if i == module || i.starts_with("{module}/") {
@@ -312,8 +362,7 @@ fn front(path: str, wasm: bool) -> Front! {
         }
         parsed = parse_module(map)
         if let d = parsed.error {
-            report(map, [d.clone()], false)
-            os.exit(1)
+            return front_errors(map, [d.clone()], false)
         }
     }
     // The tests: `lu test` runs them from a generated `main`; every other command leaves them out.
@@ -322,20 +371,17 @@ fn front(path: str, wasm: bool) -> Front! {
     if testing {
         for t in tests {
             if t.name == "main" {
-                report(map, [Diagnostic{ message: "a test cannot be named `main`", start: t.span.start, end: t.span.end }], true)
-                os.exit(1)
+                return front_errors(map, [Diagnostic{ message: "a test cannot be named `main`", start: t.span.start, end: t.span.end }], true)
             }
         }
         // The fakes of the interfaces that `fake.of` names (SPEC §13, "Fakes").
         if fake_sites_found.len() > 0 {
             if fake_import(parsed.program.clone() ?? Program{}).is_none() {
-                report(map, [Diagnostic{ message: "`fake` is a module of the standard library: add `import \"std/fake\"`", start: fake_sites_found[0].start, end: fake_sites_found[0].end }], true)
-                os.exit(1)
+                return front_errors(map, [Diagnostic{ message: "`fake` is a module of the standard library: add `import \"std/fake\"`", start: fake_sites_found[0].start, end: fake_sites_found[0].end }], true)
             }
             let fakes = fakes_source(parsed.program.clone() ?? Program{}, fake_sites_found)
             if fakes.diags.len() > 0 {
-                report(map, fakes.diags, true)
-                os.exit(1)
+                return front_errors(map, fakes.diags.clone(), true)
             }
             map.add("<fakes>", fakes.src)
         }
@@ -343,14 +389,16 @@ fn front(path: str, wasm: bool) -> Front! {
         map.add("<tests>", runner_source(module_name(path), tests))
         parsed = parse_module(map)
         if let d = parsed.error {
-            report(map, [d.clone()], false)
-            os.exit(1)
+            return front_errors(map, [d.clone()], false)
         }
     }
     var program = parsed.program ?? Program{}
     if let d = load_user_modules(path, wasm, mut map, mut program) {
-        report(map, [d], false)
-        os.exit(1)
+        return front_errors(map, [d], false)
+    }
+    let gen_diags = lower_generators(mut map, mut program)
+    if gen_diags.len() > 0 {
+        return front_errors(map, gen_diags, true)
     }
     if !testing {
         program = without_tests(program)
@@ -362,8 +410,7 @@ fn front(path: str, wasm: bool) -> Front! {
     let generated = map.next_base()
     let tools = expand_tools(program, generated, test_names, runner_from, map.files)
     if tools.diags.len() > 0 {
-        report(map, tools.diags, true)
-        os.exit(1)
+        return front_errors(map, tools.diags.clone(), true)
     }
     var expanded = tools.program
     // The generated declarations get offsets in a file of their own, and
@@ -374,7 +421,7 @@ fn front(path: str, wasm: bool) -> Front! {
             expanded.std_from = generated
         }
     }
-    return Front{ map: map, program: expanded, limited: tools.limited }
+    return Front{ map: map, program: expanded, limited: tools.limited, diags: [], count: true }
 }
 
 /// Checks a program as written, then its generic expansion,
@@ -382,28 +429,49 @@ fn front(path: str, wasm: bool) -> Front! {
 /// The moves of the expanded program are recorded too: the C backend needs
 /// them to drop values.
 fn compile(f: own Front) -> Checked {
+    let c = build_checked(f)
+    stop_on_errors(c)
+    return c
+}
+
+/// Reports what a check found and exits, if it found anything.
+fn stop_on_errors(c: Checked) {
+    if c.diags.len() == 0 && c.note == "" {
+        return
+    }
+    if c.note != "" {
+        io.eprint(c.note)
+    }
+    if c.diags.len() > 0 {
+        report(c.map, c.diags, c.count)
+    }
+    os.exit(1)
+}
+
+fn check_errors(map: own SourceMap, diags: own []Diagnostic, count: bool, note: str) -> Checked {
+    return Checked{ map: map, program: Program{}, info: Info{}, diags: diags, count: count, note: note }
+}
+
+/// `compile`, with the errors returned instead of reported.
+fn build_checked(f: own Front) -> Checked {
     let map = f.map
     let program = f.program
     let result = check(program)
     if result.diags.len() > 0 {
-        report(map, result.diags, true)
-        os.exit(1)
+        return check_errors(map, result.diags.clone(), true, "")
     }
     let capped = check_caps(program, result.info.clone(), f.limited)
     if capped.len() > 0 {
-        report(map, capped, true)
-        os.exit(1)
+        return check_errors(map, capped, true, "")
     }
     // The tools and the agents: where untrusted data could make an agent act.
     let tainted = check_taint(program, result.info.clone(), f.limited)
     if tainted.len() > 0 {
-        report(map, tainted, true)
-        os.exit(1)
+        return check_errors(map, tainted, true, "")
     }
     let expanded = expand(program, result.info, map.next_base())
     if expanded.error != "" {
-        io.eprint(expanded.error)
-        os.exit(1)
+        return check_errors(map, [], true, expanded.error)
     }
     let again = check_expanded(expanded.program, expanded.hints)
     if again.diags.len() > 0 {
@@ -431,24 +499,19 @@ fn compile(f: own Front) -> Checked {
             }
         }
         if reported == again.diags.len() {
-            report(map, found, true)
-            os.exit(1)
+            return check_errors(map, found, true, "")
         }
-        io.eprint("internal error: the expansion of generics produced invalid code (this is a lu bug)")
-        report(map, again.diags, true)
-        os.exit(1)
+        return check_errors(map, again.diags.clone(), true, "internal error: the expansion of generics produced invalid code (this is a lu bug)")
     }
     var info = again.info
     // The program was checked, so this finds nothing unless the pass over
     // the expansion disagrees with the one over the generic program.
     let recorded = record_moves(expanded.program, info.clone())
     if recorded.diags.len() > 0 {
-        io.eprint("internal error: the ownership pass rejected the expansion of generics (this is a lu bug)")
-        report(map, recorded.diags, true)
-        os.exit(1)
+        return check_errors(map, recorded.diags.clone(), true, "internal error: the ownership pass rejected the expansion of generics (this is a lu bug)")
     }
     info.moves = recorded.moves
-    return Checked{ map: map, program: expanded.program, info: info }
+    return Checked{ map: map, program: expanded.program, info: info, diags: [], count: true, note: "" }
 }
 
 /// `text` with the names of the expansion as the program writes them. An
@@ -485,18 +548,36 @@ fn instantiation_of(origins: map[str]Origin, d: Diagnostic) -> ?Origin {
     return origins.get(d.owner)
 }
 
-/// What `lu check` does after checking: what each side cannot do. A
-/// program with a `main` is checked as native code (and its browser part, if
-/// any, as JavaScript); one with only `browser` as JavaScript.
-fn check_sides(c: Checked) {
-    if c.info.has_main() {
-        native_checks(c)
-        if c.info.fns.has("browser") {
-            browser_js(c, "")
-        }
-    } else {
-        browser_js(c, "")
+/// Everything `lu check` reports for the module in `sources`, loaded from `path`,
+/// without ending the program: `lu check`, `lu check --json` and `lu lsp` use it.
+fn check_module(sources: own SourceMap, path: str, wasm: bool) -> Checked {
+    let f = build_front(sources, path, wasm, false)
+    if f.diags.len() > 0 {
+        return check_errors(f.map.clone(), f.diags.clone(), f.count, "")
     }
+    var c = build_checked(f)
+    if c.diags.len() == 0 && c.note == "" {
+        var problems = side_problems(c)
+        if problems.len() == 0 && wasm && c.info.has_main() {
+            problems = wasm_problems(c.program, c.info.clone())
+        }
+        c.diags = problems
+    }
+    return c
+}
+
+/// What each side cannot do. A program with a `main` is checked as native code
+/// (and its browser part, if any, as JavaScript); one with only `browser` as
+/// JavaScript.
+fn side_problems(c: Checked) -> []Diagnostic {
+    if c.info.has_main() {
+        let native = native_problems(c.program, c.info.clone())
+        if native.len() > 0 || !c.info.fns.has("browser") {
+            return native
+        }
+    }
+    let browser = browser_code(c, "")
+    return browser.problems.clone()
 }
 
 /// What the native side cannot do. Reports the errors and exits if there are any.
@@ -527,6 +608,13 @@ fn test_runtime(runtime: str) -> str {
     return runtime
 }
 
+/// Whether a panic in a task unwinds even in a program that spawns none:
+/// `LU_UNWIND=1` asks for it (see `unwind.lu`), and the runner of `lu test`
+/// joins tasks also when the module has no tests to spawn.
+fn force_unwind() -> bool {
+    return testing_mode() || (os.env("LU_UNWIND") ?? "") == "1"
+}
+
 /// The native side as C, with the browser part inside for `http.script()`.
 /// `runtime` is the text of `lu_rt.h` and `js_runtime` that of `lu_rt.js`.
 fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
@@ -539,8 +627,7 @@ fn native_c(c: Checked, runtime: str, js_runtime: str) -> str {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    // `LU_UNWIND=1` makes a panic in a task unwind in any program (see `unwind.lu`).
-    return generate_c(c.program, c.info.clone(), c.map, test_runtime(runtime), script, (os.env("LU_UNWIND") ?? "") == "1")
+    return generate_c(c.program, c.info.clone(), c.map, test_runtime(runtime), script, force_unwind())
 }
 
 /// The native side as LLVM IR and the C file it is linked with (`--llvm`).
@@ -555,7 +642,7 @@ fn native_ll(c: Checked, runtime: str, js_runtime: str, dir: str) -> LlOut {
     if c.info.fns.has("browser") {
         script = browser_js(c, js_runtime)
     }
-    let out = generate_ll(c.program, c.info.clone(), c.map, test_runtime(runtime), script, dir, (os.env("LU_UNWIND") ?? "") == "1")
+    let out = generate_ll(c.program, c.info.clone(), c.map, test_runtime(runtime), script, dir, force_unwind())
     if out.error != "" {
         io.eprint("error: the LLVM backend does not support {out.error} yet")
         os.exit(1)
@@ -577,10 +664,25 @@ fn entry_fn(info: Info, name: str) -> ?str {
     return none
 }
 
+/// The browser part of a program as JavaScript, or what stops it from being one.
+struct BrowserCode {
+    code: str
+    problems: []Diagnostic
+}
+
 /// The browser part of a program as JavaScript: from `browser`, or from
 /// `main` when there is none. Reports what the browser cannot do and exits if
 /// there is any.
 fn browser_js(c: Checked, runtime: str) -> str {
+    let browser = browser_code(c, runtime)
+    if browser.problems.len() > 0 {
+        report(c.map, browser.problems, true)
+        os.exit(1)
+    }
+    return browser.code
+}
+
+fn browser_code(c: Checked, runtime: str) -> BrowserCode {
     let entry = entry_fn(c.info, "browser") ?? entry_fn(c.info, "main") ?? "main"
     let r = reach(c.program, c.info, entry, js_overrides())
     // A value with a `drop` method dies where the browser part holds it, and
@@ -589,18 +691,21 @@ fn browser_js(c: Checked, runtime: str) -> str {
     for key in r.order {
         if key.ends_with(".drop") && c.info.methods.has(key) {
             if let site = r.call_into(key, c.program.std_from) {
+                if key.starts_with("gen__") {
+                    dropping.push(Diagnostic{ message: "this generator has a `defer` pending at a `yield`, which the browser cannot run if it is dropped", help: "JavaScript has no deterministic destruction: `yield` outside the block of the `defer`", start: site.span.start, end: site.span.end })
+                    continue
+                }
                 let shown = shown_key(key)
                 dropping.push(Diagnostic{ message: "`{shown.slice(0, shown.len() - 5)}` has a `drop` method, which the browser cannot run", help: "JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches", start: site.span.start, end: site.span.end })
             }
         }
     }
     if dropping.len() > 0 {
-        report(c.map, dropping, true)
-        os.exit(1)
+        return BrowserCode{ code: "", problems: dropping }
     }
     let result = generate_js(c.program, c.info, c.map, r, entry, runtime)
     if result.errors.len() == 0 {
-        return result.code
+        return BrowserCode{ code: result.code, problems: [] }
     }
     var seen: map[str]bool = {}
     var diags: []Diagnostic = []
@@ -629,9 +734,7 @@ fn browser_js(c: Checked, runtime: str) -> str {
             diags.push(Diagnostic{ message: message, help: hint, start: span.start, end: span.end })
         }
     }
-    report(c.map, diags, true)
-    os.exit(1)
-    return ""
+    return BrowserCode{ code: "", problems: diags }
 }
 
 /// Prints diagnostics: the message, where it is, and a hint.

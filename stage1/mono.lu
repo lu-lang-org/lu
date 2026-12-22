@@ -114,12 +114,24 @@ struct Mono {
     /// The next offset for the declarations the expansion writes (after every
     /// file of the program, so no other declaration has it).
     next_offset: int
+    /// The bodies of the generators, by the name of their `gen fn` (see `gen.lu`).
+    gens: map[str]FnDecl
+    /// The generator being written, if any.
+    gen: GenCtx
+    /// What the bodies of the generators move, by expression or `yield`, and
+    /// the variables (by where they are declared) moved somewhere, and those
+    /// that may be moved already at some `yield`.
+    facts: map[int]MoveSite
+    moved: map[int]bool
+    moved_at_yield: map[int]bool
+    /// What a generator does that cannot be written.
+    gen_diags: []Diagnostic
 }
 
-/// `offset_base` is where the offsets of the declarations the expansion writes
-/// start: past every file of the program.
-fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
+/// The expansion before it starts, with the generic declarations of `program`.
+fn new_mono(program: Program, info: own Info, offset_base: int) -> Mono {
     var m = Mono{ info: info, next_offset: offset_base }
+    m.gen_facts(program)
     for item in program.items {
         match item {
             Fn(f) => {
@@ -148,6 +160,9 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
     for item in program.items {
         match item {
             Fn(f) => {
+                if f.is_gen {
+                    continue
+                }
                 if let recv = f.receiver {
                     match recv.ty.kind {
                         App(name, args) => {
@@ -170,12 +185,26 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
             _ => {}
         }
     }
+    return m
+}
+
+/// `offset_base` is where the offsets of the declarations the expansion writes
+/// start: past every file of the program.
+fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
+    var m = new_mono(program, info, offset_base)
 
     // Everything that is not generic is kept, with its uses rewritten.
     let env: map[str]Ty = {}
     for item in program.items {
         match item {
             Fn(f) => {
+                if f.is_gen {
+                    continue
+                }
+                if f.receiver.is_none() && f.type_params.len() == 0 && m.gens.has(f.name) {
+                    m.gen_instance(f.name, [])
+                    continue
+                }
                 var generic = f.type_params.len() > 0
                 if let recv = f.receiver {
                     match recv.ty.kind {
@@ -191,7 +220,8 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
                 }
             }
             Struct(s) => {
-                if s.type_params.len() == 0 {
+                // The type of a generator is written with it.
+                if s.type_params.len() == 0 && !s.name.starts_with("gen__") {
                     let kept = m.struct_decl(s, env, s.name)
                     m.items.push(Item.Struct(kept))
                 }
@@ -248,7 +278,7 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
     if m.runaway != "" {
         return Expanded{ program: Program{}, error: m.runaway }
     }
-    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }, hints: m.hints, origins: m.origins.clone(), names: instance_names(m.queue) }
+    return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone(), dep_allows: program.dep_allows.clone(), fn_dep: program.fn_dep.clone(), method_type_args: program.method_type_args.clone() }, hints: m.hints, origins: m.origins.clone(), names: instance_names(m.queue) }
 }
 
 /// What `from` asked for (the requests from `queued` on) without a call to
@@ -433,6 +463,14 @@ fn (m: mut Mono) request(name: str, args: []Ty, is_fn: bool) -> str {
 }
 
 fn (m: mut Mono) instantiate(r: Request) {
+    if r.kind == "fn" && m.gens.has(r.name) {
+        m.gen_instance(r.name, r.args)
+        return
+    }
+    if r.kind == "type" && r.name.starts_with("gen__") {
+        m.gen_instance(r.name.slice(5, r.name.len()), r.args)
+        return
+    }
     if r.kind == "fn" {
         if let f = m.generic_fns.get(r.name) {
             let env = param_map(type_param_names(f.type_params), r.args)
@@ -814,7 +852,7 @@ fn (m: mut Mono) interface_decl(i: InterfaceDecl, env: map[str]Ty, name: str) ->
         if let t = im.ret {
             ret = m.type_expr(t, env)
         }
-        methods.push(InterfaceMethod{ name: im.name, span: im.span, mode: im.mode, params: params, ret: ret })
+        methods.push(InterfaceMethod{ name: im.name, span: im.span, mode: im.mode, type_params: im.type_params.clone(), params: params, ret: ret })
     }
     return InterfaceDecl{ name: name, name_span: i.name_span, methods: methods }
 }
@@ -834,11 +872,24 @@ fn (m: mut Mono) enum_decl(e: EnumDecl, env: map[str]Ty, name: str) -> EnumDecl 
 // -------------------------------------------------------------- statements
 
 fn (m: mut Mono) block(b: Block, env: map[str]Ty) -> Block {
+    let mark = m.gen_mark()
     var stmts: []Stmt = []
     for s in b.stmts {
         stmts.push(m.stmt(s, env))
     }
+    m.gen_reset(mark)
     return Block{ stmts: stmts, span: b.span }
+}
+
+/// A block where `names` are declared.
+fn (m: mut Mono) block_with(names: []Binding, b: Block, env: map[str]Ty) -> Block {
+    let mark = m.gen_mark()
+    for n in names {
+        m.gen_hide(n.name)
+    }
+    let body = m.block(b, env)
+    m.gen_reset(mark)
+    return body
 }
 
 fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
@@ -848,15 +899,29 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
             if let x = ty {
                 t = m.type_expr(x, env)
             }
-            Stmt.Let(name, name_span, mutable, t, m.expr(value, env))
+            let v = m.expr(value, env)
+            m.gen_hide(name)
+            Stmt.Let(name, name_span, mutable, t, v)
         }
-        LetTuple(names, mutable, value) => Stmt.LetTuple(names.clone(), mutable, m.expr(value, env))
+        LetTuple(names, mutable, value) => {
+            let v = m.expr(value, env)
+            for n in names {
+                m.gen_hide(n.name)
+            }
+            Stmt.LetTuple(names.clone(), mutable, v)
+        }
         Assign(target, op, value) => {
+            if let set = m.gen_assign(target, op, value, env) {
+                return set
+            }
             let t = m.expr(target, env)
             Stmt.Assign(t, op, m.expr(value, env))
         }
         Expr(e) => Stmt.Expr(m.expr(e, env))
         Return(value, span) => {
+            if m.gen.on && m.gen.nested == 0 {
+                return m.gen_return(span)
+            }
             var v: ?Expr = none
             if let x = value {
                 v = m.expr(x, env)
@@ -878,19 +943,25 @@ fn (m: mut Mono) stmt(s: Stmt, env: map[str]Ty) -> Stmt {
             if let loop = lowered {
                 loop
             } else {
+                var names: []Binding = []
                 let k = match kind {
                     Infinite => ForKind.Infinite
                     Cond(cond) => ForKind.Cond(m.expr(cond, env))
                     Range(name, name_span, start, end) => {
+                        names.push(Binding{ name: name, span: name_span })
                         let a = m.expr(start, env)
                         ForKind.Range(name, name_span, a, m.expr(end, env))
                     }
-                    Each(name, name_span, owned, mutable, iter) => ForKind.Each(name, name_span, owned, mutable, m.expr(iter, env))
+                    Each(name, name_span, owned, mutable, iter) => {
+                        names.push(Binding{ name: name, span: name_span })
+                        ForKind.Each(name, name_span, owned, mutable, m.expr(iter, env))
+                    }
                 }
-                Stmt.For(k, m.block(body, env))
+                Stmt.For(k, m.block_with(names, body, env))
             }
         }
         Defer(body, span) => Stmt.Defer(m.block(body, env), span)
+        Yield(value, span) => Stmt.Yield(m.expr(value, env), span)
     }
 }
 
@@ -939,7 +1010,7 @@ fn (m: mut Mono) iter_loop(name: str, name_span: Span, owned: bool, iter: Expr, 
         target = m.ident(var_name, span)
     }
     let call = m.make(ExprKind.MethodCall(target, "next", span, []), span)
-    let then = m.block(body, env)
+    let then = m.block_with([Binding{ name: name, span: name_span }], body, env)
     let step = m.make(ExprKind.If(Binding{ name: name, span: name_span }, call, then, Else.Block(Block{ stmts: [Stmt.Break(span)], span: span })), span)
     let each = Stmt.For(ForKind.Infinite, Block{ stmts: [Stmt.Expr(step)], span: body.span })
     if !held {
@@ -966,13 +1037,24 @@ fn (m: mut Mono) own_method_call(e: Expr, receiver: Expr, method: str, args: []A
     if !m.own_methods.has("{tn}.{method}") {
         return none
     }
-    let targs = m.args_of(e.id, env)
-    let name = m.request_own_method(tn, method, targs)
-    m.note_origin(name, instance_label("{show(t)}.{method}", targs), e.span)
+    var targs = m.args_of(e.id, env)
     var mut_recv = false
     if let sig = m.info.method(tn, method) {
         mut_recv = sig.recv_mode == Mode.Mut
+        let recv_args = type_args(t)
+        if targs.len() < sig.type_params.len() && recv_args.len() + targs.len() == sig.type_params.len() {
+            var full: []Ty = []
+            for a in recv_args {
+                full.push(a.clone())
+            }
+            for a in targs {
+                full.push(a.clone())
+            }
+            targs = full
+        }
     }
+    let name = m.request_own_method(tn, method, targs)
+    m.note_origin(name, instance_label("{show(t)}.{method}", targs), e.span)
     var call_args: []Arg = [Arg{ mut_mark: mut_recv, e: m.expr(receiver, env) }]
     for a in m.args(args, env) {
         call_args.push(a.clone())
@@ -1159,7 +1241,7 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
         Duration(ms) => ExprKind.Duration(ms)
         Bool(b) => ExprKind.Bool(b)
         None => ExprKind.None
-        Ident(n) => ExprKind.Ident(n)
+        Ident(n) => m.gen_ident(e, n, env)
         TypePath(n, args) => ExprKind.TypePath(n, args.clone())
         Str(segments) => {
             var out: []StrSegment = []
@@ -1209,6 +1291,9 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
         Call(callee, callee_span, type_args, args) => {
             let generic = m.generic_fns.has(callee) && !m.info.fn_calls.has(e.id)
             var callee_name = callee
+            if m.info.fn_calls.has(e.id) {
+                callee_name = m.gen_callee(callee, callee_span)
+            }
             if generic {
                 let targs = m.args_of(e.id, env)
                 callee_name = m.request(callee, targs, true)
@@ -1226,6 +1311,7 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             if is_variant {
                 ExprKind.Field(m.variant_base(e, base, env), field, span)
             } else {
+                m.gen_check_part(e, env)
                 ExprKind.Field(m.expr(base, env), field, span)
             }
         }
@@ -1272,8 +1358,15 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             ExprKind.StructLit(concrete, [], out)
         }
         If(binding, cond, then, otherwise) => {
-            let c = m.expr(cond, env)
-            let t = m.block(then, env)
+            var names: []Binding = []
+            var c = m.make(ExprKind.None, cond.span)
+            if let b = binding {
+                names.push(b)
+                c = m.gen_scrutinee_if(b, cond, then, otherwise, env)
+            } else {
+                c = m.expr(cond, env)
+            }
+            let t = m.block_with(names, then, env)
             var o: ?Else = none
             if let other = otherwise {
                 o = match other {
@@ -1284,13 +1377,18 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             ExprKind.If(binding, c, t, o)
         }
         Match(scrutinee, arms) => {
-            let s = m.expr(scrutinee, env)
+            let s = m.gen_scrutinee_match(scrutinee, arms, env)
             var out: []Arm = []
             for arm in arms {
+                let mark = m.gen_mark()
+                for b in pattern_bindings(arm.pattern) {
+                    m.gen_hide(b.name)
+                }
                 let body = match arm.body {
                     Expr(x) => ArmBody.Expr(m.expr(x, env))
                     Block(b) => ArmBody.Block(m.block(b, env))
                 }
+                m.gen_reset(mark)
                 out.push(Arm{ pattern: arm.pattern.clone(), body: body })
             }
             ExprKind.Match(s, out)
@@ -1309,13 +1407,19 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             let v = m.expr(value, env)
             let h = match handler {
                 Value(x) => OrHandler.Value(m.expr(x, env))
-                Block(b) => OrHandler.Block(m.block(b, env))
+                Block(b) => {
+                    var names: []Binding = []
+                    if let n = binding {
+                        names.push(n)
+                    }
+                    OrHandler.Block(m.block_with(names, b, env))
+                }
             }
             ExprKind.Or(v, binding, h)
         }
         TryCatch(body, binding, handler) => {
             let b = m.block(body, env)
-            ExprKind.TryCatch(b, binding, m.block(handler, env))
+            ExprKind.TryCatch(b, binding, m.block_with([binding], handler, env))
         }
         Closure(closure) => {
             var params: []ClosureParam = []
@@ -1334,13 +1438,11 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
             if let x = closure.ret {
                 ret = m.type_expr(x, env)
             }
-            ExprKind.Closure(Closure{ params: params, escapes: escapes, ret: ret, body: m.block(closure.body, env) })
+            m.gen_closure(e, closure, false, escapes, params, ret, env)
         }
         // The expansion keeps whether the closure escapes, as decided for the
         // generic code (a `T` parameter may become a function type).
-        Spawn(closure) => {
-            ExprKind.Spawn(Closure{ params: [], escapes: true, ret: none, body: m.block(closure.body, env) })
-        }
+        Spawn(closure) => m.gen_closure(e, closure, true, true, [], none, env)
         ChanNew(item, cap) => {
             let item_ty = m.type_expr(item, env)
             var c: ?Expr = none
@@ -1367,15 +1469,30 @@ fn (m: mut Mono) expr(e: Expr, env: map[str]Ty) -> Expr {
                     }
                     After(ms) => SelectKind.After(m.expr(ms, env))
                 }
+                let mark = m.gen_mark()
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        if let b = binding {
+                            m.gen_hide(b.name)
+                        }
+                    }
+                    _ => {}
+                }
                 let body = match arm.body {
                     Expr(x) => ArmBody.Expr(m.expr(x, env))
                     Block(b) => ArmBody.Block(m.block(b, env))
                 }
+                m.gen_reset(mark)
                 out.push(SelectArm{ kind: kind, body: body, span: arm.span })
             }
             ExprKind.Select(out)
         }
     }
+    return m.finish(e, kind, env)
+}
+
+/// The expression `e` becomes, with what the checker decided for `e`.
+fn (m: mut Mono) finish(e: Expr, kind: own ExprKind, env: map[str]Ty) -> Expr {
     let id = m.fresh_id()
     if let c = m.info.coercions.get(e.id) {
         m.hints.coercions.set(id, coercion_kind(c))

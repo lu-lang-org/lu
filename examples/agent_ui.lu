@@ -7,6 +7,7 @@
 import "std/ai"
 import "std/ai/mock"
 import "std/http"
+import "std/os"
 import "std/ui"
 
 /// Deletes a file (here, it only pretends to).
@@ -32,7 +33,7 @@ fn agent(approvals: Approvals) -> Agent[str] {
 
 fn main() -> ! {
     let approvals = ai.approvals()
-    http.serve("127.0.0.1:18961", fn(req: Request) -> Response { return route(req, approvals) })?
+    http.serve("127.0.0.1:{os.env("PORT") ?? "18961"}", fn(req: Request) -> Response { return route(req, approvals) })?
 }
 
 fn route(req: Request, approvals: Approvals) -> Response {

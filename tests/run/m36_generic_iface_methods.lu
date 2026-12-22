@@ -1,0 +1,22 @@
+interface Mapper {
+    fn map_val[U](f: fn(int) -> U) -> U
+}
+
+struct BoxedInt {
+    value: int
+}
+
+fn (b: BoxedInt) map_val[R](f: fn(int) -> R) -> R {
+    return f(b.value)
+}
+
+fn apply_twice[T: Mapper](x: T) -> str {
+    let doubled = x.map_val(fn(n: int) -> int { return n * 2 })
+    let label = x.map_val(fn(n: int) -> str { return "val={n}" })
+    return "{label} ({doubled})"
+}
+
+fn main() {
+    let b = BoxedInt{ value: 21 }
+    print(apply_twice(b))
+}

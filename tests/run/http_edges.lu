@@ -1,9 +1,15 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
+// env: PORT=$PORT
 // Edge cases of the HTTP server: event text that looks like a field, every
 // kind of line break in an event, and a WebSocket used after it is closed.
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18933"}"
+}
 
 fn handle(req: Request) -> Response {
     if req.path == "/events" {
@@ -30,11 +36,11 @@ fn handle(req: Request) -> Response {
 
 fn main() -> ! {
     spawn {
-        http.serve("127.0.0.1:18933", handle) or err { print("serve failed: {err.message()}") }
+        http.serve(host(), handle) or err { print("serve failed: {err.message()}") }
     }
     time.sleep(100)
-    print(http.get("http://127.0.0.1:18933/events", [])?)
-    let ws = http.connect_ws("ws://127.0.0.1:18933/ws")?
+    print(http.get("http://{host()}/events", [])?)
+    let ws = http.connect_ws("ws://{host()}/ws")?
     ws.send("hi")?
     time.sleep(100)
     print("client receive: {ws.receive()? ?? "none"}")

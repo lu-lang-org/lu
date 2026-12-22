@@ -28,27 +28,7 @@ fn diag_code(d: Diagnostic) -> str {
     return "E0900"
 }
 
-fn json_esc(s: str) -> str {
-    var out = ""
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == 34 {
-            out += "\\\""
-        } else if b == 92 {
-            out += "\\\\"
-        } else if b == 10 {
-            out += "\\n"
-        } else if b == 13 {
-            out += "\\r"
-        } else if b == 9 {
-            out += "\\t"
-        } else {
-            out += s.slice(i, i + 1)
-        }
-    }
-    return out
-}
-
+/// 1-based line and column of a byte offset; columns count characters.
 fn line_col_pair(src: str, offset: int) -> (int, int) {
     var line = 1
     var col = 1
@@ -71,79 +51,182 @@ fn line_col_pair(src: str, offset: int) -> (int, int) {
     return (line, col)
 }
 
+/// The errors of a check as they are shown: with their hints, and with a failure of the
+/// compiler itself as one more.
+fn shown_diags(c: Checked) -> []Diagnostic {
+    var out: []Diagnostic = []
+    for d in c.diags {
+        out.push(assertion_help(c.map, d))
+    }
+    if c.note != "" {
+        out.push(Diagnostic{ message: c.note, start: 0, end: 0 })
+    }
+    return out
+}
+
+fn json_diag(d: Diagnostic, path: str, start: (int, int), end: (int, int), help: ?str) -> str {
+    var obj = "\{\"code\":\"{diag_code(d)}\",\"severity\":\"error\",\"file\":{json_text(path)},\"line\":{start.0},\"col\":{start.1},\"end_line\":{end.0},\"end_col\":{end.1},\"message\":{json_text(d.message)}"
+    if let h = help {
+        obj += ",\"help\":{json_text(h)}"
+    }
+    return obj + "\}"
+}
+
 fn format_diags_json(map: SourceMap, diags: []Diagnostic) -> str {
     var items: []str = []
     for d in diags {
         let i = map.file_index(d.start)
         let f = map.files[i].clone()
-        let (sl, sc) = line_col_pair(f.src, d.start - f.base)
-        let (el, ec) = line_col_pair(f.src, d.end - f.base)
-        let code = diag_code(d)
-        var obj = "\{\"code\":\"{code}\",\"severity\":\"error\",\"file\":\"{json_esc(f.path)}\",\"line\":{sl},\"col\":{sc},\"end_line\":{el},\"end_col\":{ec},\"message\":\"{json_esc(d.message)}\""
+        var help: ?str = none
         if let h = d.help {
-            obj += ",\"help\":\"{json_esc(with_source(f, d, h))}\""
+            help = with_source(f, d, h)
         }
-        obj += "\}"
-        items.push(obj)
+        items.push(json_diag(d, f.path, line_col_pair(f.src, d.start - f.base), line_col_pair(f.src, d.end - f.base), help))
     }
     return "[{items.join(",")}]"
 }
 
-fn check_json_command(path: str, wasm: bool) -> ! {
-    var map = load_module(path, wasm, false)?
-    var parsed = parse_module(map)
-    if let d = parsed.error {
-        print(format_diags_json(map, [d.clone()]))
+/// `lu check --json`: the checks and the exit code of `lu check`.
+fn check_json_command(path: str, wasm: bool) {
+    let sources = load_module(path, wasm, false) or err {
+        let d = Diagnostic{ message: err.message(), start: 0, end: 0 }
+        print("[{json_diag(d, path, (1, 1), (1, 1), none)}]")
+        os.exit(1)
+        return
+    }
+    let c = check_module(sources, path, wasm)
+    let diags = shown_diags(c)
+    print(format_diags_json(c.map, diags))
+    if diags.len() > 0 {
         os.exit(1)
     }
-    var program = parsed.program ?? Program{}
-    if let md = load_user_modules(path, wasm, mut map, mut program) {
-        print(format_diags_json(map, [md]))
-        os.exit(1)
-    }
-    let generated = map.next_base()
-    let tools = expand_tools(program, generated, [], 9223372036854775807, map.files)
-    if tools.diags.len() > 0 {
-        print(format_diags_json(map, tools.diags))
-        os.exit(1)
-    }
-    var expanded_prog = tools.program
-    if tools.used > 0 {
-        map.add("<generated>", " ".repeat(tools.used))
-        if expanded_prog.std_from > generated {
-            expanded_prog.std_from = generated
-        }
-    }
-    let result = check(expanded_prog)
-    if result.diags.len() > 0 {
-        print(format_diags_json(map, result.diags))
-        os.exit(1)
-    }
-    let capped = check_caps(expanded_prog, result.info.clone(), tools.limited)
-    if capped.len() > 0 {
-        print(format_diags_json(map, capped))
-        os.exit(1)
-    }
-    print("[]")
 }
 
 // ------------------------------------------------------------ LSP server
 
-struct LspDoc {
+struct LspDocument {
     uri: str
-    path: str
-    src: str
+    text: ?str
 }
 
-fn uri_to_path(uri: str) -> str {
-    if uri.starts_with("file://") {
-        return uri.slice(7, uri.len())
+struct LspPosition {
+    line: int
+    character: int
+}
+
+struct LspChange {
+    text: str
+}
+
+struct LspParams {
+    textDocument: ?LspDocument
+    position: ?LspPosition
+    contentChanges: []LspChange
+}
+
+struct LspMessage {
+    /// A number or a string, sent back as it came; a notification has none.
+    id: ?Json
+    method: ?str
+    /// Decoded apart: parameters of an unexpected shape must not lose the `id`.
+    params: ?Json
+}
+
+fn hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 {
+        return b - 48
     }
-    return uri
+    if b >= 97 && b <= 102 {
+        return b - 87
+    }
+    if b >= 65 && b <= 70 {
+        return b - 55
+    }
+    return -1
+}
+
+/// The path of a `file://` URI, percent-decoded.
+fn uri_to_path(uri: str) -> str {
+    var rest = uri
+    if uri.starts_with("file://") {
+        rest = uri.slice(7, uri.len())
+    }
+    var out: []byte = []
+    var i = 0
+    for i < rest.len() {
+        var b = rest.byte(i)
+        if b == 37 && i + 2 < rest.len() {
+            let high = hex_value(rest.byte(i + 1))
+            let low = hex_value(rest.byte(i + 2))
+            if high >= 0 && low >= 0 {
+                b = high * 16 + low
+                i += 2
+            }
+        }
+        out.push(b as byte)
+        i += 1
+    }
+    return out.to_str() or rest
+}
+
+/// How many UTF-16 code units the character that starts with `b` takes: LSP counts
+/// columns in them. A continuation byte takes none.
+fn utf16_units(b: int) -> int {
+    if b >= 128 && b < 192 {
+        return 0
+    }
+    return if b >= 240 { 2 } else { 1 }
+}
+
+/// The LSP position (line and UTF-16 column, both from 0) of a byte offset.
+fn lsp_position(src: str, offset: int) -> str {
+    var line = 0
+    var col = 0
+    var end = offset
+    if end < 0 {
+        end = 0
+    }
+    if end > src.len() {
+        end = src.len()
+    }
+    for i in 0..end {
+        let b = src.byte(i)
+        if b == 10 {
+            line += 1
+            col = 0
+        } else {
+            col += utf16_units(b)
+        }
+    }
+    return "\{\"line\":{line},\"character\":{col}\}"
+}
+
+fn lsp_range(src: str, start: int, end: int) -> str {
+    return "\{\"start\":{lsp_position(src, start)},\"end\":{lsp_position(src, end)}\}"
+}
+
+/// The byte offset in `line` of a UTF-16 column, at the start of a character.
+fn utf16_offset(line: str, column: int) -> int {
+    var i = 0
+    var units = 0
+    for i < line.len() && units < column {
+        units += utf16_units(line.byte(i))
+        i += 1
+        for i < line.len() && utf16_units(line.byte(i)) == 0 {
+            i += 1
+        }
+    }
+    return i
 }
 
 fn lsp_send(body: str) {
     io.write("Content-Length: {body.len()}\r\n\r\n{body}")
+    // A client waits for each message: it must not stay in a buffer.
+    io.flush()
+}
+
+fn lsp_reply(id: Json, result: str) {
+    lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{to_json(id)},\"result\":{result}\}")
 }
 
 fn lsp_read_message() -> ?str {
@@ -173,123 +256,97 @@ fn lsp_read_message() -> ?str {
     return stdin_read_bytes(content_len)
 }
 
-/// Extracts a simple JSON string field `"key":"value"` from a flat or nested JSON payload.
-fn json_str_field(json: str, key: str) -> ?str {
-    let needle = "\"{key}\":"
-    let pos_opt = json.find(needle)
-    if pos_opt.is_none() {
-        return none
+/// The sources to check for an open buffer, and which of the files is the buffer.
+struct LspSources {
+    map: SourceMap
+    open: int
+}
+
+/// The sources of the open buffer of `path`, as `lu check` loads them, with the buffer in
+/// place of the file: its directory when that is one module, and the file alone when not.
+/// What they import is loaded by `check_module`, from disk.
+fn lsp_load(path: str, text: str) -> LspSources {
+    let alone = LspSources{ map: SourceMap{ files: [SourceFile{ path: path, src: text, base: 0 }] }, open: 0 }
+    let parts = path.split("/")
+    if parts.len() < 2 {
+        return alone
     }
-    var i = (pos_opt ?? 0) + needle.len()
-    for i < json.len() && (json.byte(i) == 32 || json.byte(i) == 9 || json.byte(i) == 10 || json.byte(i) == 13) {
-        i += 1
+    let file = parts[parts.len() - 1]
+    var above: []str = []
+    for i in 0..parts.len() - 1 {
+        above.push(parts[i])
     }
-    if i >= json.len() || json.byte(i) != 34 {
-        return none
+    let module = load_module(above.join("/"), false, false) or err { return alone }
+    var names: []str = []
+    for f in module.files {
+        let segments = f.path.split("/")
+        names.push(segments[segments.len() - 1])
     }
-    i += 1
-    var out = ""
-    for i < json.len() {
-        let b = json.byte(i)
-        if b == 92 && i + 1 < json.len() {
-            let nxt = json.byte(i + 1)
-            if nxt == 110 {
-                out += "\n"
-            } else if nxt == 114 {
-                out += "\r"
-            } else if nxt == 116 {
-                out += "\t"
-            } else if nxt == 34 {
-                out += "\""
-            } else if nxt == 92 {
-                out += "\\"
-            } else {
-                out += json.slice(i + 1, i + 2)
+    var map = SourceMap{}
+    var open = -1
+    var mains = 0
+    for i in 0..module.files.len() {
+        var src = module.files[i].src
+        if names[i] == file {
+            src = text
+            open = i
+        }
+        for line in src.split("\n") {
+            if line.starts_with("fn main(") {
+                mains += 1
             }
-            i += 2
-            continue
-        }
-        if b == 34 {
-            return out
-        }
-        out += json.slice(i, i + 1)
-        i += 1
-    }
-    return out
-}
-
-fn json_int_field(json: str, key: str) -> ?int {
-    let needle = "\"{key}\":"
-    let pos_opt = json.find(needle)
-    if pos_opt.is_none() {
-        return none
-    }
-    var i = (pos_opt ?? 0) + needle.len()
-    for i < json.len() && (json.byte(i) == 32 || json.byte(i) == 9) {
-        i += 1
-    }
-    var start = i
-    for i < json.len() && ((json.byte(i) >= 48 && json.byte(i) <= 57) || (i == start && json.byte(i) == 45)) {
-        i += 1
-    }
-    if i == start {
-        return none
-    }
-    return json.slice(start, i).parse_int()
-}
-
-fn lsp_publish_diags(uri: str, path: str, src: str) {
-    var map = SourceMap{ files: [SourceFile{ path: path, src: src, base: 0 }] }
-    var diags: []Diagnostic = []
-    let parsed = parse(src)
-    if let d = parsed.error {
-        diags.push(d)
-    } else if let prog = parsed.program {
-        let generated = map.next_base()
-        let tools = expand_tools(prog, generated, [], 9223372036854775807, map.files)
-        if tools.diags.len() > 0 {
-            diags = tools.diags
-        } else {
-            var expanded_prog = tools.program
-            if tools.used > 0 {
-                map.add("<generated>", " ".repeat(tools.used))
-                if expanded_prog.std_from > generated {
-                    expanded_prog.std_from = generated
+            // A file that imports a sibling makes each file a module of its own.
+            if line.starts_with("import \"./") {
+                let target = line.slice(10, line.len()).split("\"")[0]
+                if "{target}.lu" != names[i] && contains_name(names.clone(), "{target}.lu") {
+                    return alone
                 }
             }
-            let res = check(expanded_prog)
-            diags = res.diags
         }
+        map.add(module.files[i].path, src)
     }
-    var items: []str = []
-    for d in diags {
-        let (sl, sc) = line_col_pair(src, d.start)
-        let (el, ec) = line_col_pair(src, d.end)
-        let code = diag_code(d)
-        let l0 = if sl > 0 { sl - 1 } else { 0 }
-        let c0 = if sc > 0 { sc - 1 } else { 0 }
-        let l1 = if el > 0 { el - 1 } else { 0 }
-        let c1 = if ec > 0 { ec - 1 } else { 0 }
-        items.push("\{\"range\":\{\"start\":\{\"line\":{l0},\"character\":{c0}\},\"end\":\{\"line\":{l1},\"character\":{c1}\}\},\"severity\":1,\"code\":\"{code}\",\"source\":\"lu\",\"message\":\"{json_esc(d.message)}\"\}")
+    // Several programs side by side are not one module.
+    if open < 0 || mains > 1 {
+        return alone
     }
-    let msg = "\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":\"{json_esc(uri)}\",\"diagnostics\":[{items.join(",")}]\}\}"
-    lsp_send(msg)
+    return LspSources{ map: map, open: open }
 }
 
+fn lsp_publish_diags(uri: str, src: str) {
+    let path = uri_to_path(uri)
+    let sources = lsp_load(path, src)
+    let c = check_module(sources.map.clone(), path, false)
+    let base = sources.map.files[sources.open].base
+    var items: []str = []
+    for d in shown_diags(c) {
+        let i = c.map.file_index(d.start)
+        var message = d.message
+        var range = lsp_range(src, d.start - base, d.end - base)
+        // An error in another file (of the module, or imported) is shown at the top of this one.
+        if i != sources.open {
+            let f = c.map.files[i].clone()
+            let (line, col) = line_col_pair(f.src, d.start - f.base)
+            message = "{f.path}:{line}:{col}: {message}"
+            range = lsp_range(src, 0, 0)
+        }
+        items.push("\{\"range\":{range},\"severity\":1,\"code\":\"{diag_code(d)}\",\"source\":\"lu\",\"message\":{json_text(message)}\}")
+    }
+    lsp_send("\{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":\{\"uri\":{json_text(uri)},\"diagnostics\":[{items.join(",")}]\}\}")
+}
+
+/// The name at a position of the buffer, or "".
 fn word_at(src: str, line0: int, col0: int) -> str {
     let lines = src.split("\n")
     if line0 < 0 || line0 >= lines.len() {
         return ""
     }
     let line = lines[line0]
-    var start = col0
-    if start > line.len() {
-        start = line.len()
-    }
+    let at = utf16_offset(line, col0)
+    var start = at
     for start > 0 && lsp_ident_byte(line.byte(start - 1)) {
         start -= 1
     }
-    var end = col0
+    var end = at
     for end < line.len() && lsp_ident_byte(line.byte(end)) {
         end += 1
     }
@@ -387,78 +444,106 @@ fn lsp_definition(uri: str, src: str, line0: int, col0: int) -> ?str {
                 _ => {}
             }
             if let sp = span {
-                let (sl, sc) = line_col_pair(src, sp.start)
-                let (el, ec) = line_col_pair(src, sp.end)
-                return "\{\"uri\":\"{json_esc(uri)}\",\"range\":\{\"start\":\{\"line\":{sl - 1},\"character\":{sc - 1}\},\"end\":\{\"line\":{el - 1},\"character\":{ec - 1}\}\}\}"
+                return "\{\"uri\":{json_text(uri)},\"range\":{lsp_range(src, sp.start, sp.end)}\}"
             }
         }
     }
     return none
 }
 
+/// The edits that format the buffer. A file that does not parse is left as it is.
+fn lsp_formatting(src: str) -> str {
+    if parse(src).error.is_some() {
+        return "[]"
+    }
+    let formatted = format_lu(src)
+    if formatted == src {
+        return "[]"
+    }
+    let lines = src.split("\n")
+    return "[\{\"range\":\{\"start\":\{\"line\":0,\"character\":0\},\"end\":\{\"line\":{lines.len()},\"character\":0\}\},\"newText\":{json_text(formatted)}\}]"
+}
+
+fn lsp_error(id: str, code: int, message: str) {
+    lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":\{\"code\":{code},\"message\":{json_text(message)}\}\}")
+}
+
 fn lsp_command() {
-    var docs: map[str]LspDoc = {}
+    var docs: map[str]str = {}
     var shutdown_seen = false
     for {
-        let msg_opt = lsp_read_message()
-        if msg_opt.is_none() {
+        let next = lsp_read_message()
+        if next.is_none() {
             break
         }
-        let msg = msg_opt ?? ""
-        let method = json_str_field(msg, "method") ?? ""
-        let id_opt = json_int_field(msg, "id")
-        if method == "initialize" {
-            let id = id_opt ?? 1
-            let resp = "\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":\{\"capabilities\":\{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentFormattingProvider\":true\},\"serverInfo\":\{\"name\":\"lu-lsp\",\"version\":\"0.1.0\"\}\}\}"
-            lsp_send(resp)
-        } else if method == "shutdown" {
-            shutdown_seen = true
-            let id = id_opt ?? 1
-            lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null\}")
-        } else if method == "exit" {
+        let msg = from_json[LspMessage](next ?? "") or err {
+            lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\{\"code\":-32700,\"message\":{json_text(err.message())}\}\}")
+            continue
+        }
+        let method = msg.method ?? ""
+        var uri = ""
+        var text: ?str = none
+        var line0 = 0
+        var col0 = 0
+        if let raw = msg.params {
+            // Parameters that are not of this shape (`[]`) are as none.
+            let params = from_json[LspParams](to_json(raw)) or LspParams{ textDocument: none, position: none, contentChanges: [] }
+            if let doc = params.textDocument {
+                uri = doc.uri
+                text = doc.text
+            }
+            if let at = params.position {
+                line0 = at.line
+                col0 = at.character
+            }
+            // The whole text comes with each change (`textDocumentSync` 1).
+            if params.contentChanges.len() > 0 {
+                text = params.contentChanges[params.contentChanges.len() - 1].text
+            }
+        }
+        if method == "exit" {
             os.exit(if shutdown_seen { 0 } else { 1 })
         } else if method == "textDocument/didOpen" || method == "textDocument/didChange" {
-            let uri = json_str_field(msg, "uri") ?? ""
-            let text = json_str_field(msg, "text") ?? ""
-            let path = uri_to_path(uri)
-            docs.set(uri, LspDoc{ uri: uri, path: path, src: text })
-            lsp_publish_diags(uri, path, text)
-        } else if method == "textDocument/hover" {
-            let id = id_opt ?? 1
-            let uri = json_str_field(msg, "uri") ?? ""
-            let line0 = json_int_field(msg, "line") ?? 0
-            let col0 = json_int_field(msg, "character") ?? 0
+            if let source = text {
+                docs.set(uri, source)
+                lsp_publish_diags(uri, source)
+            }
+        } else if method == "textDocument/didClose" {
+            docs.remove(uri)
+        } else if let id = msg.id {
+            // A reply of the client to the server has no method: it gets no answer.
+            if method == "" {
+                continue
+            }
+            if shutdown_seen {
+                lsp_error(to_json(id), -32600, "the server is shutting down")
+                continue
+            }
             var result = "null"
-            if let doc = docs.get(uri) {
-                if let info = lsp_hover(doc.src, line0, col0) {
-                    result = "\{\"contents\":\{\"kind\":\"markdown\",\"value\":\"{json_esc(info)}\"\}\}"
+            if method == "initialize" {
+                result = "\{\"capabilities\":\{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"documentFormattingProvider\":true\},\"serverInfo\":\{\"name\":\"lu-lsp\",\"version\":\"0.1.0\"\}\}"
+            } else if method == "shutdown" {
+                shutdown_seen = true
+            } else if method == "textDocument/hover" {
+                if let source = docs.get(uri) {
+                    if let info = lsp_hover(source, line0, col0) {
+                        result = "\{\"contents\":\{\"kind\":\"markdown\",\"value\":{json_text(info)}\}\}"
+                    }
                 }
-            }
-            lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}\}")
-        } else if method == "textDocument/definition" {
-            let id = id_opt ?? 1
-            let uri = json_str_field(msg, "uri") ?? ""
-            let line0 = json_int_field(msg, "line") ?? 0
-            let col0 = json_int_field(msg, "character") ?? 0
-            var result = "null"
-            if let doc = docs.get(uri) {
-                if let loc = lsp_definition(uri, doc.src, line0, col0) {
-                    result = loc
+            } else if method == "textDocument/definition" {
+                if let source = docs.get(uri) {
+                    result = lsp_definition(uri, source, line0, col0) ?? "null"
                 }
+            } else if method == "textDocument/formatting" {
+                result = "[]"
+                if let source = docs.get(uri) {
+                    result = lsp_formatting(source)
+                }
+            } else {
+                lsp_error(to_json(id), -32601, "unknown method `{method}`")
+                continue
             }
-            lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}\}")
-        } else if method == "textDocument/formatting" {
-            let id = id_opt ?? 1
-            let uri = json_str_field(msg, "uri") ?? ""
-            var result = "[]"
-            if let doc = docs.get(uri) {
-                let formatted = format_lu(doc.src)
-                let lines = doc.src.split("\n")
-                result = "[\{\"range\":\{\"start\":\{\"line\":0,\"character\":0\},\"end\":\{\"line\":{lines.len()},\"character\":0\}\},\"newText\":\"{json_esc(formatted)}\"\}]"
-            }
-            lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}\}")
-        } else if let id = id_opt {
-            lsp_send("\{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":null\}")
+            lsp_reply(id, result)
         }
     }
 }

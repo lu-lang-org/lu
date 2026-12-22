@@ -1,0 +1,205 @@
+// packages/redis: native Redis RESP2 client written in pure Lu over `std/net`.
+// Zero C dependencies; supports GET, SET, SETEX, DEL, INCR, EXPIRE, HSET, HGET,
+// LPUSH, RPOP, PUBLISH, PING, AUTH, and automatic socket cleanup on `drop`.
+
+import "std/net"
+
+enum RespVal {
+    Simple(v: str)
+    Bulk(v: str)
+    Int(v: int)
+    Null
+    Array(items: []RespVal)
+}
+
+struct RedisConn {
+    sock: int
+    open: bool
+}
+
+fn (c: mut RedisConn) drop() {
+    if c.open && c.sock >= 0 {
+        net.close(c.sock)
+        c.open = false
+        c.sock = -1
+    }
+}
+
+fn (c: mut RedisConn) close() {
+    if c.open && c.sock >= 0 {
+        net.close(c.sock)
+        c.open = false
+        c.sock = -1
+    }
+}
+
+/// Connects to a Redis server at `"host:port"` (e.g. `"127.0.0.1:6379"`).
+pub fn connect(addr: str) -> RedisConn! {
+    let sock = net.connect(addr)?
+    net.timeout(sock, 30000)
+    return RedisConn{ sock: sock, open: true }
+}
+
+fn read_line(sock: int) -> str! {
+    var out = ""
+    for {
+        let ch = net.read_n(sock, 1)?
+        if ch == "\r" {
+            let _ = net.read_n(sock, 1)?
+            return out
+        }
+        out += ch
+    }
+    return out
+}
+
+fn read_resp(sock: int) -> RespVal! {
+    let prefix = net.read_n(sock, 1)?
+    if prefix == "+" {
+        return RespVal.Simple(read_line(sock)?)
+    }
+    if prefix == "-" {
+        let msg = read_line(sock)?
+        return error("redis: {msg}")
+    }
+    if prefix == ":" {
+        let line = read_line(sock)?
+        return RespVal.Int(line.parse_int() ?? 0)
+    }
+    if prefix == "$" {
+        let line = read_line(sock)?
+        let n = line.parse_int() ?? -1
+        if n < 0 {
+            return RespVal.Null
+        }
+        let data = if n > 0 { net.read_n(sock, n)? } else { "" }
+        let _ = net.read_n(sock, 2)?
+        return RespVal.Bulk(data)
+    }
+    if prefix == "*" {
+        let line = read_line(sock)?
+        let n = line.parse_int() ?? -1
+        if n < 0 {
+            return RespVal.Null
+        }
+        var items: []RespVal = []
+        for i in 0..n {
+            items.push(read_resp(sock)?)
+        }
+        return RespVal.Array(items)
+    }
+    return error("redis: unexpected RESP prefix `{prefix}`")
+}
+
+fn encode_cmd(args: []str) -> str {
+    var out = "*{args.len()}\r\n"
+    for a in args {
+        out += "${a.len()}\r\n{a}\r\n"
+    }
+    return out
+}
+
+fn (c: mut RedisConn) cmd(args: []str) -> RespVal! {
+    if !c.open || c.sock < 0 {
+        return error("redis: connection is closed")
+    }
+    net.write(c.sock, encode_cmd(args))?
+    return read_resp(c.sock)
+}
+
+fn (c: mut RedisConn) ping() -> str! {
+    let r = c.cmd(["PING"])?
+    return match r {
+        Simple(s) => s
+        Bulk(s) => s
+        _ => "PONG"
+    }
+}
+
+fn (c: mut RedisConn) auth(password: str) -> ! {
+    let _ = c.cmd(["AUTH", password])?
+}
+
+fn (c: mut RedisConn) set(key: str, value: str) -> ! {
+    let _ = c.cmd(["SET", key, value])?
+}
+
+fn (c: mut RedisConn) set_ex(key: str, seconds: int, value: str) -> ! {
+    let _ = c.cmd(["SETEX", key, "{seconds}", value])?
+}
+
+fn (c: mut RedisConn) get(key: str) -> ?str! {
+    let r = c.cmd(["GET", key])?
+    return match r {
+        Bulk(s) => s
+        Simple(s) => s
+        Null => none
+        _ => none
+    }
+}
+
+fn (c: mut RedisConn) del(key: str) -> int! {
+    let r = c.cmd(["DEL", key])?
+    return match r {
+        Int(n) => n
+        _ => 0
+    }
+}
+
+fn (c: mut RedisConn) incr(key: str) -> int! {
+    let r = c.cmd(["INCR", key])?
+    return match r {
+        Int(n) => n
+        _ => 0
+    }
+}
+
+fn (c: mut RedisConn) expire(key: str, seconds: int) -> bool! {
+    let r = c.cmd(["EXPIRE", key, "{seconds}"])?
+    return match r {
+        Int(n) => n == 1
+        _ => false
+    }
+}
+
+fn (c: mut RedisConn) hset(key: str, field: str, value: str) -> int! {
+    let r = c.cmd(["HSET", key, field, value])?
+    return match r {
+        Int(n) => n
+        _ => 0
+    }
+}
+
+fn (c: mut RedisConn) hget(key: str, field: str) -> ?str! {
+    let r = c.cmd(["HGET", key, field])?
+    return match r {
+        Bulk(s) => s
+        Simple(s) => s
+        _ => none
+    }
+}
+
+fn (c: mut RedisConn) lpush(key: str, value: str) -> int! {
+    let r = c.cmd(["LPUSH", key, value])?
+    return match r {
+        Int(n) => n
+        _ => 0
+    }
+}
+
+fn (c: mut RedisConn) rpop(key: str) -> ?str! {
+    let r = c.cmd(["RPOP", key])?
+    return match r {
+        Bulk(s) => s
+        Simple(s) => s
+        _ => none
+    }
+}
+
+fn (c: mut RedisConn) publish(channel: str, message: str) -> int! {
+    let r = c.cmd(["PUBLISH", channel, message])?
+    return match r {
+        Int(n) => n
+        _ => 0
+    }
+}

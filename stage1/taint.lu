@@ -1,6 +1,6 @@
 // Untrusted data and agents (SPEC §10, "Untrusted data"). A **source** is a tool
 // whose result has `Untrusted` in it, a **way out** is a tool whose `uses`
-// clause can send data out or act on the world (`net`, `fs.write`, `process`),
+// clause can send data out or act on the world (`net`, `fs.write`, `process`, `ffi`),
 // and **private data** comes in through `fs.read`, `fs.write` and `env`. An
 // agent that has a source and a way out without `.needs_approval()` can be made
 // to act on what it reads, so it does not compile; with private data too, the
@@ -15,7 +15,7 @@
 
 /// Capabilities that can send data out of the program or act on the world.
 fn is_way_out_cap(c: Capability) -> bool {
-    return c.kind == "net" || c.kind == "fs.write" || c.kind == "process"
+    return c.kind == "net" || c.kind == "fs.write" || c.kind == "process" || c.kind == "ffi"
 }
 
 /// Capabilities that bring private data in (`fs.write` also reads).
@@ -560,6 +560,9 @@ fn walk_taint(program: Program, info: Info, limited: []Limited, audit: bool) -> 
                 if let r = f.receiver {
                     w.declare(r.name)
                 }
+                for p in f.gen_params {
+                    w.declare(p.name)
+                }
                 w.block(f.body)
             }
             _ => {}
@@ -964,6 +967,9 @@ fn (w: mut TaintWalker) block(b: Block) {
             }
             Defer(body, span) => {
                 w.block(body)
+            }
+            Yield(value, span) => {
+                w.expr(value)
             }
         }
     }

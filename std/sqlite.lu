@@ -1,0 +1,70 @@
+// std/sqlite: embedded SQLite3 driver via dynamic libsqlite3 (zero link flags, RAII drop).
+
+import "std/sys"
+
+struct SqliteDb {
+    h: int
+    open: bool
+}
+
+fn (db: mut SqliteDb) drop() {
+    if db.open && db.h > 0 {
+        sys.sqlite_close(db.h)
+        db.open = false
+        db.h = 0
+    }
+}
+
+fn (db: mut SqliteDb) close() {
+    if db.open && db.h > 0 {
+        sys.sqlite_close(db.h)
+        db.open = false
+        db.h = 0
+    }
+}
+
+/// Opens a SQLite database file (or `":memory:"` for an in-memory database).
+fn sqlite__open(path: str) -> SqliteDb! {
+    let h = sys.sqlite_open(path)?
+    return SqliteDb{ h: h, open: true }
+}
+
+/// Executes a SQL statement (CREATE, INSERT, UPDATE, DELETE) and returns rows changed.
+fn (db: mut SqliteDb) exec(sql: str) -> int! {
+    if !db.open || db.h <= 0 {
+        return error("sqlite: database is closed")
+    }
+    return sys.sqlite_exec(db.h, sql)
+}
+
+/// Executes a SELECT query and returns rows as `[]map[str]str` (column name -> value).
+fn (db: mut SqliteDb) query(sql: str) -> []map[str]str! {
+    if !db.open || db.h <= 0 {
+        return error("sqlite: database is closed")
+    }
+    let tsv = sys.sqlite_query_tsv(db.h, sql)?
+    if tsv == "" {
+        return []
+    }
+    let lines = tsv.split("\n")
+    if lines.len() <= 1 {
+        return []
+    }
+    let headers = lines[0].split("\t")
+    var out: []map[str]str = []
+    for i in 1..lines.len() {
+        if lines[i] == "" {
+            continue
+        }
+        let cols = lines[i].split("\t")
+        var row: map[str]str = {}
+        for c in 0..headers.len() {
+            let v = if c < cols.len() { cols[c] } else { "" }
+            if v != chr(1) {
+                row.set(headers[c], v)
+            }
+        }
+        out.push(row)
+    }
+    return out
+}

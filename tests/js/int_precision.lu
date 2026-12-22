@@ -1,0 +1,57 @@
+// In JavaScript every 64-bit integer is exact up to 2^53 - 1: a `uint` result,
+// a cast or a `wrapping_*` beyond it is an overflow, never a rounded number.
+fn n(x: int) -> int {
+    return x
+}
+
+fn u(x: uint) -> uint {
+    return x
+}
+
+fn show(name: str, r: int!) {
+    let v = r or err {
+        let parts = err.message().split(" (at ")
+        print("{name}: {parts[0]}")
+        return
+    }
+    print("{name}: ok {v}")
+}
+
+struct Big {
+    n: uint
+}
+
+fn main() {
+    let max = n(9007199254740991)
+    print("{max.wrapping_add(0)} {max.wrapping_mul(1)} {u(4294967296).wrapping_mul(u(4294967296))}")
+    let a = spawn {
+        let h = n(3037000500)
+        return h.wrapping_mul(h)
+    }
+    show("int wrapping_mul", a.join())
+    let b = spawn {
+        return u(0).wrapping_sub(u(1)) as int
+    }
+    show("uint wrapping_sub", b.join())
+    let c = spawn {
+        return max.wrapping_add(1)
+    }
+    show("int wrapping_add", c.join())
+    let d = spawn {
+        return (n(-1) as uint) as int
+    }
+    show("int as uint", d.join())
+    let e = spawn {
+        return (u(9007199254740991) + u(1)) as int
+    }
+    show("uint +", e.join())
+    let f = spawn {
+        return (u(4294967296) * u(4294967296)) as int
+    }
+    show("uint *", f.join())
+    let back = from_json[Big]("\{\"n\":18446744073709551615\}") or err {
+        print("json: {err.message()}")
+        Big{ n: 0 }
+    }
+    print("{back.n}")
+}

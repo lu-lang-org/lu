@@ -1,0 +1,178 @@
+// std/crypto: SHA-256, HMAC-SHA-256, MD5, CSPRNG, Base64/Base64URL,
+// constant-time comparison, and HS256 JWT signing/verification.
+
+import "std/sys"
+import "std/time"
+
+/// SHA-256 hex digest (64 lowercase hex characters).
+fn crypto__sha256_hex(data: str) -> str {
+    return sys.sha256_hex(data)
+}
+
+/// HMAC-SHA-256 hex digest (64 lowercase hex characters).
+fn crypto__hmac_sha256_hex(key: str, data: str) -> str {
+    return sys.hmac_sha256_hex(key, data)
+}
+
+/// MD5 hex digest (32 lowercase hex characters).
+fn crypto__md5_hex(data: str) -> str {
+    return sys.md5_hex(data)
+}
+
+/// Cryptographically secure random bytes encoded as lowercase hex (`2 * nbytes` chars).
+fn crypto__random_hex(nbytes: int) -> str {
+    return sys.random_hex(nbytes)
+}
+
+/// Standard Base64 encoding.
+fn crypto__base64_encode(data: str) -> str {
+    return sys.b64_encode(data)
+}
+
+/// Standard Base64 decoding (also accepts Base64URL).
+fn crypto__base64_decode(data: str) -> str {
+    return sys.b64_decode(data)
+}
+
+/// URL-safe Base64 encoding without padding (RFC 4648 §5, used in JWT).
+fn crypto__base64url_encode(data: str) -> str {
+    return sys.b64url_encode(data)
+}
+
+/// URL-safe Base64 decoding.
+fn crypto__base64url_decode(data: str) -> str {
+    return sys.b64_decode(data)
+}
+
+/// Constant-time string equality check to prevent timing side-channels on secrets/MACs.
+fn crypto__constant_time_eq(a: str, b: str) -> bool {
+    return sys.ct_eq(a, b)
+}
+
+/// Signs a JSON payload string as a compact HS256 JWT (`header.payload.signature`).
+fn crypto__jwt_sign_hs256(payload_json: str, secret: str) -> str {
+    let hdr = sys.b64url_encode("\{\"alg\":\"HS256\",\"typ\":\"JWT\"\}")
+    let pay = sys.b64url_encode(payload_json)
+    let signing_input = "{hdr}.{pay}"
+    let sig = sys.hmac_sha256_b64url(secret, signing_input)
+    return "{signing_input}.{sig}"
+}
+
+/// Verifies an HS256 JWT signature in constant time and returns the decoded payload JSON, or `none` if invalid.
+fn crypto__jwt_verify_hs256(token: str, secret: str) -> ?str {
+    let parts = token.split(".")
+    if parts.len() != 3 {
+        return none
+    }
+    let signing_input = "{parts[0]}.{parts[1]}"
+    let expected = sys.hmac_sha256_b64url(secret, signing_input)
+    if !sys.ct_eq(expected, parts[2]) {
+        return none
+    }
+    return sys.b64_decode(parts[1])
+}
+
+fn Crypto__variant_hex(ch: str) -> str {
+    return match ch {
+        "0" => "8"
+        "1" => "9"
+        "2" => "a"
+        "3" => "b"
+        "4" => "8"
+        "5" => "9"
+        "6" => "a"
+        "7" => "b"
+        "8" => "8"
+        "9" => "9"
+        "a" => "a"
+        "b" => "b"
+        "c" => "8"
+        "d" => "9"
+        "e" => "a"
+        _ => "b"
+    }
+}
+
+fn Crypto__hex12(v: int) -> str {
+    let digits = "0123456789abcdef"
+    var x = if v < 0 { 0 } else { v }
+    var rev: []str = []
+    for i in 0..12 {
+        let nib = x % 16
+        rev.push(digits.slice(nib, nib + 1))
+        x = x / 16
+    }
+    var out = ""
+    var idx = 11
+    for idx >= 0 {
+        out += rev[idx]
+        idx -= 1
+    }
+    return out
+}
+
+/// Generates a random RFC 9562 UUID v4 (`xxxxxxxx-xxxx-4xxx-[89ab]xxx-xxxxxxxxxxxx`).
+fn crypto__uuid_v4() -> str {
+    let r = sys.random_hex(16)
+    let p1 = r.slice(0, 8)
+    let p2 = r.slice(8, 12)
+    let p3 = "4" + r.slice(13, 16)
+    let p4 = Crypto__variant_hex(r.slice(16, 17)) + r.slice(17, 20)
+    let p5 = r.slice(20, 32)
+    return "{p1}-{p2}-{p3}-{p4}-{p5}"
+}
+
+/// Generates a time-ordered RFC 9562 UUID v7 (48-bit UTC unix_ms + version 7 + CSPRNG bits),
+/// ideal for monotonically sortable PostgreSQL primary keys.
+fn crypto__uuid_v7() -> str {
+    let ts = Crypto__hex12(time.unix_ms())
+    let r = sys.random_hex(10)
+    let p1 = ts.slice(0, 8)
+    let p2 = ts.slice(8, 12)
+    let p3 = "7" + r.slice(0, 3)
+    let p4 = Crypto__variant_hex(r.slice(3, 4)) + r.slice(4, 7)
+    let p5 = r.slice(7, 19)
+    return "{p1}-{p2}-{p3}-{p4}-{p5}"
+}
+
+/// Computes an AWS Signature Version 4 HMAC-SHA-256 hex signature.
+fn crypto__aws_sigv4_sign(secret: str, date8: str, region: str, service: str, string_to_sign: str) -> str {
+    return sys.aws_sigv4_sign(secret, date8, region, service, string_to_sign)
+}
+
+/// Authenticated AES-256-GCM encryption. `key_hex` is 64 hex chars (32 bytes).
+/// Returns Base64(12-byte random IV || ciphertext || 16-byte auth tag).
+fn crypto__aes_gcm_encrypt(key_hex: str, plaintext: str) -> str! {
+    return sys.aes_gcm_encrypt(key_hex, plaintext)
+}
+
+/// Authenticated AES-256-GCM decryption. Fails if the key or tag is invalid.
+fn crypto__aes_gcm_decrypt(key_hex: str, ciphertext_b64: str) -> str! {
+    return sys.aes_gcm_decrypt(key_hex, ciphertext_b64)
+}
+
+/// An Ed25519 asymmetric keypair (32-byte raw private & public keys encoded as 64-char hex).
+struct Ed25519KeyPair {
+    private_hex: str
+    public_hex: str
+}
+
+/// Generates a fresh Ed25519 signing keypair.
+fn crypto__ed25519_keypair() -> Ed25519KeyPair! {
+    let raw = sys.ed25519_keypair()?
+    let parts = raw.split(":")
+    if parts.len() != 2 {
+        return error("crypto: invalid Ed25519 keypair format")
+    }
+    return Ed25519KeyPair{ private_hex: parts[0], public_hex: parts[1] }
+}
+
+/// Signs `message` with a 64-char hex Ed25519 private key, returning a 128-char hex signature.
+fn crypto__ed25519_sign(private_hex: str, message: str) -> str! {
+    return sys.ed25519_sign(private_hex, message)
+}
+
+/// Verifies a 128-char hex Ed25519 signature against `message` and `public_hex`.
+fn crypto__ed25519_verify(public_hex: str, message: str, signature_hex: str) -> bool! {
+    return sys.ed25519_verify(public_hex, message, signature_hex)
+}

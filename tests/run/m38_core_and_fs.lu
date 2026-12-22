@@ -1,0 +1,50 @@
+// js: no, uses fs.chmod and File.seek
+// wasm: no, uses fs.chmod
+// M38: explicit type args on generic method calls, Mutex poison recovery,
+// and std/fs File.seek, fs.chmod, fs.replace_file.
+import "std/fs"
+
+struct Boxed[T] {
+    val: T
+}
+
+fn (b: Boxed[T]) map[U](f: fn(T) -> U) -> Boxed[U] {
+    return Boxed[U]{ val: f(b.val) }
+}
+
+fn main() -> ! {
+    // 1. Explicit type arguments on generic method call
+    let b = Boxed[int]{ val: 21 }
+    let doubled = b.map[int](fn(x: int) -> int { return x * 2 })
+    let label = doubled.map[str](fn(x: int) -> str { return "v={x}" })
+    print(label.val)
+
+    // 2. Poisoned Mutex inspection & recovery
+    let m = Mutex(10)
+    print("before: {m.is_poisoned()}")
+    let t = spawn {
+        m.with(fn(v: mut int) {
+            v = 99
+            let xs: []int = []
+            v = xs[5]
+        })
+    }
+    t.join() or err {}
+    print("after panic: {m.is_poisoned()}")
+    m.clear_poison()
+    print("after clear: {m.is_poisoned()} val={m.get()}")
+
+    // 3. std/fs: replace_file, chmod, File.seek
+    let dir = fs.make_temp_dir(fs.temp_dir(), "lu-m38-")?
+    defer { let _ = fs.remove_all(dir) }
+    let path = "{dir}/data.txt"
+    fs.replace_file(path, "hello-world")?
+    fs.chmod(path, 420)?
+    var f = fs.open(path)?
+    let p1 = f.seek(6, 0)?
+    let tail = f.read(5)?
+    let p2 = f.seek(-11, 2)?
+    let head = f.read(5)?
+    f.close()?
+    print("seek: {p1} {tail} {p2} {head}")
+}

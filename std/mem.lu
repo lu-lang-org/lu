@@ -1,0 +1,244 @@
+// std/mem: safe, deterministic arena and pool allocators (SPEC §11, "Allocators"),
+// written in Lu.
+//
+// Works identically across C11, LLVM IR, WebAssembly, and JavaScript with no raw
+// pointers. A `Slot` handle names one allocation of one arena or pool: once that
+// value is gone (`reset`, `free`, `take`), or on any other instance, the handle
+// gives `none` or `false`.
+//
+// Each value lives in a list of its own (`cells[i]`, empty when the slot is
+// free), so that `take` can move it out and `with` can lend it without a copy.
+import "std/sys"
+
+/// A handle to one value of an `Arena[T]` or a `Pool[T]`. Only `alloc` makes one:
+/// the `opaque__` names of its fields tell the compiler so (no literal, no field
+/// access and no JSON form in user code).
+copy struct Slot {
+    /// Which arena or pool it belongs to (its clones have the same one).
+    opaque__owner: str
+    opaque__index: int
+    /// Which allocation of that owner it is: a number that is never used again.
+    opaque__gen: int
+}
+
+/// The position the value has in its arena or pool.
+fn (s: Slot) index() -> int {
+    return s.opaque__index
+}
+
+/// A typed generational bump arena: O(1) allocation, O(1) lookup, and a bulk
+/// `reset()` that invalidates all prior `Slot` handles.
+struct Arena[T] {
+    cells: [][]T
+    gens: []int
+    owner: str
+    /// Numbers the allocations. A handle, so that clones of the arena share it and
+    /// never give two values the same number.
+    seq: Atomic[int]
+    count: int
+}
+
+/// Creates a new empty `Arena[T]`.
+fn mem__arena[T]() -> Arena[T] {
+    return Arena[T]{ cells: [], gens: [], owner: sys.nonce(), seq: Atomic(0), count: 0 }
+}
+
+/// Moves `value` into the arena and returns its `Slot`.
+fn (a: mut Arena[T]) alloc(value: own T) -> Slot {
+    let idx = a.count
+    a.count += 1
+    let gen = a.seq.add(1)
+    if idx == a.cells.len() {
+        let cell: []T = []
+        a.cells.push(cell)
+        a.gens.push(gen)
+    }
+    a.cells[idx].push(value)
+    a.gens[idx] = gen
+    return Slot{ opaque__owner: a.owner, opaque__index: idx, opaque__gen: gen }
+}
+
+fn (a: Arena[T]) mem__live(slot: Slot) -> bool {
+    let i = slot.opaque__index
+    return slot.opaque__owner == a.owner && i >= 0 && i < a.count && a.gens[i] == slot.opaque__gen
+}
+
+/// Calls `f` with the value at `slot`, borrowed (no copy), and returns its result,
+/// or `none` without calling it if the slot is stale or of another arena.
+fn (a: Arena[T]) with[U](slot: Slot, f: fn(T) -> U) -> ?U {
+    if !a.mem__live(slot) {
+        return none
+    }
+    return f(a.cells[slot.opaque__index][0])
+}
+
+/// Returns a clone of the value at `slot` (the arena keeps its own, so a `drop`
+/// runs for each), or `none` if the slot is stale or of another arena.
+fn (a: Arena[T]) cloned(slot: Slot) -> ?T {
+    if !a.mem__live(slot) {
+        return none
+    }
+    return a.cells[slot.opaque__index][0].clone()
+}
+
+/// Replaces the value at `slot`, dropping the old one; `false` (and `value` is
+/// dropped) if the slot is stale or of another arena.
+fn (a: mut Arena[T]) set(slot: Slot, value: own T) -> bool {
+    if !a.mem__live(slot) {
+        return false
+    }
+    a.cells[slot.opaque__index][0] = value
+    return true
+}
+
+/// Number of live values currently allocated in the arena.
+fn (a: Arena[T]) len() -> int {
+    return a.count
+}
+
+/// Drops all live values and invalidates all existing `Slot` handles while
+/// retaining the backing storage for reuse.
+fn (a: mut Arena[T]) reset() {
+    for i in 0..a.count {
+        let gone = a.cells[i].pop()
+    }
+    a.count = 0
+}
+
+/// A reusable object pool with an O(1) free-list and generational `Slot` handles.
+struct Pool[T] {
+    cells: [][]T
+    gens: []int
+    free_list: []int
+    owner: str
+    /// Numbers the allocations, as in `Arena`.
+    seq: Atomic[int]
+    live_count: int
+}
+
+/// Creates a new empty `Pool[T]`.
+fn mem__pool[T]() -> Pool[T] {
+    return Pool[T]{ cells: [], gens: [], free_list: [], owner: sys.nonce(), seq: Atomic(0), live_count: 0 }
+}
+
+/// Moves `value` into the pool (reusing a freed slot when available).
+fn (p: mut Pool[T]) alloc(value: own T) -> Slot {
+    p.live_count += 1
+    let gen = p.seq.add(1)
+    var idx = p.cells.len()
+    if let freed = p.free_list.pop() {
+        idx = freed
+    } else {
+        let cell: []T = []
+        p.cells.push(cell)
+        p.gens.push(gen)
+    }
+    p.cells[idx].push(value)
+    p.gens[idx] = gen
+    return Slot{ opaque__owner: p.owner, opaque__index: idx, opaque__gen: gen }
+}
+
+/// Whether `slot` names a value this pool holds now. A free slot never does.
+fn (p: Pool[T]) mem__live(slot: Slot) -> bool {
+    let i = slot.opaque__index
+    return slot.opaque__owner == p.owner && i >= 0 && i < p.cells.len() && p.gens[i] == slot.opaque__gen && !p.cells[i].is_empty()
+}
+
+/// Calls `f` with the value at `slot`, borrowed (no copy), and returns its result,
+/// or `none` without calling it if the slot was freed or is of another pool.
+fn (p: Pool[T]) with[U](slot: Slot, f: fn(T) -> U) -> ?U {
+    if !p.mem__live(slot) {
+        return none
+    }
+    return f(p.cells[slot.opaque__index][0])
+}
+
+/// Returns a clone of the value at `slot` (the pool keeps its own, so a `drop`
+/// runs for each), or `none` if the slot was freed or is of another pool.
+fn (p: Pool[T]) cloned(slot: Slot) -> ?T {
+    if !p.mem__live(slot) {
+        return none
+    }
+    return p.cells[slot.opaque__index][0].clone()
+}
+
+/// Frees `slot` and moves its value out to the caller; `none` if the slot was
+/// freed or is of another pool.
+fn (p: mut Pool[T]) take(slot: Slot) -> ?T {
+    if !p.mem__live(slot) {
+        return none
+    }
+    p.free_list.push(slot.opaque__index)
+    p.live_count -= 1
+    return p.cells[slot.opaque__index].pop()
+}
+
+/// Frees `slot` and drops its value; `false` if the slot was already freed or is
+/// of another pool.
+fn (p: mut Pool[T]) free(slot: Slot) -> bool {
+    let value = p.take(slot)
+    return value.is_some()
+}
+
+/// Number of live values currently in the pool.
+fn (p: Pool[T]) live() -> int {
+    return p.live_count
+}
+
+/// A fixed-capacity byte bump allocator over a contiguous `[]byte` slab.
+struct ByteArena {
+    buf: []byte
+    pos: int
+}
+
+/// Creates a `ByteArena` with `cap` zeroed bytes of contiguous storage.
+fn mem__byte_arena(cap: int) -> ByteArena {
+    var b: []byte = []
+    for i in 0..cap {
+        b.push(0)
+    }
+    return ByteArena{ buf: b, pos: 0 }
+}
+
+/// Reserves `n` bytes (8-byte aligned) and returns the starting offset, or `none`
+/// if they do not fit or `n` is negative.
+fn (b: mut ByteArena) alloc(n: int) -> ?int {
+    let aligned = (b.pos + 7) / 8 * 8
+    // Written as a subtraction: `aligned + n` overflows for a huge `n`.
+    if n < 0 || aligned > b.buf.len() || n > b.buf.len() - aligned {
+        return none
+    }
+    b.pos = aligned + n
+    return aligned
+}
+
+/// Writes `data` at byte offset `off`; returns `false` if out of bounds.
+fn (b: mut ByteArena) write(off: int, data: []byte) -> bool {
+    if off < 0 || off > b.pos || data.len() > b.pos - off {
+        return false
+    }
+    for i in 0..data.len() {
+        b.buf[off + i] = data[i]
+    }
+    return true
+}
+
+/// Copies `len` bytes starting at `off`.
+fn (b: ByteArena) slice(off: int, len: int) -> []byte {
+    return b.buf[off..off + len]
+}
+
+/// Bytes currently allocated.
+fn (b: ByteArena) used() -> int {
+    return b.pos
+}
+
+/// Bytes remaining in the slab.
+fn (b: ByteArena) remaining() -> int {
+    return b.buf.len() - b.pos
+}
+
+/// Resets the bump cursor to 0 in O(1).
+fn (b: mut ByteArena) reset() {
+    b.pos = 0
+}

@@ -1,0 +1,246 @@
+// std/collections: StrSet, IntSet, Deque[T], MinHeap[T], and O(N log N) sorting.
+
+/// Hash set of strings backed by `map[str]bool`.
+struct StrSet {
+    items: map[str]bool
+}
+
+fn collections__str_set() -> StrSet {
+    return StrSet{ items: {} }
+}
+
+fn (s: mut StrSet) add(v: str) {
+    s.items.set(v, true)
+}
+
+fn (s: mut StrSet) remove(v: str) {
+    s.items.remove(v)
+}
+
+fn (s: StrSet) has(v: str) -> bool {
+    return s.items.has(v)
+}
+
+fn (s: StrSet) len() -> int {
+    return s.items.len()
+}
+
+fn (s: StrSet) is_empty() -> bool {
+    return s.items.len() == 0
+}
+
+fn (s: StrSet) values() -> []str {
+    return s.items.keys()
+}
+
+/// Hash set of integers backed by `map[int]bool`.
+struct IntSet {
+    items: map[int]bool
+}
+
+fn collections__int_set() -> IntSet {
+    return IntSet{ items: {} }
+}
+
+fn (s: mut IntSet) add(v: int) {
+    s.items.set(v, true)
+}
+
+fn (s: mut IntSet) remove(v: int) {
+    s.items.remove(v)
+}
+
+fn (s: IntSet) has(v: int) -> bool {
+    return s.items.has(v)
+}
+
+fn (s: IntSet) len() -> int {
+    return s.items.len()
+}
+
+fn (s: IntSet) is_empty() -> bool {
+    return s.items.len() == 0
+}
+
+fn (s: IntSet) values() -> []int {
+    return s.items.keys()
+}
+
+/// Double-ended queue (Deque) with O(1) amortized push/pop at both ends.
+struct Deque[T] {
+    front: []T
+    back: []T
+}
+
+fn collections__deque[T]() -> Deque[T] {
+    return Deque[T]{ front: [], back: [] }
+}
+
+fn (d: Deque[T]) len() -> int {
+    return d.front.len() + d.back.len()
+}
+
+fn (d: Deque[T]) is_empty() -> bool {
+    return d.front.len() == 0 && d.back.len() == 0
+}
+
+fn (d: mut Deque[T]) push_back(v: own T) {
+    d.back.push(v)
+}
+
+fn (d: mut Deque[T]) push_front(v: own T) {
+    d.front.push(v)
+}
+
+fn (d: mut Deque[T]) pop_back() -> ?T {
+    if d.back.len() > 0 {
+        return d.back.pop()
+    }
+    if d.front.len() == 0 {
+        return none
+    }
+    for d.front.len() > 0 {
+        if let v = d.front.pop() {
+            d.back.push(v)
+        }
+    }
+    return d.back.pop()
+}
+
+fn (d: mut Deque[T]) pop_front() -> ?T {
+    if d.front.len() > 0 {
+        return d.front.pop()
+    }
+    if d.back.len() == 0 {
+        return none
+    }
+    for d.back.len() > 0 {
+        if let v = d.back.pop() {
+            d.front.push(v)
+        }
+    }
+    return d.front.pop()
+}
+
+/// Binary min-heap priority queue (smallest `priority: int` popped first).
+struct HeapItem[T] {
+    priority: int
+    value: T
+}
+
+struct MinHeap[T] {
+    nodes: []HeapItem[T]
+}
+
+fn collections__min_heap[T]() -> MinHeap[T] {
+    return MinHeap[T]{ nodes: [] }
+}
+
+fn (h: MinHeap[T]) len() -> int {
+    return h.nodes.len()
+}
+
+fn (h: MinHeap[T]) is_empty() -> bool {
+    return h.nodes.len() == 0
+}
+
+fn (h: mut MinHeap[T]) push(priority: int, value: own T) {
+    h.nodes.push(HeapItem[T]{ priority: priority, value: value })
+    var i = h.nodes.len() - 1
+    for i > 0 {
+        let parent = (i - 1) / 2
+        if h.nodes[i].priority >= h.nodes[parent].priority {
+            break
+        }
+        let tmp = h.nodes[i].clone()
+        h.nodes[i] = h.nodes[parent].clone()
+        h.nodes[parent] = tmp
+        i = parent
+    }
+}
+
+fn (h: mut MinHeap[T]) pop() -> ?T {
+    if h.nodes.len() == 0 {
+        return none
+    }
+    let top = h.nodes[0].value.clone()
+    let last = h.nodes.pop()
+    if h.nodes.len() > 0 {
+        if let item = last {
+            h.nodes[0] = item
+        }
+        var i = 0
+        let n = h.nodes.len()
+        for {
+            let l = i * 2 + 1
+            let r = i * 2 + 2
+            var smallest = i
+            if l < n && h.nodes[l].priority < h.nodes[smallest].priority {
+                smallest = l
+            }
+            if r < n && h.nodes[r].priority < h.nodes[smallest].priority {
+                smallest = r
+            }
+            if smallest == i {
+                break
+            }
+            let tmp = h.nodes[i].clone()
+            h.nodes[i] = h.nodes[smallest].clone()
+            h.nodes[smallest] = tmp
+            i = smallest
+        }
+    }
+    return top
+}
+
+/// O(N log N) stable merge sort for any `[]T` using comparator `cmp(a, b) < 0` when `a < b`.
+fn collections__sort_by[T](xs: []T, cmp: fn(T, T) -> int) -> []T {
+    let n = xs.len()
+    if n <= 1 {
+        return xs.clone()
+    }
+    let mid = n / 2
+    var left_in: []T = []
+    var right_in: []T = []
+    for i in 0..mid {
+        left_in.push(xs[i].clone())
+    }
+    for i in mid..n {
+        right_in.push(xs[i].clone())
+    }
+    let left = collections__sort_by(left_in, cmp)
+    let right = collections__sort_by(right_in, cmp)
+    var out: []T = []
+    var li = 0
+    var ri = 0
+    for li < left.len() && ri < right.len() {
+        if cmp(left[li], right[ri]) <= 0 {
+            out.push(left[li].clone())
+            li += 1
+        } else {
+            out.push(right[ri].clone())
+            ri += 1
+        }
+    }
+    for li < left.len() {
+        out.push(left[li].clone())
+        li += 1
+    }
+    for ri < right.len() {
+        out.push(right[ri].clone())
+        ri += 1
+    }
+    return out
+}
+
+fn collections__sort_ints(xs: []int) -> []int {
+    return collections__sort_by(xs, fn(a: int, b: int) -> int {
+        if a < b {
+            return -1
+        }
+        if a > b {
+            return 1
+        }
+        return 0
+    })
+}

@@ -1,0 +1,74 @@
+// js: no, serves HTTP
+// wasm: no, serves HTTP
+// env: PORT=$PORT
+// M39: incoming chunked requests, outgoing http.stream chunked responses,
+// and binary WebSocket frames (send_bytes / receive_bytes).
+import "std/http"
+import "std/os"
+import "std/time"
+
+fn handle(req: Request) -> Response {
+    if req.path == "/echo" {
+        return http.text(200, "got:{req.body}")
+    }
+    if req.path == "/stream" {
+        let ch = chan[str](4)
+        spawn {
+            ch <- "alpha-"
+            ch <- "beta-"
+            ch <- "gamma"
+            ch.close()
+        }
+        return http.stream(200, "text/plain", ch)
+    }
+    if req.path == "/ws" {
+        return http.upgrade(req, fn(ws: WebSocket) {
+            let received = ws.receive_bytes() or err { none }
+            if let msg = received {
+                var reply: []byte = []
+                for b in msg {
+                    reply.push(b + 1)
+                }
+                ws.send_bytes(reply) or err {}
+            }
+            ws.close()
+        })
+    }
+    return http.text(200, "ok")
+}
+
+fn main() -> ! {
+    let port = (os.env("PORT") ?? "18955").parse_int() ?? 18955
+    let server = spawn {
+        http.serve("127.0.0.1:{port}", handle) or err {}
+    }
+    for attempt in 0..200 {
+        let ok = http.get("http://127.0.0.1:{port}/ping", []) or err {
+            time.sleep(10)
+            continue
+        }
+        if ok == "ok" {
+            break
+        }
+    }
+
+    // 1. Incoming Transfer-Encoding: chunked request
+    let script = "import socket; s=socket.create_connection(('127.0.0.1',{port})); s.sendall(b'POST /echo HTTP/1.1\\r\\nHost: localhost\\r\\nTransfer-Encoding: chunked\\r\\nConnection: close\\r\\n\\r\\n5\\r\\nhello\\r\\n6\\r\\n world\\r\\n0\\r\\n\\r\\n'); d=b''; \nwhile True:\n c=s.recv(4096)\n if not c: break\n d+=c\nprint('chunked-req:', d.split(b'\\r\\n\\r\\n',1)[1].decode())"
+    let _ = os.run("python3", ["-I", "-c", script]) or err { -1 }
+
+    // 2. Outgoing http.stream chunked response
+    let stream_body = http.get("http://127.0.0.1:{port}/stream", [])?
+    print("chunked-resp: {stream_body}")
+
+    // 3. Binary WebSocket roundtrip (RFC 6455 opcode 2)
+    let ws = http.connect_ws("ws://127.0.0.1:{port}/ws")?
+    let payload: []byte = [10, 20, 30, 250]
+    ws.send_bytes(payload)?
+    if let got = ws.receive_bytes()? {
+        print("ws-bin: {got.len()} {got[0]} {got[1]} {got[2]} {got[3]}")
+    }
+    ws.close()
+
+    server.cancel()
+    server.join() or err {}
+}

@@ -2,230 +2,40 @@
   "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
   "name": "Lu",
   "scopeName": "source.lu",
-  "fileTypes": ["lu"],
   "patterns": [
     { "include": "#comments" },
     { "include": "#strings" },
-    { "include": "#declarations" },
     { "include": "#keywords" },
-    { "include": "#constants" },
-    { "include": "#numbers" },
     { "include": "#types" },
-    { "include": "#function-calls" },
-    { "include": "#operators" },
-    { "include": "#punctuation" }
+    { "include": "#numbers" }
   ],
   "repository": {
     "comments": {
       "patterns": [
-        {
-          "name": "comment.line.documentation.lu",
-          "begin": "///",
-          "end": "$",
-          "patterns": [{ "include": "#comment-code" }]
-        },
-        {
-          "name": "comment.line.double-slash.lu",
-          "begin": "//",
-          "end": "$",
-          "patterns": [{ "include": "#comment-code" }]
-        },
-        {
-          "name": "comment.block.lu",
-          "begin": "/\\*",
-          "end": "\\*/"
-        }
-      ]
-    },
-    "comment-code": {
-      "patterns": [
-        {
-          "name": "markup.inline.raw.lu",
-          "match": "`[^`]*`"
-        }
+        { "name": "comment.line.documentation.lu", "match": "///.*$" },
+        { "name": "comment.line.double-slash.lu", "match": "//.*$" }
       ]
     },
     "strings": {
       "name": "string.quoted.double.lu",
       "begin": "\"",
-      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.lu" } },
-      "end": "\"|$",
-      "endCaptures": { "0": { "name": "punctuation.definition.string.end.lu" } },
+      "end": "\"",
       "patterns": [
-        {
-          "name": "constant.character.escape.lu",
-          "match": "\\\\[ntr0\\\\\"{}]"
-        },
-        {
-          "name": "invalid.illegal.escape.lu",
-          "match": "\\\\."
-        },
-        {
-          "name": "meta.interpolation.lu",
-          "begin": "\\{",
-          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.lu" } },
-          "end": "\\}",
-          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.lu" } },
-          "contentName": "source.lu",
-          "patterns": [{ "include": "$self" }]
-        }
-      ]
-    },
-    "declarations": {
-      "patterns": [
-        {
-          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": {
-            "1": { "name": "storage.type.function.lu" },
-            "2": { "name": "entity.name.function.lu" }
-          }
-        },
-        {
-          "match": "\\b(struct|enum|interface|type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": {
-            "1": { "name": "storage.type.lu" },
-            "2": { "name": "entity.name.type.lu" }
-          }
-        },
-        {
-          "match": "\\b(test)\\s+(?=\")",
-          "captures": {
-            "1": { "name": "keyword.other.test.lu" }
-          }
-        },
-        {
-          "match": "\\b(import)\\b",
-          "captures": {
-            "1": { "name": "keyword.control.import.lu" }
-          }
-        }
+        { "name": "constant.character.escape.lu", "match": "\\\\." },
+        { "name": "meta.embedded.expression.lu", "begin": "\\{", "end": "\\}" }
       ]
     },
     "keywords": {
-      "patterns": [
-        {
-          "name": "keyword.control.lu",
-          "match": "\\b(if|else|for|in|match|return|break|continue|defer|spawn|scope|select|try|catch)\\b"
-        },
-        {
-          "name": "keyword.operator.word.lu",
-          "match": "\\b(or)\\b"
-        },
-        {
-          "name": "storage.type.lu",
-          "match": "\\b(fn|let|var|const|struct|enum|interface|type|chan|map)\\b"
-        },
-        {
-          "name": "storage.modifier.lu",
-          "match": "\\b(pub|own|mut|copy|unsafe|uses)\\b"
-        },
-        {
-          "name": "keyword.other.test.lu",
-          "match": "\\b(test)\\b(?=\\s*\")"
-        }
-      ]
-    },
-    "constants": {
-      "patterns": [
-        {
-          "name": "constant.language.boolean.lu",
-          "match": "\\b(true|false)\\b"
-        },
-        {
-          "name": "constant.language.none.lu",
-          "match": "\\b(none)\\b"
-        },
-        {
-          "name": "variable.language.self.lu",
-          "match": "\\b(self)\\b"
-        }
-      ]
-    },
-    "numbers": {
-      "patterns": [
-        {
-          "name": "constant.numeric.hex.lu",
-          "match": "\\b0[xX][0-9A-Fa-f_]+\\b"
-        },
-        {
-          "name": "constant.numeric.duration.lu",
-          "match": "\\b[0-9][0-9_]*(ns|us|ms|s|m|h)\\b"
-        },
-        {
-          "name": "constant.numeric.float.lu",
-          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
-        },
-        {
-          "name": "constant.numeric.integer.lu",
-          "match": "\\b[0-9][0-9_]*\\b"
-        }
-      ]
+      "name": "keyword.control.lu",
+      "match": "\\b(fn|gen|pub|let|var|const|type|struct|enum|interface|copy|import|return|if|else|for|in|match|break|continue|defer|yield|spawn|scope|select|chan|own|mut|or|uses|unsafe|extern|as|true|false|none|package|deps|replace|allow|path|version)\\b"
     },
     "types": {
-      "patterns": [
-        {
-          "name": "support.type.primitive.lu",
-          "match": "\\b(bool|int|uint|i8|i16|i32|i64|u8|u16|u32|u64|byte|f32|f64|rune|str|Duration)\\b"
-        },
-        {
-          "name": "entity.name.type.lu",
-          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
-        }
-      ]
+      "name": "storage.type.lu",
+      "match": "\\b(int|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|float|bool|str|byte|rune|Untrusted|Mutex|Shared|Weak|Atomic|Task|Duration)\\b"
     },
-    "function-calls": {
-      "patterns": [
-        {
-          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
-          "captures": {
-            "1": { "name": "entity.name.function.call.lu" }
-          }
-        }
-      ]
-    },
-    "operators": {
-      "patterns": [
-        {
-          "name": "keyword.operator.arrow.lu",
-          "match": "->|=>|<-"
-        },
-        {
-          "name": "keyword.operator.range.lu",
-          "match": "\\.\\."
-        },
-        {
-          "name": "keyword.operator.coalesce.lu",
-          "match": "\\?\\?"
-        },
-        {
-          "name": "keyword.operator.comparison.lu",
-          "match": "==|!=|<=|>=|<|>"
-        },
-        {
-          "name": "keyword.operator.logical.lu",
-          "match": "&&|\\|\\||!"
-        },
-        {
-          "name": "keyword.operator.assignment.lu",
-          "match": "[-+*/%]?="
-        },
-        {
-          "name": "keyword.operator.arithmetic.lu",
-          "match": "[-+*/%]"
-        },
-        {
-          "name": "keyword.operator.try.lu",
-          "match": "\\?"
-        }
-      ]
-    },
-    "punctuation": {
-      "patterns": [
-        { "name": "punctuation.separator.comma.lu", "match": "," },
-        { "name": "punctuation.separator.colon.lu", "match": ":" },
-        { "name": "punctuation.terminator.lu", "match": ";" },
-        { "name": "punctuation.accessor.lu", "match": "\\." }
-      ]
+    "numbers": {
+      "name": "constant.numeric.lu",
+      "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?(ms|s|m|h)?\\b"
     }
   }
 }

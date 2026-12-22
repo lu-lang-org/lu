@@ -1,12 +1,18 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
+// env: PORT=$PORT
 // A handler that panics answers 500 (SPEC §8 "Panics", §10): the handler runs in a
 // task of its own, so the panic ends that task and not the connection's. The socket
 // is closed and the connection is given back; the server keeps serving. The
 // server turns away connections past 1024 that are alive, so serving more than
 // that many panics and then a good request shows that none was kept.
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18937"}"
+}
 
 fn handle(req: Request) -> Response {
     if req.path == "/boom" {
@@ -20,7 +26,7 @@ fn first(url: str) -> str {
     for attempt in 0..500 {
         let body = http.get(url, []) or err {
             if err.message().starts_with("HTTP ") {
-                return err.message()
+                return err.message().split(host()).join("HOST")
             }
             time.sleep(10)
             continue
@@ -32,16 +38,16 @@ fn first(url: str) -> str {
 
 fn main() -> ! {
     spawn {
-        http.serve("127.0.0.1:18937", handle) or err { print("serve failed: {err.message()}") }
+        http.serve(host(), handle) or err { print("serve failed: {err.message()}") }
     }
-    print(first("http://127.0.0.1:18937/before"))
-    print(first("http://127.0.0.1:18937/boom"))
+    print(first("http://{host()}/before"))
+    print(first("http://{host()}/boom"))
     let refused = Atomic(0)
     scope {
         for t in 0..10 {
             spawn {
                 for i in 0..110 {
-                    let r = http.get("http://127.0.0.1:18937/boom", []) or err { err.message() }
+                    let r = http.get("http://{host()}/boom", []) or err { err.message() }
                     if !r.starts_with("HTTP 500") {
                         refused.add(1)
                     }
@@ -50,5 +56,5 @@ fn main() -> ! {
         }
     }
     print("answers that were not a 500: {refused.get()}")
-    print(http.get("http://127.0.0.1:18937/after", [])?)
+    print(http.get("http://{host()}/after", [])?)
 }

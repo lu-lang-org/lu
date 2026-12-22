@@ -1,0 +1,52 @@
+// run: first
+// run: second
+// run: third
+// crash: 1 after decision r1:dep:call-1
+// An `approval_timeout` in a durable run is a denial that the journal keeps
+// (SPEC §10, "Human in the loop"). Process 1 asks, someone approves through the
+// store (which the waiting run does not read), the time passes, and the process
+// stops right after the denial is written. Process 2 goes on: the model gets the
+// denial and the tool does not run. Process 3 replays it.
+import "std/ai"
+import "std/ai/mock"
+import "std/durable"
+import "std/os"
+
+/// Deploys.
+fn deploy(
+    /// Target environment.
+    env: str,
+) -> str {
+    print("tool: deploy {env}")
+    return "deployed {env}"
+}
+
+fn main() -> ! {
+    let which = os.args()[0]
+    var script = [mock.text("gave up")]
+    if which == "first" {
+        script = [mock.tool_call("deploy", "\{\"env\": \"prod\"\}"), mock.text("gave up")]
+    }
+    let hub = ai.approvals()
+    let agent = Agent[str]{ model: mock.model(script), instructions: "deploy", tools: [ai.tool(deploy).needs_approval()], approvals: hub, approval_timeout: 300ms }
+    let store = durable.files("runs")
+    if which == "first" {
+        let person = spawn {
+            if let call = <-hub.requests {
+                let left = durable.decide(durable.files("runs"), call.id, true) or err { false }
+                print("approval left in the inbox: {left}")
+            }
+        }
+    } else {
+        print("waiting: {durable.pending(store)?.len()}")
+        print("late approval: {durable.decide(store, "r1:dep:call-1", true)?}")
+    }
+    let run = durable.run(store, "r1", "1")?
+    for e in run.stream("dep", agent, "go") {
+        if e.kind == "tool_result" || e.kind == "answer" || e.kind == "error" {
+            print("{e.kind}: {e.text}")
+        }
+    }
+    print("in this process: {hub.decide("r1:dep:call-1", true)}")
+    run.close()
+}

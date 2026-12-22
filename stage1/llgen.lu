@@ -183,6 +183,38 @@ struct LGen {
 /// `{ i64, i1 }`, what the overflow intrinsics return.
 const OVF = "\{ i64, i1 \}"
 
+/// How the C ABI extends a value narrower than 32 bits, on a parameter or a
+/// result of an `extern "C"` function; "" for the others. Without it C reads
+/// whatever is in the rest of the register.
+fn ll_ext_attr(t: Ty) -> str {
+    return match t {
+        Bool => "zeroext"
+        U8 => "zeroext"
+        U16 => "zeroext"
+        I8 => "signext"
+        I16 => "signext"
+        _ => ""
+    }
+}
+
+/// The type of an argument, or the parameter, with its extension.
+fn ll_ext_param(t: Ty) -> str {
+    let attr = ll_ext_attr(t)
+    if attr == "" {
+        return ll_ext_ty(t)
+    }
+    return "{ll_ext_ty(t)} {attr}"
+}
+
+/// The result type, with its extension, which the IR writes before it.
+fn ll_ext_ret(t: Ty) -> str {
+    let attr = ll_ext_attr(t)
+    if attr == "" {
+        return ll_ext_ty(t)
+    }
+    return "{attr} {ll_ext_ty(t)}"
+}
+
 fn ll_ext_ty(t: Ty) -> str {
     return match t {
         Unit => "void"
@@ -307,9 +339,9 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
                     if let sig = g.info.fns.get(f.name) {
                         var ps: []str = []
                         for p in sig.params {
-                            ps.push(ll_ext_ty(p.ty))
+                            ps.push(ll_ext_param(p.ty))
                         }
-                        ir.push("declare {ll_ext_ty(sig.ret)} @{f.name}({ps.join(", ")})\n")
+                        ir.push("declare {ll_ext_ret(sig.ret)} @{f.name}({ps.join(", ")})\n")
                     }
                 }
             }
@@ -354,7 +386,7 @@ fn generate_ll(program: Program, info: own Info, map: SourceMap, runtime: str, s
     ir.push("!llvm.dbg.cu = !\{!{g.cu}\}\n")
     ir.push("!llvm.module.flags = !\{!{version}, !{dwarf}\}\n")
     ir.push(g.meta.lines.join(""))
-    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script, g.unwind) }
+    return LlOut{ ir: ir.join(""), shim: shim_c(paths, g.used, runtime, script, g.unwind, main_stack_mb(program)) }
 }
 
 // ----------------------------------------------------------------- output

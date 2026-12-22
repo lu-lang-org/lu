@@ -119,7 +119,9 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("str_retain", "lu_str_retain", RtTy.Str, [RtTy.Str], false),
         rt_fn("str_concat", "lu_str_concat", RtTy.Str, [RtTy.Str, RtTy.Str], false),
         rt_fn("cstr", "lu_cstr", RtTy.Ptr, [RtTy.Str], false),
-        rt_fn("from_cstr", "lu_hl_from_cstr", RtTy.Str, [RtTy.Ptr], false),
+        rt_fn("ffi_allowed", "lu_ffi_allowed", RtTy.Bool, [RtTy.Str, RtTy.I64], false),
+        rt_fn("ffi_arg", "lu_ffi_arg", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.I64], false),
+        rt_fn("ffi_result", "lu_ffi_result", RtTy.Str, [RtTy.Ptr, RtTy.Str, RtTy.I64], false),
         rt_fn("str_eq", "lu_str_eq", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
         rt_fn("str_byte", "lu_str_byte", RtTy.I64, [RtTy.Str, RtTy.I64, RtTy.I64], false),
         rt_fn("str_slice", "lu_str_slice", RtTy.Str, [RtTy.Str, RtTy.I64, RtTy.I64, RtTy.I64], false),
@@ -133,6 +135,7 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("chr", "lu_chr", RtTy.Str, [RtTy.I64, RtTy.I64], false),
         rt_fn("io_write", "lu_io_write", RtTy.Void, [RtTy.Str], false),
         rt_fn("io_eprint", "lu_io_eprint", RtTy.Void, [RtTy.Str], false),
+        rt_fn("io_flush", "lu_io_flush", RtTy.Void, [], false),
         rt_fn("os_args", "lu_hl_os_args", RtTy.List, [], false),
         rt_fn("os_exit", "lu_os_exit", RtTy.Void, [RtTy.I64], true),
         rt_fn("fs_exists", "lu_fs_exists", RtTy.Bool, [RtTy.Str], false),
@@ -169,6 +172,8 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("fs_remove_dir", "lu_fs_remove_dir", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_remove_all", "lu_fs_remove_all", RtTy.Bool, [RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_rename", "lu_fs_rename", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("fs_chmod", "lu_fs_chmod", RtTy.Bool, [RtTy.Str, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("fs_replace_file", "lu_fs_replace_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
         rt_fn("fs_copy_file", "lu_fs_copy_file", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr], false),
         // The open files of std/fs (M25).
         rt_fn("file_open_read", "lu_file_open_read", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
@@ -180,6 +185,7 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("file_write_bytes", "lu_file_write_bytes", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
         rt_fn("file_flush", "lu_file_flush", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
         rt_fn("file_sync", "lu_file_sync", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("file_seek", "lu_file_seek", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("file_close", "lu_file_close", RtTy.Bool, [RtTy.I64, RtTy.Ptr], false),
         rt_fn("fs_stat", "lu_hl_fs_stat", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("fs_temp_dir", "lu_fs_temp_dir", RtTy.Str, [], false),
@@ -238,6 +244,8 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("mutex_init", "lu_mutex_init", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("mutex_destroy", "lu_mutex_destroy", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("mutex_lock", "lu_mutex_lock", RtTy.Void, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("mutex_is_poisoned", "lu_mutex_is_poisoned", RtTy.Bool, [RtTy.Ptr], false),
+        rt_fn("mutex_clear_poison", "lu_mutex_clear_poison", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("mutex_unlock", "lu_mutex_unlock", RtTy.Void, [RtTy.Ptr], false),
         rt_fn("atomic_new", "lu_atomic_new", RtTy.Ptr, [RtTy.I64], false),
         rt_fn("atomic_load", "lu_atomic_load", RtTy.I64, [RtTy.Ptr], false),
@@ -291,17 +299,82 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("sock_open", "lu_sock_open", RtTy.Bool, [RtTy.Str, RtTy.Bool, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_accept", "lu_sock_accept", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_write", "lu_sock_write", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("sock_write_bytes", "lu_sock_write_bytes", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.I64, RtTy.Ptr], false),
         rt_fn("sock_read_until", "lu_sock_read_until", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_read_n", "lu_sock_read_n", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_read_some", "lu_sock_read_some", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_deadline", "lu_sock_deadline", RtTy.Void, [RtTy.I64], false),
+        rt_fn("http_fake", "lu_http_fake", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sock_read_bytes", "lu_hl_sock_read_bytes", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("md5_hex", "lu_md5_hex", RtTy.Str, [RtTy.Str], false),
+        rt_fn("scram_sha256_proof", "lu_scram_sha256_proof", RtTy.Str, [RtTy.Str, RtTy.Str, RtTy.I64, RtTy.Str], false),
+        rt_fn("sha256_hex", "lu_sha256_hex", RtTy.Str, [RtTy.Str], false),
+        rt_fn("hmac_sha256_hex", "lu_hmac_sha256_hex", RtTy.Str, [RtTy.Str, RtTy.Str], false),
+        rt_fn("hmac_sha256_b64url", "lu_hmac_sha256_b64url", RtTy.Str, [RtTy.Str, RtTy.Str], false),
+        rt_fn("random_hex", "lu_random_hex", RtTy.Str, [RtTy.I64], false),
+        rt_fn("b64_encode", "lu_b64_encode", RtTy.Str, [RtTy.Str], false),
+        rt_fn("b64url_encode", "lu_b64url_encode", RtTy.Str, [RtTy.Str], false),
+        rt_fn("b64_decode", "lu_b64_decode_any", RtTy.Str, [RtTy.Str], false),
+        rt_fn("ct_eq", "lu_ct_eq", RtTy.Bool, [RtTy.Str, RtTy.Str], false),
+        rt_fn("time_unix_ms", "lu_time_unix_ms", RtTy.I64, [], false),
+        rt_fn("time_now_ns", "lu_time_now_ns", RtTy.I64, [], false),
+        rt_fn("time_format_iso", "lu_time_format_iso", RtTy.Str, [RtTy.I64], false),
+        rt_fn("time_parse_iso", "lu_time_parse_iso", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("os_wait_signal", "lu_os_wait_signal", RtTy.Str, [], false),
+        rt_fn("os_signal_received", "lu_os_signal_received", RtTy.Str, [], false),
+        rt_fn("math_sqrt", "lu_math_sqrt", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_pow", "lu_math_pow", RtTy.F64, [RtTy.F64, RtTy.F64], false),
+        rt_fn("math_sin", "lu_math_sin", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_cos", "lu_math_cos", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_tan", "lu_math_tan", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_atan2", "lu_math_atan2", RtTy.F64, [RtTy.F64, RtTy.F64], false),
+        rt_fn("math_exp", "lu_math_exp", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_log", "lu_math_log", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_log10", "lu_math_log10", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_floor", "lu_math_floor", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_ceil", "lu_math_ceil", RtTy.F64, [RtTy.F64], false),
+        rt_fn("math_round", "lu_math_round", RtTy.F64, [RtTy.F64], false),
+        rt_fn("regex_is_match", "lu_regex_is_match", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("regex_find", "lu_regex_find", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("regex_replace_all", "lu_regex_replace_all", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aws_sigv4_sign", "lu_aws_sigv4_sign", RtTy.Str, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Str], false),
+        rt_fn("gzip_compress", "lu_hl_gzip_compress", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("gzip_decompress", "lu_gzip_decompress", RtTy.Bool, [RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_open", "lu_sqlite_open", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_close", "lu_sqlite_close", RtTy.Void, [RtTy.I64], false),
+        rt_fn("sqlite_exec", "lu_sqlite_exec", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("sqlite_query_tsv", "lu_sqlite_query_tsv", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aes_gcm_encrypt", "lu_aes_gcm_encrypt", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aes_gcm_decrypt", "lu_aes_gcm_decrypt", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ed25519_keypair", "lu_ed25519_keypair", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ed25519_sign", "lu_ed25519_sign", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ed25519_verify", "lu_ed25519_verify", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("net_resolve_host", "lu_net_resolve_host", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("udp_bind", "lu_udp_bind", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("udp_send_to", "lu_udp_send_to", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("udp_recv_from", "lu_udp_recv_from", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
         rt_fn("hung_up", "lu_sock_hung_up", RtTy.Bool, [RtTy.I64], false),
+        rt_fn("reactor_new", "lu_reactor_new", RtTy.I64, [], false),
+        rt_fn("reactor_add", "lu_reactor_add", RtTy.Bool, [RtTy.I64, RtTy.I64], false),
+        rt_fn("reactor_del", "lu_reactor_del", RtTy.Void, [RtTy.I64, RtTy.I64], false),
+        rt_fn("reactor_next", "lu_reactor_next", RtTy.I64, [RtTy.I64, RtTy.I64], false),
+        rt_fn("reactor_workers", "lu_reactor_workers", RtTy.I64, [], false),
+        rt_fn("http_write_fast", "lu_sock_write_http", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Bool], false),
+        rt_fn("tls_server_ctx", "lu_tls_server_ctx", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("tls_ctx_free", "lu_tls_ctx_free", RtTy.Void, [RtTy.I64], false),
+        rt_fn("tls_accept", "lu_tls_accept", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("tls_connect", "lu_tls_connect", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("tls_alpn", "lu_tls_alpn", RtTy.Str, [RtTy.I64], false),
         rt_fn("lower_ascii", "lu_lower_ascii", RtTy.Str, [RtTy.Str], false),
         rt_fn("utf8_valid", "lu_hl_utf8_valid", RtTy.Bool, [RtTy.Str], false),
         rt_fn("percent_decode", "lu_percent_decode", RtTy.Str, [RtTy.Str], false),
         rt_fn("ws_send", "lu_ws_send", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Bool, RtTy.Ptr], false),
         rt_fn("ws_recv", "lu_ws_recv", RtTy.Bool, [RtTy.I64, RtTy.Bool, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ws_send_bytes", "lu_ws_send_bytes", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.I64, RtTy.Bool, RtTy.Ptr], false),
+        rt_fn("ws_recv_bytes", "lu_hl_ws_recv_bytes", RtTy.Bool, [RtTy.I64, RtTy.Bool, RtTy.Ptr, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("ws_close", "lu_ws_close", RtTy.Void, [RtTy.I64, RtTy.Bool], false),
         rt_fn("ws_accept_key", "lu_ws_accept_key", RtTy.Str, [RtTy.Str], false),
         rt_fn("ws_new_key", "lu_ws_new_key", RtTy.Str, [], false),
@@ -474,14 +547,6 @@ fn shim_helpers() -> []str {
     c.push("    memcpy(q, p, (size_t)n);\n")
     c.push("    return q;\n")
     c.push("\}\n")
-    c.push("static lu_str lu_hl_from_cstr(const char *s) \{\n")
-    c.push("    if (!s) return LU_STR(\"\", 0);\n")
-    c.push("    int64_t n = (int64_t)strlen(s);\n")
-    c.push("    lu_str r = lu_str_new(n);\n")
-    c.push("    if (n > 0) memcpy((char *)r.ptr, s, (size_t)n);\n")
-    c.push("    return r;\n")
-    c.push("\}\n")
-
     // The release of a string that dropped the count to `n <= 0` (see `ir_inline_rt`).
     c.push("static void lu_hl_str_free_last(void *buf, int64_t n) \{\n")
     c.push("    if (n < 0) \{ /* released more often than retained */\n")
@@ -570,6 +635,33 @@ fn shim_helpers() -> []str {
     c.push("    uint8_t *items = 0;\n")
     c.push("    int64_t n = 0;\n")
     c.push("    bool ok = lu_fs_read_bytes(path, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_sock_read_bytes(int64_t fd, int64_t max, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_sock_read_bytes(fd, max, &items, &n, err);\n")
+    c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_ws_recv_bytes(int64_t fd, bool mask, bool *some, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_ws_recv_bytes(fd, mask, some, &items, &n, err);\n")
+    c.push("    if (ok && *some) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
+    c.push("    lu_free(items);\n")
+    c.push("    return ok;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_gzip_compress(lu_str data, void *list, lu_error *err) \{\n")
+    c.push("    *(lu_ll_list *)list = (lu_ll_list)\{0\};\n")
+    c.push("    uint8_t *items = 0;\n")
+    c.push("    int64_t n = 0;\n")
+    c.push("    bool ok = lu_gzip_compress(data, &items, &n, err);\n")
     c.push("    if (ok) for (int64_t i = 0; i < n; i++) lu_hl_list_push(list, &items[i], 1);\n")
     c.push("    lu_free(items);\n")
     c.push("    return ok;\n")
@@ -767,7 +859,7 @@ fn unwind_helpers() -> []str {
 /// wrappers the IR uses (`used`, by name) and `main`. `paths` are the source
 /// files, for the panic messages, and `script` the browser part of the program
 /// (what `http.script()` serves).
-fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool) -> str {
+fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool, stack_mb: int) -> str {
     var quoted: []str = []
     for p in paths {
         quoted.push("\"{c_string(p)}\"")
@@ -798,9 +890,7 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: b
         }
     }
     out.push("\nextern int lu_ll_main(void);\n")
-    out.push("int main(int argc, char **argv) \{\n")
-    out.push("    lu_argc = argc;\n")
-    out.push("    lu_argv = argv;\n")
+    out.push("static int lu_program(void) \{\n")
     if unwind {
         // A panic that nobody saw (a task nobody waited for) still fails the program.
         out.push("    int code = lu_ll_main();\n")
@@ -808,6 +898,15 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: b
         out.push("    return code;\n")
     } else {
         out.push("    return lu_ll_main();\n")
+    }
+    out.push("\}\n")
+    out.push("int main(int argc, char **argv) \{\n")
+    out.push("    lu_argc = argc;\n")
+    out.push("    lu_argv = argv;\n")
+    if stack_mb > 0 {
+        out.push("    return lu_main_on_stack(lu_program, {stack_mb});\n")
+    } else {
+        out.push("    return lu_program();\n")
     }
     out.push("\}\n")
     return out.join("")

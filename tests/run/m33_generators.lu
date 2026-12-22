@@ -1,0 +1,59 @@
+import "std/iter"
+
+gen fn greetings() -> str {
+    yield "hello"
+    yield "world"
+}
+
+gen fn fibs() -> int {
+    var a = 0
+    var b = 1
+    for {
+        yield a
+        let next = a + b
+        a = b
+        b = next
+    }
+}
+
+gen fn evens_up_to(n: int) -> int {
+    for i in 0..n {
+        if i % 2 != 0 {
+            continue
+        }
+        if i > 6 {
+            break
+        }
+        yield i
+    }
+}
+
+gen fn prefixed(prefix: str, words: own []str) -> str {
+    for w in words {
+        if w == "stop" {
+            return
+        }
+        yield "{prefix}:{w}"
+    }
+}
+
+fn main() {
+    for g in greetings() {
+        print(g)
+    }
+    let first8 = iter.seq(fibs()).take(8).collect()
+    print(first8.len())
+    print(first8[7])
+    var sum = 0
+    for e in evens_up_to(20) {
+        sum += e
+    }
+    print(sum)
+    let kept = iter.seq(prefixed("tag", ["one", "two", "stop", "three"])).collect()
+    for k in kept {
+        print(k)
+    }
+    // Early stop on half-run generator with heap fields: must drop cleanly with 0 leaks.
+    let partial = iter.seq(prefixed("p", ["a", "b", "c", "d"])).take(2).collect()
+    print(partial.len())
+}

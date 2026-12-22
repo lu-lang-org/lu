@@ -367,6 +367,7 @@ fn (g: Gen) can_panic(e: Expr) -> bool {
         MethodCall(receiver, method, method_span, args) => g.method_can_panic(e, receiver, method)
         Index(base, index) => true
         Slice(base, start, end) => true
+        Cast(value, ty) => cast_can_panic(g.info.ty(value), g.info.ty(e))
         Unary(op, operand) => op == "-" && !is_float(untrusted_inner(g.info.ty(operand)))
         Binary(op, left, right) => {
             let lt = untrusted_inner(g.info.ty(left))
@@ -378,6 +379,13 @@ fn (g: Gen) can_panic(e: Expr) -> bool {
         ChanNew(item, cap) => true
         _ => false
     }
+}
+
+/// The casts that check their value: `float as <int>` and `<int> as rune`.
+fn cast_can_panic(source: Ty, target: Ty) -> bool {
+    let s = untrusted_inner(source)
+    let t = untrusted_inner(target)
+    return (is_float(s) && is_any_int(t)) || (is_any_int(s) && is_rune(t))
 }
 
 fn (g: Gen) call_can_panic(e: Expr, callee: str) -> bool {

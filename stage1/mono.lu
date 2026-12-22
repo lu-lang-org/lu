@@ -235,7 +235,9 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
         }
         let request = m.queue[m.next].clone()
         m.next += 1
+        let queued = m.queue.len()
         m.instantiate(request)
+        m.inherit_origin(request, queued)
         if m.runaway != "" {
             break
         }
@@ -244,6 +246,26 @@ fn expand(program: Program, info: own Info, offset_base: int) -> Expanded {
         return Expanded{ program: Program{}, error: m.runaway }
     }
     return Expanded{ program: Program{ items: m.items, std_from: program.std_from, std_files: program.std_files.clone(), user_modules: program.user_modules.clone(), private_fns: program.private_fns.clone() }, hints: m.hints, origins: m.origins.clone() }
+}
+
+/// What `from` asked for (the requests from `queued` on) without a call to
+/// name, as a method behind an interface value, comes from where `from` does.
+fn (m: mut Mono) inherit_origin(from: Request, queued: int) {
+    let at = m.origins.get(request_key(from))
+    if let origin = at {
+        for i in queued..m.queue.len() {
+            let key = request_key(m.queue[i])
+            if !m.origins.has(key) {
+                m.origins.set(key, Origin{ label: origin.label, at: origin.at })
+            }
+        }
+    }
+}
+
+/// The name the checker gives the code a request expands.
+fn request_key(r: Request) -> str {
+    let name = mangle_name(r.name, r.args)
+    return if r.method == "" { name } else { "{name}.{r.method}" }
 }
 
 /// How many parts a type has: `int` is 1, `Pair[int, []str]` is 4.

@@ -789,8 +789,14 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
                 if let r = f.receiver {
                     names.push(r.name)
                 }
+                for p in f.gen_params {
+                    names.push(p.name)
+                }
                 w.enter(names)
                 for p in f.params {
+                    w.heads.set(p.name, type_head(p.ty))
+                }
+                for p in f.gen_params {
                     w.heads.set(p.name, type_head(p.ty))
                 }
                 if let r = f.receiver {
@@ -850,7 +856,7 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
             }
             for d in wk.deps {
                 if let why = bad.get(d.key) {
-                    var note = "`{d.shown}` is called here"
+                    var note = "`{shown_gen(d.shown)}` is called here"
                     if d.key.ends_with(".drop") {
                         note = "a `{d.key.slice(0, d.key.len() - 5)}` is built here, and `{d.key}` runs when it dies"
                     }
@@ -863,6 +869,19 @@ fn compute_purity(program: Program, info: Info, imports: map[str]bool) -> Purity
     }
     // A `drop` method that reaches something may run anywhere a value dies.
     var dropper: ?Impurity = none
+    // So may the `defer`s of a generator that is dropped half-way.
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_gen && dropper.is_none() && gen_defers(f.body) {
+                    if let why = bad.get(caps_fn_key(f)) {
+                        dropper = Impurity{ tail: why.tail, note: "a `{shown_gen(gen_type_of(f))}` runs its `defer`s when it is dropped", at: why.at }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for wk in walks {
         if wk.key.ends_with(".drop") && dropper.is_none() {
             if let why = bad.get(wk.key) {

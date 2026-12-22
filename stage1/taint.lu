@@ -560,6 +560,9 @@ fn walk_taint(program: Program, info: Info, limited: []Limited, audit: bool) -> 
                 if let r = f.receiver {
                     w.declare(r.name)
                 }
+                for p in f.gen_params {
+                    w.declare(p.name)
+                }
                 w.block(f.body)
             }
             _ => {}

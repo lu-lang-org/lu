@@ -677,7 +677,17 @@ fn is_enum_ty(t: Ty) -> bool {
     }
 }
 
-fn show_named(name: str, args: []Ty) -> str {
+/// The type of a generator (`gen__f`, see `gen.lu`) as messages show it: `gen f`.
+/// Any other name (and what follows, as in `gen__f.next`) stays as it is.
+fn shown_gen(name: str) -> str {
+    if !name.starts_with("gen__") {
+        return name
+    }
+    return "gen " + name.slice(5, name.len()).split("__").join(".")
+}
+
+fn show_named(given: str, args: []Ty) -> str {
+    let name = shown_gen(given)
     if args.len() == 0 {
         return name
     }

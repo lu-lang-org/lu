@@ -1,832 +1,2694 @@
-// M33: Generator functions (`gen fn name(...) -> T { ... yield expr ... }`),
-// lowered to a state-machine struct `Gen__<name>` implementing M26's structural
-// iterator protocol (`fn (g: mut Gen__<name>) next() -> ?T`).
+// Generators (SPEC §6, "Generators"): `gen fn f(ps) -> T { ... yield v ... }`.
 //
-// Because lowering happens before typechecking, monomorphisation, ownership,
-// and codegen, every backend (C11, LLVM IR, WebAssembly, JavaScript) runs
-// generators with zero backend changes, full RAII drops on early exit, and
-// seamless interoperability with `for x in gen(...)` and `std/iter`.
+// 1. Before checking, `lower_generators` declares what a generator is: an opaque
+//    type `gen__f` (messages show it as `gen f`), the function `f`, which makes
+//    one, and the method `gen__f.next`, which keeps the body and is marked
+//    `is_gen`. The body is checked as written, and what it does (its types, its
+//    moves, its capabilities) belongs to `next`.
+// 2. The expansion of generics (`mono.lu`) writes `next` as ordinary code, once
+//    the types are concrete, so no code generator knows about generators.
+//
+// `next` replays the structure of the body instead of cutting it into states.
+// The generator holds `gen__st`, a list with one record or none (it is running,
+// or it finished): the number of the `yield` it stopped at, and a slot for each
+// local that can be alive at a `yield`. `next` takes the record, sets `gen__r`
+// to that number (0: start at the beginning) and goes back in: what comes before
+// the `yield` is skipped (`if gen__r == 0 { ... }`), and the locals come out of
+// their slots where they were declared. So scopes, drops, `break`, `return` and
+// `try` keep the meaning they have in any function:
+//
+//     let a = f()             let a__1: T = if gen__r == 0 { f() } else { <slot> }
+//     print(a)                if gen__r == 0 { print(a__1) }
+//     yield g(a)              if gen__r == 0 {
+//                                 let v = g(a__1)
+//                                 gen__self.gen__st.push(S{ gen__at: 1, a__1: a__1 })
+//                                 return v
+//                             } else if gen__r == 1 { gen__r = 0 }
+//
+// Two things need more care:
+//
+// - A local that may have been moved at some `yield` lives in a list of one item
+//   or none (a "cell"): using it is `a[0]`, moving it is `a.pop()`. So does one
+//   that a pending `defer` uses.
+// - A borrow cannot wait in a slot. The item of a loop over a list is written
+//   `xs[i]`, and a match binding that borrows is matched again.
 
-const GEN_DONE = 999999
-
-copy struct GenLoop {
-    cont_state: int
-    break_state: int
+/// The locals and parameters of a generator that are alive at a `yield`.
+struct GenLocal {
+    /// The name in the source, or "_" for one the lowering adds.
+    name: str
+    /// Its variable, and its slot, in the code written.
+    var_name: str
+    ty: Ty
+    mutable: bool
+    /// It lives in a list of one item or none.
+    cell: bool
+    /// A cell that a pending `defer` uses: the list stays where it is, and the
+    /// item leaves it.
+    popped: bool
 }
 
-struct GenLower {
-    next_id: int
-    gen_span: Span
-    fields: []FieldDecl
-    field_types: map[str]TypeExpr
-    hoisted: map[str]bool
-    states: [][]Stmt
-    cur: int
-    loops: []GenLoop
-    temp_seq: int
-    diags: []Diagnostic
+/// `.field`, `[index]` (a variable) or `[0]` (neither).
+struct GenStep {
+    field: str
+    index: str
 }
 
-fn (gl: mut GenLower) fresh_id() -> int {
-    let id = gl.next_id
-    gl.next_id += 1
-    return id
+/// What a name of the body stands for: a variable, or a place in one.
+struct GenRef {
+    var_name: str
+    steps: []GenStep
+    /// `x[0]`, whose value moves out with `x.pop()`.
+    cell: bool
+    /// An item of a list the loop borrows.
+    item: bool
 }
 
-fn (gl: mut GenLower) mk(kind: own ExprKind, span: Span) -> Expr {
-    return Expr{ id: gl.fresh_id(), kind: kind, span: span }
+/// The generator being written.
+struct GenCtx {
+    on: bool
+    /// Inside a closure of the body: `return` is the closure's.
+    nested: int
+    refs: map[str]GenRef
+    /// The locals in scope, in declaration order.
+    live: []GenLocal
+    /// The slots, in declaration order.
+    slots: []FieldDecl
+    /// The type of the record of slots.
+    record: str
+    /// The type of what it yields.
+    item: ?Ty
+    /// Names that a `defer` pending at a `yield` uses, or that such a name is part of.
+    deferred: map[str]bool
+    /// Names that are assigned as a whole somewhere.
+    assigned: map[str]bool
+    /// How many `defer`s are pending here.
+    pending: int
+    /// How many `yield`s there are so far.
+    yields: int
+    /// The `yield`s with a pending `defer`.
+    resumes: []int
 }
 
-fn (gl: mut GenLower) new_state() -> int {
-    let idx = gl.states.len()
-    gl.states.push([])
-    return idx
+/// What a scope of the body changes, to put back at its end.
+struct GenMark {
+    refs: map[str]GenRef
+    live: int
+    pending: int
 }
 
-fn (gl: mut GenLower) emit(s: own Stmt) {
-    gl.states[gl.cur].push(s)
+// ----------------------------------------------------------------- names
+
+/// The type of the generator whose body `f` (a method `next`) keeps.
+fn gen_type_of(f: FnDecl) -> str {
+    if let r = f.receiver {
+        return type_name_of_receiver(r)
+    }
+    return ""
 }
 
-fn (gl: mut GenLower) g_ident(span: Span) -> Expr {
-    return gl.mk(ExprKind.Ident("g"), span)
+/// The `gen fn` whose body `f` keeps.
+fn gen_fn_name(f: FnDecl) -> str {
+    let t = gen_type_of(f)
+    return t.slice(5, t.len())
 }
 
-fn (gl: mut GenLower) g_field(name: str, span: Span) -> Expr {
-    let base = gl.g_ident(span)
-    return gl.mk(ExprKind.Field(base, name, span), span)
+fn gen_is_generic(f: FnDecl) -> bool {
+    if let r = f.receiver {
+        return match r.ty.kind {
+            App(n, args) => true
+            _ => false
+        }
+    }
+    return false
 }
 
-fn (gl: mut GenLower) emit_branch(cond: own Expr, then_st: int, else_st: int, sp: Span) {
-    let lhs1 = gl.g_field("_state", sp)
-    let rhs1 = gl.mk(ExprKind.Int(then_st), sp)
-    let then_b = Block{ stmts: [Stmt.Assign(lhs1, "=", rhs1)], span: sp }
-    let lhs2 = gl.g_field("_state", sp)
-    let rhs2 = gl.mk(ExprKind.Int(else_st), sp)
-    let else_b = Block{ stmts: [Stmt.Assign(lhs2, "=", rhs2)], span: sp }
-    let if_e = gl.mk(ExprKind.If(none, cond, then_b, Else.Block(else_b)), sp)
-    gl.emit(Stmt.Expr(if_e))
+fn has_generators(program: Program) -> bool {
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_gen {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
 }
 
-fn (gl: mut GenLower) set_state(target: int, span: Span) {
-    let lhs = gl.g_field("_state", span)
-    let rhs = gl.mk(ExprKind.Int(target), span)
-    gl.emit(Stmt.Assign(lhs, "=", rhs))
+// ------------------------------------------------------- walking the tree
+
+/// The expressions and the blocks directly inside something.
+struct Parts {
+    exprs: []Expr
+    blocks: []Block
 }
 
-fn (gl: mut GenLower) add_field(name: str, ty: TypeExpr, span: Span) {
-    if !gl.field_types.has(name) {
-        gl.fields.push(FieldDecl{ name: name, ty: ty.clone(), span: span })
-        gl.field_types.set(name, ty.clone())
-        gl.hoisted.set(name, true)
+fn (p: mut Parts) arm(body: ArmBody) {
+    match body {
+        Expr(x) => {
+            p.exprs.push(x.clone())
+        }
+        Block(b) => {
+            p.blocks.push(b.clone())
+        }
     }
 }
 
-fn is_copy_type_expr(ty: TypeExpr) -> bool {
-    return match ty.kind {
-        Named(n) => {
-            n == "int" || n == "i8" || n == "i16" || n == "i32" || n == "i64" || n == "u8" || n == "u16" || n == "u32" || n == "u64" || n == "byte" || n == "uint" || n == "f32" || n == "f64" || n == "bool" || n == "rune" || n == "Duration"
+fn parts_of(e: Expr) -> Parts {
+    var p = Parts{}
+    match e.kind {
+        Str(segments) => {
+            for s in segments {
+                match s {
+                    Code(x) => {
+                        p.exprs.push(x.clone())
+                    }
+                    Text(text) => {}
+                }
+            }
         }
+        List(items) => {
+            p.exprs = items.clone()
+        }
+        Tuple(items) => {
+            p.exprs = items.clone()
+        }
+        Map(entries) => {
+            for entry in entries {
+                p.exprs.push(entry.key.clone())
+                p.exprs.push(entry.value.clone())
+            }
+        }
+        Cast(value, ty) => {
+            p.exprs.push(value.clone())
+        }
+        Propagate(inner) => {
+            p.exprs.push(inner.clone())
+        }
+        Or(value, binding, handler) => {
+            p.exprs.push(value.clone())
+            match handler {
+                Value(x) => {
+                    p.exprs.push(x.clone())
+                }
+                Block(b) => {
+                    p.blocks.push(b.clone())
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            p.blocks.push(body.clone())
+            p.blocks.push(handler.clone())
+        }
+        Index(base, index) => {
+            p.exprs.push(base.clone())
+            p.exprs.push(index.clone())
+        }
+        Slice(base, start, end) => {
+            p.exprs.push(base.clone())
+            p.exprs.push(start.clone())
+            p.exprs.push(end.clone())
+        }
+        Unary(op, operand) => {
+            p.exprs.push(operand.clone())
+        }
+        Binary(op, left, right) => {
+            p.exprs.push(left.clone())
+            p.exprs.push(right.clone())
+        }
+        Call(callee, callee_span, type_args, args) => {
+            for a in args {
+                p.exprs.push(a.e.clone())
+            }
+        }
+        Field(base, name, name_span) => {
+            p.exprs.push(base.clone())
+        }
+        MethodCall(receiver, method, method_span, args) => {
+            p.exprs.push(receiver.clone())
+            for a in args {
+                p.exprs.push(a.e.clone())
+            }
+        }
+        Match(scrutinee, arms) => {
+            p.exprs.push(scrutinee.clone())
+            for arm in arms {
+                p.arm(arm.body)
+            }
+        }
+        StructLit(name, type_args, fields) => {
+            for f in fields {
+                p.exprs.push(f.value.clone())
+            }
+        }
+        If(binding, cond, then, otherwise) => {
+            p.exprs.push(cond.clone())
+            p.blocks.push(then.clone())
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        p.blocks.push(b.clone())
+                    }
+                    If(x) => {
+                        p.exprs.push(x.clone())
+                    }
+                }
+            }
+        }
+        Closure(c) => {
+            p.blocks.push(c.body.clone())
+        }
+        Spawn(c) => {
+            p.blocks.push(c.body.clone())
+        }
+        ChanNew(item, cap) => {
+            if let x = cap {
+                p.exprs.push(x.clone())
+            }
+        }
+        Send(channel, value) => {
+            p.exprs.push(channel.clone())
+            p.exprs.push(value.clone())
+        }
+        Recv(channel) => {
+            p.exprs.push(channel.clone())
+        }
+        Select(arms) => {
+            for arm in arms {
+                match arm.kind {
+                    Recv(binding, channel) => {
+                        p.exprs.push(channel.clone())
+                    }
+                    Send(channel, value) => {
+                        p.exprs.push(channel.clone())
+                        p.exprs.push(value.clone())
+                    }
+                    After(ms) => {
+                        p.exprs.push(ms.clone())
+                    }
+                }
+                p.arm(arm.body)
+            }
+        }
+        Scope(body) => {
+            p.blocks.push(body.clone())
+        }
+        Unsafe(body) => {
+            p.blocks.push(body.clone())
+        }
+        _ => {}
+    }
+    return p
+}
+
+fn stmt_parts(s: Stmt) -> Parts {
+    var p = Parts{}
+    match s {
+        Let(name, name_span, mutable, ty, value) => {
+            p.exprs.push(value.clone())
+        }
+        LetTuple(names, mutable, value) => {
+            p.exprs.push(value.clone())
+        }
+        Assign(target, op, value) => {
+            p.exprs.push(target.clone())
+            p.exprs.push(value.clone())
+        }
+        Expr(e) => {
+            p.exprs.push(e.clone())
+        }
+        Return(value, span) => {
+            if let x = value {
+                p.exprs.push(x.clone())
+            }
+        }
+        Break(span) => {}
+        Continue(span) => {}
+        For(kind, body) => {
+            match kind {
+                Infinite => {}
+                Cond(cond) => {
+                    p.exprs.push(cond.clone())
+                }
+                Range(name, name_span, start, end) => {
+                    p.exprs.push(start.clone())
+                    p.exprs.push(end.clone())
+                }
+                Each(name, name_span, owned, mutable, iter) => {
+                    p.exprs.push(iter.clone())
+                }
+            }
+            p.blocks.push(body.clone())
+        }
+        Defer(body, span) => {
+            p.blocks.push(body.clone())
+        }
+        Yield(value, span) => {
+            p.exprs.push(value.clone())
+        }
+    }
+    return p
+}
+
+fn is_closure_kind(e: Expr) -> bool {
+    return match e.kind {
+        Closure(c) => true
+        Spawn(c) => true
         _ => false
     }
 }
 
-fn (gl: GenLower) infer_type_expr(e: Expr) -> ?TypeExpr {
-    let sp = e.span
-    return match e.kind {
-        Int(v) => TypeExpr{ kind: TypeKind.Named("int"), span: sp }
-        Float(t) => TypeExpr{ kind: TypeKind.Named("f64"), span: sp }
-        Rune(v) => TypeExpr{ kind: TypeKind.Named("rune"), span: sp }
-        Bool(v) => TypeExpr{ kind: TypeKind.Named("bool"), span: sp }
-        Str(segs) => TypeExpr{ kind: TypeKind.Named("str"), span: sp }
-        Duration(ms) => TypeExpr{ kind: TypeKind.Named("Duration"), span: sp }
-        Cast(v, ty) => ty.clone()
-        Ident(name) => gl.field_types.get(name)
-        Unary(op, operand) => {
-            if op == "!" {
-                TypeExpr{ kind: TypeKind.Named("bool"), span: sp }
-            } else {
-                gl.infer_type_expr(operand)
-            }
-        }
-        Binary(op, left, right) => {
-            if op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "&&" || op == "||" {
-                TypeExpr{ kind: TypeKind.Named("bool"), span: sp }
-            } else {
-                gl.infer_type_expr(left)
-            }
-        }
-        StructLit(name, args, fields) => {
-            if args.len() == 0 {
-                TypeExpr{ kind: TypeKind.Named(name), span: sp }
-            } else {
-                TypeExpr{ kind: TypeKind.App(name, args.clone()), span: sp }
-            }
-        }
-        Tuple(items) => {
-            var tys: []TypeExpr = []
-            for it in items {
-                if let t = gl.infer_type_expr(it) {
-                    tys.push(t)
-                } else {
-                    return none
-                }
-            }
-            TypeExpr{ kind: TypeKind.Tuple(tys), span: sp }
-        }
-        List(items) => {
-            if items.len() > 0 {
-                if let t = gl.infer_type_expr(items[0]) {
-                    return TypeExpr{ kind: TypeKind.List(t), span: sp }
-                }
-            }
-            none
-        }
-        _ => none
-    }
-}
-
-fn (gl: mut GenLower) rename_expr(e: Expr, shadow: map[str]bool) -> Expr {
-    let sp = e.span
-    let kind = match e.kind {
-        Int(v) => ExprKind.Int(v)
-        Float(t) => ExprKind.Float(t)
-        Rune(v) => ExprKind.Rune(v)
-        Cast(v, ty) => ExprKind.Cast(gl.rename_expr(v, shadow), ty.clone())
-        Duration(ms) => ExprKind.Duration(ms)
-        Bool(v) => ExprKind.Bool(v)
-        Str(segs) => {
-            var out: []StrSegment = []
-            for s in segs {
-                out.push(match s {
-                    Text(t) => StrSegment.Text(t)
-                    Code(x) => StrSegment.Code(gl.rename_expr(x, shadow))
-                })
-            }
-            ExprKind.Str(out)
-        }
-        None => ExprKind.None
-        List(items) => {
-            var out: []Expr = []
-            for it in items {
-                out.push(gl.rename_expr(it, shadow))
-            }
-            ExprKind.List(out)
-        }
-        Tuple(items) => {
-            var out: []Expr = []
-            for it in items {
-                out.push(gl.rename_expr(it, shadow))
-            }
-            ExprKind.Tuple(out)
-        }
-        Map(entries) => {
-            var out: []MapEntry = []
-            for en in entries {
-                out.push(MapEntry{ key: gl.rename_expr(en.key, shadow), value: gl.rename_expr(en.value, shadow) })
-            }
-            ExprKind.Map(out)
-        }
-        Propagate(inner) => ExprKind.Propagate(gl.rename_expr(inner, shadow))
-        Or(val, binding, handler) => {
-            let rv = gl.rename_expr(val, shadow)
-            var s2 = shadow.clone()
-            if let b = binding {
-                s2.set(b.name, true)
-            }
-            let rh = match handler {
-                Value(x) => OrHandler.Value(gl.rename_expr(x, s2))
-                Block(b) => OrHandler.Block(gl.rename_block(b, s2))
-            }
-            ExprKind.Or(rv, binding, rh)
-        }
-        TryCatch(body, binding, handler) => {
-            var s2 = shadow.clone()
-            s2.set(binding.name, true)
-            ExprKind.TryCatch(gl.rename_block(body, shadow), binding, gl.rename_block(handler, s2))
-        }
-        Ident(name) => {
-            if gl.hoisted.has(name) && !shadow.has(name) {
-                return gl.g_field(name, sp)
-            }
-            ExprKind.Ident(name)
-        }
-        Index(base, idx) => ExprKind.Index(gl.rename_expr(base, shadow), gl.rename_expr(idx, shadow))
-        Slice(base, start, end) => ExprKind.Slice(gl.rename_expr(base, shadow), gl.rename_expr(start, shadow), gl.rename_expr(end, shadow))
-        Unary(op, operand) => ExprKind.Unary(op, gl.rename_expr(operand, shadow))
-        Binary(op, l, r) => ExprKind.Binary(op, gl.rename_expr(l, shadow), gl.rename_expr(r, shadow))
-        Call(callee, cspan, targs, args) => {
-            var out: []Arg = []
-            for a in args {
-                out.push(Arg{ mut_mark: a.mut_mark, e: gl.rename_expr(a.e, shadow) })
-            }
-            ExprKind.Call(callee, cspan, targs.clone(), out)
-        }
-        Field(base, name, nspan) => ExprKind.Field(gl.rename_expr(base, shadow), name, nspan)
-        MethodCall(recv, method, mspan, args) => {
-            var out: []Arg = []
-            for a in args {
-                out.push(Arg{ mut_mark: a.mut_mark, e: gl.rename_expr(a.e, shadow) })
-            }
-            ExprKind.MethodCall(gl.rename_expr(recv, shadow), method, mspan, out)
-        }
-        Match(scrut, arms) => {
-            var out: []Arm = []
-            for a in arms {
-                var s2 = shadow.clone()
-                match a.pattern.kind {
-                    Variant(vn, hb, binds) => {
-                        for b in binds {
-                            s2.set(b.name, true)
-                        }
-                    }
-                    _ => {}
-                }
-                let ab = match a.body {
-                    Expr(x) => ArmBody.Expr(gl.rename_expr(x, s2))
-                    Block(b) => ArmBody.Block(gl.rename_block(b, s2))
-                }
-                out.push(Arm{ pattern: a.pattern.clone(), body: ab })
-            }
-            ExprKind.Match(gl.rename_expr(scrut, shadow), out)
-        }
-        StructLit(name, targs, fields) => {
-            var out: []FieldInit = []
-            for f in fields {
-                out.push(FieldInit{ name: f.name, value: gl.rename_expr(f.value, shadow), span: f.span })
-            }
-            ExprKind.StructLit(name, targs.clone(), out)
-        }
-        TypePath(name, args) => ExprKind.TypePath(name, args.clone())
-        If(binding, cond, then, otherwise) => {
-            let rc = gl.rename_expr(cond, shadow)
-            var s2 = shadow.clone()
-            if let b = binding {
-                s2.set(b.name, true)
-            }
-            let rt = gl.rename_block(then, s2)
-            var ro: ?Else = none
-            if let o = otherwise {
-                ro = match o {
-                    Block(b) => Else.Block(gl.rename_block(b, shadow))
-                    If(x) => Else.If(gl.rename_expr(x, shadow))
-                }
-            }
-            ExprKind.If(binding, rc, rt, ro)
-        }
-        Closure(c) => {
-            var s2 = shadow.clone()
-            for p in c.params {
-                s2.set(p.name, true)
-            }
-            ExprKind.Closure(Closure{ params: c.params.clone(), escapes: c.escapes, ret: c.ret.clone(), body: gl.rename_block(c.body, s2) })
-        }
-        Spawn(c) => ExprKind.Spawn(Closure{ params: c.params.clone(), escapes: c.escapes, ret: c.ret.clone(), body: gl.rename_block(c.body, shadow) })
-        ChanNew(it, cap) => {
-            var rc: ?Expr = none
-            if let c = cap {
-                rc = gl.rename_expr(c, shadow)
-            }
-            ExprKind.ChanNew(it.clone(), rc)
-        }
-        Send(ch, v) => ExprKind.Send(gl.rename_expr(ch, shadow), gl.rename_expr(v, shadow))
-        Recv(ch) => ExprKind.Recv(gl.rename_expr(ch, shadow))
-        Select(arms) => ExprKind.Select(arms.clone())
-        Scope(b) => ExprKind.Scope(gl.rename_block(b, shadow))
-        Unsafe(b) => ExprKind.Unsafe(gl.rename_block(b, shadow))
-    }
-    return gl.mk(kind, sp)
-}
-
-fn (gl: mut GenLower) rename_block(b: Block, shadow: map[str]bool) -> Block {
-    var s2 = shadow.clone()
-    var out: []Stmt = []
-    for st in b.stmts {
-        match st {
-            Let(name, nspan, mutable, ty, value) => {
-                let rv = gl.rename_expr(value, s2)
-                s2.set(name, true)
-                out.push(Stmt.Let(name, nspan, mutable, ty.clone(), rv))
-            }
-            LetTuple(names, mutable, value) => {
-                let rv = gl.rename_expr(value, s2)
-                for bnd in names {
-                    s2.set(bnd.name, true)
-                }
-                out.push(Stmt.LetTuple(names.clone(), mutable, rv))
-            }
-            Assign(target, op, value) => {
-                out.push(Stmt.Assign(gl.rename_expr(target, s2), op, gl.rename_expr(value, s2)))
-            }
-            Expr(e) => {
-                out.push(Stmt.Expr(gl.rename_expr(e, s2)))
-            }
-            Return(val, sp) => {
-                if val.is_none() {
-                    let st_f = gl.g_field("_state", sp)
-                    let done_e = gl.mk(ExprKind.Int(GEN_DONE), sp)
-                    out.push(Stmt.Assign(st_f, "=", done_e))
-                    let none_e = gl.mk(ExprKind.None, sp)
-                    out.push(Stmt.Return(none_e, sp))
-                } else {
-                    var rv: ?Expr = none
-                    if let v = val {
-                        rv = gl.rename_expr(v, s2)
-                    }
-                    out.push(Stmt.Return(rv, sp))
-                }
-            }
-            Break(sp) => {
-                if gl.loops.len() > 0 {
-                    let top = gl.loops[gl.loops.len() - 1]
-                    let st_f = gl.g_field("_state", sp)
-                    let dst_e = gl.mk(ExprKind.Int(top.break_state), sp)
-                    out.push(Stmt.Assign(st_f, "=", dst_e))
-                    out.push(Stmt.Continue(sp))
-                } else {
-                    out.push(Stmt.Break(sp))
-                }
-            }
-            Continue(sp) => {
-                if gl.loops.len() > 0 {
-                    let top = gl.loops[gl.loops.len() - 1]
-                    let st_f = gl.g_field("_state", sp)
-                    let dst_e = gl.mk(ExprKind.Int(top.cont_state), sp)
-                    out.push(Stmt.Assign(st_f, "=", dst_e))
-                    out.push(Stmt.Continue(sp))
-                } else {
-                    out.push(Stmt.Continue(sp))
-                }
-            }
-            For(kind, body) => {
-                var s3 = s2.clone()
-                let rk = match kind {
-                    Infinite => ForKind.Infinite
-                    Cond(c) => ForKind.Cond(gl.rename_expr(c, s2))
-                    Range(n, ns, st_e, en_e) => {
-                        s3.set(n, true)
-                        ForKind.Range(n, ns, gl.rename_expr(st_e, s2), gl.rename_expr(en_e, s2))
-                    }
-                    Each(n, ns, own_k, mut_k, it) => {
-                        s3.set(n, true)
-                        ForKind.Each(n, ns, own_k, mut_k, gl.rename_expr(it, s2))
-                    }
-                }
-                out.push(Stmt.For(rk, gl.rename_block(body, s3)))
-            }
-            Defer(body, sp) => {
-                out.push(Stmt.Defer(gl.rename_block(body, s2), sp))
-            }
-            Yield(val, sp) => {
-                out.push(Stmt.Yield(gl.rename_expr(val, s2), sp))
-            }
-        }
-    }
-    return Block{ stmts: out, span: b.span }
-}
-
-fn block_has_yield(b: Block) -> bool {
-    for st in b.stmts {
-        if stmt_has_yield(st) {
+/// Whether there is a `yield` inside, not counting closures.
+fn block_yields(b: Block) -> bool {
+    for s in b.stmts {
+        if stmt_yields(s) {
             return true
         }
     }
     return false
 }
 
-fn stmt_has_yield(st: Stmt) -> bool {
-    return match st {
-        Yield(v, sp) => true
-        For(k, body) => block_has_yield(body)
-        Defer(body, sp) => block_has_yield(body)
-        Expr(e) => match e.kind {
-            If(bnd, c, then, otherwise) => {
-                if block_has_yield(then) {
-                    return true
-                }
-                if let o = otherwise {
-                    return match o {
-                        Block(b) => block_has_yield(b)
-                        If(x) => stmt_has_yield(Stmt.Expr(x.clone()))
-                    }
-                }
-                false
-            }
-            _ => false
+fn stmt_yields(s: Stmt) -> bool {
+    match s {
+        Yield(value, span) => {
+            return true
         }
-        _ => false
+        _ => {}
+    }
+    return parts_yield(stmt_parts(s))
+}
+
+fn expr_yields(e: Expr) -> bool {
+    return !is_closure_kind(e) && parts_yield(parts_of(e))
+}
+
+fn parts_yield(p: Parts) -> bool {
+    for b in p.blocks {
+        if block_yields(b) {
+            return true
+        }
+    }
+    for e in p.exprs {
+        if expr_yields(e) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The index of the last statement with a `yield`, or -1.
+fn last_yield(stmts: []Stmt) -> int {
+    var last = -1
+    for i in 0..stmts.len() {
+        if stmt_yields(stmts[i]) {
+            last = i
+        }
+    }
+    return last
+}
+
+/// The bodies of the `defer`s that can be pending when the generator stops.
+fn gen_defer_blocks(b: Block) -> []Block {
+    var out: []Block = []
+    let last = last_yield(b.stmts)
+    for i in 0..b.stmts.len() {
+        if i > last {
+            break
+        }
+        match b.stmts[i] {
+            Defer(body, span) => {
+                out.push(body.clone())
+            }
+            _ => {}
+        }
+        for inner in stmt_blocks(b.stmts[i]) {
+            for d in own gen_defer_blocks(inner) {
+                out.push(d)
+            }
+        }
+    }
+    return out
+}
+
+/// The blocks inside a statement that run as part of it (not those of closures).
+fn stmt_blocks(s: Stmt) -> []Block {
+    let p = stmt_parts(s)
+    var out = p.blocks.clone()
+    for e in p.exprs {
+        for b in own expr_blocks(e) {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+fn expr_blocks(e: Expr) -> []Block {
+    if is_closure_kind(e) {
+        return []
+    }
+    let p = parts_of(e)
+    var out = p.blocks.clone()
+    for x in p.exprs {
+        for b in own expr_blocks(x) {
+            out.push(b)
+        }
+    }
+    return out
+}
+
+fn gen_defers(b: Block) -> bool {
+    return !gen_defer_blocks(b).is_empty()
+}
+
+/// Every variable (or function value called) named inside.
+fn names_in_block(b: Block, out: mut map[str]bool) {
+    for s in b.stmts {
+        names_in_parts(stmt_parts(s), mut out)
     }
 }
 
-fn (gl: mut GenLower) lower_block(b: Block) {
-    for st in b.stmts {
-        gl.lower_stmt(st)
+fn names_in_parts(p: Parts, out: mut map[str]bool) {
+    for e in p.exprs {
+        names_in_expr(e, mut out)
+    }
+    for b in p.blocks {
+        names_in_block(b, mut out)
     }
 }
 
-fn (gl: mut GenLower) lower_stmt(st: Stmt) {
-    let empty_shadow: map[str]bool = {}
-    match st {
-        Let(name, nspan, mutable, ty_opt, value) => {
-            var resolved_ty = ty_opt.clone()
-            if resolved_ty.is_none() {
-                resolved_ty = gl.infer_type_expr(value)
-            }
-            if let t = resolved_ty {
-                gl.add_field(name, t, nspan)
-                let lhs = gl.g_field(name, nspan)
-                let rv = gl.rename_expr(value, empty_shadow)
-                gl.emit(Stmt.Assign(lhs, "=", rv))
-            } else {
-                gl.diags.push(Diagnostic{
-                    message: "generator local `{name}` needs a type annotation",
-                    help: "add an explicit type, e.g. `var {name}: int = ...`",
-                    start: nspan.start,
-                    end: nspan.end
-                })
-            }
+fn names_in_expr(e: Expr, out: mut map[str]bool) {
+    match e.kind {
+        Ident(name) => {
+            out.set(name, true)
         }
-        Assign(target, op, value) => {
-            let rt = gl.rename_expr(target, empty_shadow)
-            let rv = gl.rename_expr(value, empty_shadow)
-            gl.emit(Stmt.Assign(rt, op, rv))
+        Call(callee, callee_span, type_args, args) => {
+            out.set(callee, true)
         }
-        Yield(value, sp) => {
-            let rv = gl.rename_expr(value, empty_shadow)
-            let next_st = gl.new_state()
-            gl.set_state(next_st, sp)
-            gl.emit(Stmt.Return(rv, sp))
-            gl.cur = next_st
-        }
-        Return(val_opt, sp) => {
-            if val_opt.is_some() {
-                gl.diags.push(Diagnostic{
-                    message: "use `yield` to produce a value from a `gen fn`; `return` ends the generator",
-                    start: sp.start,
-                    end: sp.end
-                })
-                return
-            }
-            gl.set_state(GEN_DONE, sp)
-            let none_e = gl.mk(ExprKind.None, sp)
-            gl.emit(Stmt.Return(none_e, sp))
-        }
-        Break(sp) => {
-            if gl.loops.len() > 0 {
-                let top = gl.loops[gl.loops.len() - 1]
-                gl.set_state(top.break_state, sp)
-                gl.emit(Stmt.Continue(sp))
-            } else {
-                gl.emit(Stmt.Break(sp))
-            }
-        }
-        Continue(sp) => {
-            if gl.loops.len() > 0 {
-                let top = gl.loops[gl.loops.len() - 1]
-                gl.set_state(top.cont_state, sp)
-                gl.emit(Stmt.Continue(sp))
-            } else {
-                gl.emit(Stmt.Continue(sp))
-            }
-        }
-        For(kind, body) => {
-            let sp = body.span
-            if !block_has_yield(body) {
-                let rk = match kind {
-                    Infinite => ForKind.Infinite
-                    Cond(c) => ForKind.Cond(gl.rename_expr(c, empty_shadow))
-                    Range(n, ns, st_e, en_e) => {
-                        let rs = gl.rename_expr(st_e, empty_shadow)
-                        let re = gl.rename_expr(en_e, empty_shadow)
-                        ForKind.Range(n, ns, rs, re)
-                    }
-                    Each(n, ns, own_k, mut_k, it) => ForKind.Each(n, ns, own_k, mut_k, gl.rename_expr(it, empty_shadow))
-                }
-                let rb = gl.rename_block(body, empty_shadow)
-                gl.emit(Stmt.For(rk, rb))
-                return
-            }
-            match kind {
-                Infinite => {
-                    let head = gl.new_state()
-                    let after = gl.new_state()
-                    gl.set_state(head, sp)
-                    gl.cur = head
-                    gl.loops.push(GenLoop{ cont_state: head, break_state: after })
-                    gl.lower_block(body)
-                    gl.loops.pop()
-                    gl.set_state(head, sp)
-                    gl.cur = after
-                }
-                Cond(cond) => {
-                    let head = gl.new_state()
-                    let body_st = gl.new_state()
-                    let after = gl.new_state()
-                    gl.set_state(head, sp)
-                    gl.cur = head
-                    let rc = gl.rename_expr(cond, empty_shadow)
-                    gl.emit_branch(rc, body_st, after, sp)
-                    gl.cur = body_st
-                    gl.loops.push(GenLoop{ cont_state: head, break_state: after })
-                    gl.lower_block(body)
-                    gl.loops.pop()
-                    gl.set_state(head, sp)
-                    gl.cur = after
-                }
-                Range(name, nspan, start_e, end_e) => {
-                    let k = gl.temp_seq
-                    gl.temp_seq += 1
-                    let end_field = "_end_{k}"
-                    let int_ty = TypeExpr{ kind: TypeKind.Named("int"), span: nspan }
-                    gl.add_field(name, int_ty.clone(), nspan)
-                    gl.add_field(end_field, int_ty, nspan)
-                    let f_name1 = gl.g_field(name, nspan)
-                    let r_start = gl.rename_expr(start_e, empty_shadow)
-                    gl.emit(Stmt.Assign(f_name1, "=", r_start))
-                    let f_end1 = gl.g_field(end_field, nspan)
-                    let r_end = gl.rename_expr(end_e, empty_shadow)
-                    gl.emit(Stmt.Assign(f_end1, "=", r_end))
-                    let head = gl.new_state()
-                    let body_st = gl.new_state()
-                    let step_st = gl.new_state()
-                    let after = gl.new_state()
-                    gl.set_state(head, sp)
-                    gl.cur = head
-                    let f_name2 = gl.g_field(name, nspan)
-                    let f_end2 = gl.g_field(end_field, nspan)
-                    let cond = gl.mk(ExprKind.Binary("<", f_name2, f_end2), nspan)
-                    gl.emit_branch(cond, body_st, after, sp)
-                    gl.cur = body_st
-                    gl.loops.push(GenLoop{ cont_state: step_st, break_state: after })
-                    gl.lower_block(body)
-                    gl.loops.pop()
-                    gl.set_state(step_st, sp)
-                    gl.cur = step_st
-                    let f_name3 = gl.g_field(name, nspan)
-                    let one = gl.mk(ExprKind.Int(1), nspan)
-                    gl.emit(Stmt.Assign(f_name3, "+=", one))
-                    gl.set_state(head, sp)
-                    gl.cur = after
-                }
-                Each(name, nspan, own_k, mut_k, iter_e) => {
-                    let iter_ty_opt = gl.infer_type_expr(iter_e)
-                    var item_ty_opt: ?TypeExpr = none
-                    if let it = iter_ty_opt.clone() {
-                        match it.kind {
-                            List(inner) => {
-                                item_ty_opt = inner.clone()
-                            }
-                            Array(n, inner) => {
-                                item_ty_opt = inner.clone()
-                            }
-                            _ => {}
-                        }
-                    }
-                    if iter_ty_opt.is_none() || item_ty_opt.is_none() {
-                        gl.diags.push(Diagnostic{
-                            message: "cannot infer element type of `for {name} in ...` inside a `gen fn`",
-                            help: "bind the list to a typed parameter or `let xs: []T = ...` first",
-                            start: nspan.start,
-                            end: nspan.end
-                        })
-                        return
-                    }
-                    let k = gl.temp_seq
-                    gl.temp_seq += 1
-                    let iter_field = "_iter_{k}"
-                    let idx_field = "_idx_{k}"
-                    let int_ty = TypeExpr{ kind: TypeKind.Named("int"), span: nspan }
-                    let iter_ty = iter_ty_opt ?? int_ty.clone()
-                    let item_ty = item_ty_opt ?? int_ty.clone()
-                    gl.add_field(iter_field, iter_ty.clone(), nspan)
-                    gl.add_field(idx_field, int_ty, nspan)
-                    gl.add_field(name, item_ty.clone(), nspan)
-                    var init_iter = gl.rename_expr(iter_e, empty_shadow)
-                    if !is_copy_type_expr(iter_ty) {
-                        init_iter = gl.mk(ExprKind.MethodCall(init_iter, "clone", nspan, []), nspan)
-                    }
-                    let f_iter1 = gl.g_field(iter_field, nspan)
-                    gl.emit(Stmt.Assign(f_iter1, "=", init_iter))
-                    let f_idx1 = gl.g_field(idx_field, nspan)
-                    let zero = gl.mk(ExprKind.Int(0), nspan)
-                    gl.emit(Stmt.Assign(f_idx1, "=", zero))
-                    let head = gl.new_state()
-                    let body_st = gl.new_state()
-                    let step_st = gl.new_state()
-                    let after = gl.new_state()
-                    gl.set_state(head, sp)
-                    gl.cur = head
-                    let f_iter2 = gl.g_field(iter_field, nspan)
-                    let len_call = gl.mk(ExprKind.MethodCall(f_iter2, "len", nspan, []), nspan)
-                    let f_idx2 = gl.g_field(idx_field, nspan)
-                    let cond = gl.mk(ExprKind.Binary("<", f_idx2, len_call), nspan)
-                    let f_iter3 = gl.g_field(iter_field, nspan)
-                    let f_idx3 = gl.g_field(idx_field, nspan)
-                    var elem = gl.mk(ExprKind.Index(f_iter3, f_idx3), nspan)
-                    if !is_copy_type_expr(item_ty) {
-                        elem = gl.mk(ExprKind.MethodCall(elem, "clone", nspan, []), nspan)
-                    }
-                    let f_elem_dst = gl.g_field(name, nspan)
-                    let f_st1 = gl.g_field("_state", sp)
-                    let rhs_bst = gl.mk(ExprKind.Int(body_st), sp)
-                    let then_b = Block{ stmts: [
-                        Stmt.Assign(f_elem_dst, "=", elem),
-                        Stmt.Assign(f_st1, "=", rhs_bst)
-                    ], span: sp }
-                    let f_st2 = gl.g_field("_state", sp)
-                    let rhs_aft = gl.mk(ExprKind.Int(after), sp)
-                    let else_b = Block{ stmts: [Stmt.Assign(f_st2, "=", rhs_aft)], span: sp }
-                    let if_e = gl.mk(ExprKind.If(none, cond, then_b, Else.Block(else_b)), sp)
-                    gl.emit(Stmt.Expr(if_e))
-                    gl.cur = body_st
-                    gl.loops.push(GenLoop{ cont_state: step_st, break_state: after })
-                    gl.lower_block(body)
-                    gl.loops.pop()
-                    gl.set_state(step_st, sp)
-                    gl.cur = step_st
-                    let f_idx4 = gl.g_field(idx_field, nspan)
-                    let one = gl.mk(ExprKind.Int(1), nspan)
-                    gl.emit(Stmt.Assign(f_idx4, "+=", one))
-                    gl.set_state(head, sp)
-                    gl.cur = after
-                }
-            }
-        }
-        Expr(e) => {
-            if stmt_has_yield(Stmt.Expr(e.clone())) {
-                match e.kind {
-                    If(bnd, cond, then, otherwise) => {
-                        let sp = e.span
-                        let then_st = gl.new_state()
-                        let else_st = gl.new_state()
-                        let after = gl.new_state()
-                        let rc = gl.rename_expr(cond, empty_shadow)
-                        let f_s1 = gl.g_field("_state", sp)
-                        let r_s1 = gl.mk(ExprKind.Int(then_st), sp)
-                        let then_jmp = Block{ stmts: [Stmt.Assign(f_s1, "=", r_s1)], span: sp }
-                        let f_s2 = gl.g_field("_state", sp)
-                        let r_s2 = gl.mk(ExprKind.Int(else_st), sp)
-                        let else_jmp = Block{ stmts: [Stmt.Assign(f_s2, "=", r_s2)], span: sp }
-                        let if_e = gl.mk(ExprKind.If(bnd, rc, then_jmp, Else.Block(else_jmp)), sp)
-                        gl.emit(Stmt.Expr(if_e))
-                        gl.cur = then_st
-                        gl.lower_block(then)
-                        gl.set_state(after, sp)
-                        gl.cur = else_st
-                        if let o = otherwise {
-                            match o {
-                                Block(b) => {
-                                    gl.lower_block(b)
-                                }
-                                If(x) => {
-                                    gl.lower_stmt(Stmt.Expr(x.clone()))
-                                }
-                            }
-                        }
-                        gl.set_state(after, sp)
-                        gl.cur = after
-                        return
+        _ => {}
+    }
+    names_in_parts(parts_of(e), mut out)
+}
+
+/// Adds to `names` what a name in it is part of: the list of a loop variable,
+/// the value a pattern takes apart. Whether it added any.
+fn add_roots(b: Block, names: mut map[str]bool) -> bool {
+    var added = false
+    for s in b.stmts {
+        match s {
+            For(kind, body) => {
+                match kind {
+                    Each(name, name_span, owned, mutable, iter) => {
+                        added = add_root(name, iter, mut names) || added
                     }
                     _ => {}
                 }
             }
-            let re = gl.rename_expr(e, empty_shadow)
-            gl.emit(Stmt.Expr(re))
+            _ => {}
         }
-        _ => {
-            gl.emit(st.clone())
+        let p = stmt_parts(s)
+        for e in p.exprs {
+            added = add_expr_roots(e, mut names) || added
+        }
+        for inner in p.blocks {
+            added = add_roots(inner, mut names) || added
         }
     }
+    return added
 }
 
-/// Lowers all `gen fn` declarations into state-machine structs + `next()` methods.
-fn lower_generators(map: mut SourceMap, program: mut Program) -> []Diagnostic {
-    var has_gen = false
-    for item in program.items {
-        match item {
-            Fn(f) => {
-                if f.is_gen {
-                    has_gen = true
+fn add_expr_roots(e: Expr, names: mut map[str]bool) -> bool {
+    var added = false
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if let b = binding {
+                added = add_root(b.name, cond, mut names)
+            }
+        }
+        Match(scrutinee, arms) => {
+            for arm in arms {
+                for b in pattern_bindings(arm.pattern) {
+                    added = add_root(b.name, scrutinee, mut names) || added
+                }
+            }
+        }
+        _ => {}
+    }
+    let p = parts_of(e)
+    for x in p.exprs {
+        added = add_expr_roots(x, mut names) || added
+    }
+    for b in p.blocks {
+        added = add_roots(b, mut names) || added
+    }
+    return added
+}
+
+fn add_root(name: str, source: Expr, names: mut map[str]bool) -> bool {
+    let root = root_of(source)
+    if root == "" || !names.has(name) || names.has(root) {
+        return false
+    }
+    names.set(root, true)
+    return true
+}
+
+/// The names that are assigned as a whole (`x = v`).
+fn assigned_names(b: Block, out: mut map[str]bool) {
+    for s in b.stmts {
+        match s {
+            Assign(target, op, value) => {
+                match target.kind {
+                    Ident(name) => {
+                        if op == "=" {
+                            out.set(name, true)
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
         }
+        for inner in stmt_blocks(s) {
+            assigned_names(inner, mut out)
+        }
     }
-    if !has_gen {
+}
+
+/// Whether `name` is used inside, other than to give it a new value.
+fn block_reads(b: Block, name: str) -> bool {
+    for s in b.stmts {
+        match s {
+            Assign(target, op, value) => {
+                let whole = match target.kind {
+                    Ident(n) => n == name && op == "="
+                    _ => false
+                }
+                if whole {
+                    if expr_reads(value, name) {
+                        return true
+                    }
+                    continue
+                }
+            }
+            _ => {}
+        }
+        if parts_read(stmt_parts(s), name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn parts_read(p: Parts, name: str) -> bool {
+    for e in p.exprs {
+        if expr_reads(e, name) {
+            return true
+        }
+    }
+    for b in p.blocks {
+        if block_reads(b, name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn expr_reads(e: Expr, name: str) -> bool {
+    let here = match e.kind {
+        Ident(n) => n == name
+        Call(callee, callee_span, type_args, args) => callee == name
+        _ => false
+    }
+    return here || parts_read(parts_of(e), name)
+}
+
+/// The names a pattern binds, without `_`.
+fn pattern_bindings(p: Pattern) -> []Binding {
+    var out: []Binding = []
+    match p.kind {
+        Variant(name, has_bindings, bindings) => {
+            for b in bindings {
+                if b.name != "_" {
+                    out.push(b)
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+/// The same pattern with other names; "_" when `names` has none for a position.
+fn rename_pattern(p: Pattern, names: []str) -> Pattern {
+    let kind = match p.kind {
+        Variant(name, has_bindings, bindings) => {
+            var out: []Binding = []
+            for i in 0..bindings.len() {
+                out.push(Binding{ name: if i < names.len() { names[i] } else { "_" }, span: bindings[i].span })
+            }
+            PatternKind.Variant(name, has_bindings, out)
+        }
+        _ => p.kind.clone()
+    }
+    return Pattern{ kind: kind, span: p.span }
+}
+
+// ------------------------------------------------------------ declarations
+
+/// Finds the `yield`s and `return`s that a generator cannot have.
+struct GenScan {
+    diags: []Diagnostic
+}
+
+fn (g: mut GenScan) misplaced(span: Span, where: str) {
+    var help = "assign to a `var` in each branch, and `yield` as a statement"
+    if where == "a closure" {
+        help = "a closure is a function of its own, and only a `gen fn` can stop half-way: `yield` outside it"
+    } else if where == "a task" {
+        help = "a task is not part of the generator: send its values through a channel, and `yield` what arrives"
+    } else if where == "a `scope`" {
+        help = "a `scope` waits for its tasks before it ends, so the generator cannot stop inside it: collect the results, and `yield` them after the scope"
+    } else if where == "a `defer`" {
+        help = "a `defer` runs when its block ends, also when the generator is dropped: `yield` before the block ends"
+    } else if where == "a `select`" {
+        help = "keep what arrived in a `var`, and `yield` it after the `select`"
+    } else if where == "the handler of an error" {
+        help = "set a `var` in the handler, and `yield` after it"
+    }
+    g.diags.push(Diagnostic{ message: "`yield` cannot be used inside {where}", help: help, start: span.start, end: span.end })
+}
+
+/// `where` says what makes a `yield` here wrong ("": nothing does), and
+/// `returns` that a `return` here is the generator's.
+fn (g: mut GenScan) block(b: Block, where: str, returns: bool) {
+    for s in b.stmts {
+        match s {
+            Yield(value, span) => {
+                if where != "" {
+                    g.misplaced(span, where)
+                }
+                g.expr(value, "", false, returns)
+            }
+            Expr(e) => {
+                g.expr(e, where, true, returns)
+            }
+            For(kind, body) => {
+                match kind {
+                    Cond(cond) => {
+                        g.expr(cond, where, false, returns)
+                    }
+                    Range(name, name_span, start, end) => {
+                        g.expr(start, where, false, returns)
+                        g.expr(end, where, false, returns)
+                    }
+                    Each(name, name_span, owned, mutable, iter) => {
+                        g.expr(iter, where, false, returns)
+                    }
+                    Infinite => {}
+                }
+                g.block(body, where, returns)
+            }
+            Defer(body, span) => {
+                g.block(body, "a `defer`", returns)
+            }
+            Return(value, span) => {
+                if let v = value {
+                    if returns {
+                        g.diags.push(Diagnostic{ message: "`return` in a `gen fn` takes no value: it ends the generator", help: "to give one more value first, `yield` it and then `return`", start: span.start, end: v.span.end })
+                    }
+                    g.expr(v, where, false, returns)
+                }
+            }
+            _ => {
+                for e in stmt_parts(s).exprs {
+                    g.expr(e, where, false, returns)
+                }
+            }
+        }
+    }
+}
+
+/// `statement`: the value is not used, so its blocks may stop.
+fn (g: mut GenScan) expr(e: Expr, where: str, statement: bool, returns: bool) {
+    let inside = if where != "" || statement { where } else { "an expression used as a value" }
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            g.expr(cond, where, false, returns)
+            g.block(then, inside, returns)
+            if let o = otherwise {
+                match o {
+                    Block(b) => {
+                        g.block(b, inside, returns)
+                    }
+                    If(x) => {
+                        g.expr(x, where, statement, returns)
+                    }
+                }
+            }
+        }
+        Match(scrutinee, arms) => {
+            g.expr(scrutinee, where, false, returns)
+            for arm in arms {
+                match arm.body {
+                    Expr(x) => {
+                        g.expr(x, where, statement, returns)
+                    }
+                    Block(b) => {
+                        g.block(b, inside, returns)
+                    }
+                }
+            }
+        }
+        TryCatch(body, binding, handler) => {
+            g.block(body, inside, returns)
+            g.block(handler, if where == "" { "the handler of an error" } else { where }, returns)
+        }
+        Unsafe(body) => {
+            g.block(body, inside, returns)
+        }
+        Closure(c) => {
+            g.block(c.body, "a closure", false)
+        }
+        Spawn(c) => {
+            g.block(c.body, "a task", false)
+        }
+        _ => {
+            let deeper = match e.kind {
+                Scope(body) => "a `scope`"
+                Select(arms) => "a `select`"
+                Or(value, binding, handler) => "the handler of an error"
+                _ => inside
+            }
+            let p = parts_of(e)
+            for x in p.exprs {
+                g.expr(x, where, false, returns)
+            }
+            for b in p.blocks {
+                g.block(b, deeper, returns)
+            }
+        }
+    }
+}
+
+/// Declares the type, the function and the `next` method of every `gen fn`.
+fn lower_generators(map: mut SourceMap, program: mut Program) -> []Diagnostic {
+    if !has_generators(program) {
         return []
     }
-    let gen_base = map.next_base()
-    map.add("<generators>", " ")
-    if program.std_from > gen_base {
-        program.std_from = gen_base
-    }
-    let gsp = Span{ start: gen_base, end: gen_base + 1 }
-    var next_id = 5000000
-    var diags: []Diagnostic = []
+    let base = map.next_base()
+    var offset = base
+    var scan = GenScan{}
     var out: []Item = []
-
+    var seen: map[str]bool = {}
     for item in program.items {
         match item {
             Fn(f) => {
                 if !f.is_gen {
-                    out.push(Item.Fn(f.clone()))
+                    out.push(item.clone())
                     continue
                 }
                 if f.receiver.is_some() {
-                    diags.push(Diagnostic{ message: "methods cannot be `gen fn`", start: f.name_span.start, end: f.name_span.end })
+                    scan.diags.push(Diagnostic{ message: "methods cannot be `gen fn`", help: "write a function that takes the value: `gen fn {f.name}(x: own T) -> ...`", start: f.name_span.start, end: f.name_span.end })
                     continue
                 }
-                if f.ret.is_none() {
-                    diags.push(Diagnostic{ message: "a `gen fn` must declare its yielded type with `-> T`", start: f.name_span.start, end: f.name_span.end })
-                    continue
-                }
-                let yield_ty = f.ret.clone() ?? TypeExpr{ kind: TypeKind.Named("int"), span: f.name_span }
-                let struct_name = "Gen__{f.name}"
-                let int_ty = TypeExpr{ kind: TypeKind.Named("int"), span: gsp }
-                var gl = GenLower{
-                    next_id: next_id,
-                    gen_span: gsp,
-                    fields: [FieldDecl{ name: "_state", ty: int_ty, span: gsp }],
-                    states: [[]],
-                    cur: 0
-                }
-                for p in f.params {
-                    gl.add_field(p.name, p.ty.clone(), p.span)
-                }
-                gl.lower_block(f.body.clone())
-                // End of generator: mark done and return none.
-                gl.set_state(GEN_DONE, gsp)
-                let end_none = gl.mk(ExprKind.None, gsp)
-                gl.emit(Stmt.Return(end_none, gsp))
-                next_id = gl.next_id
-                for d in gl.diags {
-                    diags.push(d.clone())
-                }
-
-                // 1. State-machine struct `Gen__<name>`
-                out.push(Item.Struct(StructDecl{
-                    name: struct_name,
-                    name_span: gsp,
-                    type_params: f.type_params.clone(),
-                    is_copy: false,
-                    fields: gl.fields.clone()
-                }))
-
-                // 2. Constructor `fn <name>(params...) -> Gen__<name>`
-                var inits: []FieldInit = [FieldInit{ name: "_state", value: gl.mk(ExprKind.Int(0), gsp), span: gsp }]
-                for p in f.params {
-                    var arg_expr = gl.mk(ExprKind.Ident(p.name), p.span)
-                    if p.mode != Mode.Own && !is_copy_type_expr(p.ty) {
-                        arg_expr = gl.mk(ExprKind.MethodCall(arg_expr, "clone", p.span, []), p.span)
+                scan.block(f.body, "", true)
+                if let yielded = f.ret {
+                    var args: []TypeExpr = []
+                    for p in f.type_params {
+                        args.push(TypeExpr{ kind: TypeKind.Named(p.name), span: p.span })
                     }
-                    inits.push(FieldInit{ name: p.name, value: arg_expr, span: p.span })
+                    let name = "gen__{f.name}"
+                    // Only code with offsets past the program can name it (see `hidden_type`).
+                    let type_span = Span{ start: offset, end: offset }
+                    let recv_span = Span{ start: offset + 1, end: offset + 1 }
+                    offset += 2
+                    let ty = TypeExpr{ kind: if args.len() == 0 { TypeKind.Named(name) } else { TypeKind.App(name, args) }, span: type_span }
+                    // What a call does is only to keep its arguments. The expansion
+                    // writes the real body; this one says nothing of itself.
+                    let body = Block{ stmts: [Stmt.For(ForKind.Infinite, Block{ stmts: [], span: f.name_span })], span: f.name_span }
+                    out.push(Item.Fn(FnDecl{ name: f.name, name_span: f.name_span, doc: f.doc, is_pub: f.is_pub, type_params: f.type_params.clone(), params: f.params.clone(), ret: ty.clone(), body: body }))
+                    // A second one with the same name is an error of the function.
+                    if seen.has(name) {
+                        continue
+                    }
+                    seen.set(name, true)
+                    var params: []TypeParam = []
+                    for p in f.type_params {
+                        params.push(TypeParam{ name: p.name, bounds: [], span: p.span })
+                    }
+                    // A `Task` has no JSON form, so neither does the generator.
+                    var fields = [FieldDecl{ name: "#task", ty: TypeExpr{ kind: TypeKind.Named("Task"), span: f.name_span }, span: type_span }]
+                    for p in f.params {
+                        fields.push(FieldDecl{ name: "#{p.name}", ty: p.ty.clone(), span: p.span })
+                    }
+                    out.push(Item.Struct(StructDecl{ name: name, name_span: type_span, type_params: params, is_copy: false, fields: fields }))
+                    let recv = Param{ name: "gen__self", mode: Mode.Mut, ty: ty, span: recv_span }
+                    let ret = TypeExpr{ kind: TypeKind.Optional(yielded.clone()), span: yielded.span }
+                    out.push(Item.Fn(FnDecl{ name: "next", name_span: f.name_span, is_gen: true, gen_params: f.params.clone(), caps: f.caps.clone(), receiver: recv, ret: ret, body: f.body.clone() }))
+                } else {
+                    scan.diags.push(Diagnostic{ message: "a `gen fn` must declare its yielded type with `-> T`", start: f.name_span.start, end: f.name_span.end })
                 }
-                let struct_ty = TypeExpr{ kind: TypeKind.Named(struct_name), span: gsp }
-                let ctor_ret = gl.mk(ExprKind.StructLit(struct_name, [], inits), gsp)
-                out.push(Item.Fn(FnDecl{
-                    name: f.name,
-                    name_span: f.name_span,
-                    doc: f.doc,
-                    is_pub: f.is_pub,
-                    caps: f.caps.clone(),
-                    type_params: f.type_params.clone(),
-                    params: f.params.clone(),
-                    ret: struct_ty.clone(),
-                    body: Block{ stmts: [Stmt.Return(ctor_ret, gsp)], span: gsp }
-                }))
-
-                // 3. Iterator method `fn (g: mut Gen__<name>) next() -> ?T`
-                var arms: []Arm = []
-                for si in 0..gl.states.len() {
-                    arms.push(Arm{
-                        pattern: Pattern{ kind: PatternKind.Int(si), span: gsp },
-                        body: ArmBody.Block(Block{ stmts: gl.states[si].clone(), span: gsp })
-                    })
-                }
-                arms.push(Arm{
-                    pattern: Pattern{ kind: PatternKind.Wildcard, span: gsp },
-                    body: ArmBody.Block(Block{ stmts: [Stmt.Return(gl.mk(ExprKind.None, gsp), gsp)], span: gsp })
-                })
-                let state_scrut = gl.g_field("_state", gsp)
-                let match_e = gl.mk(ExprKind.Match(state_scrut, arms), gsp)
-                let loop_stmt = Stmt.For(ForKind.Infinite, Block{ stmts: [Stmt.Expr(match_e)], span: gsp })
-                let tail_none = gl.mk(ExprKind.None, gsp)
-                let recv = Param{ name: "g", mode: Mode.Mut, ty: struct_ty, span: gsp }
-                let next_ret = TypeExpr{ kind: TypeKind.Optional(yield_ty), span: gsp }
-                out.push(Item.Fn(FnDecl{
-                    name: "next",
-                    name_span: gsp,
-                    receiver: recv,
-                    params: [],
-                    ret: next_ret,
-                    body: Block{ stmts: [loop_stmt, Stmt.Return(tail_none, gsp)], span: gsp }
-                }))
-                next_id = gl.next_id
             }
             _ => {
                 out.push(item.clone())
             }
         }
     }
+    map.add("<generators>", " ".repeat(offset - base + 1))
+    if program.std_from > base {
+        program.std_from = base
+    }
     program.items = out
-    return diags
+    return scan.diags.clone()
+}
+
+// ---------------------------------------------------------------- checking
+
+/// The type of a generator cannot be written: only its function makes one.
+fn (c: mut Checker) hidden_type(name: str, span: Span) -> bool {
+    if c.allow_reserved || span.start >= c.std_from || !name.starts_with("gen__") {
+        return false
+    }
+    c.error_help("unknown type `{name}`", span, "the type of a generator has no name: leave it out (`let it = f()`), or take an iterator as a type parameter")
+    return true
+}
+
+/// The body of a `gen fn`, kept by the method `next` of its type.
+fn (c: mut Checker) check_generator(f: FnDecl) {
+    let sig = c.info.fns.get(gen_fn_name(f)) ?? FnSig{ ret: Ty.Bad }
+    c.owner = caps_fn_key(f)
+    c.type_params = sig.type_params.clone()
+    var item = Ty.Bad
+    if let r = f.ret {
+        let declared = c.peek_type(r)
+        match declared {
+            Optional(inner) => {
+                item = inner.clone()
+            }
+            _ => {}
+        }
+    }
+    if let r = f.receiver {
+        c.info.receiver_types.set(r.span.start, sig.ret.clone())
+    }
+    c.scopes.push({})
+    for i in 0..sig.params.len() {
+        let p = sig.params[i].clone()
+        let span = if i < f.gen_params.len() { f.gen_params[i].span } else { f.name_span }
+        if p.mode == Mode.Mut {
+            c.error_help("a `gen fn` cannot take the `mut` parameter `{p.name}`", span, "a generator outlives the call that makes it, so it cannot borrow: take the value as `own`, or share it (`Shared[Mutex[T]]`)")
+        } else if p.mode == Mode.Read && !is_bad(p.ty) && (is_fn(p.ty) || !c.param_is_copy(p.ty)) {
+            c.error_help("a `gen fn` must own its parameter `{p.name}`", span, "a generator outlives the call that makes it, so it cannot borrow: write `{p.name}: own {show(p.ty)}`, and pass a `clone()` if the caller needs the value too")
+        }
+        // An error above is enough: the body can use the parameter.
+        let local = Local{ ty: p.ty.clone(), kind: LocalKind.Param, mode: if p.mode == Mode.Mut { Mode.Mut } else { Mode.Own } }
+        c.add_local(p.name, local)
+    }
+    c.ret = Ty.Unit
+    c.gen_item = item
+    c.check_block(f.body)
+    c.gen_item = none
+    c.scopes.pop()
+    c.type_params = []
+}
+
+/// Whether values of `t` are copied, also when it is a type parameter whose
+/// bounds only copy types meet.
+fn (c: Checker) param_is_copy(t: Ty) -> bool {
+    return match t {
+        Param(name) => {
+            var copied = false
+            for b in c.param_bounds(name) {
+                match b {
+                    Iface(bound, args) => {
+                        copied = copied || bound == "Eq" || bound == "Ordered" || bound == "Hash"
+                    }
+                    _ => {}
+                }
+            }
+            copied
+        }
+        Optional(inner) => c.param_is_copy(inner)
+        Untrusted(inner) => c.param_is_copy(inner)
+        _ => c.info.is_copy(t)
+    }
+}
+
+/// What a checked program does in a generator that the lowering cannot write:
+/// it tries, with the type parameters open.
+fn generator_problems(program: Program, info: own Info) -> []Diagnostic {
+    var m = new_mono(program, info, SYNTHETIC_KEY / 2)
+    for name in m.gens.keys() {
+        if let sig = m.info.fns.get(name) {
+            var args: []Ty = []
+            for p in sig.type_params {
+                var arg = Ty.Param(p.name)
+                for b in p.bounds {
+                    match b {
+                        Iface(bound, bound_args) => {
+                            if bound == "Eq" || bound == "Ordered" || bound == "Hash" {
+                                arg = Ty.Int
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                args.push(arg)
+            }
+            m.gen_instance(name, args)
+        }
+    }
+    return sort_diags(m.gen_diags)
+}
+
+// -------------------------------------------------------- writing the code
+
+/// What the ownership pass knows about the bodies of the generators.
+fn (m: mut Mono) gen_facts(program: Program) {
+    var items: []Item = []
+    for item in program.items {
+        match item {
+            Fn(f) => {
+                if f.is_gen {
+                    items.push(item.clone())
+                    m.gens.set(gen_fn_name(f), f.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    if items.is_empty() {
+        return
+    }
+    m.facts = record_moves(Program{ items: items }, m.info.clone()).moves
+    for id in m.facts.keys() {
+        if let site = m.facts.get(id) {
+            for p in site.moved {
+                m.moved.set(p.key, true)
+                if id < 0 {
+                    m.moved_at_yield.set(p.key, true)
+                }
+            }
+            for c in site.captures {
+                if c.moved {
+                    m.moved.set(c.outer, true)
+                }
+            }
+        }
+    }
+}
+
+fn (m: mut Mono) gen_refuse(message: str, span: Span, help: str) {
+    m.gen_diags.push(Diagnostic{ message: message, help: help, start: span.start, end: span.end })
+}
+
+fn (m: mut Mono) int_(v: int, span: Span) -> Expr {
+    return m.make(ExprKind.Int(v), span)
+}
+
+fn (m: mut Mono) binary(op: str, left: own Expr, right: own Expr, span: Span) -> Expr {
+    return m.make(ExprKind.Binary(op, left, right), span)
+}
+
+fn (m: mut Mono) method(receiver: own Expr, name: str, args: own []Expr, span: Span) -> Expr {
+    var out: []Arg = []
+    for a in own args {
+        out.push(Arg{ mut_mark: false, e: a })
+    }
+    return m.make(ExprKind.MethodCall(receiver, name, span, out), span)
+}
+
+/// `name.field`.
+fn (m: mut Mono) field_of(name: str, field: str, span: Span) -> Expr {
+    let base = m.ident(name, span)
+    return m.make(ExprKind.Field(base, field, span), span)
+}
+
+/// A slot of the record the generator stopped with.
+fn (m: mut Mono) slot(field: str, span: Span) -> Expr {
+    return m.field_of("gen__s", field, span)
+}
+
+fn (m: mut Mono) let_(name: str, mutable: bool, ty: ?Ty, value: own Expr) -> Stmt {
+    var t: ?TypeExpr = none
+    let span = value.span
+    if let x = ty {
+        t = m.type_expr_of(x, span)
+    }
+    let name_span = m.fresh_span()
+    return Stmt.Let(name, name_span, mutable, t, value)
+}
+
+fn (m: mut Mono) if_(cond: own Expr, then: own []Stmt, otherwise: own ?Else, span: Span) -> Stmt {
+    return Stmt.Expr(m.make(ExprKind.If(none, cond, Block{ stmts: then, span: span }, otherwise), span))
+}
+
+/// `if cond { a } else { b }`, as a value.
+fn (m: mut Mono) choose(cond: own Expr, then: own []Stmt, otherwise: own []Stmt, span: Span) -> Expr {
+    return m.make(ExprKind.If(none, cond, Block{ stmts: then, span: span }, Else.Block(Block{ stmts: otherwise, span: span })), span)
+}
+
+/// `{ stmts }`, a scope of its own.
+fn (m: mut Mono) braces(stmts: own []Stmt, span: Span) -> Stmt {
+    let always = m.make(ExprKind.Bool(true), span)
+    return m.if_(always, stmts, none, span)
+}
+
+/// The generator runs here, instead of going back to where it stopped.
+fn (m: mut Mono) running(span: Span) -> Expr {
+    let r = m.ident("gen__r", span)
+    let zero = m.int_(0, span)
+    return m.binary("==", r, zero, span)
+}
+
+/// It stopped at the `yield` number `last` or before (or it is running).
+fn (m: mut Mono) stopped_by(last: int, span: Span) -> Expr {
+    let r = m.ident("gen__r", span)
+    let n = m.int_(last, span)
+    return m.binary("<=", r, n, span)
+}
+
+fn (m: mut Mono) lost(span: Span) -> Expr {
+    let text = m.make(ExprKind.Str([StrSegment.Text("internal error: a generator lost a local")]), span)
+    return m.make(ExprKind.Call("panic", span, [], [Arg{ mut_mark: false, e: text }]), span)
+}
+
+/// `value ?? panic(...)`: a value that is there.
+fn (m: mut Mono) present(value: own Expr, span: Span) -> Expr {
+    let lost = m.lost(span)
+    return m.binary("??", value, lost, span)
+}
+
+/// A name no other declaration has.
+fn (m: mut Mono) gen_name(name: str) -> str {
+    return "{name}__{m.fresh_id()}"
+}
+
+/// The type of a local as the checker had it, with `Untrusted`.
+fn (m: Mono) gen_local_ty(span: Span, env: map[str]Ty) -> Ty {
+    let known = m.info.local_types.get(-1 - span.start) ?? m.info.local_types.get(span.start) ?? Ty.Bad
+    return subst(known, env)
+}
+
+fn (m: Mono) gen_expr_ty(e: Expr, env: map[str]Ty) -> Ty {
+    return subst(m.info.expr_types.get(-1 - e.id) ?? m.info.ty(e), env)
+}
+
+fn (m: mut Mono) gen_mark() -> GenMark {
+    if !m.gen.on {
+        return GenMark{}
+    }
+    return GenMark{ refs: m.gen.refs.clone(), live: m.gen.live.len(), pending: m.gen.pending }
+}
+
+fn (m: mut Mono) gen_reset(mark: own GenMark) {
+    if !m.gen.on {
+        return
+    }
+    m.gen.refs = mark.refs
+    m.gen.pending = mark.pending
+    for m.gen.live.len() > mark.live {
+        m.gen.live.pop()
+    }
+}
+
+/// A new variable named as in the source: the name is its own again.
+fn (m: mut Mono) gen_hide(name: str) {
+    if m.gen.on {
+        m.gen.refs.remove(name)
+    }
+}
+
+/// Whether the expression `id` moves a value.
+fn (m: Mono) gen_moves(id: int) -> bool {
+    if let site = m.facts.get(id) {
+        return site.moved.len() > 0
+    }
+    return false
+}
+
+// ------------------------------------------------------------------ locals
+
+/// A local declared at `key` (-1: one the lowering adds), with its slot.
+fn (m: mut Mono) gen_local(name: str, key: int, ty: Ty, mutable: bool, span: Span) -> GenLocal {
+    var cell = false
+    var popped = false
+    if !m.info.is_copy(ty) {
+        let again = m.moved.has(key) && m.gen.assigned.has(name)
+        popped = m.gen.deferred.has(name)
+        cell = popped || again || m.moved_at_yield.has(key)
+    }
+    return m.gen_add(GenLocal{ name: name, var_name: "", ty: ty.clone(), mutable: mutable, cell: cell, popped: popped }, span)
+}
+
+fn (m: mut Mono) gen_add(given: own GenLocal, span: Span) -> GenLocal {
+    var local = given
+    local.var_name = m.gen_name(if local.name == "_" { "gen" } else { local.name })
+    let holds = m.type_expr_of(local.ty, span)
+    let kind = if local.cell && !local.popped { TypeKind.List(holds) } else { TypeKind.Optional(holds) }
+    let slot_span = m.fresh_span()
+    m.gen.slots.push(FieldDecl{ name: local.var_name, ty: TypeExpr{ kind: kind, span: span }, span: slot_span })
+    return local
+}
+
+/// Puts a value in the slot of a local that is about to be declared.
+fn (m: mut Mono) gen_put(local: GenLocal, value: own Expr, span: Span, out: mut []Stmt) {
+    let name = m.gen_name("gen")
+    out.push(m.let_(name, false, local.ty.clone(), value))
+    let held = m.ident(name, span)
+    let slot = m.slot(local.var_name, span)
+    if local.cell && !local.popped {
+        let push = m.method(slot, "push", [held], span)
+        out.push(Stmt.Expr(push))
+    } else {
+        out.push(Stmt.Assign(slot, "=", held))
+    }
+}
+
+/// `let t = <slot>` and `<slot> = none`; gives `t`.
+fn (m: mut Mono) gen_empty(local: GenLocal, span: Span, out: mut []Stmt) -> Expr {
+    let name = m.gen_name("gen")
+    let full = m.slot(local.var_name, span)
+    out.push(m.let_(name, false, none, full))
+    let slot = m.slot(local.var_name, span)
+    let nothing = m.make(ExprKind.None, span)
+    out.push(Stmt.Assign(slot, "=", nothing))
+    return m.ident(name, span)
+}
+
+/// Declares a local with what its slot holds.
+fn (m: mut Mono) gen_open(local: GenLocal, span: Span, out: mut []Stmt) {
+    if !local.cell {
+        let held = m.gen_empty(local, span, mut out)
+        let value = m.present(held, span)
+        out.push(m.let_(local.var_name, local.mutable, local.ty.clone(), value))
+    } else if local.popped {
+        let held = m.gen_empty(local, span, mut out)
+        let empty = m.make(ExprKind.List([]), span)
+        out.push(m.let_(local.var_name, true, Ty.List(local.ty.clone()), empty))
+        let name = m.gen_name("gen")
+        let cell = m.ident(local.var_name, span)
+        let item = m.ident(name, span)
+        let push = Stmt.Expr(m.method(cell, "push", [item], span))
+        let name_span = m.fresh_span()
+        out.push(Stmt.Expr(m.make(ExprKind.If(Binding{ name: name, span: name_span }, held, Block{ stmts: [push], span: span }, none), span)))
+    } else {
+        let full = m.slot(local.var_name, span)
+        out.push(m.let_(local.var_name, true, Ty.List(local.ty.clone()), full))
+        let slot = m.slot(local.var_name, span)
+        let empty = m.make(ExprKind.List([]), span)
+        out.push(Stmt.Assign(slot, "=", empty))
+    }
+    m.gen_bring(local)
+}
+
+/// The local is declared from here on.
+fn (m: mut Mono) gen_bring(local: GenLocal) {
+    m.gen.live.push(local.clone())
+    if local.name != "_" {
+        m.gen.refs.set(local.name, gen_ref(local))
+    }
+}
+
+fn gen_ref(local: GenLocal) -> GenRef {
+    var steps: []GenStep = []
+    if local.cell {
+        steps.push(GenStep{ field: "", index: "" })
+    }
+    return GenRef{ var_name: local.var_name, steps: steps, cell: local.cell, item: false }
+}
+
+/// Declares a local whose value is `value` when the generator runs here.
+fn (m: mut Mono) gen_keep(local: GenLocal, value: own Expr, span: Span, out: mut []Stmt) {
+    let run = m.running(span)
+    if local.cell {
+        var put: []Stmt = []
+        m.gen_put(local, value, span, mut put)
+        out.push(m.if_(run, put, none, span))
+        m.gen_open(local, span, mut out)
+        return
+    }
+    var back: []Stmt = []
+    let held = m.gen_empty(local, span, mut back)
+    let kept = m.present(held, span)
+    back.push(Stmt.Expr(kept))
+    let chosen = m.choose(run, [Stmt.Expr(value)], back, span)
+    out.push(m.let_(local.var_name, local.mutable, local.ty.clone(), chosen))
+    m.gen_bring(local)
+}
+
+/// A local the lowering adds, not moved by the body.
+fn (m: mut Mono) gen_hold(ty: Ty, mutable: bool, value: own Expr, span: Span, out: mut []Stmt) -> GenLocal {
+    let local = m.gen_add(GenLocal{ name: "_", var_name: "", ty: ty.clone(), mutable: mutable, cell: false, popped: false }, span)
+    m.gen_keep(local, value, span, mut out)
+    return local
+}
+
+// ------------------------------------------------------------------ places
+
+fn (m: mut Mono) gen_place(r: GenRef, span: Span) -> Expr {
+    var e = m.ident(r.var_name, span)
+    for s in r.steps {
+        if s.field != "" {
+            e = m.make(ExprKind.Field(e, s.field, span), span)
+        } else {
+            let at = if s.index == "" { m.int_(0, span) } else { m.ident(s.index, span) }
+            e = m.make(ExprKind.Index(e, at), span)
+        }
+    }
+    return e
+}
+
+/// The value of a cell, leaving it empty.
+fn (m: mut Mono) gen_take(r: GenRef, span: Span) -> Expr {
+    let cell = m.ident(r.var_name, span)
+    let popped = m.method(cell, "pop", [], span)
+    return m.present(popped, span)
+}
+
+/// A name of the body.
+fn (m: mut Mono) gen_ident(e: Expr, name: str, env: map[str]Ty) -> ExprKind {
+    if m.gen.on && !m.info.variant_refs.has(e.id) && !m.info.fn_refs.has(e.id) {
+        if let r = m.gen.refs.get(name) {
+            if r.cell && m.gen_moves(e.id) {
+                return m.gen_take(r, e.span).kind
+            }
+            return m.gen_place(r, e.span).kind
+        }
+    }
+    return ExprKind.Ident(name)
+}
+
+/// The variable of a function value that is called by name.
+fn (m: mut Mono) gen_callee(name: str, span: Span) -> str {
+    if m.gen.on {
+        if let r = m.gen.refs.get(name) {
+            if r.steps.len() > 0 {
+                m.gen_refuse("cannot call `{name}` here: it is an item of a list that the loop changes", span, "copy it first: `let f = {name}`")
+            }
+            return r.var_name
+        }
+    }
+    return name
+}
+
+/// A field that moves out of a local kept in a cell would leave it in parts.
+fn (m: mut Mono) gen_check_part(e: Expr, env: map[str]Ty) {
+    if !m.gen.on || !m.gen_moves(e.id) || m.info.is_copy(subst(m.info.ty(e), env)) {
+        return
+    }
+    let root = root_of(e)
+    if let r = m.gen.refs.get(root) {
+        if r.cell {
+            m.gen_refuse_part(root, e.span)
+        }
+    }
+}
+
+fn (m: mut Mono) gen_refuse_part(root: str, span: Span) {
+    m.gen_refuse("cannot move a part of `{root}` in a `gen fn`, because `{root}` may be in parts at a `yield`", span, "clone the part, or move `{root}` as a whole")
+}
+
+/// A place that the generator goes back to: the positions in it are computed once.
+fn (m: mut Mono) gen_pin(e: Expr, env: map[str]Ty, out: mut []Stmt) -> GenRef {
+    return match e.kind {
+        Field(base, name, name_span) => {
+            var r = m.gen_pin(base, env, mut out)
+            r.steps.push(GenStep{ field: name, index: "" })
+            r.cell = false
+            r
+        }
+        Index(base, index) => {
+            var r = m.gen_pin(base, env, mut out)
+            let value = m.expr(index, env)
+            let at = m.gen_hold(m.gen_expr_ty(index, env), false, value, index.span, mut out)
+            r.steps.push(GenStep{ field: "", index: at.var_name })
+            r.cell = false
+            r
+        }
+        Ident(name) => m.gen.refs.get(name) ?? GenRef{ var_name: name, steps: [], cell: false, item: false }
+        _ => GenRef{ var_name: "?", steps: [], cell: false, item: false }
+    }
+}
+
+fn (m: Mono) gen_is_place(e: Expr) -> bool {
+    return place_path(e).len() > 0 && !m.info.variant_refs.has(e.id)
+}
+
+/// Whether destroying a value of this type may run code of the program.
+fn (m: Mono) may_drop(t: Ty) -> bool {
+    return has_drop_methods(m.info) && m.runs_drop(t, 0)
+}
+
+fn (m: Mono) runs_drop(t: Ty, depth: int) -> bool {
+    if depth > 16 {
+        return true
+    }
+    return match t {
+        Param(name) => true
+        Iface(name, args) => true
+        List(item) => m.runs_drop(item, depth + 1)
+        Array(len, item) => m.runs_drop(item, depth + 1)
+        Optional(inner) => m.runs_drop(inner, depth + 1)
+        Untrusted(inner) => m.runs_drop(inner, depth + 1)
+        Handle(kind, inner) => m.runs_drop(inner, depth + 1)
+        Map(key, value) => m.runs_drop(value, depth + 1)
+        Result(value, err) => m.runs_drop(value, depth + 1) || m.runs_drop(err, depth + 1)
+        Tuple(items) => m.any_runs_drop(items, depth)
+        Struct(name, args) => {
+            var any = m.info.method(name, "drop").is_some() || name.starts_with("gen__")
+            if let s = m.info.structs.get(name) {
+                let env = param_map(s.params, args)
+                for f in s.fields {
+                    any = any || m.runs_drop(subst(f.ty, env), depth + 1)
+                }
+            }
+            any
+        }
+        Enum(name, args) => {
+            var any = m.info.method(name, "drop").is_some()
+            if let e = m.info.enums.get(name) {
+                let env = param_map(e.params, args)
+                for v in e.variants {
+                    for f in v.fields {
+                        // A recursive enum leads back here: its other parts decide.
+                        let again = match f.ty {
+                            Enum(n, a) => n == name
+                            _ => false
+                        }
+                        any = any || (!again && m.runs_drop(subst(f.ty, env), depth + 1))
+                    }
+                }
+            }
+            any
+        }
+        _ => false
+    }
+}
+
+fn (m: Mono) any_runs_drop(types: []Ty, depth: int) -> bool {
+    for t in types {
+        if m.runs_drop(t, depth + 1) {
+            return true
+        }
+    }
+    return false
+}
+
+/// The value of a loop, an `if let` or a `match` is kept apart from what it was
+/// computed from, which would die later in a function: refused when that shows.
+fn (m: mut Mono) gen_check_temps(e: Expr, env: map[str]Ty) {
+    if !has_drop_methods(m.info) || is_closure_kind(e) {
+        return
+    }
+    var borrowed: []Expr = []
+    match e.kind {
+        MethodCall(receiver, method, method_span, args) => {
+            if (m.info.arg_modes.get(receiver.id) ?? Mode.Read) != Mode.Own {
+                borrowed.push(receiver.clone())
+            }
+            for a in args {
+                if (m.info.arg_modes.get(a.e.id) ?? Mode.Read) != Mode.Own {
+                    borrowed.push(a.e.clone())
+                }
+            }
+        }
+        Call(callee, callee_span, type_args, args) => {
+            for a in args {
+                if (m.info.arg_modes.get(a.e.id) ?? Mode.Read) != Mode.Own {
+                    borrowed.push(a.e.clone())
+                }
+            }
+        }
+        Field(base, name, name_span) => {
+            borrowed.push(base.clone())
+        }
+        Index(base, index) => {
+            borrowed.push(base.clone())
+        }
+        _ => {}
+    }
+    for b in borrowed {
+        if place_path(b).len() == 0 && !is_closure_kind(b) {
+            let ty = subst(m.info.ty(b), env)
+            if m.may_drop(ty) {
+                m.gen_refuse("this `{show(ty)}` would be dropped before the `yield`s inside", b.span, "give it a name first: `let value = ...`")
+                return
+            }
+        }
+    }
+    for x in parts_of(e).exprs {
+        m.gen_check_temps(x, env)
+    }
+}
+
+/// Whether one of these bindings moves a part out of `e`, a local kept in a
+/// cell: the pattern then takes the whole value.
+fn (m: mut Mono) gen_takes(e: Expr, bindings: []Binding, env: map[str]Ty) -> bool {
+    if !m.gen.on || !m.gen_is_place(e) {
+        return false
+    }
+    let r = m.gen.refs.get(root_of(e)) ?? GenRef{ var_name: "" }
+    if !r.cell {
+        return false
+    }
+    for b in bindings {
+        if m.moved.has(b.span.start) && !m.info.is_copy(m.gen_local_ty(b.span, env)) {
+            return true
+        }
+    }
+    return false
+}
+
+/// What an `if let` without a `yield` takes apart.
+fn (m: mut Mono) gen_scrutinee_if(b: Binding, cond: Expr, then: Block, otherwise: ?Else, env: map[str]Ty) -> Expr {
+    if !m.gen_takes(cond, [b], env) {
+        return m.expr(cond, env)
+    }
+    var bodies = else_blocks(otherwise)
+    if b.name != root_of(cond) {
+        bodies.push(then.clone())
+    }
+    return m.gen_taken(cond, bodies, env)
+}
+
+/// What a `match` without a `yield` takes apart.
+fn (m: mut Mono) gen_scrutinee_match(scrutinee: Expr, arms: []Arm, env: map[str]Ty) -> Expr {
+    var bindings: []Binding = []
+    if m.gen.on {
+        for arm in arms {
+            for b in pattern_bindings(arm.pattern) {
+                bindings.push(b)
+            }
+        }
+    }
+    if !m.gen_takes(scrutinee, bindings, env) {
+        return m.expr(scrutinee, env)
+    }
+    var bodies: []Block = []
+    for arm in arms {
+        var shadows = false
+        for b in pattern_bindings(arm.pattern) {
+            shadows = shadows || b.name == root_of(scrutinee)
+        }
+        if !shadows {
+            bodies.push(m.arm_block(arm))
+        }
+    }
+    m.gen_check_arms(scrutinee, arms, env)
+    return m.gen_taken(scrutinee, bodies, env)
+}
+
+/// A `match` that takes the whole value drops at its end the parts that its arm
+/// does not move, and in a function they stay in the variable: refused when
+/// that shows.
+fn (m: mut Mono) gen_check_arms(scrutinee: Expr, arms: []Arm, env: map[str]Ty) {
+    let ty = m.gen_expr_ty(scrutinee, env)
+    if !m.may_drop(ty) {
+        return
+    }
+    for arm in arms {
+        var stays = false
+        match arm.pattern.kind {
+            Variant(variant, has_bindings, bindings) => {
+                let parts = m.gen_part_types(ty, variant)
+                var moves = false
+                for b in bindings {
+                    moves = moves || m.moved.has(b.span.start)
+                }
+                for i in 0..parts.len() {
+                    if m.may_drop(parts[i]) {
+                        stays = stays || !moves || i >= bindings.len() || bindings[i].name == "_"
+                    }
+                }
+            }
+            _ => {
+                stays = true
+            }
+        }
+        if stays {
+            m.gen_refuse("this arm keeps a part of `{root_of(scrutinee)}` that another arm moves, which a `gen fn` cannot do with a type that has a `drop`", arm.pattern.span, "match on a value the `match` can take: `let taken = {root_of(scrutinee)}` in a block of its own, or move every part")
+            return
+        }
+    }
+}
+
+/// The whole value of the local `e`, for a pattern that moves parts of it.
+fn (m: mut Mono) gen_taken(e: Expr, bodies: []Block, env: map[str]Ty) -> Expr {
+    let root = root_of(e)
+    let whole = match e.kind {
+        Ident(name) => true
+        _ => false
+    }
+    let r = m.gen.refs.get(root) ?? GenRef{ var_name: root }
+    if !whole || !r.cell {
+        m.gen_refuse_part(root, e.span)
+        return m.expr(e, env)
+    }
+    for b in bodies {
+        if block_reads(b, root) {
+            m.gen_refuse("cannot use `{root}` in a block that takes it apart, in a `gen fn`", e.span, "compute what the block needs from `{root}` before, or clone it")
+            break
+        }
+    }
+    return m.gen_take(r, e.span)
+}
+
+/// The body goes back into the block of a pattern by matching the place again,
+/// so the block cannot change it.
+fn (m: mut Mono) gen_check_steady(e: Expr, body: Block) {
+    let root = root_of(e)
+    if m.block_changes(body, root) {
+        m.gen_refuse("cannot change `{root}` in a block that borrows a part of it across a `yield`", e.span, "clone the part before the block, or change `{root}` after it")
+    }
+}
+
+fn (m: Mono) block_changes(b: Block, name: str) -> bool {
+    for s in b.stmts {
+        match s {
+            Assign(target, op, value) => {
+                if root_of(target) == name {
+                    return true
+                }
+            }
+            For(kind, body) => {
+                match kind {
+                    Each(n, name_span, owned, mutable, iter) => {
+                        let advances = !is_list(m.info.ty(iter)) && place_path(iter).len() > 0
+                        if (mutable || advances) && root_of(iter) == name {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if m.parts_change(stmt_parts(s), name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (m: Mono) parts_change(p: Parts, name: str) -> bool {
+    for e in p.exprs {
+        if m.expr_changes(e, name) {
+            return true
+        }
+    }
+    for b in p.blocks {
+        if m.block_changes(b, name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (m: Mono) expr_changes(e: Expr, name: str) -> bool {
+    if root_of(e) == name && m.gen_moves(e.id) {
+        return true
+    }
+    let here = match e.kind {
+        MethodCall(receiver, method, method_span, args) => root_of(receiver) == name && (m.info.arg_modes.get(receiver.id) ?? Mode.Read) == Mode.Mut
+        Spawn(c) => block_reads(c.body, name)
+        _ => false
+    }
+    return here || m.args_change(e, name) || m.parts_change(parts_of(e), name)
+}
+
+fn (m: Mono) args_change(e: Expr, name: str) -> bool {
+    match e.kind {
+        MethodCall(receiver, method, method_span, args) => {
+            for a in args {
+                if a.mut_mark && root_of(a.e) == name {
+                    return true
+                }
+            }
+        }
+        Call(callee, callee_span, type_args, args) => {
+            for a in args {
+                if a.mut_mark && root_of(a.e) == name {
+                    return true
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+// ---------------------------------------------------------------- closures
+
+/// A closure or a task of the body. One that keeps what it uses gets what is in
+/// a cell, or in a list the loop borrows, through a variable of its own.
+fn (m: mut Mono) gen_closure(e: Expr, closure: Closure, task: bool, escapes: bool, params: own []ClosureParam, ret: own ?TypeExpr, env: map[str]Ty) -> ExprKind {
+    let mark = m.gen_mark()
+    var before: []Stmt = []
+    if m.gen.on {
+        var own_names: map[str]str = {}
+        if let info = m.info.closures.get(e.id) {
+            for i in 0..info.captures.len() {
+                let name = info.captures[i].name
+                if info.by_ref[i] || !(info.escaping || info.task) {
+                    continue
+                }
+                if let r = m.gen.refs.get(name) {
+                    let ty = subst(info.captures[i].ty, env)
+                    let copied = m.info.is_copy(ty)
+                    var value: ?Expr = none
+                    if r.item {
+                        if !copied && m.may_drop(ty) {
+                            m.gen_refuse("this closure would clone `{name}`, an item the loop borrows across a `yield`, more than once", e.span, "clone it first: `let copy = {name}.clone()`, and use the copy")
+                        }
+                        let place = m.gen_place(r, e.span)
+                        value = if copied { place } else { m.method(place, "clone", [], e.span) }
+                    } else if r.cell && info.task && !copied {
+                        value = m.gen_take(r, e.span)
+                    }
+                    if let v = value {
+                        let var_name = m.gen_name(name)
+                        before.push(m.let_(var_name, false, none, v))
+                        own_names.set(name, var_name)
+                    }
+                }
+            }
+        }
+        for name in own_names.keys() {
+            m.gen.refs.set(name, GenRef{ var_name: own_names.get(name) ?? "", steps: [], cell: false, item: false })
+        }
+        m.gen.nested += 1
+        for p in params {
+            m.gen_hide(p.name)
+        }
+    }
+    let body = m.block(closure.body, env)
+    if m.gen.on {
+        m.gen.nested -= 1
+    }
+    m.gen_reset(mark)
+    let made = Closure{ params: params, escapes: escapes, ret: ret, body: body }
+    let kind = if task { ExprKind.Spawn(made) } else { ExprKind.Closure(made) }
+    if before.is_empty() {
+        return kind
+    }
+    before.push(Stmt.Expr(m.make(kind, e.span)))
+    let always = m.make(ExprKind.Bool(true), e.span)
+    let never = m.lost(e.span)
+    return m.choose(always, before, [Stmt.Expr(never)], e.span).kind
+}
+
+// -------------------------------------------------------------- statements
+
+/// `x = v` for a local kept in a cell, which may be empty.
+fn (m: mut Mono) gen_assign(target: Expr, op: str, value: Expr, env: map[str]Ty) -> ?Stmt {
+    if !m.gen.on || op != "=" {
+        return none
+    }
+    match target.kind {
+        Ident(name) => {
+            if let r = m.gen.refs.get(name) {
+                if !r.cell {
+                    return none
+                }
+                let span = target.span
+                let held = m.gen_name("gen")
+                let new_value = m.expr(value, env)
+                let given = m.let_(held, false, m.gen_expr_ty(target, env), new_value)
+                let cell = m.ident(r.var_name, span)
+                let empty = m.method(cell, "is_empty", [], span)
+                let list = m.ident(r.var_name, span)
+                let item = m.ident(held, span)
+                let push = Stmt.Expr(m.method(list, "push", [item], span))
+                let place = m.gen_place(r, span)
+                let replace = Stmt.Assign(place, "=", m.ident(held, span))
+                let set = m.if_(empty, [push], Else.Block(Block{ stmts: [replace], span: span }), span)
+                return m.braces([given, set], span)
+            }
+        }
+        _ => {}
+    }
+    return none
+}
+
+/// `return` in the body ends the generator.
+fn (m: mut Mono) gen_return(span: Span) -> Stmt {
+    let nothing = m.make(ExprKind.None, span)
+    return Stmt.Return(nothing, span)
+}
+
+/// `if gen__r == 0 { group }`, for statements before a `yield`.
+fn (m: mut Mono) gen_flush(group: mut []Stmt, span: Span, out: mut []Stmt) {
+    if group.is_empty() {
+        return
+    }
+    let stmts = group.clone()
+    group = []
+    let run = m.running(span)
+    out.push(m.if_(run, stmts, none, span))
+}
+
+/// The statements of a block of the body, which may have `yield`s.
+fn (m: mut Mono) gen_stmts(b: Block, env: map[str]Ty) -> []Stmt {
+    let mark = m.gen_mark()
+    let last = last_yield(b.stmts)
+    var out: []Stmt = []
+    var group: []Stmt = []
+    for i in 0..b.stmts.len() {
+        if i > last {
+            // Always running from here on.
+            out.push(m.stmt(b.stmts[i], env))
+            continue
+        }
+        if stmt_yields(b.stmts[i]) {
+            m.gen_flush(mut group, b.span, mut out)
+            m.gen_stmt(b.stmts[i], b.span, env, mut out)
+            continue
+        }
+        match b.stmts[i] {
+            Let(name, name_span, mutable, ty, value) => {
+                if name == "_" {
+                    group.push(m.stmt(b.stmts[i], env))
+                } else {
+                    m.gen_flush(mut group, b.span, mut out)
+                    let local = m.gen_local(name, name_span.start, m.gen_local_ty(name_span, env), mutable, name_span)
+                    let first = m.expr(value, env)
+                    m.gen_keep(local, first, value.span, mut out)
+                }
+            }
+            LetTuple(names, mutable, value) => {
+                m.gen_flush(mut group, b.span, mut out)
+                m.gen_tuple(names, mutable, value, env, mut out)
+            }
+            Defer(body, span) => {
+                m.gen_flush(mut group, b.span, mut out)
+                let suspended = m.ident("gen__sus", span)
+                let leaving = m.make(ExprKind.Unary("!", suspended), span)
+                let inner = m.block(body, env)
+                let guarded = m.if_(leaving, inner.stmts.clone(), none, span)
+                out.push(Stmt.Defer(Block{ stmts: [guarded], span: body.span }, span))
+                m.gen.pending += 1
+            }
+            _ => {
+                group.push(m.stmt(b.stmts[i], env))
+            }
+        }
+    }
+    m.gen_reset(mark)
+    return out
+}
+
+fn (m: mut Mono) gen_tuple(names: []Binding, mutable: bool, value: Expr, env: map[str]Ty, out: mut []Stmt) {
+    let span = value.span
+    var taken: []Binding = []
+    var put: []Stmt = []
+    var locals: []GenLocal = []
+    let tuple = m.expr(value, env)
+    for b in names {
+        if b.name == "_" {
+            taken.push(b)
+            continue
+        }
+        let local = m.gen_local(b.name, b.span.start, m.gen_local_ty(b.span, env), mutable, b.span)
+        let part = m.gen_name("gen")
+        let part_span = m.fresh_span()
+        taken.push(Binding{ name: part, span: part_span })
+        let item = m.ident(part, span)
+        m.gen_put(local, item, span, mut put)
+        locals.push(local)
+    }
+    var stmts = [Stmt.LetTuple(taken, false, tuple)]
+    for s in own put {
+        stmts.push(s)
+    }
+    let run = m.running(span)
+    out.push(m.if_(run, stmts, none, span))
+    for local in locals {
+        m.gen_open(local, span, mut out)
+    }
+}
+
+/// A statement with a `yield` in it.
+fn (m: mut Mono) gen_stmt(s: Stmt, at: Span, env: map[str]Ty, out: mut []Stmt) {
+    match s {
+        Yield(value, span) => {
+            m.gen_yield(value, span, env, mut out)
+            return
+        }
+        _ => {}
+    }
+    let mark = m.gen_mark()
+    var span = at
+    var inner: []Stmt = []
+    match s {
+        Expr(e) => {
+            span = e.span
+            m.gen_expr(e, env, mut inner)
+        }
+        For(kind, body) => {
+            span = body.span
+            m.gen_for(kind, body, env, mut inner)
+        }
+        _ => {}
+    }
+    m.gen_reset(mark)
+    // Nothing to do when the generator stopped after it.
+    let here = m.stopped_by(m.gen.yields, span)
+    out.push(m.if_(here, inner, none, span))
+}
+
+fn (m: mut Mono) gen_yield(value: Expr, span: Span, env: map[str]Ty, out: mut []Stmt) {
+    let given = m.gen_name("gen")
+    let result_value = m.expr(value, env)
+    let item = m.gen.item.clone()
+    var stop = [m.let_(given, false, item, result_value)]
+    m.gen.yields += 1
+    let number = m.gen.yields
+    let at = m.int_(number, span)
+    var slots = [FieldInit{ name: "gen__at", value: at, span: span }]
+    for local in m.gen.live.clone() {
+        let held = m.ident(local.var_name, span)
+        let kept = if local.popped { m.method(held, "pop", [], span) } else { held }
+        slots.push(FieldInit{ name: local.var_name, value: kept, span: span })
+    }
+    if m.gen.pending > 0 {
+        let suspended = m.ident("gen__sus", span)
+        let yes = m.make(ExprKind.Bool(true), span)
+        stop.push(Stmt.Assign(suspended, "=", yes))
+        m.gen.resumes.push(number)
+    }
+    let record = m.make(ExprKind.StructLit(m.gen.record, [], slots), span)
+    let list = m.field_of("gen__self", "gen__st", span)
+    stop.push(Stmt.Expr(m.method(list, "push", [record], span)))
+    let result = m.ident(given, span)
+    stop.push(Stmt.Return(result, span))
+    var back: []Stmt = []
+    if m.gen.pending > 0 {
+        let ending = m.ident("gen__end", span)
+        let leave = m.gen_return(span)
+        back.push(m.if_(ending, [leave], none, span))
+    }
+    let r = m.ident("gen__r", span)
+    let zero = m.int_(0, span)
+    back.push(Stmt.Assign(r, "=", zero))
+    let stopped = m.ident("gen__r", span)
+    let here = m.int_(number, span)
+    let resumed = m.binary("==", stopped, here, span)
+    let go_on = m.make(ExprKind.If(none, resumed, Block{ stmts: back, span: span }, none), span)
+    let run = m.running(span)
+    out.push(m.if_(run, stop, Else.If(go_on), span))
+}
+
+/// A statement `if`, `match`, `try` or `unsafe` with a `yield` in it.
+fn (m: mut Mono) gen_expr(e: Expr, env: map[str]Ty, out: mut []Stmt) {
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            if let b = binding {
+                m.gen_if_let(b, cond, then, otherwise, env, mut out)
+            } else {
+                let start = m.gen.yields
+                let c = m.expr(cond, env)
+                let body = m.gen_stmts(then, env)
+                let back = m.gen_back(start, cond.span)
+                let run = m.running(cond.span)
+                let enter = m.choose(run, [Stmt.Expr(c)], [Stmt.Expr(back)], cond.span)
+                let other = m.gen_else(otherwise, env)
+                out.push(m.if_(enter, body, other, e.span))
+            }
+        }
+        Match(scrutinee, arms) => {
+            m.gen_match(e, scrutinee, arms, env, mut out)
+        }
+        TryCatch(body, binding, handler) => {
+            let stmts = m.gen_stmts(body, env)
+            let mark = m.gen_mark()
+            m.gen_hide(binding.name)
+            let caught = m.block(handler, env)
+            m.gen_reset(mark)
+            out.push(Stmt.Expr(m.finish(e, ExprKind.TryCatch(Block{ stmts: stmts, span: body.span }, binding, caught), env)))
+        }
+        Unsafe(body) => {
+            let stmts = m.gen_stmts(body, env)
+            out.push(Stmt.Expr(m.finish(e, ExprKind.Unsafe(Block{ stmts: stmts, span: body.span }), env)))
+        }
+        _ => {
+            m.gen_refuse("`yield` cannot be used here", e.span, "use it as a statement of the `gen fn`")
+        }
+    }
+}
+
+/// Whether the generator stopped in the block just written, whose `yield`s come
+/// after number `start`.
+fn (m: mut Mono) gen_back(start: int, span: Span) -> Expr {
+    if m.gen.yields == start {
+        return m.make(ExprKind.Bool(false), span)
+    }
+    return m.stopped_by(m.gen.yields, span)
+}
+
+fn (m: mut Mono) gen_else(otherwise: ?Else, env: map[str]Ty) -> ?Else {
+    if let o = otherwise {
+        match o {
+            Block(b) => {
+                return Else.Block(Block{ stmts: m.gen_stmts(b, env), span: b.span })
+            }
+            If(x) => {
+                if !expr_yields(x) {
+                    return Else.If(m.expr(x, env))
+                }
+                let mark = m.gen_mark()
+                var inner: []Stmt = []
+                m.gen_expr(x, env, mut inner)
+                m.gen_reset(mark)
+                return Else.Block(Block{ stmts: inner, span: x.span })
+            }
+        }
+    }
+    return none
+}
+
+fn else_blocks(otherwise: ?Else) -> []Block {
+    if let o = otherwise {
+        return match o {
+            Block(b) => [b.clone()]
+            If(x) => [Block{ stmts: [Stmt.Expr(x.clone())], span: x.span }]
+        }
+    }
+    return []
+}
+
+/// The value moves into the block's own variable, or, when it borrows a place,
+/// the place is matched again to go back into the block.
+fn (m: mut Mono) gen_if_let(b: Binding, cond: Expr, then: Block, otherwise: ?Else, env: map[str]Ty, out: mut []Stmt) {
+    let span = cond.span
+    let start = m.gen.yields
+    var ty = if b.name == "_" { peel_optional(m.gen_expr_ty(cond, env)) } else { m.gen_local_ty(b.span, env) }
+    let copied = m.info.is_copy(ty)
+    let place = m.gen_is_place(cond)
+    let root = m.gen.refs.get(root_of(cond)) ?? GenRef{ var_name: "" }
+    let takes = !copied && place && (m.moved_at_yield.has(b.span.start) || (m.moved.has(b.span.start) && root.cell))
+    let go = m.gen_name("gen")
+    if copied || !place || takes {
+        var value = m.make(ExprKind.None, span)
+        if takes {
+            var bodies = else_blocks(otherwise)
+            if b.name != root_of(cond) {
+                bodies.push(then.clone())
+            }
+            value = m.gen_taken(cond, bodies, env)
+        } else {
+            if !place {
+                m.gen_check_temps(cond, env)
+            }
+            value = m.expr(cond, env)
+        }
+        let mark = m.gen_mark()
+        let local = m.gen_local(b.name, b.span.start, ty, false, b.span)
+        let part = m.gen_name("gen")
+        let part_span = m.fresh_span()
+        var put: []Stmt = []
+        let item = m.ident(part, span)
+        m.gen_put(local, item, span, mut put)
+        let entered = m.ident(go, span)
+        let yes = m.make(ExprKind.Bool(true), span)
+        put.push(Stmt.Assign(entered, "=", yes))
+        var body: []Stmt = []
+        m.gen_open(local, span, mut body)
+        for s in own m.gen_stmts(then, env) {
+            body.push(s)
+        }
+        let back = m.gen_back(start, span)
+        m.gen_reset(mark)
+        let no = m.make(ExprKind.Bool(false), span)
+        out.push(m.let_(go, true, none, no))
+        let first = Stmt.Expr(m.make(ExprKind.If(Binding{ name: part, span: part_span }, value, Block{ stmts: put, span: span }, none), span))
+        let again = m.ident(go, span)
+        let run = m.running(span)
+        out.push(m.if_(run, [first], Else.Block(Block{ stmts: [Stmt.Assign(again, "=", back)], span: span }), span))
+        let enter = m.ident(go, span)
+        let other = m.gen_else(otherwise, env)
+        out.push(m.if_(enter, body, other, span))
+        return
+    }
+    if block_yields(then) && b.name != root_of(cond) {
+        m.gen_check_steady(cond, then)
+    }
+    let pinned = m.gen_pin(cond, env, mut out)
+    let mark = m.gen_mark()
+    m.gen_hide(b.name)
+    let body = m.gen_stmts(then, env)
+    let back = m.gen_back(start, span)
+    m.gen_reset(mark)
+    let seen = m.gen_place(pinned, span)
+    let some = m.method(seen, "is_some", [], span)
+    let run = m.running(span)
+    let entered = m.choose(run, [Stmt.Expr(some)], [Stmt.Expr(back)], span)
+    out.push(m.let_(go, false, none, entered))
+    let source = m.gen_place(pinned, span)
+    let matched = Stmt.Expr(m.make(ExprKind.If(b, source, Block{ stmts: body, span: then.span }, none), span))
+    let enter = m.ident(go, span)
+    let other = m.gen_else(otherwise, env)
+    out.push(m.if_(enter, [matched], other, span))
+}
+
+fn peel_optional(t: Ty) -> Ty {
+    return match t {
+        Optional(inner) => inner.clone()
+        _ => t.clone()
+    }
+}
+
+/// The body of an arm as statements.
+fn (m: mut Mono) arm_block(arm: Arm) -> Block {
+    return match arm.body {
+        Block(b) => b.clone()
+        Expr(x) => {
+            let runs = match x.kind {
+                If(binding, cond, then, otherwise) => true
+                Match(scrutinee, arms) => true
+                TryCatch(body, binding, handler) => true
+                Or(value, binding, handler) => true
+                Propagate(inner) => true
+                Spawn(c) => true
+                Send(channel, value) => true
+                Recv(channel) => true
+                Select(arms) => true
+                Scope(body) => true
+                Unsafe(body) => true
+                Call(callee, callee_span, type_args, args) => true
+                MethodCall(receiver, method, method_span, args) => !m.info.variant_refs.has(x.id)
+                _ => false
+            }
+            let name_span = m.fresh_span()
+            let s = if runs { Stmt.Expr(x.clone()) } else { Stmt.Let("_", name_span, false, none, x.clone()) }
+            Block{ stmts: [s], span: x.span }
+        }
+    }
+}
+
+/// `match place { <arm j as `pattern`> => { body }, <the others> => {} }`.
+fn (m: mut Mono) gen_one_arm(place: own Expr, arms: []Arm, j: int, pattern: own Pattern, body: own []Stmt, span: Span) -> Stmt {
+    var out: []Arm = []
+    var stmts = body
+    for i in 0..arms.len() {
+        if i == j {
+            let taken = stmts
+            stmts = []
+            out.push(Arm{ pattern: pattern.clone(), body: ArmBody.Block(Block{ stmts: taken, span: span }) })
+        } else {
+            out.push(Arm{ pattern: rename_pattern(arms[i].pattern, []), body: ArmBody.Block(Block{ stmts: [], span: span }) })
+        }
+    }
+    return Stmt.Expr(m.make(ExprKind.Match(place, out), span))
+}
+
+/// Which arm is chosen first, and then that arm, so that the generator can go
+/// back into it. A value that is not a place lives in a local until the end.
+fn (m: mut Mono) gen_match(e: Expr, scrutinee: Expr, arms: []Arm, env: map[str]Ty, out: mut []Stmt) {
+    let span = scrutinee.span
+    let ty = m.gen_expr_ty(scrutinee, env)
+    var takes = false
+    var deferred = false
+    for arm in arms {
+        for b in pattern_bindings(arm.pattern) {
+            if !m.info.is_copy(m.gen_local_ty(b.span, env)) {
+                takes = takes || m.moved_at_yield.has(b.span.start)
+                deferred = deferred || m.gen.deferred.has(b.name)
+            }
+        }
+    }
+    var held = GenRef{ var_name: "" }
+    let place = m.gen_is_place(scrutinee) && !m.info.is_copy(ty)
+    if place {
+        held = m.gen_pin(scrutinee, env, mut out)
+    } else {
+        m.gen_check_temps(scrutinee, env)
+        let popped = deferred && !m.info.is_copy(ty)
+        let local = m.gen_add(GenLocal{ name: "_", var_name: "", ty: ty, mutable: false, cell: takes || popped, popped: popped }, span)
+        let value = m.expr(scrutinee, env)
+        m.gen_keep(local, value, span, mut out)
+        held = gen_ref(local)
+    }
+    let chosen = m.gen_name("gen")
+    var bodies: [][]Stmt = []
+    var ends: []int = []
+    var starts: []int = []
+    for j in 0..arms.len() {
+        starts.push(m.gen.yields)
+        bodies.push(m.gen_arm(scrutinee, place, held, arms, j, env))
+        ends.push(m.gen.yields)
+    }
+    // The arm that matches, or the one with the `yield` the generator stopped at.
+    var first: []Arm = []
+    for j in 0..arms.len() {
+        first.push(Arm{ pattern: rename_pattern(arms[j].pattern, []), body: ArmBody.Expr(m.int_(j, span)) })
+    }
+    let source = m.gen_place(held, span)
+    let matching = m.make(ExprKind.Match(source, first), span)
+    var back = m.int_(-1, span)
+    var j = arms.len() - 1
+    for j >= 0 {
+        if ends[j] > starts[j] {
+            let here = m.stopped_by(ends[j], span)
+            let index = m.int_(j, span)
+            back = m.choose(here, [Stmt.Expr(index)], [Stmt.Expr(back)], span)
+        }
+        j -= 1
+    }
+    let run = m.running(span)
+    let number = m.choose(run, [Stmt.Expr(matching)], [Stmt.Expr(back)], span)
+    out.push(m.let_(chosen, false, none, number))
+    var chain: ?Else = none
+    j = arms.len() - 1
+    for j >= 0 {
+        let body = Block{ stmts: bodies[j].clone(), span: e.span }
+        if chain.is_none() && j > 0 {
+            chain = Else.Block(body)
+        } else {
+            let index = m.ident(chosen, span)
+            let number = m.int_(j, span)
+            let is_it = m.binary("==", index, number, span)
+            let rest = chain
+            chain = Else.If(m.make(ExprKind.If(none, is_it, body, rest), e.span))
+        }
+        j -= 1
+    }
+    if let c = chain {
+        match c {
+            Block(b) => {}
+            If(x) => {
+                out.push(Stmt.Expr(x))
+            }
+        }
+    }
+}
+
+/// The statements of one arm, once it is chosen.
+fn (m: mut Mono) gen_arm(scrutinee: Expr, place: bool, held: GenRef, arms: []Arm, j: int, env: map[str]Ty) -> []Stmt {
+    let arm = arms[j].clone()
+    let span = arm.pattern.span
+    let body = m.arm_block(arm)
+    let named = pattern_bindings(arm.pattern)
+    if named.is_empty() {
+        return m.gen_stmts(body, env)
+    }
+    var copied = true
+    var at_yield = false
+    var moved = false
+    var shadows = false
+    for b in named {
+        shadows = shadows || b.name == root_of(scrutinee)
+        if !m.info.is_copy(m.gen_local_ty(b.span, env)) {
+            copied = false
+            at_yield = at_yield || m.moved_at_yield.has(b.span.start)
+            moved = moved || m.moved.has(b.span.start)
+        }
+    }
+    let takes = at_yield || (moved && held.cell)
+    let stops = block_yields(body)
+    if !takes && !(copied && stops) {
+        if stops && place && !shadows {
+            m.gen_check_steady(scrutinee, body)
+        }
+        let mark = m.gen_mark()
+        for b in named {
+            m.gen_hide(b.name)
+        }
+        let stmts = m.gen_stmts(body, env)
+        m.gen_reset(mark)
+        let source = m.gen_place(held, span)
+        return [m.gen_one_arm(source, arms, j, arm.pattern.clone(), stmts, span)]
+    }
+    // The parts move (or are copied) into locals of the arm.
+    var source = m.gen_place(held, span)
+    if takes {
+        if !held.cell {
+            m.gen_refuse_part(root_of(scrutinee), scrutinee.span)
+        } else if place {
+            m.gen_check_arms(scrutinee, arms, env)
+            var bodies: []Block = []
+            if !shadows {
+                bodies.push(body.clone())
+            }
+            source = m.gen_taken(scrutinee, bodies, env)
+        } else {
+            source = m.gen_take(held, span)
+        }
+    }
+    let mark = m.gen_mark()
+    var names: []str = []
+    var put: []Stmt = []
+    var locals: []GenLocal = []
+    match arm.pattern.kind {
+        Variant(variant, has_bindings, bindings) => {
+            let parts = m.gen_part_types(m.gen_expr_ty(scrutinee, env), variant)
+            for i in 0..bindings.len() {
+                let b = bindings[i]
+                var ty = Ty.Bad
+                if b.name != "_" {
+                    ty = m.gen_local_ty(b.span, env)
+                } else if takes && i < parts.len() && m.may_drop(parts[i]) {
+                    // It dies with the arm, not before.
+                    ty = parts[i].clone()
+                } else {
+                    names.push("_")
+                    continue
+                }
+                let local = m.gen_local(b.name, b.span.start, ty, false, b.span)
+                let part = m.gen_name("gen")
+                names.push(part)
+                let item = m.ident(part, span)
+                m.gen_put(local, item, span, mut put)
+                locals.push(local)
+            }
+        }
+        _ => {}
+    }
+    // Bindings die in the order of the fields.
+    var out: []Stmt = []
+    let run = m.running(span)
+    let one = m.gen_one_arm(source, arms, j, rename_pattern(arm.pattern, names), put, span)
+    out.push(m.if_(run, [one], none, span))
+    var i = locals.len() - 1
+    for i >= 0 {
+        m.gen_open(locals[i], span, mut out)
+        i -= 1
+    }
+    for s in own m.gen_stmts(body, env) {
+        out.push(s)
+    }
+    m.gen_reset(mark)
+    return out
+}
+
+/// The types of the parts of a variant.
+fn (m: Mono) gen_part_types(t: Ty, variant: str) -> []Ty {
+    var out: []Ty = []
+    match untrusted_inner(t) {
+        Enum(name, args) => {
+            if let info = m.info.enums.get(name) {
+                let env = param_map(info.params, args)
+                for v in info.variants {
+                    if v.name == variant {
+                        for f in v.fields {
+                            out.push(subst(f.ty, env))
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return out
+}
+
+// ------------------------------------------------------------------- loops
+
+/// `if gen__r == 0 { n += 1 }` and `let i = n - 1`: the next position, or the
+/// one where the generator stopped. Gives the name of `i`.
+fn (m: mut Mono) gen_advance(counter: str, name: str, span: Span, out: mut []Stmt) -> str {
+    let n = m.ident(counter, span)
+    let one = m.int_(1, span)
+    let run = m.running(span)
+    out.push(m.if_(run, [Stmt.Assign(n, "+=", one)], none, span))
+    let position = m.gen_name(name)
+    let next = m.ident(counter, span)
+    let back = m.int_(1, span)
+    let here = m.binary("-", next, back, span)
+    out.push(m.let_(position, false, none, here))
+    return position
+}
+
+/// `gen__r != 0 || cond`: a loop the generator stopped in goes on.
+fn (m: mut Mono) gen_looping(cond: own Expr, span: Span) -> Expr {
+    let r = m.ident("gen__r", span)
+    let zero = m.int_(0, span)
+    let back = m.binary("!=", r, zero, span)
+    return m.binary("||", back, cond, span)
+}
+
+fn (m: mut Mono) gen_for(kind: ForKind, body: Block, env: map[str]Ty, out: mut []Stmt) {
+    match kind {
+        Infinite => {
+            out.push(Stmt.For(ForKind.Infinite, Block{ stmts: m.gen_stmts(body, env), span: body.span }))
+        }
+        Cond(cond) => {
+            let c = m.expr(cond, env)
+            let on = m.gen_looping(c, cond.span)
+            out.push(Stmt.For(ForKind.Cond(on), Block{ stmts: m.gen_stmts(body, env), span: body.span }))
+        }
+        Range(name, name_span, start, end) => {
+            let span = start.span
+            let first = m.expr(start, env)
+            let counter = m.gen_hold(Ty.Int, true, first, span, mut out)
+            let last = m.expr(end, env)
+            let limit = m.gen_hold(Ty.Int, false, last, end.span, mut out)
+            let mark = m.gen_mark()
+            var stmts: []Stmt = []
+            let position = m.gen_advance(counter.var_name, if name == "_" { "gen" } else { name }, name_span, mut stmts)
+            if name != "_" {
+                m.gen.refs.set(name, GenRef{ var_name: position, steps: [], cell: false, item: false })
+            }
+            for s in own m.gen_stmts(body, env) {
+                stmts.push(s)
+            }
+            m.gen_reset(mark)
+            let n = m.ident(counter.var_name, span)
+            let top = m.ident(limit.var_name, span)
+            let more = m.binary("<", n, top, span)
+            let on = m.gen_looping(more, span)
+            out.push(Stmt.For(ForKind.Cond(on), Block{ stmts: stmts, span: body.span }))
+        }
+        Each(name, name_span, owned, mutable, iter) => {
+            m.gen_each(name, name_span, owned, mutable, iter, body, env, mut out)
+        }
+    }
+}
+
+fn (m: mut Mono) gen_each(name: str, name_span: Span, owned: bool, mutable: bool, iter: Expr, body: Block, env: map[str]Ty, out: mut []Stmt) {
+    let span = iter.span
+    let whole = m.gen_expr_ty(iter, env)
+    let place = m.gen_is_place(iter)
+    if !place {
+        m.gen_check_temps(iter, env)
+    }
+    var item = Ty.Bad
+    var indexed = false
+    var channel = false
+    match untrusted_inner(whole) {
+        List(x) => {
+            item = x.clone()
+            indexed = true
+        }
+        Array(n, x) => {
+            item = x.clone()
+            indexed = true
+        }
+        Handle(kind, x) => {
+            item = x.clone()
+            channel = true
+        }
+        _ => {
+            item = m.gen_next_ty(untrusted_inner(whole))
+        }
+    }
+    if name != "_" {
+        item = m.gen_local_ty(name_span, env)
+    }
+    let shown = if name == "_" { "gen" } else { name }
+    if !indexed {
+        // `for { if let x = it.next() { ... } else { break } }`, and the same for `<-ch`.
+        var source = GenRef{ var_name: "" }
+        if channel || owned || !place {
+            let value = m.expr(iter, env)
+            let held = m.gen_hold(whole, !channel, value, span, mut out)
+            source = gen_ref(held)
+        } else {
+            source = m.gen_pin(iter, env, mut out)
+        }
+        let from = m.gen_place(source, span)
+        var next = m.make(ExprKind.None, span)
+        if channel {
+            next = m.make(ExprKind.Recv(from), span)
+        } else {
+            m.request_method_of(whole, "next")
+            next = m.method(from, "next", [], span)
+        }
+        let mark = m.gen_mark()
+        let local = m.gen_local(name, name_span.start, item, false, name_span)
+        let part = m.gen_name("gen")
+        let part_span = m.fresh_span()
+        var put: []Stmt = []
+        let given = m.ident(part, span)
+        m.gen_put(local, given, span, mut put)
+        let step = Stmt.Expr(m.make(ExprKind.If(Binding{ name: part, span: part_span }, next, Block{ stmts: put, span: span }, Else.Block(Block{ stmts: [Stmt.Break(span)], span: span })), span))
+        let run = m.running(span)
+        var stmts = [m.if_(run, [step], none, span)]
+        m.gen_open(local, span, mut stmts)
+        for s in own m.gen_stmts(body, env) {
+            stmts.push(s)
+        }
+        m.gen_reset(mark)
+        out.push(Stmt.For(ForKind.Infinite, Block{ stmts: stmts, span: body.span }))
+        return
+    }
+    let copied = m.info.is_copy(item)
+    var list = GenRef{ var_name: "" }
+    var gives = false
+    if owned && !copied {
+        // Each item in a list of its own, to take them in order and to drop the
+        // rest in order.
+        gives = true
+        let cells = Ty.List(Ty.List(item.clone()))
+        let local = m.gen_add(GenLocal{ name: "_", var_name: "", ty: cells.clone(), mutable: true, cell: false, popped: false }, span)
+        let made = m.gen_name("gen")
+        let empty = m.make(ExprKind.List([]), span)
+        var fill = [m.let_(made, true, cells, empty)]
+        let each = m.gen_name("gen")
+        let one = m.ident(each, span)
+        let single = m.make(ExprKind.List([one]), span)
+        let target = m.ident(made, span)
+        let push = Stmt.Expr(m.method(target, "push", [single], span))
+        let source = m.expr(iter, env)
+        let each_span = m.fresh_span()
+        fill.push(Stmt.For(ForKind.Each(each, each_span, true, false, source), Block{ stmts: [push], span: span }))
+        let full = m.ident(made, span)
+        m.gen_put(local, full, span, mut fill)
+        let run = m.running(span)
+        out.push(m.if_(run, fill, none, span))
+        m.gen_open(local, span, mut out)
+        list = gen_ref(local)
+    } else if place && !owned {
+        list = m.gen_pin(iter, env, mut out)
+    } else {
+        let popped = !copied && m.gen.deferred.has(name) && !m.info.is_copy(whole)
+        let local = m.gen_add(GenLocal{ name: "_", var_name: "", ty: whole, mutable: false, cell: popped, popped: popped }, span)
+        let value = m.expr(iter, env)
+        m.gen_keep(local, value, span, mut out)
+        list = gen_ref(local)
+    }
+    let start = m.int_(0, span)
+    let counter = m.gen_hold(Ty.Int, true, start, span, mut out)
+    let mark = m.gen_mark()
+    var stmts: []Stmt = []
+    let position = m.gen_advance(counter.var_name, "gen", span, mut stmts)
+    var at = list.clone()
+    at.steps.push(GenStep{ field: "", index: position })
+    at.cell = false
+    at.item = true
+    if gives {
+        let local = m.gen_local(name, name_span.start, item, false, name_span)
+        let cell = m.gen_place(at, span)
+        let popped = m.method(cell, "pop", [], span)
+        let value = m.present(popped, span)
+        m.gen_keep(local, value, span, mut stmts)
+    } else if name != "_" {
+        if copied && !mutable {
+            let local = m.gen_local(name, name_span.start, item, false, name_span)
+            let value = m.gen_place(at, span)
+            m.gen_keep(local, value, span, mut stmts)
+        } else {
+            m.gen.refs.set(name, at)
+        }
+    }
+    for s in own m.gen_stmts(body, env) {
+        stmts.push(s)
+    }
+    m.gen_reset(mark)
+    let all = m.gen_place(list, span)
+    let size = m.method(all, "len", [], span)
+    let done = m.ident(counter.var_name, span)
+    let more = m.binary("<", done, size, span)
+    let on = m.gen_looping(more, span)
+    out.push(Stmt.For(ForKind.Cond(on), Block{ stmts: stmts, span: body.span }))
+}
+
+/// The type of the items of an iterator.
+fn (m: Mono) gen_next_ty(t: Ty) -> Ty {
+    var ret = Ty.Bad
+    match t {
+        Iface(name, args) => {
+            if let info = m.info.interfaces.get(name) {
+                if let sig = info.method("next") {
+                    ret = subst(sig.ret, param_map(info.params, args))
+                }
+            }
+        }
+        _ => {
+            if let sig = m.info.method(type_name(t) ?? "", "next") {
+                ret = instantiate_method(sig, t).ret
+            }
+        }
+    }
+    return peel_optional(ret)
+}
+
+// --------------------------------------------------------- the declarations
+
+/// Writes the generator `name[args]`: its type, the function that makes it, its
+/// `next` method, and a `drop` method when a `defer` can be pending.
+fn (m: mut Mono) gen_instance(name: str, args: []Ty) {
+    let type_name = if args.len() == 0 { "gen__{name}" } else { mangle_name("gen__{name}", args) }
+    let key = "{type_name}.next"
+    if m.requested.has(key) {
+        return
+    }
+    m.requested.set(key, true)
+    if let f = m.gens.get(name) {
+        if let sig = m.info.fns.get(name) {
+            m.gen_write(f, sig, type_name, name, args)
+        }
+    }
+}
+
+fn (m: mut Mono) gen_write(f: FnDecl, sig: FnSig, type_name: str, name: str, args: []Ty) {
+    let env = param_map(param_names(sig.type_params), args)
+    let span = f.name_span
+    var item = Ty.Bad
+    if let s = m.info.method("gen__{name}", "next") {
+        item = subst(peel_optional(s.ret), param_map(param_names(s.type_params), args))
+    }
+    m.gen = GenCtx{ on: true, record: "genst__{type_name.slice(5, type_name.len())}", item: item.clone() }
+    for b in gen_defer_blocks(f.body) {
+        names_in_block(b, mut m.gen.deferred)
+    }
+    let defers = gen_defers(f.body)
+    for add_roots(f.body, mut m.gen.deferred) {
+    }
+    assigned_names(f.body, mut m.gen.assigned)
+
+    // The parameters: always in their slots.
+    var made = [FieldInit{ name: "gen__at", value: m.int_(0, span), span: span }]
+    var opened: []Stmt = []
+    var params: []Param = []
+    for i in 0..f.gen_params.len() {
+        let p = f.gen_params[i].clone()
+        let ty = subst(sig.params[i].ty, env)
+        params.push(Param{ name: p.name, doc: p.doc, mode: p.mode, ty: m.type_expr_of(ty, p.ty.span), span: p.span })
+        let local = m.gen_local(p.name, p.span.start, ty, false, p.span)
+        let given = m.ident(p.name, p.span)
+        let kept = if local.cell && !local.popped { m.make(ExprKind.List([given]), p.span) } else { given }
+        made.push(FieldInit{ name: local.var_name, value: kept, span: p.span })
+        m.gen_open(local, p.span, mut opened)
+    }
+    var written = m.gen_stmts(f.body, env)
+
+    // `next`, or `step` when `next` does more than that.
+    var body: []Stmt = []
+    let blank = m.make(ExprKind.StructLit(m.gen.record, [], []), span)
+    body.push(m.let_("gen__s", true, none, blank))
+    let stopped = m.field_of("gen__self", "gen__st", span)
+    let last = m.method(stopped, "pop", [], span)
+    let found = m.gen_name("gen")
+    let found_span = m.fresh_span()
+    let state = m.ident("gen__s", span)
+    let resume = Stmt.Assign(state, "=", m.ident(found, span))
+    let over = m.gen_return(span)
+    body.push(Stmt.Expr(m.make(ExprKind.If(Binding{ name: found, span: found_span }, last, Block{ stmts: [resume], span: span }, Else.Block(Block{ stmts: [over], span: span })), span)))
+    let stopped_at = m.slot("gen__at", span)
+    body.push(m.let_("gen__r", true, none, stopped_at))
+    if defers {
+        let no = m.make(ExprKind.Bool(false), span)
+        body.push(m.let_("gen__sus", true, none, no))
+    }
+    for s in own opened {
+        body.push(s)
+    }
+    for s in own written {
+        body.push(s)
+    }
+    body.push(m.gen_return(span))
+
+    let int_type = TypeExpr{ kind: TypeKind.Named("int"), span: span }
+    let record_type = TypeExpr{ kind: TypeKind.Named(m.gen.record), span: span }
+    let self_type = TypeExpr{ kind: TypeKind.Named(type_name), span: span }
+    // Fields die in order, and locals in reverse.
+    var slots = [FieldDecl{ name: "gen__at", ty: int_type, span: span }]
+    var i = m.gen.slots.len() - 1
+    for i >= 0 {
+        slots.push(m.gen.slots[i].clone())
+        i -= 1
+    }
+    let record_span = m.fresh_span()
+    m.items.push(Item.Struct(StructDecl{ name: m.gen.record, name_span: record_span, fields: slots }))
+    let type_span = m.fresh_span()
+    let list_type = TypeExpr{ kind: TypeKind.List(record_type), span: span }
+    m.items.push(Item.Struct(StructDecl{ name: type_name, name_span: type_span, fields: [FieldDecl{ name: "gen__st", ty: list_type, span: span }] }))
+
+    let first = m.make(ExprKind.StructLit(m.gen.record, [], made), span)
+    let states = m.make(ExprKind.List([first]), span)
+    let generator = m.make(ExprKind.StructLit(type_name, [], [FieldInit{ name: "gen__st", value: states, span: span }]), span)
+    let fn_name = if args.len() == 0 { name } else { mangle_name(name, args) }
+    m.items.push(Item.Fn(FnDecl{ name: fn_name, name_span: span, doc: f.doc, params: params, ret: self_type.clone(), body: Block{ stmts: [Stmt.Return(generator, span)], span: span } }))
+
+    let result = TypeExpr{ kind: TypeKind.Optional(m.type_expr_of(item, span)), span: span }
+    let resumes = m.gen.resumes.clone()
+    if resumes.is_empty() && f.caps.is_none() {
+        m.gen_method("next", [], result, body, self_type, span)
+    } else {
+        let end_span = m.fresh_span()
+        let end = Param{ name: "gen__end", mode: Mode.Read, ty: TypeExpr{ kind: TypeKind.Named("bool"), span: span }, span: end_span }
+        m.gen_method("gen__step", [end], result.clone(), body, self_type, span)
+        var next: []Stmt = []
+        m.gen_limited(f, name, false, mut next)
+        next.push(Stmt.Return(m.ident("gen__v", span), span))
+        m.gen_method("next", [], result, next, self_type, span)
+    }
+    if !resumes.is_empty() {
+        // Stopped with a `defer` pending: go back there, and leave.
+        var pending: ?Expr = none
+        for number in resumes {
+            let list = m.field_of("gen__self", "gen__st", span)
+            let zero = m.int_(0, span)
+            let only = m.make(ExprKind.Index(list, zero), span)
+            let at = m.make(ExprKind.Field(only, "gen__at", span), span)
+            let n = m.int_(number, span)
+            let here = m.binary("==", at, n, span)
+            if let p = pending {
+                pending = m.binary("||", p, here, span)
+            } else {
+                pending = here
+            }
+        }
+        var leave: []Stmt = []
+        m.gen_limited(f, name, true, mut leave)
+        let list = m.field_of("gen__self", "gen__st", span)
+        let empty = m.method(list, "is_empty", [], span)
+        let stopped_there = m.make(ExprKind.Unary("!", empty), span)
+        let never = m.make(ExprKind.Bool(false), span)
+        let both = m.binary("&&", stopped_there, pending ?? never, span)
+        let end = m.if_(both, leave, none, span)
+        m.gen_method("drop", [], none, [end], self_type, span)
+    }
+    m.gen = GenCtx{}
+}
+
+fn (m: mut Mono) gen_method(name: str, params: own []Param, ret: own ?TypeExpr, stmts: own []Stmt, self_type: TypeExpr, span: Span) {
+    let self_span = m.fresh_span()
+    let receiver = Param{ name: "gen__self", mode: Mode.Mut, ty: self_type.clone(), span: self_span }
+    m.items.push(Item.Fn(FnDecl{ name: name, name_span: span, receiver: receiver, params: params, ret: ret, body: Block{ stmts: stmts, span: span } }))
+}
+
+/// `let gen__v = gen__self.gen__step(ending)`, with the capabilities of the
+/// `uses` clause of the `gen fn` around it (as `tools.lu` does for a function).
+fn (m: mut Mono) gen_limited(f: FnDecl, name: str, ending: bool, out: mut []Stmt) {
+    let span = f.name_span
+    if let caps = f.caps {
+        var list: []Expr = []
+        for c in caps {
+            list.push(m.make(ExprKind.Str([StrSegment.Text(encode_cap(c))]), span))
+        }
+        let shown = m.make(ExprKind.Str([StrSegment.Text(name)]), span)
+        let given = m.make(ExprKind.List(list), span)
+        out.push(Stmt.Expr(m.make(ExprKind.Call("ai__caps_push", span, [], [Arg{ mut_mark: false, e: shown }, Arg{ mut_mark: false, e: given }]), span)))
+    }
+    let itself = m.ident("gen__self", span)
+    let end = m.make(ExprKind.Bool(ending), span)
+    let step = m.method(itself, "gen__step", [end], span)
+    out.push(m.let_(if ending { "_" } else { "gen__v" }, false, none, step))
+    if f.caps.is_some() {
+        out.push(Stmt.Expr(m.make(ExprKind.Call("ai__caps_pop", span, [], []), span)))
+    }
 }

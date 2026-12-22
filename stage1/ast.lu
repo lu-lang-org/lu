@@ -96,7 +96,10 @@ struct FnDecl {
     doc: ?str
     is_pub: bool
     is_extern: bool
+    /// A `gen fn` as parsed; then the `next` method that keeps its body (see `gen.lu`).
     is_gen: bool
+    /// For that method: the parameters of the `gen fn`, which its body uses.
+    gen_params: []Param
     /// The `uses` clause, if any.
     caps: ?[]Capability
     type_params: []TypeParam

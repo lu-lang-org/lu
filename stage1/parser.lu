@@ -871,7 +871,7 @@ fn (p: mut Parser) stmt() -> Stmt! {
         return Stmt.Expr(p.scope_expr()?)
     } else if k == Kind.Select {
         return Stmt.Expr(p.select_expr()?)
-    } else if k == Kind.Ident && p.tokens[p.pos].text == "yield" && !p.at(Kind.Eof) && p.peek_at(1) != Kind.Assign && p.peek_at(1) != Kind.LParen && p.peek_at(1) != Kind.Dot {
+    } else if k == Kind.Ident && p.tokens[p.pos].text == "yield" && !p.at(Kind.Eof) && p.peek_at(1) != Kind.Assign && (p.peek_at(1) != Kind.LParen || p.tokens[p.pos + 1].start > p.tokens[p.pos].end) && p.peek_at(1) != Kind.Dot {
         let start = p.bump()
         let val = p.expr()?
         let end_span = val.span

@@ -1,0 +1,472 @@
+// lu lint: fast AST static analyzer for Lu source files (M50).
+//
+// Rules:
+//   L001 duplicate-import   — same module imported more than once in a file
+//   L002 unused-variable    — local `let`/`var` never referenced
+//   L003 unused-mut         — local `var` never mutated, assigned, or passed as `mut`
+//   L004 unreachable-code   — statement after unconditional return/break/continue
+//   L005 empty-block        — empty `if`, `else`, or `for` block
+//   L006 shadowed-variable  — inner local variable shadows an outer binding
+
+struct LintDiag {
+    file: str
+    line: int
+    col: int
+    rule: str
+    message: str
+}
+
+struct LintLocal {
+    name: str
+    span: Span
+    mutable: bool
+    used: bool
+    mutated: bool
+    depth: int
+}
+
+struct LintCtx {
+    file: str
+    src: str
+    diags: []LintDiag
+    locals: []LintLocal
+    depth: int
+}
+
+fn lint_command(args: []str) -> ! {
+    var as_json = false
+    var target = ""
+    for i in 1..args.len() {
+        let a = args[i]
+        if a == "--json" {
+            as_json = true
+        } else if target == "" {
+            target = a
+        } else {
+            return error("lu lint: unexpected argument `{a}`")
+        }
+    }
+    if target == "" {
+        return error("usage: lu lint [--json] <file.lu | dir>")
+    }
+
+    let map = load_module(target, false, false)?
+    var all_diags: []LintDiag = []
+    for sf in map.files {
+        let res = parse(sf.src)
+        if let d = res.error {
+            return error("lu lint: parse error in `{sf.path}`: {d.message}")
+        }
+        if let prog = res.program {
+            var ctx = LintCtx{ file: sf.path, src: sf.src, diags: [], locals: [], depth: 0 }
+            lint_program(mut ctx, prog)
+            for diag in ctx.diags {
+                all_diags.push(diag.clone())
+            }
+        }
+    }
+
+    if as_json {
+        for d in all_diags {
+            let ef = lint_json_escape(d.file)
+            let er = lint_json_escape(d.rule)
+            let em = lint_json_escape(d.message)
+            print("\{\"file\":\"{ef}\",\"line\":{d.line},\"col\":{d.col},\"rule\":\"{er}\",\"message\":\"{em}\"\}")
+        }
+    } else {
+        for d in all_diags {
+            print("{d.file}:{d.line}:{d.col}: warning [{d.rule}] {d.message}")
+        }
+    }
+
+    if all_diags.len() > 0 {
+        os.exit(1)
+    }
+}
+
+fn lint_json_escape(s: str) -> str {
+    var out = s.split("\\").join("\\\\")
+    out = out.split("\"").join("\\\"")
+    out = out.split("\n").join("\\n")
+    return out
+}
+
+fn lint_line_col(src: str, offset: int) -> (int, int) {
+    var line = 1
+    var col = 1
+    let lim = if offset < src.len() { offset } else { src.len() }
+    for i in 0..lim {
+        if src.byte(i) == 10 {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    return (line, col)
+}
+
+fn lint_emit(ctx: mut LintCtx, span: Span, rule: str, msg: str) {
+    let (line, col) = lint_line_col(ctx.src, span.start)
+    ctx.diags.push(LintDiag{ file: ctx.file, line: line, col: col, rule: rule, message: msg })
+}
+
+fn lint_program(ctx: mut LintCtx, prog: Program) {
+    var seen_imports: map[str]bool = {}
+    for item in prog.items {
+        match item {
+            Import(path, span) => {
+                if seen_imports.has(path) {
+                    lint_emit(mut ctx, span, "L001", "duplicate import `{path}`")
+                } else {
+                    seen_imports.set(path, true)
+                }
+            }
+            Fn(f) => {
+                if !f.is_extern {
+                    ctx.locals = []
+                    ctx.depth = 0
+                    lint_block(mut ctx, f.body)
+                    lint_finish_locals(mut ctx, 0)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn lint_declare(ctx: mut LintCtx, name: str, span: Span, mutable: bool) {
+    if name == "" || name.starts_with("_") {
+        return
+    }
+    // L006: check if shadowing an active outer local.
+    var shadowed = false
+    for loc in ctx.locals {
+        if loc.name == name && loc.depth < ctx.depth {
+            shadowed = true
+            break
+        }
+    }
+    if shadowed {
+        lint_emit(mut ctx, span, "L006", "local variable `{name}` shadows an outer binding")
+    }
+    ctx.locals.push(LintLocal{
+        name: name,
+        span: span,
+        mutable: mutable,
+        used: false,
+        mutated: false,
+        depth: ctx.depth,
+    })
+}
+
+fn lint_mark_used(ctx: mut LintCtx, name: str) {
+    var i = ctx.locals.len() - 1
+    for i >= 0 {
+        if ctx.locals[i].name == name {
+            ctx.locals[i].used = true
+            return
+        }
+        i -= 1
+    }
+}
+
+fn lint_mark_mutated(ctx: mut LintCtx, name: str) {
+    var i = ctx.locals.len() - 1
+    for i >= 0 {
+        if ctx.locals[i].name == name {
+            ctx.locals[i].mutated = true
+            ctx.locals[i].used = true
+            return
+        }
+        i -= 1
+    }
+}
+
+fn lint_finish_locals(ctx: mut LintCtx, min_depth: int) {
+    var kept: []LintLocal = []
+    var finished: []LintLocal = []
+    for loc in ctx.locals {
+        if loc.depth >= min_depth {
+            finished.push(loc.clone())
+        } else {
+            kept.push(loc.clone())
+        }
+    }
+    ctx.locals = kept
+    for loc in finished {
+        if !loc.used {
+            lint_emit(mut ctx, loc.span, "L002", "unused variable `{loc.name}` (prefix with `_` to silence)")
+        } else if loc.mutable && !loc.mutated {
+            lint_emit(mut ctx, loc.span, "L003", "variable `{loc.name}` does not need `var` (never mutated; use `let`)")
+        }
+    }
+}
+
+fn lint_mark_target_mutated(ctx: mut LintCtx, e: Expr) {
+    match e.kind {
+        Ident(name) => {
+            lint_mark_mutated(mut ctx, name)
+        }
+        Field(base, _, _) => {
+            lint_mark_target_mutated(mut ctx, base)
+        }
+        Index(base, idx) => {
+            lint_mark_target_mutated(mut ctx, base)
+            lint_expr(mut ctx, idx)
+        }
+        _ => {
+            lint_expr(mut ctx, e)
+        }
+    }
+}
+
+fn lint_block(ctx: mut LintCtx, b: Block) {
+    ctx.depth += 1
+    var terminated = false
+    for st in b.stmts {
+        if terminated {
+            lint_emit(mut ctx, lint_stmt_span(st), "L004", "unreachable code after return/break/continue")
+            terminated = false
+        }
+        match st {
+            Let(name, name_span, mutable, _, val) => {
+                lint_expr(mut ctx, val)
+                lint_declare(mut ctx, name, name_span, mutable)
+            }
+            LetTuple(names, mutable, val) => {
+                lint_expr(mut ctx, val)
+                for bnd in names {
+                    lint_declare(mut ctx, bnd.name, bnd.span, mutable)
+                }
+            }
+            Assign(target, _, val) => {
+                lint_mark_target_mutated(mut ctx, target)
+                lint_expr(mut ctx, val)
+            }
+            Expr(e) => {
+                lint_expr(mut ctx, e)
+            }
+            Return(val, _) => {
+                if let v = val {
+                    lint_expr(mut ctx, v)
+                }
+                terminated = true
+            }
+            Break(_) => {
+                terminated = true
+            }
+            Continue(_) => {
+                terminated = true
+            }
+            For(kind, body) => {
+                match kind {
+                    Infinite => {}
+                    Cond(c) => {
+                        lint_expr(mut ctx, c)
+                    }
+                    Range(_, _, s, e) => {
+                        lint_expr(mut ctx, s)
+                        lint_expr(mut ctx, e)
+                    }
+                    Each(_, _, _, _, it) => {
+                        lint_expr(mut ctx, it)
+                    }
+                }
+                if body.stmts.len() == 0 {
+                    lint_emit(mut ctx, body.span, "L005", "empty `for` loop body")
+                } else {
+                    lint_block(mut ctx, body)
+                }
+            }
+            Defer(body, _) => {
+                lint_block(mut ctx, body)
+            }
+            Yield(val, _) => {
+                lint_expr(mut ctx, val)
+            }
+        }
+    }
+    let d = ctx.depth
+    lint_finish_locals(mut ctx, d)
+    ctx.depth -= 1
+}
+
+fn lint_stmt_span(st: Stmt) -> Span {
+    return match st {
+        Let(_, sp, _, _, _) => sp
+        LetTuple(names, _, val) => if names.len() > 0 { names[0].span } else { val.span }
+        Assign(t, _, _) => t.span
+        Expr(e) => e.span
+        Return(_, sp) => sp
+        Break(sp) => sp
+        Continue(sp) => sp
+        For(_, body) => body.span
+        Defer(_, sp) => sp
+        Yield(_, sp) => sp
+    }
+}
+
+fn lint_expr(ctx: mut LintCtx, e: Expr) {
+    match e.kind {
+        Ident(name) => {
+            lint_mark_used(mut ctx, name)
+        }
+        Cast(v, _) => {
+            lint_expr(mut ctx, v)
+        }
+        Str(segs) => {
+            for seg in segs {
+                match seg {
+                    Code(inner) => lint_expr(mut ctx, inner)
+                    Text(_) => {}
+                }
+            }
+        }
+        List(items) => {
+            for it in items {
+                lint_expr(mut ctx, it)
+            }
+        }
+        Tuple(items) => {
+            for it in items {
+                lint_expr(mut ctx, it)
+            }
+        }
+        Map(entries) => {
+            for ent in entries {
+                lint_expr(mut ctx, ent.key)
+                lint_expr(mut ctx, ent.value)
+            }
+        }
+        Propagate(inner) => {
+            lint_expr(mut ctx, inner)
+        }
+        Or(val, _, handler) => {
+            lint_expr(mut ctx, val)
+            match handler {
+                Value(v) => lint_expr(mut ctx, v)
+                Block(b) => lint_block(mut ctx, b)
+            }
+        }
+        TryCatch(body, _, handler) => {
+            lint_block(mut ctx, body)
+            lint_block(mut ctx, handler)
+        }
+        Index(base, idx) => {
+            lint_expr(mut ctx, base)
+            lint_expr(mut ctx, idx)
+        }
+        Slice(base, start, end) => {
+            lint_expr(mut ctx, base)
+            lint_expr(mut ctx, start)
+            lint_expr(mut ctx, end)
+        }
+        Unary(_, op) => {
+            lint_expr(mut ctx, op)
+        }
+        Binary(_, l, r) => {
+            lint_expr(mut ctx, l)
+            lint_expr(mut ctx, r)
+        }
+        Call(callee, _, _, args) => {
+            lint_mark_used(mut ctx, callee)
+            for a in args {
+                if a.mut_mark {
+                    lint_mark_target_mutated(mut ctx, a.e)
+                } else {
+                    lint_expr(mut ctx, a.e)
+                }
+            }
+        }
+        Field(base, _, _) => {
+            lint_expr(mut ctx, base)
+        }
+        MethodCall(recv, _, _, args) => {
+            // Conservatively treat method calls as potentially mutating `recv` to avoid false positives on L003.
+            lint_mark_target_mutated(mut ctx, recv)
+            for a in args {
+                if a.mut_mark {
+                    lint_mark_target_mutated(mut ctx, a.e)
+                } else {
+                    lint_expr(mut ctx, a.e)
+                }
+            }
+        }
+        Match(scrut, arms) => {
+            lint_expr(mut ctx, scrut)
+            for arm in arms {
+                match arm.body {
+                    Expr(ae) => lint_expr(mut ctx, ae)
+                    Block(ab) => lint_block(mut ctx, ab)
+                }
+            }
+        }
+        StructLit(_, _, fields) => {
+            for f in fields {
+                lint_expr(mut ctx, f.value)
+            }
+        }
+        If(_, cond, then_b, otherwise) => {
+            lint_expr(mut ctx, cond)
+            if then_b.stmts.len() == 0 {
+                lint_emit(mut ctx, then_b.span, "L005", "empty `if` block")
+            } else {
+                lint_block(mut ctx, then_b)
+            }
+            if let ow = otherwise {
+                match ow {
+                    Block(eb) => {
+                        if eb.stmts.len() == 0 {
+                            lint_emit(mut ctx, eb.span, "L005", "empty `else` block")
+                        } else {
+                            lint_block(mut ctx, eb)
+                        }
+                    }
+                    If(eif) => lint_expr(mut ctx, eif)
+                }
+            }
+        }
+        Closure(c) => {
+            lint_block(mut ctx, c.body)
+        }
+        Spawn(c) => {
+            lint_block(mut ctx, c.body)
+        }
+        ChanNew(_, cap) => {
+            if let c = cap {
+                lint_expr(mut ctx, c)
+            }
+        }
+        Send(ch, val) => {
+            lint_expr(mut ctx, ch)
+            lint_expr(mut ctx, val)
+        }
+        Recv(ch) => {
+            lint_expr(mut ctx, ch)
+        }
+        Select(arms) => {
+            for arm in arms {
+                match arm.kind {
+                    Recv(_, ch) => lint_expr(mut ctx, ch)
+                    Send(ch, v) => {
+                        lint_expr(mut ctx, ch)
+                        lint_expr(mut ctx, v)
+                    }
+                    After(ms) => lint_expr(mut ctx, ms)
+                }
+                match arm.body {
+                    Expr(ae) => lint_expr(mut ctx, ae)
+                    Block(ab) => lint_block(mut ctx, ab)
+                }
+            }
+        }
+        Scope(b) => {
+            lint_block(mut ctx, b)
+        }
+        Unsafe(b) => {
+            lint_block(mut ctx, b)
+        }
+        _ => {}
+    }
+}

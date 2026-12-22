@@ -370,7 +370,38 @@ fn http__serve_tls(addr: str, cert_path: str, key_path: str, handler: own fn(Req
                 sys.close(socket)
                 return
             }
-            Http__connection(socket, h)
+            if sys.tls_alpn(socket) == "h2" {
+                Http__h2_connection(socket, h)
+            } else {
+                Http__connection(socket, h)
+            }
+        }
+    }
+}
+
+/// Serves cleartext HTTP/2 (h2c prior knowledge, RFC 9113) on `addr`.
+fn http__serve_h2c(addr: str, handler: own fn(Request) -> Response) -> ! {
+    let listener = sys.listen(addr)?
+    defer { sys.close(listener) }
+    let active = Atomic(0)
+    for {
+        let socket = sys.accept(listener) or err {
+            if sys.task_cancelled() {
+                break
+            }
+            continue
+        }
+        if active.add(1) > Http__max_connections() {
+            active.add(-1)
+            sys.close(socket)
+            continue
+        }
+        let h = handler.clone()
+        let act = active.clone()
+        spawn {
+            defer { act.add(-1) }
+            sys.timeout(socket, 30000)
+            Http__h2_connection(socket, h)
         }
     }
 }
@@ -1017,4 +1048,713 @@ fn http__fetch(method: str, url: str, body: str, headers: map[str]str) -> Respon
         }
     }
     return Response{ status: status, headers: resp_headers, body: resp_body, events: none, websocket: none }
+}
+
+// --------------------------------------------------------------------- HTTP/2
+// Native RFC 9113 HTTP/2 server (h2 over TLS ALPN and h2c prior knowledge) with
+// RFC 7541 HPACK static+dynamic tables, Huffman decoding, multiplexed concurrent
+// streams, and HTTP/2 DATA streaming for `http.stream` / `http.sse`.
+
+struct H2__Header {
+    name: str
+    value: str
+}
+
+struct H2__Pending {
+    method: str
+    raw_path: str
+    headers: map[str]str
+    body: []byte
+}
+
+fn Http__h2_bytes_to_str(bs: []byte, start: int, end: int) -> str {
+    var out = ""
+    var i = start
+    for i < end {
+        out += chr(bs[i] as int)
+        i += 1
+    }
+    return out
+}
+
+fn Http__h2_str_push(dst: mut []byte, s: str) {
+    for i in 0..s.len() {
+        dst.push(s.byte(i) as byte)
+    }
+}
+
+fn Http__h2_send_frame(socket: int, write_mu: Mutex[int], ftype: int, flags: int, sid: int, payload: []byte) -> bool {
+    let plen = payload.len()
+    var frame: []byte = [
+        ((plen / 65536) % 256) as byte,
+        ((plen / 256) % 256) as byte,
+        (plen % 256) as byte,
+        (ftype % 256) as byte,
+        (flags % 256) as byte,
+        ((sid / 16777216) % 128) as byte,
+        ((sid / 65536) % 256) as byte,
+        ((sid / 256) % 256) as byte,
+        (sid % 256) as byte
+    ]
+    for b in payload {
+        frame.push(b)
+    }
+    let ok = write_mu.with(fn(guard: mut int) -> bool {
+        guard += 1
+        sys.write_bytes(socket, frame) or err { return false }
+        return true
+    })
+    return ok
+}
+
+fn Http__h2_window_update(socket: int, write_mu: Mutex[int], sid: int, inc: int) {
+    if inc <= 0 {
+        return
+    }
+    let payload: []byte = [
+        ((inc / 16777216) % 128) as byte,
+        ((inc / 65536) % 256) as byte,
+        ((inc / 256) % 256) as byte,
+        (inc % 256) as byte
+    ]
+    let _ = Http__h2_send_frame(socket, write_mu, 8, 0, sid, payload)
+}
+
+fn Http__h2_static(idx: int) -> H2__Header {
+    return match idx {
+        1 => H2__Header{ name: ":authority", value: "" }
+        2 => H2__Header{ name: ":method", value: "GET" }
+        3 => H2__Header{ name: ":method", value: "POST" }
+        4 => H2__Header{ name: ":path", value: "/" }
+        5 => H2__Header{ name: ":path", value: "/index.html" }
+        6 => H2__Header{ name: ":scheme", value: "http" }
+        7 => H2__Header{ name: ":scheme", value: "https" }
+        8 => H2__Header{ name: ":status", value: "200" }
+        9 => H2__Header{ name: ":status", value: "204" }
+        10 => H2__Header{ name: ":status", value: "206" }
+        11 => H2__Header{ name: ":status", value: "304" }
+        12 => H2__Header{ name: ":status", value: "400" }
+        13 => H2__Header{ name: ":status", value: "404" }
+        14 => H2__Header{ name: ":status", value: "500" }
+        15 => H2__Header{ name: "accept-charset", value: "" }
+        16 => H2__Header{ name: "accept-encoding", value: "gzip, deflate" }
+        17 => H2__Header{ name: "accept-language", value: "" }
+        18 => H2__Header{ name: "accept-ranges", value: "" }
+        19 => H2__Header{ name: "accept", value: "" }
+        20 => H2__Header{ name: "access-control-allow-origin", value: "" }
+        21 => H2__Header{ name: "age", value: "" }
+        22 => H2__Header{ name: "allow", value: "" }
+        23 => H2__Header{ name: "authorization", value: "" }
+        24 => H2__Header{ name: "cache-control", value: "" }
+        25 => H2__Header{ name: "content-disposition", value: "" }
+        26 => H2__Header{ name: "content-encoding", value: "" }
+        27 => H2__Header{ name: "content-language", value: "" }
+        28 => H2__Header{ name: "content-length", value: "" }
+        29 => H2__Header{ name: "content-location", value: "" }
+        30 => H2__Header{ name: "content-range", value: "" }
+        31 => H2__Header{ name: "content-type", value: "" }
+        32 => H2__Header{ name: "cookie", value: "" }
+        33 => H2__Header{ name: "date", value: "" }
+        34 => H2__Header{ name: "etag", value: "" }
+        35 => H2__Header{ name: "expect", value: "" }
+        36 => H2__Header{ name: "expires", value: "" }
+        37 => H2__Header{ name: "from", value: "" }
+        38 => H2__Header{ name: "host", value: "" }
+        39 => H2__Header{ name: "if-match", value: "" }
+        40 => H2__Header{ name: "if-modified-since", value: "" }
+        41 => H2__Header{ name: "if-none-match", value: "" }
+        42 => H2__Header{ name: "if-range", value: "" }
+        43 => H2__Header{ name: "if-unmodified-since", value: "" }
+        44 => H2__Header{ name: "last-modified", value: "" }
+        45 => H2__Header{ name: "link", value: "" }
+        46 => H2__Header{ name: "location", value: "" }
+        47 => H2__Header{ name: "max-forwards", value: "" }
+        48 => H2__Header{ name: "proxy-authenticate", value: "" }
+        49 => H2__Header{ name: "proxy-authorization", value: "" }
+        50 => H2__Header{ name: "range", value: "" }
+        51 => H2__Header{ name: "referer", value: "" }
+        52 => H2__Header{ name: "refresh", value: "" }
+        53 => H2__Header{ name: "retry-after", value: "" }
+        54 => H2__Header{ name: "server", value: "" }
+        55 => H2__Header{ name: "set-cookie", value: "" }
+        56 => H2__Header{ name: "strict-transport-security", value: "" }
+        57 => H2__Header{ name: "transfer-encoding", value: "" }
+        58 => H2__Header{ name: "user-agent", value: "" }
+        59 => H2__Header{ name: "vary", value: "" }
+        60 => H2__Header{ name: "via", value: "" }
+        61 => H2__Header{ name: "www-authenticate", value: "" }
+        _ => H2__Header{ name: "", value: "" }
+    }
+}
+
+/// RFC 7541 Appendix B Huffman code lookup for printable ASCII (and HTAB).
+/// Returns the decoded byte (0..127) or -1 if `(bits, code)` is not a complete code.
+fn Http__h2_huff_sym(bits: int, code: int) -> int {
+    if bits == 5 {
+        return match code {
+            0 => 48
+            1 => 49
+            2 => 50
+            3 => 97
+            4 => 99
+            5 => 101
+            6 => 105
+            7 => 111
+            8 => 115
+            9 => 116
+            _ => -1
+        }
+    }
+    if bits == 6 {
+        return match code {
+            20 => 32
+            21 => 37
+            22 => 45
+            23 => 46
+            24 => 47
+            25 => 51
+            26 => 52
+            27 => 53
+            28 => 54
+            29 => 55
+            30 => 56
+            31 => 57
+            32 => 61
+            33 => 65
+            34 => 95
+            35 => 98
+            36 => 100
+            37 => 102
+            38 => 103
+            39 => 104
+            40 => 108
+            41 => 109
+            42 => 110
+            43 => 112
+            44 => 114
+            45 => 117
+            _ => -1
+        }
+    }
+    if bits == 7 {
+        return match code {
+            92 => 58
+            93 => 66
+            94 => 67
+            95 => 68
+            96 => 69
+            97 => 70
+            98 => 71
+            99 => 72
+            100 => 73
+            101 => 74
+            102 => 75
+            103 => 76
+            104 => 77
+            105 => 78
+            106 => 79
+            107 => 80
+            108 => 81
+            109 => 82
+            110 => 83
+            111 => 84
+            112 => 85
+            113 => 86
+            114 => 87
+            115 => 89
+            116 => 106
+            117 => 107
+            118 => 113
+            119 => 118
+            120 => 119
+            121 => 120
+            122 => 121
+            123 => 122
+            _ => -1
+        }
+    }
+    if bits == 8 {
+        return match code {
+            248 => 38
+            249 => 42
+            250 => 44
+            251 => 59
+            252 => 88
+            253 => 90
+            _ => -1
+        }
+    }
+    if bits == 10 {
+        return match code {
+            1016 => 33
+            1017 => 34
+            1018 => 40
+            1019 => 41
+            1020 => 63
+            _ => -1
+        }
+    }
+    if bits == 11 {
+        return match code {
+            2042 => 39
+            2043 => 43
+            2044 => 124
+            _ => -1
+        }
+    }
+    if bits == 12 {
+        return match code {
+            4090 => 35
+            4091 => 62
+            _ => -1
+        }
+    }
+    if bits == 13 {
+        return match code {
+            8184 => 0
+            8185 => 36
+            8186 => 64
+            8187 => 91
+            8188 => 93
+            8189 => 126
+            _ => -1
+        }
+    }
+    if bits == 14 {
+        return match code {
+            16380 => 94
+            16381 => 125
+            _ => -1
+        }
+    }
+    if bits == 15 {
+        return match code {
+            32764 => 60
+            32765 => 96
+            32766 => 123
+            _ => -1
+        }
+    }
+    if bits == 19 && code == 524272 {
+        return 92
+    }
+    if bits == 24 && code == 16777194 {
+        return 9
+    }
+    return -1
+}
+
+fn Http__h2_pow2(n: int) -> int {
+    var r = 1
+    for i in 0..n {
+        r = r * 2
+    }
+    return r
+}
+
+fn Http__h2_has_flag(flags: int, bit: int) -> bool {
+    return (flags / bit) % 2 == 1
+}
+
+fn Http__h2_huffman_decode(bs: []byte, start: int, end: int) -> str {
+    var out = ""
+    var code = 0
+    var bits = 0
+    var i = start
+    for i < end {
+        let cur = bs[i] as int
+        var div = 128
+        for div >= 1 {
+            let b = (cur / div) % 2
+            code = code * 2 + b
+            bits += 1
+            if bits >= 5 {
+                let sym = Http__h2_huff_sym(bits, code)
+                if sym >= 0 {
+                    out += chr(sym)
+                    code = 0
+                    bits = 0
+                }
+            }
+            div = div / 2
+        }
+        i += 1
+    }
+    return out
+}
+
+fn Http__h2_read_int(bs: []byte, pos: mut int, end: int, prefix_bits: int) -> int {
+    if pos >= end {
+        return 0
+    }
+    let modv = Http__h2_pow2(prefix_bits)
+    let mask = modv - 1
+    var val = (bs[pos] as int) % modv
+    pos += 1
+    if val < mask {
+        return val
+    }
+    var mult = 1
+    for pos < end {
+        let b = bs[pos] as int
+        pos += 1
+        val += (b % 128) * mult
+        if b < 128 {
+            break
+        }
+        mult = mult * 128
+    }
+    return val
+}
+
+fn Http__h2_read_str(bs: []byte, pos: mut int, end: int) -> str {
+    if pos >= end {
+        return ""
+    }
+    let huff = (bs[pos] as int) >= 128
+    let slen = Http__h2_read_int(bs, mut pos, end, 7)
+    let send = if pos + slen <= end { pos + slen } else { end }
+    let s = if huff { Http__h2_huffman_decode(bs, pos, send) } else { Http__h2_bytes_to_str(bs, pos, send) }
+    pos = send
+    return s
+}
+
+fn Http__h2_lookup(idx: int, dyn_table: []H2__Header) -> H2__Header {
+    if idx >= 1 && idx <= 61 {
+        return Http__h2_static(idx)
+    }
+    let di = idx - 62
+    if di >= 0 && di < dyn_table.len() {
+        return dyn_table[dyn_table.len() - 1 - di].clone()
+    }
+    return H2__Header{ name: "", value: "" }
+}
+
+fn Http__h2_decode_headers(bs: []byte, start: int, end: int, dyn_table: mut []H2__Header) -> []H2__Header {
+    var out: []H2__Header = []
+    var pos = start
+    for pos < end {
+        let b = bs[pos] as int
+        if b >= 128 {
+            // Indexed Header Field (1xxxxxxx)
+            let idx = Http__h2_read_int(bs, mut pos, end, 7)
+            let h = Http__h2_lookup(idx, dyn_table)
+            if h.name != "" {
+                out.push(h)
+            }
+        } else if b >= 64 {
+            // Literal Header Field with Incremental Indexing (01xxxxxx)
+            let idx = Http__h2_read_int(bs, mut pos, end, 6)
+            let name = if idx > 0 { Http__h2_lookup(idx, dyn_table).name } else { Http__h2_read_str(bs, mut pos, end) }
+            let val = Http__h2_read_str(bs, mut pos, end)
+            let h = H2__Header{ name: name, value: val }
+            dyn_table.push(h.clone())
+            if dyn_table.len() > 256 {
+                dyn_table = dyn_table[dyn_table.len() - 256..dyn_table.len()]
+            }
+            out.push(h)
+        } else if b >= 32 {
+            // Dynamic Table Size Update (001xxxxx)
+            let _ = Http__h2_read_int(bs, mut pos, end, 5)
+        } else {
+            // Literal Header Field without Indexing / Never Indexed (0000xxxx / 0001xxxx)
+            let idx = Http__h2_read_int(bs, mut pos, end, 4)
+            let name = if idx > 0 { Http__h2_lookup(idx, dyn_table).name } else { Http__h2_read_str(bs, mut pos, end) }
+            let val = Http__h2_read_str(bs, mut pos, end)
+            out.push(H2__Header{ name: name, value: val })
+        }
+    }
+    return out
+}
+
+fn Http__h2_enc_int(dst: mut []byte, first_mask: int, prefix_bits: int, val: int) {
+    let max_p = Http__h2_pow2(prefix_bits) - 1
+    if val < max_p {
+        dst.push((first_mask + val) as byte)
+        return
+    }
+    dst.push((first_mask + max_p) as byte)
+    var rem = val - max_p
+    for rem >= 128 {
+        dst.push(((rem % 128) + 128) as byte)
+        rem = rem / 128
+    }
+    dst.push(rem as byte)
+}
+
+fn Http__h2_enc_str(dst: mut []byte, s: str) {
+    Http__h2_enc_int(mut dst, 0, 7, s.len())
+    Http__h2_str_push(mut dst, s)
+}
+
+fn Http__h2_enc_literal(dst: mut []byte, name: str, val: str) {
+    dst.push(0 as byte)
+    Http__h2_enc_str(mut dst, name)
+    Http__h2_enc_str(mut dst, val)
+}
+
+fn Http__h2_encode_response_headers(response: Response, streaming: bool) -> []byte {
+    var block: []byte = []
+    // :status
+    let sidx = match response.status {
+        200 => 8
+        204 => 9
+        206 => 10
+        304 => 11
+        400 => 12
+        404 => 13
+        500 => 14
+        _ => 0
+    }
+    if sidx > 0 {
+        block.push((128 + sidx) as byte)
+    } else {
+        Http__h2_enc_literal(mut block, ":status", "{response.status}")
+    }
+    if response.content_type != "" && !response.headers.has("content-type") {
+        Http__h2_enc_literal(mut block, "content-type", response.content_type)
+    }
+    for k in response.headers.keys() {
+        let name = sys.lower(k)
+        let val = response.headers.get(k) ?? ""
+        if name != "" && name != "connection" && name != "transfer-encoding" && name != "content-length" {
+            Http__h2_enc_literal(mut block, name, val)
+        }
+    }
+    if !streaming {
+        Http__h2_enc_literal(mut block, "content-length", "{response.body.len()}")
+    }
+    return block
+}
+
+fn Http__h2_send_data_chunks(socket: int, write_mu: Mutex[int], sid: int, data: str, end_stream: bool) -> bool {
+    let total = data.len()
+    if total == 0 {
+        if end_stream {
+            return Http__h2_send_frame(socket, write_mu, 0, 1, sid, [])
+        }
+        return true
+    }
+    var off = 0
+    for off < total {
+        let chunk_end = if off + 16384 < total { off + 16384 } else { total }
+        var chunk: []byte = []
+        for i in off..chunk_end {
+            chunk.push(data.byte(i) as byte)
+        }
+        let is_last = chunk_end == total
+        let flags = if is_last && end_stream { 1 } else { 0 }
+        if !Http__h2_send_frame(socket, write_mu, 0, flags, sid, chunk) {
+            return false
+        }
+        off = chunk_end
+    }
+    return true
+}
+
+fn Http__h2_dispatch(socket: int, write_mu: Mutex[int], sid: int, method: str, raw_path: str, headers: own map[str]str, body_bytes: []byte, handler: own fn(Request) -> Response) {
+    var path = raw_path
+    var query: map[str]str = {}
+    if let q = raw_path.find("?") {
+        path = raw_path.slice(0, q)
+        for pair in raw_path.slice(q + 1, raw_path.len()).split("&") {
+            if pair == "" {
+                continue
+            }
+            let eq = pair.find("=") ?? pair.len()
+            let name = sys.percent_decode(pair.slice(0, eq))
+            let val = if eq < pair.len() { sys.percent_decode(pair.slice(eq + 1, pair.len())) } else { "" }
+            query.set(name, val)
+        }
+    }
+    let body = Http__h2_bytes_to_str(body_bytes, 0, body_bytes.len())
+    let req = Request{ method: method, path: path, query: query, headers: headers, body: body, socket: socket }
+    let response = handler(req)
+    let is_stream = response.chunks.is_some() || response.events.is_some()
+    let hblock = Http__h2_encode_response_headers(response, is_stream)
+    if let chunks = response.chunks {
+        if !Http__h2_send_frame(socket, write_mu, 1, 4, sid, hblock) {
+            return
+        }
+        for ch in chunks {
+            if ch.len() > 0 {
+                if !Http__h2_send_data_chunks(socket, write_mu, sid, ch, false) {
+                    return
+                }
+            }
+        }
+        let _ = Http__h2_send_frame(socket, write_mu, 0, 1, sid, [])
+        return
+    }
+    if let events = response.events {
+        if !Http__h2_send_frame(socket, write_mu, 1, 4, sid, hblock) {
+            return
+        }
+        for ev in events {
+            if !Http__h2_send_data_chunks(socket, write_mu, sid, Http__event_text(ev), false) {
+                return
+            }
+        }
+        let _ = Http__h2_send_frame(socket, write_mu, 0, 1, sid, [])
+        return
+    }
+    if response.body.len() == 0 {
+        // END_STREAM (0x1) | END_HEADERS (0x4) = 0x5
+        let _ = Http__h2_send_frame(socket, write_mu, 1, 5, sid, hblock)
+    } else {
+        if Http__h2_send_frame(socket, write_mu, 1, 4, sid, hblock) {
+            let _ = Http__h2_send_data_chunks(socket, write_mu, sid, response.body, true)
+        }
+    }
+}
+
+/// Serves a single HTTP/2 connection (h2 or h2c) with multiplexed concurrent streams.
+fn Http__h2_connection(socket: int, handler: own fn(Request) -> Response) {
+    defer { sys.close(socket) }
+    // Verify 24-byte client connection preface: "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    let preface = sys.read_n(socket, 24) or err { return }
+    if preface != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" {
+        return
+    }
+    let write_mu = Mutex(0)
+    // Send server SETTINGS: MAX_CONCURRENT_STREAMS=128, INITIAL_WINDOW_SIZE=65535
+    let settings_payload: []byte = [
+        0, 3, 0, 0, 0, 128,
+        0, 4, 0, 0, 255, 255
+    ]
+    if !Http__h2_send_frame(socket, write_mu, 4, 0, 0, settings_payload) {
+        return
+    }
+    var dyn_table: []H2__Header = []
+    var pending: map[int]H2__Pending = {}
+    scope {
+        for {
+            let hdr = sys.read_bytes(socket, 9) or err { break }
+            if hdr.len() < 9 {
+                break
+            }
+            let flen = (hdr[0] as int) * 65536 + (hdr[1] as int) * 256 + (hdr[2] as int)
+            let ftype = hdr[3] as int
+            let fflags = hdr[4] as int
+            let sid = ((hdr[5] as int) % 128) * 16777216 + (hdr[6] as int) * 65536 + (hdr[7] as int) * 256 + (hdr[8] as int)
+            var payload: []byte = []
+            if flen > 0 {
+                payload = sys.read_bytes(socket, flen) or err { break }
+            }
+            if ftype == 4 {
+                // SETTINGS: reply with ACK unless already ACK
+                if !Http__h2_has_flag(fflags, 1) {
+                    if !Http__h2_send_frame(socket, write_mu, 4, 1, 0, []) {
+                        break
+                    }
+                }
+            } else if ftype == 6 {
+                // PING: reply with ACK echoing 8-byte payload
+                if !Http__h2_has_flag(fflags, 1) && payload.len() == 8 {
+                    if !Http__h2_send_frame(socket, write_mu, 6, 1, 0, payload) {
+                        break
+                    }
+                }
+            } else if ftype == 7 {
+                // GOAWAY
+                break
+            } else if ftype == 3 {
+                // RST_STREAM
+                pending.remove(sid)
+            } else if ftype == 1 && sid > 0 {
+                // HEADERS
+                var off = 0
+                var hend = payload.len()
+                if Http__h2_has_flag(fflags, 8) && off < hend {
+                    let pad = payload[off] as int
+                    off += 1
+                    if pad <= hend - off {
+                        hend -= pad
+                    }
+                }
+                if Http__h2_has_flag(fflags, 32) && off + 5 <= hend {
+                    off += 5
+                }
+                var hblock: []byte = []
+                for i in off..hend {
+                    hblock.push(payload[i])
+                }
+                var end_headers = Http__h2_has_flag(fflags, 4)
+                for !end_headers {
+                    let chdr = sys.read_bytes(socket, 9) or err { break }
+                    if chdr.len() < 9 {
+                        break
+                    }
+                    let cflen = (chdr[0] as int) * 65536 + (chdr[1] as int) * 256 + (chdr[2] as int)
+                    let cflags = chdr[4] as int
+                    if cflen > 0 {
+                        let cpay = sys.read_bytes(socket, cflen) or err { break }
+                        for b in cpay {
+                            hblock.push(b)
+                        }
+                    }
+                    end_headers = Http__h2_has_flag(cflags, 4)
+                }
+                let decoded = Http__h2_decode_headers(hblock, 0, hblock.len(), mut dyn_table)
+                var method = "GET"
+                var raw_path = "/"
+                var req_headers: map[str]str = {}
+                for h in decoded {
+                    if h.name == ":method" {
+                        method = h.value
+                    } else if h.name == ":path" {
+                        raw_path = h.value
+                    } else if h.name == ":authority" {
+                        req_headers.set("host", h.value)
+                    } else if !h.name.starts_with(":") {
+                        req_headers.set(sys.lower(h.name), h.value)
+                    }
+                }
+                if Http__h2_has_flag(fflags, 1) {
+                    // END_STREAM: dispatch immediately in parallel task
+                    let wh = handler.clone()
+                    let wmu = write_mu.clone()
+                    spawn {
+                        Http__h2_dispatch(socket, wmu, sid, method, raw_path, req_headers, [], wh)
+                    }
+                } else {
+                    pending.set(sid, H2__Pending{ method: method, raw_path: raw_path, headers: req_headers, body: [] })
+                }
+            } else if ftype == 0 && sid > 0 {
+                // DATA
+                var off = 0
+                var dend = payload.len()
+                if Http__h2_has_flag(fflags, 8) && off < dend {
+                    let pad = payload[off] as int
+                    off += 1
+                    if pad <= dend - off {
+                        dend -= pad
+                    }
+                }
+                if flen > 0 {
+                    Http__h2_window_update(socket, write_mu, 0, flen)
+                    Http__h2_window_update(socket, write_mu, sid, flen)
+                }
+                if let p = pending.get(sid) {
+                    var body = p.body.clone()
+                    for i in off..dend {
+                        body.push(payload[i])
+                    }
+                    if Http__h2_has_flag(fflags, 1) {
+                        pending.remove(sid)
+                        let pm = p.method.clone()
+                        let pp = p.raw_path.clone()
+                        let ph = p.headers.clone()
+                        let wh = handler.clone()
+                        let wmu = write_mu.clone()
+                        spawn {
+                            Http__h2_dispatch(socket, wmu, sid, pm, pp, ph, body, wh)
+                        }
+                    } else {
+                        pending.set(sid, H2__Pending{ method: p.method, raw_path: p.raw_path, headers: p.headers, body: body })
+                    }
+                }
+            }
+        }
+    }
 }

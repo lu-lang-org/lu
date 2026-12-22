@@ -58,6 +58,8 @@ brew install lu-lang-org/tap/lu
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -lm -o lu
 ```
 
+See the full **[Installation Guide (`docs/INSTALL.md`)](docs/INSTALL.md)** for PATH setup, pinning versions, custom prefixes, VS Code / `lu lsp` setup, updating, uninstalling, and troubleshooting.
+
 ## Quick Start
 
 ```bash
@@ -78,6 +80,7 @@ lu lint path/to/src
 | Path | Description |
 | --- | --- |
 | [`SPEC.md`](SPEC.md) | Complete language specification and milestone log (M0–M52) |
+| [`docs/INSTALL.md`](docs/INSTALL.md) | Complete installation guide (macOS, Linux, Windows, Homebrew, source, VS Code) |
 | [`stage1/`](stage1/) | Self-hosted Lu compiler (lexer, parser, checker, mono, C/LLVM/JS/Wasm codegen, LSP, formatter, test runner) |
 | [`runtime/`](runtime/) | C11 and JS runtimes (`lu_rt.h`, `lu_rt.js`) |
 | [`bootstrap/`](bootstrap/) | Fixed-point C bootstrap seed (`lu.c`) |

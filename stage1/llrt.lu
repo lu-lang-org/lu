@@ -329,6 +329,39 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("tls_accept", "lu_tls_accept", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr], false),
         rt_fn("tls_connect", "lu_tls_connect", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr], false),
         rt_fn("tls_alpn", "lu_tls_alpn", RtTy.Str, [RtTy.I64], false),
+        // M44: ML system primitives (f16/bf16, mmap, dynamic FFI).
+        rt_fn("f32_to_bits", "lu_f32_to_bits", RtTy.U64, [RtTy.F32], false),
+        rt_fn("f32_from_bits", "lu_f32_from_bits", RtTy.F32, [RtTy.U64], false),
+        rt_fn("f16_to_f32", "lu_f16_to_f32", RtTy.F32, [RtTy.U64], false),
+        rt_fn("f32_to_f16", "lu_f32_to_f16", RtTy.U64, [RtTy.F32], false),
+        rt_fn("bf16_to_f32", "lu_bf16_to_f32", RtTy.F32, [RtTy.U64], false),
+        rt_fn("f32_to_bf16", "lu_f32_to_bf16", RtTy.U64, [RtTy.F32], false),
+        rt_fn("f16_slice_to_f32", "lu_hl_f16_slice_to_f32", RtTy.List, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("f32_slice_to_f16", "lu_hl_f32_slice_to_f16", RtTy.List, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("bf16_slice_to_f32", "lu_hl_bf16_slice_to_f32", RtTy.List, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("f32_slice_to_bf16", "lu_hl_f32_slice_to_bf16", RtTy.List, [RtTy.Ptr, RtTy.I64], false),
+        rt_fn("mmap_open", "lu_mmap_open", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("mmap_close", "lu_mmap_close", RtTy.Void, [RtTy.I64], false),
+        rt_fn("mmap_len", "lu_mmap_len", RtTy.I64, [RtTy.I64], false),
+        rt_fn("mmap_addr", "lu_mmap_addr", RtTy.U64, [RtTy.I64], false),
+        rt_fn("mmap_slice", "lu_hl_mmap_slice", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("mmap_read_f32", "lu_hl_mmap_read_f32", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("mmap_read_f16_as_f32", "lu_hl_mmap_read_f16_as_f32", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("mmap_read_bf16_as_f32", "lu_hl_mmap_read_bf16_as_f32", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ffi_open", "lu_ffi_open", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ffi_sym", "lu_ffi_sym", RtTy.Bool, [RtTy.U64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ffi_close", "lu_ffi_close", RtTy.Void, [RtTy.U64], false),
+        rt_fn("ffi_call", "lu_ffi_call", RtTy.Bool, [RtTy.U64, RtTy.Ptr, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ffi_call_sgemm", "lu_ffi_call_sgemm", RtTy.Bool, [RtTy.U64, RtTy.I64, RtTy.I64, RtTy.I64, RtTy.I64, RtTy.I64, RtTy.I64, RtTy.F32, RtTy.U64, RtTy.I64, RtTy.U64, RtTy.I64, RtTy.F32, RtTy.U64, RtTy.I64, RtTy.Ptr], false),
+        rt_fn("ffi_alloc", "lu_ffi_alloc", RtTy.Bool, [RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ffi_free", "lu_ffi_free", RtTy.Void, [RtTy.U64], false),
+        rt_fn("ffi_read_u64", "lu_ffi_read_u64", RtTy.U64, [RtTy.U64], false),
+        rt_fn("ffi_write_u64", "lu_ffi_write_u64", RtTy.Void, [RtTy.U64, RtTy.U64], false),
+        rt_fn("ffi_read_f32", "lu_ffi_read_f32", RtTy.F32, [RtTy.U64], false),
+        rt_fn("ffi_write_f32", "lu_ffi_write_f32", RtTy.Void, [RtTy.U64, RtTy.F32], false),
+        rt_fn("ffi_read_cstr", "lu_ffi_read_cstr", RtTy.Str, [RtTy.U64], false),
+        rt_fn("ffi_memcpy", "lu_ffi_memcpy", RtTy.Void, [RtTy.U64, RtTy.U64, RtTy.I64], false),
+        rt_fn("ptr_addr", "lu_ptr_addr", RtTy.U64, [RtTy.Ptr, RtTy.I64], false),
         rt_fn("lower_ascii", "lu_lower_ascii", RtTy.Str, [RtTy.Str], false),
         rt_fn("utf8_valid", "lu_hl_utf8_valid", RtTy.Bool, [RtTy.Str], false),
         rt_fn("percent_decode", "lu_percent_decode", RtTy.Str, [RtTy.Str], false),
@@ -774,6 +807,46 @@ fn shim_helpers() -> []str {
     c.push("    lu_str s = lu_str_new(b.len);\n")
     c.push("    if (b.len > 0) memcpy((uint8_t *)s.ptr, b.ptr, (size_t)b.len);\n")
     c.push("    *out = s;\n")
+    c.push("    return true;\n")
+    c.push("\}\n")
+    c.push("static lu_ll_list lu_hl_f16_slice_to_f32(const void *src, int64_t n) \{\n")
+    c.push("    float *p = 0; int64_t len = 0; lu_f16_slice_to_f32((const uint16_t *)src, n, &p, &len);\n")
+    c.push("    return (lu_ll_list)\{p, len, len\};\n")
+    c.push("\}\n")
+    c.push("static lu_ll_list lu_hl_f32_slice_to_f16(const void *src, int64_t n) \{\n")
+    c.push("    uint16_t *p = 0; int64_t len = 0; lu_f32_slice_to_f16((const float *)src, n, &p, &len);\n")
+    c.push("    return (lu_ll_list)\{p, len, len\};\n")
+    c.push("\}\n")
+    c.push("static lu_ll_list lu_hl_bf16_slice_to_f32(const void *src, int64_t n) \{\n")
+    c.push("    float *p = 0; int64_t len = 0; lu_bf16_slice_to_f32((const uint16_t *)src, n, &p, &len);\n")
+    c.push("    return (lu_ll_list)\{p, len, len\};\n")
+    c.push("\}\n")
+    c.push("static lu_ll_list lu_hl_f32_slice_to_bf16(const void *src, int64_t n) \{\n")
+    c.push("    uint16_t *p = 0; int64_t len = 0; lu_f32_slice_to_bf16((const float *)src, n, &p, &len);\n")
+    c.push("    return (lu_ll_list)\{p, len, len\};\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_mmap_slice(int64_t h, int64_t off, int64_t len, void *list, lu_error *err) \{\n")
+    c.push("    uint8_t *p = 0; int64_t n = 0;\n")
+    c.push("    if (!lu_mmap_slice(h, off, len, &p, &n, err)) return false;\n")
+    c.push("    lu_ll_list *l = (lu_ll_list *)list; l->ptr = p; l->len = n; l->cap = n;\n")
+    c.push("    return true;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_mmap_read_f32(int64_t h, int64_t off, int64_t count, void *list, lu_error *err) \{\n")
+    c.push("    float *p = 0; int64_t n = 0;\n")
+    c.push("    if (!lu_mmap_read_f32(h, off, count, &p, &n, err)) return false;\n")
+    c.push("    lu_ll_list *l = (lu_ll_list *)list; l->ptr = p; l->len = n; l->cap = n;\n")
+    c.push("    return true;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_mmap_read_f16_as_f32(int64_t h, int64_t off, int64_t count, void *list, lu_error *err) \{\n")
+    c.push("    float *p = 0; int64_t n = 0;\n")
+    c.push("    if (!lu_mmap_read_f16_as_f32(h, off, count, &p, &n, err)) return false;\n")
+    c.push("    lu_ll_list *l = (lu_ll_list *)list; l->ptr = p; l->len = n; l->cap = n;\n")
+    c.push("    return true;\n")
+    c.push("\}\n")
+    c.push("static bool lu_hl_mmap_read_bf16_as_f32(int64_t h, int64_t off, int64_t count, void *list, lu_error *err) \{\n")
+    c.push("    float *p = 0; int64_t n = 0;\n")
+    c.push("    if (!lu_mmap_read_bf16_as_f32(h, off, count, &p, &n, err)) return false;\n")
+    c.push("    lu_ll_list *l = (lu_ll_list *)list; l->ptr = p; l->len = n; l->cap = n;\n")
     c.push("    return true;\n")
     c.push("\}\n")
     return c

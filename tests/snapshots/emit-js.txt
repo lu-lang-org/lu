@@ -102688,6 +102688,15 @@ error: expected `fn(int) -> U`, found `fn(int) -> int`
   --> tests/errors/m36_generic_iface_as_value.lu:17:21
 
 3 errors found
+=== tests/errors/m44_ffi_open_needs_cap.lu (exit 1)
+--- stderr
+error: `restricted` may call C foreign functions, but its `uses` clause does not allow it
+  --> tests/errors/m44_ffi_open_needs_cap.lu:4:4
+  = help: add `uses ffi`
+note: `ffi.open` is called here
+  --> tests/errors/m44_ffi_open_needs_cap.lu:5:13
+
+1 error found
 === tests/errors/main_bad_return.lu (exit 1)
 --- stderr
 error: `main` must take no parameters and return nothing or `!`
@@ -152230,14 +152239,14 @@ function f_mem__arena__s() {
 
 function m_8Arena__s_alloc(l_a_47, l_value_48) {
     const l_idx_49 = l_a_47.v.count;
-    l_a_47.v.count = $add(l_a_47.v.count, 1, "<std>/mem.lu:30");
+    l_a_47.v.count = $add(l_a_47.v.count, 1, "<std>/mem.lu:32");
     if ((l_idx_49 < l_a_47.v.items.length)) {
         const t51 = l_value_48;
         const t50 = l_idx_49;
-        $set_at(l_a_47.v.items, t50, t51, "<std>/mem.lu:32");
+        $set_at(l_a_47.v.items, t50, t51, "<std>/mem.lu:34");
         const t53 = l_a_47.v.epoch;
         const t52 = l_idx_49;
-        $set_at(l_a_47.v.gens, t52, t53, "<std>/mem.lu:33");
+        $set_at(l_a_47.v.gens, t52, t53, "<std>/mem.lu:35");
     } else {
         l_a_47.v.items.push(l_value_48);
         l_a_47.v.gens.push(l_a_47.v.epoch);
@@ -152249,10 +152258,10 @@ function m_8Arena__s_get(l_a_54, l_slot_55) {
     if (((l_slot_55.index < 0) || (l_slot_55.index >= l_a_54.count))) {
         return null;
     }
-    if (($at(l_a_54.gens, l_slot_55.index, "<std>/mem.lu:46") !== l_slot_55.gen)) {
+    if (($at(l_a_54.gens, l_slot_55.index, "<std>/mem.lu:48") !== l_slot_55.gen)) {
         return null;
     }
-    return $at(l_a_54.items, l_slot_55.index, "<std>/mem.lu:49");
+    return $at(l_a_54.items, l_slot_55.index, "<std>/mem.lu:51");
 }
 
 function m_8Arena__s_len(l_a_56) {
@@ -152260,12 +152269,12 @@ function m_8Arena__s_len(l_a_56) {
 }
 
 function m_8Arena__s_set(l_a_57, l_slot_58, l_value_59) {
-    if ((((l_slot_58.index < 0) || (l_slot_58.index >= l_a_57.v.count)) || ($at(l_a_57.v.gens, l_slot_58.index, "<std>/mem.lu:54") !== l_slot_58.gen))) {
+    if ((((l_slot_58.index < 0) || (l_slot_58.index >= l_a_57.v.count)) || ($at(l_a_57.v.gens, l_slot_58.index, "<std>/mem.lu:56") !== l_slot_58.gen))) {
         return false;
     }
     const t61 = l_value_59;
     const t60 = l_slot_58.index;
-    $set_at(l_a_57.v.items, t60, t61, "<std>/mem.lu:57");
+    $set_at(l_a_57.v.items, t60, t61, "<std>/mem.lu:59");
     return true;
 }
 
@@ -152273,10 +152282,10 @@ function m_8Arena__s_reset(l_a_62) {
     const t63 = l_a_62.v.count;
     for (let l_i_64 = 0; l_i_64 < t63; l_i_64++) {
         const t65 = l_i_64;
-        $set_at(l_a_62.v.items, t65, null, "<std>/mem.lu:70");
+        $set_at(l_a_62.v.items, t65, null, "<std>/mem.lu:72");
     }
     l_a_62.v.count = 0;
-    l_a_62.v.epoch = $add(l_a_62.v.epoch, 1, "<std>/mem.lu:73");
+    l_a_62.v.epoch = $add(l_a_62.v.epoch, 1, "<std>/mem.lu:75");
 }
 
 function f_mem__pool__i() {
@@ -152284,15 +152293,15 @@ function f_mem__pool__i() {
 }
 
 function m_7Pool__i_alloc(l_p_66, l_value_67) {
-    l_p_66.v.live_count = $add(l_p_66.v.live_count, 1, "<std>/mem.lu:91");
+    l_p_66.v.live_count = $add(l_p_66.v.live_count, 1, "<std>/mem.lu:93");
     const t68 = l_p_66.v.free_list;
     const t69 = (t68.length > 0 ? t68.pop() : null);
     if (t69 !== null) {
         const l_idx_70 = t69;
         const t72 = l_value_67;
         const t71 = l_idx_70;
-        $set_at(l_p_66.v.items, t71, t72, "<std>/mem.lu:93");
-        return ({ index: l_idx_70, gen: $at(l_p_66.v.gens, l_idx_70, "<std>/mem.lu:94") });
+        $set_at(l_p_66.v.items, t71, t72, "<std>/mem.lu:95");
+        return ({ index: l_idx_70, gen: $at(l_p_66.v.gens, l_idx_70, "<std>/mem.lu:96") });
     }
     const l_idx_73 = l_p_66.v.items.length;
     l_p_66.v.items.push(l_value_67);
@@ -152305,15 +152314,15 @@ function m_7Pool__i_live(l_p_74) {
 }
 
 function m_7Pool__i_free(l_p_75, l_slot_76) {
-    if ((((l_slot_76.index < 0) || (l_slot_76.index >= l_p_75.v.items.length)) || ($at(l_p_75.v.gens, l_slot_76.index, "<std>/mem.lu:115") !== l_slot_76.gen))) {
+    if ((((l_slot_76.index < 0) || (l_slot_76.index >= l_p_75.v.items.length)) || ($at(l_p_75.v.gens, l_slot_76.index, "<std>/mem.lu:117") !== l_slot_76.gen))) {
         return false;
     }
     const t77 = l_slot_76.index;
-    $set_at(l_p_75.v.items, t77, null, "<std>/mem.lu:118");
+    $set_at(l_p_75.v.items, t77, null, "<std>/mem.lu:120");
     const t78 = l_slot_76.index;
-    $set_at(l_p_75.v.gens, t78, $add($at(l_p_75.v.gens, t78, "<std>/mem.lu:119"), 1, "<std>/mem.lu:119"), "<std>/mem.lu:119");
+    $set_at(l_p_75.v.gens, t78, $add($at(l_p_75.v.gens, t78, "<std>/mem.lu:121"), 1, "<std>/mem.lu:121"), "<std>/mem.lu:121");
     l_p_75.v.free_list.push(l_slot_76.index);
-    l_p_75.v.live_count = $sub(l_p_75.v.live_count, 1, "<std>/mem.lu:121");
+    l_p_75.v.live_count = $sub(l_p_75.v.live_count, 1, "<std>/mem.lu:123");
     return true;
 }
 
@@ -152321,10 +152330,10 @@ function m_7Pool__i_get(l_p_79, l_slot_80) {
     if (((l_slot_80.index < 0) || (l_slot_80.index >= l_p_79.items.length))) {
         return null;
     }
-    if (($at(l_p_79.gens, l_slot_80.index, "<std>/mem.lu:107") !== l_slot_80.gen)) {
+    if (($at(l_p_79.gens, l_slot_80.index, "<std>/mem.lu:109") !== l_slot_80.gen)) {
         return null;
     }
-    return $at(l_p_79.items, l_slot_80.index, "<std>/mem.lu:110");
+    return $at(l_p_79.items, l_slot_80.index, "<std>/mem.lu:112");
 }
 
 function f_mem__byte_arena(l_cap_81) {
@@ -152340,29 +152349,29 @@ function m_9ByteArena_alloc(l_b_85, l_n_86) {
     if ((l_n_86 < 0)) {
         return null;
     }
-    const l_aligned_87 = $mul($div($add(l_b_85.v.pos, 7, "<std>/mem.lu:150"), 8, "<std>/mem.lu:150"), 8, "<std>/mem.lu:150");
-    if (($add(l_aligned_87, l_n_86, "<std>/mem.lu:151") > l_b_85.v.buf.length)) {
+    const l_aligned_87 = $mul($div($add(l_b_85.v.pos, 7, "<std>/mem.lu:152"), 8, "<std>/mem.lu:152"), 8, "<std>/mem.lu:152");
+    if (($add(l_aligned_87, l_n_86, "<std>/mem.lu:153") > l_b_85.v.buf.length)) {
         return null;
     }
-    l_b_85.v.pos = $add(l_aligned_87, l_n_86, "<std>/mem.lu:154");
+    l_b_85.v.pos = $add(l_aligned_87, l_n_86, "<std>/mem.lu:156");
     return l_aligned_87;
 }
 
 function m_9ByteArena_write(l_b_88, l_off_89, l_data_90) {
-    if (((l_off_89 < 0) || ($add(l_off_89, l_data_90.length, "<std>/mem.lu:160") > l_b_88.v.pos))) {
+    if (((l_off_89 < 0) || ($add(l_off_89, l_data_90.length, "<std>/mem.lu:162") > l_b_88.v.pos))) {
         return false;
     }
     const t91 = l_data_90.length;
     for (let l_i_92 = 0; l_i_92 < t91; l_i_92++) {
-        const t94 = $at(l_data_90, l_i_92, "<std>/mem.lu:164");
-        const t93 = $add(l_off_89, l_i_92, "<std>/mem.lu:164");
-        $set_at(l_b_88.v.buf, t93, t94, "<std>/mem.lu:164");
+        const t94 = $at(l_data_90, l_i_92, "<std>/mem.lu:166");
+        const t93 = $add(l_off_89, l_i_92, "<std>/mem.lu:166");
+        $set_at(l_b_88.v.buf, t93, t94, "<std>/mem.lu:166");
     }
     return true;
 }
 
 function m_9ByteArena_slice(l_b_95, l_off_96, l_len_97) {
-    return $lslice(l_b_95.buf, l_off_96, $add(l_off_96, l_len_97, "<std>/mem.lu:171"), null, "<std>/mem.lu:171");
+    return $lslice(l_b_95.buf, l_off_96, $add(l_off_96, l_len_97, "<std>/mem.lu:173"), null, "<std>/mem.lu:173");
 }
 
 function m_9ByteArena_reset(l_b_98) {
@@ -152370,7 +152379,7 @@ function m_9ByteArena_reset(l_b_98) {
 }
 
 function m_9ByteArena_remaining(l_b_99) {
-    return $sub(l_b_99.buf.length, l_b_99.pos, "<std>/mem.lu:181");
+    return $sub(l_b_99.buf.length, l_b_99.pos, "<std>/mem.lu:183");
 }
 
 
@@ -152567,6 +152576,92 @@ function f_crypto__jwt_verify_hs256(l_token_38, l_secret_39) {
 
 $main(function* () { return f_main(); }, true);
 })();
+=== tests/run/m44_half_floats.lu (exit 0)
+// Generated by lu, the Lu compiler. Do not edit.
+(function () {
+"use strict";
+<lu_rt.js>
+
+
+function f_main() {
+    const l_h1_1 = f_mem__f16(Math.fround(1.0));
+    const l_h2_2 = f_mem__f16(Math.fround(-(Math.fround(2.5))));
+    $print(("f16_bits: " + String(l_h1_1.bits) + " " + String(l_h2_2.bits)));
+    $print(("f16_vals: " + $f32str(m_3F16_to_f32(l_h1_1)) + " " + $f32str(m_3F16_to_f32(l_h2_2))));
+    const l_b1_3 = f_mem__bf16(Math.fround(1.0));
+    const l_b2_4 = f_mem__bf16(Math.fround(-(Math.fround(2.5))));
+    $print(("bf16_bits: " + String(l_b1_3.bits) + " " + String(l_b2_4.bits)));
+    $print(("bf16_vals: " + $f32str(m_4Bf16_to_f32(l_b1_3)) + " " + $f32str(m_4Bf16_to_f32(l_b2_4))));
+    const l_fbits_5 = f_mem__f32_to_bits(Math.fround(3.5));
+    const l_fback_6 = f_mem__f32_from_bits(l_fbits_5);
+    $print(("f32_bits: " + String(l_fbits_5) + " " + $f32str(l_fback_6)));
+    const l_src_7 = [Math.fround(0.0), Math.fround(1.0), Math.fround(-(Math.fround(2.5))), Math.fround(4.25)];
+    const l_f16s_8 = f_mem__f32_slice_to_f16(l_src_7);
+    const l_back16_9 = f_mem__f16_slice_to_f32(l_f16s_8);
+    $print(("bulk_f16: " + $f32str($at(l_back16_9, 0, "tests/run/m44_half_floats.lu:22")) + " " + $f32str($at(l_back16_9, 1, "tests/run/m44_half_floats.lu:22")) + " " + $f32str($at(l_back16_9, 2, "tests/run/m44_half_floats.lu:22")) + " " + $f32str($at(l_back16_9, 3, "tests/run/m44_half_floats.lu:22"))));
+    const l_bf16s_10 = f_mem__f32_slice_to_bf16(l_src_7);
+    const l_backbf_11 = f_mem__bf16_slice_to_f32(l_bf16s_10);
+    $print(("bulk_bf16: " + $f32str($at(l_backbf_11, 0, "tests/run/m44_half_floats.lu:26")) + " " + $f32str($at(l_backbf_11, 1, "tests/run/m44_half_floats.lu:26")) + " " + $f32str($at(l_backbf_11, 2, "tests/run/m44_half_floats.lu:26")) + " " + $f32str($at(l_backbf_11, 3, "tests/run/m44_half_floats.lu:26"))));
+}
+
+function f_mem__f16(l_x_12) {
+    return ({ bits: $wrap_bits($f32_to_f16(l_x_12), 16, false) });
+}
+
+function m_3F16_to_f32(l_h_13) {
+    return $f16_to_f32($wrap_bits(l_h_13.bits, 64, false));
+}
+
+function f_mem__bf16(l_x_14) {
+    return ({ bits: $wrap_bits($f32_to_bf16(l_x_14), 16, false) });
+}
+
+function m_4Bf16_to_f32(l_b_15) {
+    return $bf16_to_f32($wrap_bits(l_b_15.bits, 64, false));
+}
+
+function f_mem__f32_to_bits(l_x_16) {
+    return $wrap_bits($f32_to_bits(l_x_16), 32, false);
+}
+
+function f_mem__f32_from_bits(l_bits_17) {
+    return $f32_from_bits($wrap_bits(l_bits_17, 64, false));
+}
+
+function f_mem__f32_slice_to_f16(l_src_18) {
+    return (l_src_18).map((x) => $f32_to_f16(x));
+}
+
+function f_mem__f16_slice_to_f32(l_src_19) {
+    return (l_src_19).map((x) => $f16_to_f32(x));
+}
+
+function f_mem__f32_slice_to_bf16(l_src_20) {
+    return (l_src_20).map((x) => $f32_to_bf16(x));
+}
+
+function f_mem__bf16_slice_to_f32(l_src_21) {
+    return (l_src_21).map((x) => $bf16_to_f32(x));
+}
+
+
+$main(function* () { return f_main(); }, false);
+})();
+=== tests/run/m44_ml_sys_primitives.lu (exit 1)
+--- stderr
+error: `MappedFile` has a `drop` method, which the browser cannot run
+  --> tests/run/m44_ml_sys_primitives.lu:85:13
+  = help: JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches
+
+error: `NativeBuf` has a `drop` method, which the browser cannot run
+  --> tests/run/m44_ml_sys_primitives.lu:99:15
+  = help: JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches
+
+error: `Library` has a `drop` method, which the browser cannot run
+  --> tests/run/m44_ml_sys_primitives.lu:104:20
+  = help: JavaScript has no deterministic destruction: keep types with `drop` out of the code `fn browser()` reaches
+
+3 errors found
 === tests/run/maps.lu (exit 0)
 // Generated by lu, the Lu compiler. Do not edit.
 (function () {

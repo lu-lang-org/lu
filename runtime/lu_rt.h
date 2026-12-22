@@ -49,6 +49,7 @@
 #include <dlfcn.h>
 #include <spawn.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #include <sys/event.h>
@@ -9614,4 +9615,585 @@ static bool lu_ws_recv_bytes(int64_t fd, bool mask_replies, bool *some, uint8_t 
     }
     lu_buf_free(&msg);
     return ok;
+}
+
+/* =========================================================================
+ * M44: ML System Primitives — IEEE-754 f16/bf16, read-only mmap, dynamic FFI
+ * ========================================================================= */
+
+static uint64_t lu_f32_to_bits(float x) {
+    uint32_t u = 0;
+    memcpy(&u, &x, sizeof u);
+    return (uint64_t)u;
+}
+
+static float lu_f32_from_bits(uint64_t bits) {
+    uint32_t u = (uint32_t)bits;
+    float x = 0.0f;
+    memcpy(&x, &u, sizeof x);
+    return x;
+}
+
+static float lu_f16_to_f32(uint64_t bits) {
+    uint16_t h = (uint16_t)bits;
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp = (uint32_t)(h >> 10) & 0x1fu;
+    uint32_t mant = (uint32_t)(h & 0x03ffu);
+    uint32_t out;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03ffu;
+            out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7f800000u | (mant << 13);
+        if (mant != 0) out |= 0x00400000u; /* quiet NaN */
+    } else {
+        out = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
+    }
+    return lu_f32_from_bits(out);
+}
+
+static uint64_t lu_f32_to_f16(float x) {
+    uint32_t u = (uint32_t)lu_f32_to_bits(x);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((u >> 23) & 0xffu) - 127;
+    uint32_t mant = u & 0x007fffffu;
+    if (exp == 128) {
+        if (mant != 0) return (uint64_t)(uint16_t)(sign | 0x7e00u | (mant >> 13)); /* NaN */
+        return (uint64_t)(uint16_t)(sign | 0x7c00u); /* Inf */
+    }
+    int32_t h_exp = exp + 15;
+    if (h_exp >= 31) {
+        return (uint64_t)(uint16_t)(sign | 0x7c00u); /* Overflow -> Inf */
+    }
+    if (h_exp <= 0) {
+        if (h_exp < -10) return (uint64_t)(uint16_t)sign; /* Underflow -> +/-0 */
+        uint32_t full = mant | 0x00800000u;
+        uint32_t shift = (uint32_t)(14 - h_exp);
+        uint32_t half_bit = 1u << (shift - 1u);
+        uint32_t rem = full & ((1u << shift) - 1u);
+        uint32_t res = full >> shift;
+        if (rem > half_bit || (rem == half_bit && (res & 1u))) res++;
+        return (uint64_t)(uint16_t)(sign | res);
+    }
+    uint32_t round_bit = mant & 0x1fffu;
+    uint32_t h_mant = mant >> 13;
+    if (round_bit > 0x1000u || (round_bit == 0x1000u && (h_mant & 1u))) {
+        h_mant++;
+        if (h_mant == 0x0400u) {
+            h_mant = 0;
+            h_exp++;
+            if (h_exp >= 31) return (uint64_t)(uint16_t)(sign | 0x7c00u);
+        }
+    }
+    return (uint64_t)(uint16_t)(sign | ((uint32_t)h_exp << 10) | h_mant);
+}
+
+static float lu_bf16_to_f32(uint64_t bits) {
+    uint16_t b = (uint16_t)bits;
+    return lu_f32_from_bits((uint64_t)((uint32_t)b << 16));
+}
+
+static uint64_t lu_f32_to_bf16(float x) {
+    uint32_t u = (uint32_t)lu_f32_to_bits(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (uint64_t)(uint16_t)((u >> 16) | 0x0040u); /* quiet NaN */
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t bias = 0x7fffu + lsb;
+    return (uint64_t)(uint16_t)((u + bias) >> 16);
+}
+
+static void lu_f16_slice_to_f32(const uint16_t *src, int64_t n, float **out_ptr, int64_t *out_len) {
+    if (n <= 0 || !src) { *out_ptr = NULL; *out_len = 0; return; }
+    float *dst = (float *)lu_alloc(n * (int64_t)sizeof(float));
+    for (int64_t i = 0; i < n; i++) dst[i] = lu_f16_to_f32(src[i]);
+    *out_ptr = dst;
+    *out_len = n;
+}
+
+static void lu_f32_slice_to_f16(const float *src, int64_t n, uint16_t **out_ptr, int64_t *out_len) {
+    if (n <= 0 || !src) { *out_ptr = NULL; *out_len = 0; return; }
+    uint16_t *dst = (uint16_t *)lu_alloc(n * (int64_t)sizeof(uint16_t));
+    for (int64_t i = 0; i < n; i++) dst[i] = (uint16_t)lu_f32_to_f16(src[i]);
+    *out_ptr = dst;
+    *out_len = n;
+}
+
+static void lu_bf16_slice_to_f32(const uint16_t *src, int64_t n, float **out_ptr, int64_t *out_len) {
+    if (n <= 0 || !src) { *out_ptr = NULL; *out_len = 0; return; }
+    float *dst = (float *)lu_alloc(n * (int64_t)sizeof(float));
+    for (int64_t i = 0; i < n; i++) dst[i] = lu_bf16_to_f32(src[i]);
+    *out_ptr = dst;
+    *out_len = n;
+}
+
+static void lu_f32_slice_to_bf16(const float *src, int64_t n, uint16_t **out_ptr, int64_t *out_len) {
+    if (n <= 0 || !src) { *out_ptr = NULL; *out_len = 0; return; }
+    uint16_t *dst = (uint16_t *)lu_alloc(n * (int64_t)sizeof(uint16_t));
+    for (int64_t i = 0; i < n; i++) dst[i] = (uint16_t)lu_f32_to_bf16(src[i]);
+    *out_ptr = dst;
+    *out_len = n;
+}
+
+static uint64_t lu_ptr_addr(const void *p, int64_t n) {
+    (void)n;
+    return (uint64_t)(uintptr_t)p;
+}
+
+/* Read-only memory-mapped files (`std/fs` `MappedFile`). */
+typedef struct {
+    uint64_t id;
+    uint8_t *base;
+    size_t len;
+    bool open;
+} lu_mmap_entry;
+
+static pthread_mutex_t lu_mmap_mu = PTHREAD_MUTEX_INITIALIZER;
+static lu_mmap_entry *lu_mmap_tab = NULL;
+static size_t lu_mmap_cap = 0;
+static uint64_t lu_mmap_seq = 1;
+
+static lu_mmap_entry *lu_mmap_find_locked(int64_t h) {
+    if (h <= 0) return NULL;
+    uint64_t id = (uint64_t)h;
+    for (size_t i = 0; i < lu_mmap_cap; i++) {
+        if (lu_mmap_tab[i].open && lu_mmap_tab[i].id == id) return &lu_mmap_tab[i];
+    }
+    return NULL;
+}
+
+static bool lu_mmap_open(lu_str path, int64_t *out, lu_error *err) {
+    if (lu_fs_denied("fs.read", path, err)) return false;
+    if (lu_fs_nul("cannot mmap ", path, err)) return false;
+#ifdef LU_WASM
+    (void)out;
+    *err = lu_error_msg("mmap is not available in WebAssembly", (lu_str){0});
+    return false;
+#else
+    char *c = lu_cstr(path);
+    int fd = open(c, O_RDONLY | O_CLOEXEC);
+    int saved = errno;
+    lu_free(c);
+    if (fd < 0) {
+        errno = saved;
+        *err = lu_error_from_errno("cannot open", path);
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        saved = errno;
+        close(fd);
+        errno = saved;
+        *err = lu_error_from_errno("cannot stat", path);
+        return false;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = EISDIR;
+        *err = lu_error_from_errno("cannot mmap", path);
+        return false;
+    }
+    size_t len = st.st_size > 0 ? (size_t)st.st_size : 0;
+    uint8_t *base = NULL;
+    if (len > 0) {
+        void *p = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (p == MAP_FAILED) {
+            saved = errno;
+            close(fd);
+            errno = saved;
+            *err = lu_error_from_errno("cannot mmap", path);
+            return false;
+        }
+        base = (uint8_t *)p;
+    }
+    close(fd);
+    pthread_mutex_lock(&lu_mmap_mu);
+    size_t slot = lu_mmap_cap;
+    for (size_t i = 0; i < lu_mmap_cap; i++) {
+        if (!lu_mmap_tab[i].open) { slot = i; break; }
+    }
+    if (slot == lu_mmap_cap) {
+        size_t ncap = lu_mmap_cap ? lu_mmap_cap * 2 : 16;
+        lu_mmap_entry *ntab = (lu_mmap_entry *)realloc(lu_mmap_tab, ncap * sizeof(lu_mmap_entry));
+        if (!ntab) {
+            pthread_mutex_unlock(&lu_mmap_mu);
+            if (base && len > 0) munmap(base, len);
+            *err = lu_error_msg("out of memory while registering mmap", (lu_str){0});
+            return false;
+        }
+        memset(ntab + lu_mmap_cap, 0, (ncap - lu_mmap_cap) * sizeof(lu_mmap_entry));
+        lu_mmap_tab = ntab;
+        lu_mmap_cap = ncap;
+    }
+    uint64_t id = lu_mmap_seq++;
+    lu_mmap_tab[slot].id = id;
+    lu_mmap_tab[slot].base = base;
+    lu_mmap_tab[slot].len = len;
+    lu_mmap_tab[slot].open = true;
+    pthread_mutex_unlock(&lu_mmap_mu);
+    *out = (int64_t)id;
+    return true;
+#endif
+}
+
+static void lu_mmap_close(int64_t h) {
+#ifdef LU_WASM
+    (void)h;
+#else
+    uint8_t *base = NULL;
+    size_t len = 0;
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    if (e) {
+        base = e->base;
+        len = e->len;
+        e->open = false;
+        e->base = NULL;
+        e->len = 0;
+        e->id = 0;
+    }
+    pthread_mutex_unlock(&lu_mmap_mu);
+    if (base && len > 0) munmap(base, len);
+#endif
+}
+
+static int64_t lu_mmap_len(int64_t h) {
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    int64_t n = e ? (int64_t)e->len : 0;
+    pthread_mutex_unlock(&lu_mmap_mu);
+    return n;
+}
+
+static uint64_t lu_mmap_addr(int64_t h) {
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    uint64_t addr = e ? (uint64_t)(uintptr_t)e->base : 0;
+    pthread_mutex_unlock(&lu_mmap_mu);
+    return addr;
+}
+
+static bool lu_mmap_slice(int64_t h, int64_t offset, int64_t len, uint8_t **out_ptr, int64_t *out_len, lu_error *err) {
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (offset < 0 || len < 0) {
+        *err = lu_error_msg("mmap slice: negative offset or length", (lu_str){0});
+        return false;
+    }
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    if (!e) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap slice: mapping is closed", (lu_str){0});
+        return false;
+    }
+    if ((uint64_t)offset > (uint64_t)e->len || (uint64_t)len > (uint64_t)e->len - (uint64_t)offset) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap slice: range out of bounds", (lu_str){0});
+        return false;
+    }
+    uint8_t *copy = len > 0 ? (uint8_t *)lu_alloc(len) : NULL;
+    if (len > 0) memcpy(copy, e->base + (size_t)offset, (size_t)len);
+    pthread_mutex_unlock(&lu_mmap_mu);
+    *out_ptr = copy;
+    *out_len = len;
+    return true;
+}
+
+static bool lu_mmap_read_f32(int64_t h, int64_t offset, int64_t count, float **out_ptr, int64_t *out_len, lu_error *err) {
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (offset < 0 || count < 0 || count > (INT64_MAX / 4)) {
+        *err = lu_error_msg("mmap read_f32: invalid offset or count", (lu_str){0});
+        return false;
+    }
+    uint64_t bytes = (uint64_t)count * 4u;
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    if (!e) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap read_f32: mapping is closed", (lu_str){0});
+        return false;
+    }
+    if ((uint64_t)offset > (uint64_t)e->len || bytes > (uint64_t)e->len - (uint64_t)offset) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap read_f32: range out of bounds", (lu_str){0});
+        return false;
+    }
+    float *dst = count > 0 ? (float *)lu_alloc((int64_t)bytes) : NULL;
+    if (count > 0) memcpy(dst, e->base + (size_t)offset, (size_t)bytes);
+    pthread_mutex_unlock(&lu_mmap_mu);
+    *out_ptr = dst;
+    *out_len = count;
+    return true;
+}
+
+static bool lu_mmap_read_f16_as_f32(int64_t h, int64_t offset, int64_t count, float **out_ptr, int64_t *out_len, lu_error *err) {
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (offset < 0 || count < 0 || count > (INT64_MAX / 4)) {
+        *err = lu_error_msg("mmap read_f16_as_f32: invalid offset or count", (lu_str){0});
+        return false;
+    }
+    uint64_t bytes = (uint64_t)count * 2u;
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    if (!e) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap read_f16_as_f32: mapping is closed", (lu_str){0});
+        return false;
+    }
+    if ((uint64_t)offset > (uint64_t)e->len || bytes > (uint64_t)e->len - (uint64_t)offset) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap read_f16_as_f32: range out of bounds", (lu_str){0});
+        return false;
+    }
+    float *dst = count > 0 ? (float *)lu_alloc(count * (int64_t)sizeof(float)) : NULL;
+    const uint8_t *p = e->base + (size_t)offset;
+    for (int64_t i = 0; i < count; i++) {
+        uint16_t raw = (uint16_t)((uint16_t)p[i * 2] | ((uint16_t)p[i * 2 + 1] << 8));
+        dst[i] = lu_f16_to_f32(raw);
+    }
+    pthread_mutex_unlock(&lu_mmap_mu);
+    *out_ptr = dst;
+    *out_len = count;
+    return true;
+}
+
+static bool lu_mmap_read_bf16_as_f32(int64_t h, int64_t offset, int64_t count, float **out_ptr, int64_t *out_len, lu_error *err) {
+    *out_ptr = NULL;
+    *out_len = 0;
+    if (offset < 0 || count < 0 || count > (INT64_MAX / 4)) {
+        *err = lu_error_msg("mmap read_bf16_as_f32: invalid offset or count", (lu_str){0});
+        return false;
+    }
+    uint64_t bytes = (uint64_t)count * 2u;
+    pthread_mutex_lock(&lu_mmap_mu);
+    lu_mmap_entry *e = lu_mmap_find_locked(h);
+    if (!e) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap read_bf16_as_f32: mapping is closed", (lu_str){0});
+        return false;
+    }
+    if ((uint64_t)offset > (uint64_t)e->len || bytes > (uint64_t)e->len - (uint64_t)offset) {
+        pthread_mutex_unlock(&lu_mmap_mu);
+        *err = lu_error_msg("mmap read_bf16_as_f32: range out of bounds", (lu_str){0});
+        return false;
+    }
+    float *dst = count > 0 ? (float *)lu_alloc(count * (int64_t)sizeof(float)) : NULL;
+    const uint8_t *p = e->base + (size_t)offset;
+    for (int64_t i = 0; i < count; i++) {
+        uint16_t raw = (uint16_t)((uint16_t)p[i * 2] | ((uint16_t)p[i * 2 + 1] << 8));
+        dst[i] = lu_bf16_to_f32(raw);
+    }
+    pthread_mutex_unlock(&lu_mmap_mu);
+    *out_ptr = dst;
+    *out_len = count;
+    return true;
+}
+
+/* Dynamic FFI (`std/ffi`): dlopen/dlsym, aligned native buffers, and C-ABI dispatch. */
+static bool lu_ffi_open(lu_str path, uint64_t *out, lu_error *err) {
+    if (lu_fs_nul("cannot open library ", path, err)) return false;
+#ifdef LU_WASM
+    (void)out;
+    *err = lu_error_msg("dynamic FFI is not available in WebAssembly", (lu_str){0});
+    return false;
+#else
+    void *h = NULL;
+    if (path.len == 0) {
+        h = dlopen(NULL, RTLD_NOW | RTLD_LOCAL);
+    } else {
+        char *c = lu_cstr(path);
+        h = dlopen(c, RTLD_NOW | RTLD_LOCAL);
+        lu_free(c);
+    }
+    if (!h) {
+        const char *msg = dlerror();
+        *err = lu_error_msg(msg ? msg : "dlopen failed", (lu_str){0});
+        return false;
+    }
+    *out = (uint64_t)(uintptr_t)h;
+    return true;
+#endif
+}
+
+static bool lu_ffi_sym(uint64_t lib, lu_str name, uint64_t *out, lu_error *err) {
+    if (name.len == 0) {
+        *err = lu_error_msg("ffi.sym: symbol name is empty", (lu_str){0});
+        return false;
+    }
+    if (lu_fs_nul("cannot resolve symbol ", name, err)) return false;
+#ifdef LU_WASM
+    (void)lib; (void)out;
+    *err = lu_error_msg("dynamic FFI is not available in WebAssembly", (lu_str){0});
+    return false;
+#else
+    char *c = lu_cstr(name);
+    dlerror();
+    void *sym = dlsym((void *)(uintptr_t)lib, c);
+    const char *e = dlerror();
+    lu_free(c);
+    if (e != NULL || sym == NULL) {
+        *err = lu_error_msg(e ? e : "symbol not found", (lu_str){0});
+        return false;
+    }
+    *out = (uint64_t)(uintptr_t)sym;
+    return true;
+#endif
+}
+
+static void lu_ffi_close(uint64_t lib) {
+#ifdef LU_WASM
+    (void)lib;
+#else
+    if (lib != 0) dlclose((void *)(uintptr_t)lib);
+#endif
+}
+
+static bool lu_ffi_call(uint64_t sym, const uint64_t *a, int64_t n, uint64_t *out, lu_error *err) {
+    if (sym == 0) {
+        *err = lu_error_msg("ffi.call: null function pointer", (lu_str){0});
+        return false;
+    }
+    if (n < 0 || n > 16) {
+        *err = lu_error_msg("ffi.call: supports 0 to 16 arguments", (lu_str){0});
+        return false;
+    }
+#ifdef LU_WASM
+    (void)a; (void)out;
+    *err = lu_error_msg("dynamic FFI is not available in WebAssembly", (lu_str){0});
+    return false;
+#else
+    uintptr_t p = (uintptr_t)sym;
+    uint64_t r = 0;
+    switch (n) {
+        case 0: r = ((uint64_t (*)(void))p)(); break;
+        case 1: r = ((uint64_t (*)(uint64_t))p)(a[0]); break;
+        case 2: r = ((uint64_t (*)(uint64_t, uint64_t))p)(a[0], a[1]); break;
+        case 3: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2]); break;
+        case 4: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3]); break;
+        case 5: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4]); break;
+        case 6: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+        case 7: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]); break;
+        case 8: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]); break;
+        case 9: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]); break;
+        case 10: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9]); break;
+        case 11: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10]); break;
+        case 12: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]); break;
+        case 13: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12]); break;
+        case 14: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]); break;
+        case 15: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14]); break;
+        case 16: r = ((uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t))p)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]); break;
+    }
+    *out = r;
+    return true;
+#endif
+}
+
+static bool lu_ffi_call_sgemm(
+    uint64_t sym,
+    int64_t order, int64_t ta, int64_t tb,
+    int64_t m, int64_t n, int64_t k,
+    float alpha, uint64_t a, int64_t lda,
+    uint64_t b, int64_t ldb,
+    float beta, uint64_t c, int64_t ldc,
+    lu_error *err
+) {
+    if (sym == 0) {
+        *err = lu_error_msg("ffi.call_sgemm: null function pointer", (lu_str){0});
+        return false;
+    }
+#ifdef LU_WASM
+    (void)order; (void)ta; (void)tb; (void)m; (void)n; (void)k;
+    (void)alpha; (void)a; (void)lda; (void)b; (void)ldb; (void)beta; (void)c; (void)ldc;
+    *err = lu_error_msg("dynamic FFI is not available in WebAssembly", (lu_str){0});
+    return false;
+#else
+    typedef void (*lu_cblas_sgemm_fn)(
+        int, int, int, int, int, int,
+        float, const float *, int,
+        const float *, int,
+        float, float *, int
+    );
+    lu_cblas_sgemm_fn fn = (lu_cblas_sgemm_fn)(uintptr_t)sym;
+    fn((int)order, (int)ta, (int)tb, (int)m, (int)n, (int)k, alpha, (const float *)(uintptr_t)a, (int)lda, (const float *)(uintptr_t)b, (int)ldb, beta, (float *)(uintptr_t)c, (int)ldc);
+    return true;
+#endif
+}
+
+static bool lu_ffi_alloc(int64_t bytes, uint64_t *out, lu_error *err) {
+    if (bytes < 0) {
+        *err = lu_error_msg("ffi.alloc: negative size", (lu_str){0});
+        return false;
+    }
+    size_t sz = bytes > 0 ? (size_t)bytes : 64;
+    void *p = NULL;
+#ifdef LU_WASM
+    p = calloc(1, sz);
+#else
+    if (posix_memalign(&p, 64, sz) == 0 && p != NULL) {
+        memset(p, 0, sz);
+    } else {
+        p = NULL;
+    }
+#endif
+    if (!p) {
+        *err = lu_error_msg("ffi.alloc: out of memory", (lu_str){0});
+        return false;
+    }
+    *out = (uint64_t)(uintptr_t)p;
+    return true;
+}
+
+static void lu_ffi_free(uint64_t ptr) {
+    if (ptr != 0) free((void *)(uintptr_t)ptr);
+}
+
+static uint64_t lu_ffi_read_u64(uint64_t addr) {
+    if (addr == 0) return 0;
+    uint64_t v = 0;
+    memcpy(&v, (const void *)(uintptr_t)addr, sizeof v);
+    return v;
+}
+
+static void lu_ffi_write_u64(uint64_t addr, uint64_t val) {
+    if (addr == 0) return;
+    memcpy((void *)(uintptr_t)addr, &val, sizeof val);
+}
+
+static float lu_ffi_read_f32(uint64_t addr) {
+    if (addr == 0) return 0.0f;
+    float v = 0.0f;
+    memcpy(&v, (const void *)(uintptr_t)addr, sizeof v);
+    return v;
+}
+
+static void lu_ffi_write_f32(uint64_t addr, float val) {
+    if (addr == 0) return;
+    memcpy((void *)(uintptr_t)addr, &val, sizeof val);
+}
+
+static lu_str lu_ffi_read_cstr(uint64_t addr) {
+    if (addr == 0) return LU_STR("", 0);
+    const char *s = (const char *)(uintptr_t)addr;
+    int64_t n = (int64_t)strlen(s);
+    lu_str out = lu_str_new(n);
+    if (n > 0) memcpy((uint8_t *)out.ptr, s, (size_t)n);
+    return out;
+}
+
+static void lu_ffi_memcpy(uint64_t dst, uint64_t src, int64_t n) {
+    if (dst != 0 && src != 0 && n > 0) {
+        memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, (size_t)n);
+    }
 }

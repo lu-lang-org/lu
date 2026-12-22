@@ -4,6 +4,8 @@
 // RAII destruction and zero raw pointers. Generational `Slot` handles guarantee
 // that stale references after `reset()` or `free()` safely return `none`.
 
+import "std/sys"
+
 /// A generational handle into an `Arena[T]` or `Pool[T]`.
 copy struct Slot {
     index: int
@@ -184,4 +186,96 @@ fn (b: ByteArena) remaining() -> int {
 /// Resets the bump cursor to 0 in O(1).
 fn (b: mut ByteArena) reset() {
     b.pos = 0
+}
+
+/// IEEE-754 binary16 half-precision floating-point value (2 bytes, bit-compatible with
+/// `.safetensors` F16, CUDA `__half`, and Metal `half`).
+copy struct F16 {
+    bits: u16
+}
+
+/// Brain floating-point 16-bit value (2 bytes, bit-compatible with `.safetensors` BF16,
+/// CUDA `__nv_bfloat16`, and Metal `bfloat`).
+copy struct Bf16 {
+    bits: u16
+}
+
+/// Converts an `F16` to `f32`.
+fn (h: F16) to_f32() -> f32 {
+    return sys.f16_to_f32(h.bits as u64)
+}
+
+/// Converts a `Bf16` to `f32`.
+fn (b: Bf16) to_f32() -> f32 {
+    return sys.bf16_to_f32(b.bits as u64)
+}
+
+/// Encodes `x` into an `F16` with IEEE-754 round-to-nearest-even.
+fn mem__f16(x: f32) -> F16 {
+    return F16{ bits: sys.f32_to_f16(x) as u16 }
+}
+
+/// Wraps raw IEEE-754 binary16 bits into an `F16`.
+fn mem__f16_from_bits(bits: u16) -> F16 {
+    return F16{ bits: bits }
+}
+
+/// Converts raw binary16 bits directly to `f32`.
+fn mem__f16_to_f32(bits: u16) -> f32 {
+    return sys.f16_to_f32(bits as u64)
+}
+
+/// Converts `f32` directly to raw binary16 bits.
+fn mem__f32_to_f16(x: f32) -> u16 {
+    return sys.f32_to_f16(x) as u16
+}
+
+/// Encodes `x` into a `Bf16` with round-to-nearest-even.
+fn mem__bf16(x: f32) -> Bf16 {
+    return Bf16{ bits: sys.f32_to_bf16(x) as u16 }
+}
+
+/// Wraps raw bfloat16 bits into a `Bf16`.
+fn mem__bf16_from_bits(bits: u16) -> Bf16 {
+    return Bf16{ bits: bits }
+}
+
+/// Converts raw bfloat16 bits directly to `f32`.
+fn mem__bf16_to_f32(bits: u16) -> f32 {
+    return sys.bf16_to_f32(bits as u64)
+}
+
+/// Converts `f32` directly to raw bfloat16 bits.
+fn mem__f32_to_bf16(x: f32) -> u16 {
+    return sys.f32_to_bf16(x) as u16
+}
+
+/// Reinterprets the IEEE-754 bit pattern of `f32` as `u32`.
+fn mem__f32_to_bits(x: f32) -> u32 {
+    return sys.f32_to_bits(x) as u32
+}
+
+/// Reinterprets a `u32` IEEE-754 bit pattern as `f32`.
+fn mem__f32_from_bits(bits: u32) -> f32 {
+    return sys.f32_from_bits(bits as u64)
+}
+
+/// Bulk-converts raw `f16` bits (`[]u16`) to `[]f32`.
+fn mem__f16_slice_to_f32(src: []u16) -> []f32 {
+    return sys.f16_slice_to_f32(src)
+}
+
+/// Bulk-converts `[]f32` to raw `f16` bits (`[]u16`).
+fn mem__f32_slice_to_f16(src: []f32) -> []u16 {
+    return sys.f32_slice_to_f16(src)
+}
+
+/// Bulk-converts raw `bf16` bits (`[]u16`) to `[]f32`.
+fn mem__bf16_slice_to_f32(src: []u16) -> []f32 {
+    return sys.bf16_slice_to_f32(src)
+}
+
+/// Bulk-converts `[]f32` to raw `bf16` bits (`[]u16`).
+fn mem__f32_slice_to_bf16(src: []f32) -> []u16 {
+    return sys.f32_slice_to_bf16(src)
 }

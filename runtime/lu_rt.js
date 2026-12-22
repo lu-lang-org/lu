@@ -2147,3 +2147,88 @@ function $ui_event(dom, event, e) {
     }, null);
     $kick();
 }
+
+// M44: IEEE-754 f16/bf16 and f32 bit conversions (JS parity for std/mem).
+const $_f32_buf = new ArrayBuffer(4);
+const $_f32_f = new Float32Array($_f32_buf);
+const $_f32_u = new Uint32Array($_f32_buf);
+
+function $f32_to_bits(x) {
+    $_f32_f[0] = x;
+    return $_f32_u[0];
+}
+
+function $f32_from_bits(u) {
+    $_f32_u[0] = u >>> 0;
+    return $_f32_f[0];
+}
+
+function $f16_to_f32(h) {
+    h &= 0xffff;
+    const sign = ((h & 0x8000) << 16) >>> 0;
+    let exp = (h >> 10) & 0x1f;
+    let mant = h & 0x03ff;
+    let out;
+    if (exp === 0) {
+        if (mant === 0) {
+            out = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400) === 0) {
+                mant <<= 1;
+                exp--;
+            }
+            mant &= 0x03ff;
+            out = (sign | (((exp + 112) << 23) >>> 0) | (mant << 13)) >>> 0;
+        }
+    } else if (exp === 31) {
+        out = (sign | 0x7f800000 | (mant << 13) | (mant ? 0x00400000 : 0)) >>> 0;
+    } else {
+        out = (sign | (((exp + 112) << 23) >>> 0) | (mant << 13)) >>> 0;
+    }
+    return $f32_from_bits(out);
+}
+
+function $f32_to_f16(x) {
+    const u = $f32_to_bits(x);
+    const sign = (u >>> 16) & 0x8000;
+    const exp = ((u >>> 23) & 0xff) - 127;
+    const mant = u & 0x007fffff;
+    if (exp === 128) {
+        return mant ? (sign | 0x7e00 | (mant >>> 13)) : (sign | 0x7c00);
+    }
+    let hexp = exp + 15;
+    if (hexp >= 31) return sign | 0x7c00;
+    if (hexp <= 0) {
+        if (hexp < -10) return sign;
+        const full = mant | 0x00800000;
+        const shift = 14 - hexp;
+        const half = 1 << (shift - 1);
+        const rem = full & ((1 << shift) - 1);
+        let res = full >>> shift;
+        if (rem > half || (rem === half && (res & 1))) res++;
+        return sign | res;
+    }
+    const rb = mant & 0x1fff;
+    let hmant = mant >>> 13;
+    if (rb > 0x1000 || (rb === 0x1000 && (hmant & 1))) {
+        hmant++;
+        if (hmant === 0x0400) {
+            hmant = 0;
+            hexp++;
+            if (hexp >= 31) return sign | 0x7c00;
+        }
+    }
+    return sign | (hexp << 10) | hmant;
+}
+
+function $bf16_to_f32(b) {
+    return $f32_from_bits(((b & 0xffff) << 16) >>> 0);
+}
+
+function $f32_to_bf16(x) {
+    const u = $f32_to_bits(x);
+    if ((u & 0x7fffffff) > 0x7f800000) return ((u >>> 16) | 0x0040) & 0xffff;
+    const lsb = (u >>> 16) & 1;
+    return (((u + 0x7fff + lsb) >>> 16) & 0xffff);
+}

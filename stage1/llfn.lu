@@ -1729,12 +1729,25 @@ fn (g: mut LGen) extern_call(e: Expr, callee: str, sig: FnSig, args: []Arg) -> s
     var cstrs: []str = []
     for i in 0..sig.params.len() {
         let pt = sig.params[i].ty.clone()
+        var is_list = false
+        match pt {
+            List(_) => {
+                is_list = true
+            }
+            _ => {}
+        }
         if is_str(pt) {
             let s = g.borrow(args[i].e)
             g.at = e.span.start
             let cs = g.call_rt_val("cstr", "ptr", "ptr {s}")
             arg_parts.push("ptr {cs}")
             cstrs.push(cs)
+        } else if is_list {
+            let lp = g.borrow(args[i].e)
+            g.at = e.span.start
+            let dp = g.gep_list(lp, 0)
+            let data = g.val("load ptr, ptr {dp}")
+            arg_parts.push("ptr {data}")
         } else {
             let v = g.ev(args[i].e)
             arg_parts.push("{ll_ext_ty(pt)} {v}")

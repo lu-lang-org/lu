@@ -1,0 +1,27 @@
+// M44: IEEE-754 f16/bf16 and f32 bit conversions across all 4 backends (C11, LLVM, Wasm, JS).
+import "std/mem"
+
+fn main() {
+    let h1 = mem.f16(1.0)
+    let h2 = mem.f16(-2.5)
+    print("f16_bits: {h1.bits} {h2.bits}")
+    print("f16_vals: {h1.to_f32()} {h2.to_f32()}")
+
+    let b1 = mem.bf16(1.0)
+    let b2 = mem.bf16(-2.5)
+    print("bf16_bits: {b1.bits} {b2.bits}")
+    print("bf16_vals: {b1.to_f32()} {b2.to_f32()}")
+
+    let fbits = mem.f32_to_bits(3.5)
+    let fback = mem.f32_from_bits(fbits)
+    print("f32_bits: {fbits} {fback}")
+
+    let src: []f32 = [0.0, 1.0, -2.5, 4.25]
+    let f16s = mem.f32_slice_to_f16(src)
+    let back16 = mem.f16_slice_to_f32(f16s)
+    print("bulk_f16: {back16[0]} {back16[1]} {back16[2]} {back16[3]}")
+
+    let bf16s = mem.f32_slice_to_bf16(src)
+    let backbf = mem.bf16_slice_to_f32(bf16s)
+    print("bulk_bf16: {backbf[0]} {backbf[1]} {backbf[2]} {backbf[3]}")
+}

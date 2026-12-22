@@ -202,3 +202,78 @@ fn fs__metadata(path: str) -> Metadata! {
 fn fs__link_metadata(path: str) -> Metadata! {
     return Fs__metadata(path, false)
 }
+
+/// A read-only memory-mapped file (`mmap` with `PROT_READ | MAP_PRIVATE`).
+/// Automatically unmapped via `munmap` when dropped.
+struct MappedFile {
+    h: int
+    at: str
+}
+
+/// Maps `path` read-only into virtual memory without copying its contents into heap RAM.
+/// Needs `fs.read`.
+fn fs__mmap_read(path: str) -> MappedFile! {
+    let h = sys.mmap_open(path)?
+    return MappedFile{ h: h, at: path }
+}
+
+/// Size of the mapped file in bytes (`0` once closed).
+fn (m: MappedFile) len() -> int {
+    return sys.mmap_len(m.h)
+}
+
+/// Base virtual memory address of the mapping for zero-copy native/GPU transfers. Needs `ffi`.
+fn (m: MappedFile) addr() -> u64 {
+    return sys.mmap_addr(m.h)
+}
+
+/// Copies `len` bytes starting at `offset` with bounds checking. Needs `fs.read`.
+fn (m: MappedFile) read_bytes_at(offset: int, len: int) -> []byte! {
+    return sys.mmap_slice(m.h, offset, len)
+}
+
+/// Reads an 8-byte little-endian `u64` at `offset` (e.g., safetensors header length). Needs `fs.read`.
+fn (m: MappedFile) read_u64_le(offset: int) -> u64! {
+    let b = sys.mmap_slice(m.h, offset, 8)?
+    var v: u64 = 0
+    var mult: u64 = 1
+    var i = 0
+    for i < 8 {
+        v = v + (b[i] as u64) * mult
+        if i < 7 {
+            mult = mult * 256
+        }
+        i += 1
+    }
+    return v
+}
+
+/// Reads `count` little-endian `f32` values starting at byte `offset`. Needs `fs.read`.
+fn (m: MappedFile) read_f32(offset: int, count: int) -> []f32! {
+    return sys.mmap_read_f32(m.h, offset, count)
+}
+
+/// Decodes `count` little-endian IEEE-754 `f16` values directly into `[]f32`. Needs `fs.read`.
+fn (m: MappedFile) read_f16_as_f32(offset: int, count: int) -> []f32! {
+    return sys.mmap_read_f16_as_f32(m.h, offset, count)
+}
+
+/// Decodes `count` little-endian `bf16` values directly into `[]f32`. Needs `fs.read`.
+fn (m: MappedFile) read_bf16_as_f32(offset: int, count: int) -> []f32! {
+    return sys.mmap_read_bf16_as_f32(m.h, offset, count)
+}
+
+/// Unmaps the file early; idempotent with `drop`.
+fn (m: mut MappedFile) close() {
+    if m.h != 0 {
+        sys.mmap_close(m.h)
+        m.h = 0
+    }
+}
+
+fn (m: mut MappedFile) drop() {
+    if m.h != 0 {
+        sys.mmap_close(m.h)
+        m.h = 0
+    }
+}

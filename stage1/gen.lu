@@ -1047,7 +1047,6 @@ fn (m: mut Mono) gen_facts(program: Program) {
             Fn(f) => {
                 if f.is_gen {
                     items.push(item.clone())
-                    m.gens.set(gen_fn_name(f), f.clone())
                 }
             }
             _ => {}
@@ -1056,7 +1055,17 @@ fn (m: mut Mono) gen_facts(program: Program) {
     if items.is_empty() {
         return
     }
-    m.facts = record_moves(Program{ items: items }, m.info.clone()).moves
+    m.facts = record_moves(Program{ items: items.clone() }, m.info.clone()).moves
+    for item in items {
+        match item {
+            Fn(f) => {
+                var g = f.clone()
+                g.body = m.reached(f.body)
+                m.gens.set(gen_fn_name(f), g)
+            }
+            _ => {}
+        }
+    }
     for id in m.facts.keys() {
         if let site = m.facts.get(id) {
             for p in site.moved {
@@ -1074,6 +1083,61 @@ fn (m: mut Mono) gen_facts(program: Program) {
             }
         }
     }
+}
+
+/// The block without the `yield`s that never run (after a `return`, say). The
+/// ownership pass knows nothing of what they move: it has no site for them.
+fn (m: Mono) reached(b: Block) -> Block {
+    var stmts: []Stmt = []
+    for s in b.stmts {
+        if !stmt_yields(s) {
+            stmts.push(s.clone())
+            continue
+        }
+        match s {
+            Yield(value, span) => {
+                if m.facts.has(-1 - span.start) {
+                    stmts.push(s.clone())
+                }
+            }
+            For(kind, body) => stmts.push(Stmt.For(kind.clone(), m.reached(body)))
+            Expr(e) => stmts.push(Stmt.Expr(m.reached_expr(e)))
+            _ => stmts.push(s.clone())
+        }
+    }
+    return Block{ stmts: stmts, span: b.span }
+}
+
+fn (m: Mono) reached_expr(e: Expr) -> Expr {
+    var out = e.clone()
+    match e.kind {
+        If(binding, cond, then, otherwise) => {
+            var other: ?Else = none
+            if let o = otherwise {
+                other = match o {
+                    Block(b) => Else.Block(m.reached(b))
+                    If(x) => Else.If(m.reached_expr(x))
+                }
+            }
+            out.kind = ExprKind.If(binding, cond.clone(), m.reached(then), other)
+        }
+        Match(scrutinee, arms) => {
+            var kept: []Arm = []
+            for arm in arms {
+                let body = match arm.body {
+                    Expr(x) => ArmBody.Expr(m.reached_expr(x))
+                    Block(b) => ArmBody.Block(m.reached(b))
+                }
+                kept.push(Arm{ pattern: arm.pattern.clone(), body: body })
+            }
+            out.kind = ExprKind.Match(scrutinee.clone(), kept)
+        }
+        TryCatch(body, binding, handler) => {
+            out.kind = ExprKind.TryCatch(m.reached(body), binding, handler.clone())
+        }
+        _ => {}
+    }
+    return out
 }
 
 fn (m: mut Mono) gen_refuse(message: str, span: Span, help: str) {
@@ -2666,6 +2730,12 @@ fn (m: mut Mono) gen_instance(name: str, args: []Ty) {
         return
     }
     m.requested.set(key, true)
+    // An error that only this instantiation has is in one of its methods.
+    if let at = m.origins.get(mangle_name(name, args)) {
+        for method in ["next", "gen__step", "drop"] {
+            m.note_origin("{type_name}.{method}", at.label, Span{ start: at.at, end: at.at })
+        }
+    }
     if let f = m.gens.get(name) {
         if let sig = m.info.fns.get(name) {
             m.gen_write(f, sig, type_name, name, args)

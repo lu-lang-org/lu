@@ -1,0 +1,11 @@
+// error: `Slot` is an opaque handle of the standard library
+import "std/mem"
+
+struct Wire {
+    slots: []Slot
+}
+
+fn main() -> ! {
+    let w = from_json[Wire]("\{\"slots\":[]\}")?
+    print(w.slots.len())
+}

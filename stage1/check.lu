@@ -4469,6 +4469,20 @@ fn (c: Checker) deep_untrusted(t: Ty, visiting: mut []str) -> bool {
     }
 }
 
+/// Whether the struct is an opaque handle of the standard library, which only
+/// the library makes and looks into: it has a field named `opaque__...`, a name
+/// that user code cannot declare. No literal, no field access, no JSON form.
+fn (c: Checker) is_opaque(name: str) -> bool {
+    if let info = c.info.structs.get(name) {
+        for f in info.fields {
+            if f.name.starts_with("opaque__") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// Why a type has no JSON form, if it has none.
 fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
     return match t {
@@ -4502,6 +4516,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
             }
         }
         Struct(name, args) => {
+            if c.is_opaque(name) {
+                return "`{name}` is an opaque handle of the standard library, which cannot be written or read as JSON"
+            }
             var seen = false
             for v in visiting {
                 if same(v, t) {
@@ -4651,8 +4668,8 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
     }
     match base_ty {
         Struct(name, args) => {
-            if field.starts_with("mem__") && field_span.start < c.std_from {
-                c.error_help("the fields of a `{name}` handle are private to `std/mem`", field_span, "keep the handle as `alloc` gave it; `index()` is its position")
+            if field.starts_with("opaque__") && field_span.start < c.std_from {
+                c.error_help("the fields of the handle `{name}` are private to the standard library", field_span, "keep the handle as it was given, and use its methods")
                 return Ty.Bad
             }
             if let t = c.info.field_of(base_ty, field) {
@@ -6211,17 +6228,13 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
         return Ty.Bad
     }
     var info = c.info.structs.get(name) ?? StructInfo{}
-    // The `Slot` of `std/mem`: a handle means something only as `alloc` made it.
-    if name == "Slot" && span.start < c.std_from {
-        for f in info.fields {
-            if f.name == "mem__gen" {
-                c.error_help("a `Slot` cannot be written as a literal", span, "`alloc` of an `Arena` or a `Pool` makes one")
-                for given in fields {
-                    c.check_value(given.value, none)
-                }
-                return Ty.Bad
-            }
+    // An opaque handle means something only as the standard library made it.
+    if c.is_opaque(name) && span.start < c.std_from {
+        c.error_help("a `{name}` cannot be written as a literal", span, "it is an opaque handle: the standard library function that owns it makes one (`alloc`, for a `Slot`)")
+        for given in fields {
+            c.check_value(given.value, none)
         }
+        return Ty.Bad
     }
     if info.params.len() == 0 && type_args.len() > 0 {
         c.error_help("`{name}` is not generic", span, "write `{name}\{ ... \}`")

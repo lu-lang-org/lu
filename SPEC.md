@@ -2432,7 +2432,7 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 
 ### Allocators
 
-`std/mem` has `Arena[T]` (`mem.arena()`), `Pool[T]` (`mem.pool()`) and `ByteArena` (`mem.byte_arena(cap)`). `alloc` of an arena or a pool moves the value in and gives a `Slot`, a copy type. A `Slot` names that one allocation: after the value is gone (`reset`, `free`, `take`), and on any other arena or pool, it gives `none` or `false`, and no later allocation gets an equal one. A clone of an arena or pool has its own copies of the values, and the handles made before the clone work on both; those made afterwards work only where they were made. Only `alloc` makes a `Slot`: writing one as a literal, or reading or writing its fields, is a compile error; `slot.index()` is the position of the value.
+`std/mem` has `Arena[T]` (`mem.arena()`), `Pool[T]` (`mem.pool()`) and `ByteArena` (`mem.byte_arena(cap)`). `alloc` of an arena or a pool moves the value in and gives a `Slot`, a copy type. A `Slot` names that one allocation: after the value is gone (`reset`, `free`, `take`), and on any other arena or pool, it gives `none` or `false`, and no later allocation gets an equal one. A clone of an arena or pool has its own copies of the values, and the handles made before the clone work on both; those made afterwards work only where they were made. Only `alloc` makes a `Slot`. It is an opaque handle: writing one as a literal, reading or writing its fields, and writing or reading it as JSON (also inside another type, as a tool's parameter, a step's result or an agent's answer) are compile errors; `slot.index()` is the position of the value.
 
 | Method | On | |
 |---|---|---|

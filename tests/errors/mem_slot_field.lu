@@ -1,9 +1,9 @@
-// error: the fields of a `Slot` handle are private to `std/mem`
+// error: the fields of the handle `Slot` are private to the standard library
 import "std/mem"
 
 fn main() {
     var p: Pool[str] = mem.pool()
     var s = p.alloc("x")
-    s.mem__gen = 7
+    s.opaque__gen = 7
     print(p.free(s))
 }

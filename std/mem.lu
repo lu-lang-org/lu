@@ -10,18 +10,20 @@
 // free), so that `take` can move it out and `with` can lend it without a copy.
 import "std/sys"
 
-/// A handle to one value of an `Arena[T]` or a `Pool[T]`. Only `alloc` makes one.
+/// A handle to one value of an `Arena[T]` or a `Pool[T]`. Only `alloc` makes one:
+/// the `opaque__` names of its fields tell the compiler so (no literal, no field
+/// access and no JSON form in user code).
 copy struct Slot {
     /// Which arena or pool it belongs to (its clones have the same one).
-    mem__owner: str
-    mem__index: int
+    opaque__owner: str
+    opaque__index: int
     /// Which allocation of that owner it is: a number that is never used again.
-    mem__gen: int
+    opaque__gen: int
 }
 
 /// The position the value has in its arena or pool.
 fn (s: Slot) index() -> int {
-    return s.mem__index
+    return s.opaque__index
 }
 
 /// A typed generational bump arena: O(1) allocation, O(1) lookup, and a bulk
@@ -53,12 +55,12 @@ fn (a: mut Arena[T]) alloc(value: own T) -> Slot {
     }
     a.cells[idx].push(value)
     a.gens[idx] = gen
-    return Slot{ mem__owner: a.owner, mem__index: idx, mem__gen: gen }
+    return Slot{ opaque__owner: a.owner, opaque__index: idx, opaque__gen: gen }
 }
 
 fn (a: Arena[T]) mem__live(slot: Slot) -> bool {
-    let i = slot.mem__index
-    return slot.mem__owner == a.owner && i >= 0 && i < a.count && a.gens[i] == slot.mem__gen
+    let i = slot.opaque__index
+    return slot.opaque__owner == a.owner && i >= 0 && i < a.count && a.gens[i] == slot.opaque__gen
 }
 
 /// Calls `f` with the value at `slot`, borrowed (no copy), and returns its result,
@@ -67,7 +69,7 @@ fn (a: Arena[T]) with[U](slot: Slot, f: fn(T) -> U) -> ?U {
     if !a.mem__live(slot) {
         return none
     }
-    return f(a.cells[slot.mem__index][0])
+    return f(a.cells[slot.opaque__index][0])
 }
 
 /// Returns a clone of the value at `slot` (the arena keeps its own, so a `drop`
@@ -76,7 +78,7 @@ fn (a: Arena[T]) cloned(slot: Slot) -> ?T {
     if !a.mem__live(slot) {
         return none
     }
-    return a.cells[slot.mem__index][0].clone()
+    return a.cells[slot.opaque__index][0].clone()
 }
 
 /// Replaces the value at `slot`, dropping the old one; `false` (and `value` is
@@ -85,7 +87,7 @@ fn (a: mut Arena[T]) set(slot: Slot, value: own T) -> bool {
     if !a.mem__live(slot) {
         return false
     }
-    a.cells[slot.mem__index][0] = value
+    a.cells[slot.opaque__index][0] = value
     return true
 }
 
@@ -133,13 +135,13 @@ fn (p: mut Pool[T]) alloc(value: own T) -> Slot {
     }
     p.cells[idx].push(value)
     p.gens[idx] = gen
-    return Slot{ mem__owner: p.owner, mem__index: idx, mem__gen: gen }
+    return Slot{ opaque__owner: p.owner, opaque__index: idx, opaque__gen: gen }
 }
 
 /// Whether `slot` names a value this pool holds now. A free slot never does.
 fn (p: Pool[T]) mem__live(slot: Slot) -> bool {
-    let i = slot.mem__index
-    return slot.mem__owner == p.owner && i >= 0 && i < p.cells.len() && p.gens[i] == slot.mem__gen && !p.cells[i].is_empty()
+    let i = slot.opaque__index
+    return slot.opaque__owner == p.owner && i >= 0 && i < p.cells.len() && p.gens[i] == slot.opaque__gen && !p.cells[i].is_empty()
 }
 
 /// Calls `f` with the value at `slot`, borrowed (no copy), and returns its result,
@@ -148,7 +150,7 @@ fn (p: Pool[T]) with[U](slot: Slot, f: fn(T) -> U) -> ?U {
     if !p.mem__live(slot) {
         return none
     }
-    return f(p.cells[slot.mem__index][0])
+    return f(p.cells[slot.opaque__index][0])
 }
 
 /// Returns a clone of the value at `slot` (the pool keeps its own, so a `drop`
@@ -157,7 +159,7 @@ fn (p: Pool[T]) cloned(slot: Slot) -> ?T {
     if !p.mem__live(slot) {
         return none
     }
-    return p.cells[slot.mem__index][0].clone()
+    return p.cells[slot.opaque__index][0].clone()
 }
 
 /// Frees `slot` and moves its value out to the caller; `none` if the slot was
@@ -166,9 +168,9 @@ fn (p: mut Pool[T]) take(slot: Slot) -> ?T {
     if !p.mem__live(slot) {
         return none
     }
-    p.free_list.push(slot.mem__index)
+    p.free_list.push(slot.opaque__index)
     p.live_count -= 1
-    return p.cells[slot.mem__index].pop()
+    return p.cells[slot.opaque__index].pop()
 }
 
 /// Frees `slot` and drops its value; `false` if the slot was already freed or is

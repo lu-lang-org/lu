@@ -1208,6 +1208,25 @@ fn wasm_target_files_are_checked() {
     let _ = std::fs::remove_dir_all(&native_only);
 }
 
+/// `lu bench` builds in a private directory of `TMPDIR` and removes it, so two
+/// runs never share a file.
+#[test]
+fn bench_uses_a_private_directory() {
+    let dir = scratch("lu-bench");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    std::fs::write(dir.join("b.lu"), "fn bench_add() {\n    let x = 1 + 1\n}\n").unwrap();
+    let start = || {
+        Command::new(lu()).args(["bench", "b.lu"]).current_dir(&dir).env("TMPDIR", &tmp).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+    };
+    for run in [start(), start()] {
+        let out = run.wait_with_output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("bench_add "), "{:?}\n{}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+    }
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "`lu bench` left files in TMPDIR");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The compiler as WebAssembly (M14): `lu build --wasm stage1` makes `lu.wasm`,
 /// and under wasmtime (and under Node's WASI, when both are installed) its
 /// `emit-c stage1` prints the seed byte for byte. That is the fixed point
@@ -1252,6 +1271,10 @@ fn wasm_compiler_reproduces_the_seed() {
         let refused = common::wasm_command(runner, &wasm).args(["build", "stage1"]).current_dir(repo()).output().unwrap();
         if refused.status.success() || !String::from_utf8_lossy(&refused.stderr).contains("`lu build` is not available in WebAssembly") {
             failures.push(format!("{runner}: `build` in lu.wasm: {:?}\n{}", refused.status.code(), String::from_utf8_lossy(&refused.stderr)));
+        }
+        let bench = common::wasm_command(runner, &wasm).args(["bench", "tests/fixtures/bench_one.lu"]).current_dir(repo()).output().unwrap();
+        if bench.status.success() || !String::from_utf8_lossy(&bench.stderr).contains("`lu bench` is not available in WebAssembly") {
+            failures.push(format!("{runner}: `bench` in lu.wasm: {:?}\n{}", bench.status.code(), String::from_utf8_lossy(&bench.stderr)));
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

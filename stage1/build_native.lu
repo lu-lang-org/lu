@@ -686,6 +686,35 @@ fn is_clang(cc: str) -> bool {
     return code == 0
 }
 
+/// `git`, for `lu pkg`: its exit code.
+fn run_git(args: []str) -> int! {
+    return os.run("git", args)
+}
+
+/// Builds the program of `lu bench` in a private directory, runs it and gives
+/// its exit code.
+fn run_bench(runner: str) -> int! {
+    let work = make_work_dir()?
+    let code = bench_in(work, runner) or err {
+        remove_dir(work)
+        return error(err.message())
+    }
+    remove_dir(work)
+    return code
+}
+
+fn bench_in(work: str, runner: str) -> int! {
+    let source = "{work}/bench.lu"
+    fs.write_file(source, runner)?
+    let c = compile_to_c(source, false)?
+    let exe = "{work}/bench"
+    if !build_binary(c, work, exe)? {
+        remove_dir(work)
+        os.exit(1)
+    }
+    return os.run(exe, [])
+}
+
 /// A new private directory in the temporary directory (`TMPDIR`, or `/tmp`).
 /// `mkdir` without `-p` fails if the name is taken, so a name is never shared.
 fn make_work_dir() -> str! {

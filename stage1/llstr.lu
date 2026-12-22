@@ -119,7 +119,7 @@ fn (g: mut LGen) module_call(e: Expr, receiver: Expr, name: str, args: []Arg) ->
         return out
     }
     // The natives of M25 (`std/fs`) that are not above go the way of the `sys` ones.
-    if module == "sys" || module == "fs" || key == "http.get" || key == "http.post" {
+    if module == "sys" || module == "fs" || key == "http.get" || key == "http.post" || key == "time.parse_iso" {
         return g.sys_call(e, key, name, sig, modes, tys, exprs)
     }
     g.fail("`{key}`")

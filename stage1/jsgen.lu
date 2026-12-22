@@ -2349,7 +2349,7 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
         return "new Date(Number({v[0]})).toISOString()"
     }
     if key == "time.parse_iso" {
-        return "(() => \{ const t = Date.parse({v[0]}); return Number.isNaN(t) ? \{ ok: false, err: \"invalid ISO-8601 timestamp\" \} : \{ ok: true, value: BigInt(t) \}; \})()"
+        return "(() => \{ const t = Date.parse({v[0]}); return Number.isNaN(t) ? $fail($error(\"invalid ISO-8601 timestamp\")) : $ok(BigInt(t)); \})()"
     }
     if key == "os.args" {
         return "$args()"
@@ -2466,13 +2466,13 @@ fn (g: mut JsGen) module_call(e: Expr, module: str, name: str, v: []str, site: s
     if key == "sys.math_ceil" { return "Math.ceil({v[0]})" }
     if key == "sys.math_round" { return "Math.round({v[0]})" }
     if key == "sys.regex_is_match" {
-        return "(() => \{ try \{ return \{ ok: true, value: new RegExp({v[0]}).test({v[1]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+        return "(() => \{ try \{ return $ok(new RegExp({v[0]}).test({v[1]})); \} catch (e) \{ return $fail($error(String(e))); \} \})()"
     }
     if key == "sys.regex_find" {
-        return "(() => \{ try \{ const m = {v[1]}.match(new RegExp({v[0]})); return \{ ok: true, value: m ? m[0] : null \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+        return "(() => \{ try \{ const m = {v[1]}.match(new RegExp({v[0]})); return $ok(m ? m[0] : null); \} catch (e) \{ return $fail($error(String(e))); \} \})()"
     }
     if key == "sys.regex_replace_all" {
-        return "(() => \{ try \{ return \{ ok: true, value: {v[1]}.replace(new RegExp({v[0]}, \"g\"), {v[2]}) \}; \} catch (e) \{ return \{ ok: false, err: String(e) \}; \} \})()"
+        return "(() => \{ try \{ return $ok({v[1]}.replace(new RegExp({v[0]}, \"g\"), {v[2]})); \} catch (e) \{ return $fail($error(String(e))); \} \})()"
     }
     if key == "sys.task_cancelled" {
         return "$cancelled()"

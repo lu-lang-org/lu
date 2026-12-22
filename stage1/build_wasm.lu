@@ -1,4 +1,4 @@
-// `lu build`, `lu run`, and `lu test` in the compiler as a WebAssembly program
+// `lu build`, `lu run`, `lu test`, and what else starts a process, in the compiler as a WebAssembly program
 // (`lu build --wasm stage1`): they start the C compiler and the program, and a
 // WebAssembly module cannot start a process. The real ones are in
 // `build_native.lu`; of the two files, the build picks the one for its target.
@@ -16,6 +16,16 @@ fn test_command(args: []str) -> ! {
 /// `lu run ...`, which needs a process.
 fn run_command(args: []str) -> ! {
     return error("`lu run` is not available in WebAssembly: it starts the C compiler")
+}
+
+/// The C compiler and the program of `lu bench`, which need processes.
+fn run_bench(runner: str) -> int! {
+    return error("`lu bench` is not available in WebAssembly: it needs a native build")
+}
+
+/// `git`, for `lu pkg`, which needs a process.
+fn run_git(args: []str) -> int! {
+    return error("`lu pkg` cannot fetch from git in WebAssembly: it needs a native build")
 }
 
 fn stdin_read_bytes(n: int) -> str {

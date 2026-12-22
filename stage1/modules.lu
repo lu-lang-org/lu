@@ -918,10 +918,10 @@ fn pkg_command(args: []str) -> ! {
                     }
                     git_args.push(url)
                     git_args.push(dest)
-                    let code = os.run("git", git_args)?
+                    let code = run_git(git_args)?
                     if code != 0 {
                         // Retry default branch if tag/branch name differed from semver.
-                        let code2 = os.run("git", ["clone", "--depth", "1", url, dest])?
+                        let code2 = run_git(["clone", "--depth", "1", url, dest])?
                         if code2 != 0 {
                             return error("failed to clone `{dep.name}` from {url} (exit {code2})")
                         }

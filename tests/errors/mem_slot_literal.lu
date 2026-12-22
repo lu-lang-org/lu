@@ -1,0 +1,9 @@
+// error: a `Slot` cannot be written as a literal
+import "std/mem"
+
+fn main() {
+    var p: Pool[str] = mem.pool()
+    let s = p.alloc("x")
+    let forged = Slot{}
+    print(p.free(forged))
+}

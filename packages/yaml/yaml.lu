@@ -1,0 +1,54 @@
+// packages/yaml: pure-Lu YAML configuration parser (nested indentation, comments, quoted scalars).
+
+fn indent_of(line: str) -> int {
+    var n = 0
+    for i in 0..line.len() {
+        if line.byte(i) == 32 {
+            n += 1
+        } else {
+            break
+        }
+    }
+    return n
+}
+
+fn unquote_scalar(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && ((t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'"))) {
+        return t.slice(1, t.len() - 1)
+    }
+    return t
+}
+
+/// Parses indentation-nested YAML mappings into dotted keys (`server:\n  port: 8080` -> `{"server.port": "8080"}`).
+pub fn parse(text: str) -> map[str]str {
+    var out: map[str]str = {}
+    var keys: []str = []
+    var indents: []int = []
+    for raw in text.split("\n") {
+        let trimmed = raw.trim()
+        if trimmed == "" || trimmed.starts_with("#") {
+            continue
+        }
+        let ind = indent_of(raw)
+        for indents.len() > 0 && indents[indents.len() - 1] >= ind {
+            let _ = indents.pop()
+            let _ = keys.pop()
+        }
+        if let col = trimmed.find(":") {
+            let k = trimmed.slice(0, col).trim()
+            let rest = trimmed.slice(col + 1, trimmed.len()).trim()
+            var prefix = ""
+            for pk in keys {
+                prefix += "{pk}."
+            }
+            if rest == "" {
+                keys.push(k)
+                indents.push(ind)
+            } else {
+                out.set(prefix + k, unquote_scalar(rest))
+            }
+        }
+    }
+    return out
+}

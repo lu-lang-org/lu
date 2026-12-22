@@ -139,3 +139,40 @@ fn crypto__uuid_v7() -> str {
 fn crypto__aws_sigv4_sign(secret: str, date8: str, region: str, service: str, string_to_sign: str) -> str {
     return sys.aws_sigv4_sign(secret, date8, region, service, string_to_sign)
 }
+
+/// Authenticated AES-256-GCM encryption. `key_hex` is 64 hex chars (32 bytes).
+/// Returns Base64(12-byte random IV || ciphertext || 16-byte auth tag).
+fn crypto__aes_gcm_encrypt(key_hex: str, plaintext: str) -> str! {
+    return sys.aes_gcm_encrypt(key_hex, plaintext)
+}
+
+/// Authenticated AES-256-GCM decryption. Fails if the key or tag is invalid.
+fn crypto__aes_gcm_decrypt(key_hex: str, ciphertext_b64: str) -> str! {
+    return sys.aes_gcm_decrypt(key_hex, ciphertext_b64)
+}
+
+/// An Ed25519 asymmetric keypair (32-byte raw private & public keys encoded as 64-char hex).
+struct Ed25519KeyPair {
+    private_hex: str
+    public_hex: str
+}
+
+/// Generates a fresh Ed25519 signing keypair.
+fn crypto__ed25519_keypair() -> Ed25519KeyPair! {
+    let raw = sys.ed25519_keypair()?
+    let parts = raw.split(":")
+    if parts.len() != 2 {
+        return error("crypto: invalid Ed25519 keypair format")
+    }
+    return Ed25519KeyPair{ private_hex: parts[0], public_hex: parts[1] }
+}
+
+/// Signs `message` with a 64-char hex Ed25519 private key, returning a 128-char hex signature.
+fn crypto__ed25519_sign(private_hex: str, message: str) -> str! {
+    return sys.ed25519_sign(private_hex, message)
+}
+
+/// Verifies a 128-char hex Ed25519 signature against `message` and `public_hex`.
+fn crypto__ed25519_verify(public_hex: str, message: str, signature_hex: str) -> bool! {
+    return sys.ed25519_verify(public_hex, message, signature_hex)
+}

@@ -1,0 +1,104 @@
+// A cast that has no result panics with the same message on every backend: a
+// float that does not fit the integer type, and an integer that is not a code
+// point. Each runs in a task, and `join` gives the message back.
+fn f(x: f64) -> f64 {
+    return x
+}
+
+fn g(x: f32) -> f32 {
+    return x
+}
+
+fn n(x: int) -> int {
+    return x
+}
+
+fn show(name: str, r: int!) {
+    let v = r or err {
+        // The file name in "(at file:line)" depends on how the program was run.
+        let parts = err.message().split(" (at ")
+        print("{name}: {parts[0]}")
+        return
+    }
+    print("{name}: ok {v}")
+}
+
+fn main() {
+    let a = spawn {
+        let zero = f(0.0)
+        return (zero / zero) as int
+    }
+    show("nan", a.join())
+    let c = spawn {
+        return (f(1.0) / f(0.0)) as int
+    }
+    show("inf", c.join())
+    let d = spawn {
+        return f(1e30) as int
+    }
+    show("1e30", d.join())
+    let e = spawn {
+        return (f(128.0) as i8) as int
+    }
+    show("i8 high", e.join())
+    let h = spawn {
+        return (f(-129.0) as i8) as int
+    }
+    show("i8 low", h.join())
+    let i = spawn {
+        return (f(256.0) as u8) as int
+    }
+    show("u8 high", i.join())
+    let j = spawn {
+        return (f(-1.0) as u8) as int
+    }
+    show("u8 low", j.join())
+    let k = spawn {
+        return (f(32768.0) as i16) as int
+    }
+    show("i16", k.join())
+    let l = spawn {
+        return (f(65536.0) as u16) as int
+    }
+    show("u16", l.join())
+    let m = spawn {
+        return (f(2147483648.0) as i32) as int
+    }
+    show("i32", m.join())
+    let o = spawn {
+        return (f(4294967296.0) as u32) as int
+    }
+    show("u32", o.join())
+    let p = spawn {
+        return (f(-1.0) as uint) as int
+    }
+    show("uint", p.join())
+    let q = spawn {
+        return (g(2147483648.0) as i32) as int
+    }
+    show("f32 as i32", q.join())
+    let r = spawn {
+        return (n(55296) as rune) as int
+    }
+    show("surrogate", r.join())
+    let s = spawn {
+        return (n(1114112) as rune) as int
+    }
+    show("too high", s.join())
+    let t = spawn {
+        return (n(-1) as rune) as int
+    }
+    show("negative", t.join())
+    let u = spawn {
+        let big = n(4294967361)
+        return (big as rune) as int
+    }
+    show("2^32 + 65", u.join())
+    // The first operand that panics is the leftmost one.
+    let xs = [1, 2, 3]
+    let v = spawn {
+        return (f(1e30) as int) + n(9223372036854) * n(9223372036854)
+    }
+    show("order", v.join())
+    print("{xs.len()}")
+}

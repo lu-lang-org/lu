@@ -1,0 +1,11 @@
+// error: `f` may read the environment, but its `uses` clause does not allow it
+import "std/os"
+gen fn g() -> int {
+    defer { print(os.env("HOME") ?? "") }
+    yield 1
+}
+// It only drops the generator, which can run the `defer`.
+fn f(keep: bool) uses fs.read("data") {
+    let it = g()
+}
+fn main() {}

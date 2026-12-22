@@ -917,7 +917,10 @@ fn (g: mut LGen) raw(e: Expr) -> str {
         Cast(value, ty) => {
             let v = g.ev(value)
             g.at = e.span.start
-            return g.ll_cast(v, untrusted_inner(g.ety(value)), untrusted_inner(g.ety(e)))
+            let src = untrusted_inner(g.ety(value))
+            let dst = untrusted_inner(g.ety(e))
+            g.check_cast(v, src, dst, e.span.start)
+            return g.ll_cast(v, src, dst)
         }
         Duration(ms) => {
             return "{ms}"
@@ -1413,6 +1416,67 @@ fn ll_float_lit(text: str) -> str {
         return "{text.slice(0, idx)}.0{text.slice(idx, text.len())}"
     }
     return "{text}.0"
+}
+
+/// The checks of the casts that can fail, with the messages of the C runtime
+/// (`lu_ftoi_*` and `lu_to_rune`).
+fn (g: mut LGen) check_cast(v: str, src: Ty, dst: Ty, offset: int) {
+    let site = site_of(position(g.lt, offset))
+    if is_float(src) && is_any_int(dst) {
+        var x = v
+        if is_f32(src) {
+            x = g.val("fpext float {v} to double")
+        }
+        let above = g.val("fcmp {ftoi_above(dst)} double {x}, {ftoi_low(dst)}")
+        let below = g.val("fcmp olt double {x}, {ftoi_high(dst)}")
+        let fits_in = g.val("and i1 {above}, {below}")
+        let bad = g.val("xor i1 {fits_in}, true")
+        g.guard(bad, "cast of NaN, infinity or an out-of-range value to `{show(dst)}`", site)
+    }
+    if is_any_int(src) && is_rune(dst) {
+        // Widened to 64 bits: a negative value becomes a huge unsigned one.
+        var x = v
+        if int_bits(src) < 64 {
+            let widen = if is_signed_int(src) { "sext" } else { "zext" }
+            x = g.val("{widen} {ll_scalar(src)} {v} to i64")
+        }
+        let large = g.val("icmp ugt i64 {x}, 1114111")
+        let offset = g.val("sub i64 {x}, 55296")
+        let surrogate = g.val("icmp ult i64 {offset}, 2048")
+        let bad = g.val("or i1 {large}, {surrogate}")
+        g.guard(bad, "as rune: not a Unicode code point", site)
+    }
+}
+
+/// The comparison with `ftoi_low` that a float in range passes: the 64-bit
+/// signed types compare with their minimum, since the number below it is not
+/// a double.
+fn ftoi_above(t: Ty) -> str {
+    return if is_signed_int(t) && int_bits(t) == 64 { "oge" } else { "ogt" }
+}
+
+fn ftoi_low(t: Ty) -> str {
+    return match t {
+        I8 => "-129.0"
+        I16 => "-32769.0"
+        I32 => "-2147483649.0"
+        Int => "-9223372036854775808.0"
+        _ => "-1.0"
+    }
+}
+
+/// The first number above the range of the integer type `t`.
+fn ftoi_high(t: Ty) -> str {
+    return match t {
+        I8 => "128.0"
+        I16 => "32768.0"
+        I32 => "2147483648.0"
+        Int => "9223372036854775808.0"
+        U8 => "256.0"
+        U16 => "65536.0"
+        U32 => "4294967296.0"
+        _ => "18446744073709551616.0"
+    }
 }
 
 fn (g: mut LGen) ll_cast(v: str, src: Ty, dst: Ty) -> str {

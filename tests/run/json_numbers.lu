@@ -1,0 +1,32 @@
+// What a JSON integer field refuses, with the same message on every backend.
+struct S {
+    a: ?u8
+    b: ?i8
+    c: ?uint
+    d: ?int
+}
+
+fn show(s: str) {
+    let v = from_json[S](s) or e {
+        print(e.message())
+        return
+    }
+    print("ok {v.a ?? 0} {v.b ?? 0} {v.c ?? 0} {v.d ?? 0}")
+}
+
+fn main() {
+    show("\{\"a\": 255, \"b\": -128, \"c\": 3.0, \"d\": -7.0\}")
+    show("\{\"a\": 1.5\}")
+    show("\{\"b\": 1.5\}")
+    show("\{\"c\": 1.5\}")
+    show("\{\"d\": 1.5\}")
+    show("\{\"a\": 1e2\}")
+    show("\{\"c\": 2E3\}")
+    show("\{\"a\": 256\}")
+    show("\{\"a\": -1\}")
+    show("\{\"b\": -129\}")
+    show("\{\"b\": 128\}")
+    show("\{\"c\": -1\}")
+    show("\{\"a\": true\}")
+    show("\{\"d\": \"1\"\}")
+}

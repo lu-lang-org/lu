@@ -1,0 +1,100 @@
+// A `yield` that never runs, after a `return`, a `break`, a `continue`, a
+// `panic` or an endless loop, moves nothing: what it names is dropped as usual.
+import "std/iter"
+
+struct D {
+    n: int
+}
+
+fn (d: mut D) drop() {
+    print("drop {d.n}")
+}
+
+gen fn at_once(d: own D) -> D {
+    return
+    yield d
+}
+
+gen fn after_break(d: own D) -> D {
+    for {
+        yield D{ n: 1 }
+        break
+        yield d
+    }
+    let e = D{ n: 2 }
+    if e.n == 2 {
+        return
+        yield d
+    }
+    yield e
+}
+
+gen fn after_continue(d: own D) -> D {
+    for i in 0..3 {
+        if i < 2 {
+            yield D{ n: i + 10 }
+            continue
+            yield d
+        }
+        panic("stop")
+        yield d
+    }
+}
+
+gen fn in_blocks(o: own ?D) -> D {
+    if let d = o {
+        for {
+            defer { print("defer") }
+            return
+            yield d
+        }
+        yield d
+    } else {
+        yield D{ n: 5 }
+        return
+    }
+    yield D{ n: 6 }
+}
+
+gen fn in_arms(k: int, d: own D) -> D {
+    match k {
+        0 => {
+            return
+            yield d
+        }
+        _ => {
+            yield d
+            return
+            for {
+                yield D{ n: 9 }
+            }
+        }
+    }
+    yield D{ n: 8 }
+}
+
+gen fn in_try(d: own D) -> D {
+    try {
+        return
+        yield d
+    } catch _ {}
+    yield d
+}
+
+fn show(name: str, items: own Iter[D]) {
+    for x in own items {
+        print("{name} {x.n}")
+    }
+}
+
+fn main() {
+    show("at_once", at_once(D{ n: 100 }))
+    show("after_break", after_break(D{ n: 200 }))
+    show("in_blocks", in_blocks(D{ n: 300 }))
+    show("in_blocks", in_blocks(none))
+    show("in_arms", in_arms(0, D{ n: 400 }))
+    show("in_arms", in_arms(1, D{ n: 401 }))
+    show("in_try", in_try(D{ n: 500 }))
+    let t = spawn show("after_continue", after_continue(D{ n: 600 }))
+    t.join() or _ { print("panicked") }
+}

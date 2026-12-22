@@ -1,10 +1,16 @@
 // js: no, serves HTTP
 // wasm: no, serves HTTP
+// env: PORT=$PORT
 // A server that serves five connections and ends: it waits for them, closes
 // its listener and returns, so the program ends with nothing left alive
 // (tests/memory.rs checks that). The client polls until the server listens.
 import "std/http"
+import "std/os"
 import "std/time"
+
+fn host() -> str {
+    return "127.0.0.1:{os.env("PORT") ?? "18936"}"
+}
 
 struct Hello {
     greeting: str
@@ -49,13 +55,13 @@ fn first(url: str) -> str {
 
 fn main() -> ! {
     let server = spawn {
-        http.serve_n("127.0.0.1:18936", 5, handle) or err { print("serve failed: {err.message()}") }
+        http.serve_n(host(), 5, handle) or err { print("serve failed: {err.message()}") }
     }
-    print(first("http://127.0.0.1:18936/hello?name=Ana"))
-    print(http.get("http://127.0.0.1:18936/json", [])?)
-    print(http.post("http://127.0.0.1:18936/echo", ["content-type: text/plain"], "lu")?)
-    print(http.get("http://127.0.0.1:18936/missing", []) or err { err.message() })
-    print(http.get("http://127.0.0.1:18936/events", [])?)
+    print(first("http://{host()}/hello?name=Ana"))
+    print(http.get("http://{host()}/json", [])?)
+    print(http.post("http://{host()}/echo", ["content-type: text/plain"], "lu")?)
+    print(http.get("http://{host()}/missing", []) or err { err.message().split(host()).join("HOST") })
+    print(http.get("http://{host()}/events", [])?)
     server.wait()
     print("server ended")
 }

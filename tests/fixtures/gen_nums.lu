@@ -1,0 +1,22 @@
+// The module `tests/run/gen_module.lu` imports.
+
+struct Step {
+    by: int
+}
+
+pub gen fn nums(n: int) -> int {
+    let step = Step{ by: twice(1) }
+    for i in 0..n {
+        yield i * step.by
+    }
+}
+
+pub gen fn each[T](xs: own []T) -> T {
+    for x in own xs {
+        yield x
+    }
+}
+
+fn twice(n: int) -> int {
+    return n * 2
+}

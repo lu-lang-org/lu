@@ -1,0 +1,108 @@
+// `Agent.approval_timeout` (SPEC §10, "Human in the loop"): a negative one is
+// refused, 0 is no timeout, each agent that shares an `Approvals` has its own,
+// the earlier of it and a budget's time wins, a cancelled ask stops waiting, and
+// an answer that races the timeout either runs the tool or is refused.
+import "std/ai"
+import "std/ai/mock"
+import "std/time"
+
+/// Deploys.
+fn deploy(
+    /// Target environment.
+    env: str,
+) -> str {
+    return "deployed {env}"
+}
+
+fn agent(hub: Approvals, patience: Duration) -> Agent[str] {
+    return Agent{
+        model: mock.model([mock.tool_call("deploy", "\{\"env\": \"prod\"\}"), mock.text("done")]),
+        instructions: "deploy",
+        tools: [ai.tool(deploy).needs_approval()],
+        approvals: hub,
+        approval_timeout: patience,
+    }
+}
+
+/// What the model was told of the call.
+fn result(events: chan[Event]) -> str {
+    var told = ""
+    for e in events {
+        if e.kind == "tool_result" || e.kind == "error" {
+            print("{e.kind}: {e.text}")
+            told = e.kind
+        }
+    }
+    return told
+}
+
+fn main() -> ! {
+    let negative = agent(ai.approvals(), 1ms - 5ms).ask("go") or err { err.message() }
+    print(negative)
+
+    // 0 is no timeout: the answer comes when the person gives it.
+    let hub = ai.approvals()
+    let patient = agent(hub, 0ms).stream("go")
+    if let call = <-hub.requests {
+        time.sleep(20)
+        print("decided: {hub.decide(call.id, true)}")
+    }
+    result(patient)
+
+    // Two deadlines on one `Approvals`: the short one ends alone.
+    let shared = ai.approvals()
+    let slow = agent(shared, 10s).stream("go")
+    var slow_id = ""
+    if let call = <-shared.requests {
+        slow_id = call.id
+    }
+    let quick = agent(shared, 20ms).stream("go")
+    var quick_id = ""
+    if let call = <-shared.requests {
+        quick_id = call.id
+    }
+    result(quick)
+    print("late: {shared.decide(quick_id, true)}, waiting: {shared.pending().len()}")
+    print("in time: {shared.decide(slow_id, true)}")
+    result(slow)
+
+    // The time of a budget comes first: nobody decided, and the ask fails.
+    let bounded = ai.approvals()
+    scope(Limits{ time: 50ms }) {
+        let said = agent(bounded, 10s).ask("go") or err { err.message() }
+        print(said)
+    }
+    print("waiting: {bounded.pending().len()}")
+
+    let dropped = ai.approvals()
+    let asking = spawn { return agent(dropped, 10s).ask("go") or err { err.message() } }
+    if let call = <-dropped.requests {
+        asking.cancel()
+        let said = asking.join() or err { err.message() }
+        print(said)
+        print("waiting: {dropped.pending().len()}, late: {dropped.decide(call.id, true)}")
+    }
+
+    // Answers about when the timeout ends.
+    var wrong = 0
+    for i in 0..40 {
+        let raced = ai.approvals()
+        let events = agent(raced, 4ms).stream("go")
+        var taken = false
+        if let call = <-raced.requests {
+            time.sleep(i % 8)
+            taken = raced.decide(call.id, true)
+        }
+        var ran = false
+        for e in events {
+            if e.kind == "tool_result" {
+                let text = e.text.trust("a test looks at it")
+                ran = text.contains("deployed prod")
+            }
+        }
+        if ran != taken {
+            wrong += 1
+        }
+    }
+    print("answers that disagree with what ran: {wrong}")
+}

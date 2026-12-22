@@ -1,0 +1,10 @@
+// error: this `D` would be dropped before the `yield`s inside
+struct D { n: int }
+fn (d: mut D) drop() { print("drop") }
+fn (d: D) parts() -> []int { return [d.n] }
+gen fn g() -> int {
+    for x in (D{ n: 1 }).parts() {
+        yield x
+    }
+}
+fn main() {}

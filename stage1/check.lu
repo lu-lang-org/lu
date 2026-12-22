@@ -37,6 +37,8 @@ struct Checker {
     diags: []Diagnostic
     scopes: []map[str]Local
     ret: Ty
+    /// In the body of a `gen fn`: the type of what it yields.
+    gen_item: ?Ty
     loop_depth: int
     in_loop_header: bool
     iter_borrows: []IterBorrow
@@ -91,6 +93,13 @@ struct Checker {
     private_fns: map[str]bool
     /// Explicit type arguments on generic method calls (`x.m[T](a)`), keyed by `Expr.id`.
     method_type_args: map[int][]TypeExpr
+    /// The values of the integer (and rune) and float constants, for the
+    /// checks on constant operands.
+    const_ints: map[str]int
+    const_floats: map[str]f64
+    /// The values of the constant arithmetic already folded, by expression id,
+    /// so that a long chain of literals is computed once.
+    folded: map[int]int
 }
 
 /// A `scope` being checked, with what its tasks and its own code do with the
@@ -171,7 +180,10 @@ fn check(program: Program) -> CheckResult {
     let result = check_with(program, false, Hints{})
     // Ownership is checked once the program is well typed (SPEC §6).
     if result.diags.len() == 0 {
-        let moves = check_ownership(program, result.info.clone())
+        var moves = check_ownership(program, result.info.clone())
+        if moves.len() == 0 && has_generators(program) {
+            moves = generator_problems(program, result.info.clone())
+        }
         return CheckResult{ info: result.info, diags: moves }
     }
     return result
@@ -345,7 +357,7 @@ fn (c: mut Checker) collect(program: Program) {
             Import(path, span) => {
                 // `std/sys`: the primitives under the standard library written in Lu.
                 let std_only = path == "std/sys" && span.start >= c.std_from
-                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/crypto" || path == "std/math" || path == "std/regex" || path == "std/url" || path == "std/cli" || path == "std/collections" || path == "std/csv" || path == "std/compress" || path == "std/sqlite"
+                let known = path == "std/fs" || path == "std/os" || path == "std/io" || path == "std/time" || path == "std/http" || path == "std/ai" || path == "std/ai/mock" || path == "std/ui" || path == "std/durable" || path == "std/budget" || path == "std/task" || path == "std/log" || path == "std/filepath" || path == "std/iter" || path == "std/fake" || path == "std/mem" || path == "std/net" || path == "std/crypto" || path == "std/math" || path == "std/regex" || path == "std/url" || path == "std/cli" || path == "std/collections" || path == "std/csv" || path == "std/compress" || path == "std/sqlite" || path == "std/sync" || path == "std/metrics"
                 let alias = module_alias(path)
                 let user_mod = c.user_modules.has(alias)
                 if known || std_only || user_mod {
@@ -687,15 +699,16 @@ fn (c: Checker) satisfies(t: Ty, bound: str) -> bool {
         return true
     }
     return match t {
+        // `Hash` is "may be a map key": only `int` and `str` are.
         Int => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        I32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U8 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U16 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U32 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        U64 => bound == "Eq" || bound == "Ordered" || bound == "Hash"
-        Rune => bound == "Eq" || bound == "Ordered" || bound == "Hash"
+        I8 => bound == "Eq" || bound == "Ordered"
+        I16 => bound == "Eq" || bound == "Ordered"
+        I32 => bound == "Eq" || bound == "Ordered"
+        U8 => bound == "Eq" || bound == "Ordered"
+        U16 => bound == "Eq" || bound == "Ordered"
+        U32 => bound == "Eq" || bound == "Ordered"
+        U64 => bound == "Eq" || bound == "Ordered"
+        Rune => bound == "Eq" || bound == "Ordered"
         F32 => bound == "Eq" || bound == "Ordered"
         F64 => bound == "Eq" || bound == "Ordered"
         Duration => bound == "Eq" || bound == "Ordered"
@@ -855,11 +868,116 @@ fn (c: Checker) meets_methods(t: Ty, type_name: str, iface_name: str, args: []Ty
             if !same_sig(found, wanted) {
                 return "its method `{show_sig(im.name, found)}` does not match `{show_sig(im.name, wanted)}`"
             }
+            // Callers only know the bounds the interface declares, so the method
+            // cannot ask for more (it may ask for less).
+            var bound_env: map[str]Ty = {}
+            for j in 0..recv_n {
+                if j < decl.type_params.len() {
+                    bound_env.set(decl.type_params[j].name, type_args(t)[j].clone())
+                }
+            }
+            for j in 0..want_own {
+                bound_env.set(decl.type_params[recv_n + j].name, Ty.Param(im.sig.type_params[j].name))
+            }
+            for j in 0..want_own {
+                for bound in decl.type_params[recv_n + j].bounds {
+                    let asked = subst(bound, bound_env)
+                    if !c.bound_given(asked, wanted.type_params[j].bounds, 0) {
+                        return "its method `{im.name}` requires `{im.sig.type_params[j].name}: {show(asked)}`, which `{iface_name}` does not"
+                    }
+                }
+            }
         } else {
             return "it has no method `{im.name}`"
         }
     }
     return none
+}
+
+/// Whether a type parameter with the bounds `given` also meets the bound `asked`.
+/// Interfaces are structural: what counts is that the methods of `asked` are
+/// among those of `given`, under whatever names the interfaces have.
+fn (c: Checker) bound_given(asked: Ty, given: []Ty, depth: int) -> bool {
+    var name = ""
+    var args: []Ty = []
+    match asked {
+        Iface(n, a) => {
+            name = n
+            args = a.clone()
+        }
+        // Not a bound: that is already reported.
+        _ => {
+            return true
+        }
+    }
+    // Every type can be cloned, and `Ordered` and `Hash` include `Eq`.
+    if name == "Clone" {
+        return true
+    }
+    for bound in given {
+        if same(bound, asked) {
+            return true
+        }
+        match bound {
+            Iface(other, other_args) => {
+                if name == "Eq" && (other == "Ordered" || other == "Hash") {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    if is_builtin_bound(name) {
+        return false
+    }
+    let asked_info = c.info.interfaces.get(name) ?? InterfaceInfo{}
+    for im in asked_info.methods {
+        let wanted = c.iface_method(name, args, im.name) ?? im.sig.clone()
+        var found = false
+        for bound in given {
+            match bound {
+                Iface(other, other_args) => {
+                    if let have = c.iface_method(other, other_args, im.name) {
+                        found = found || c.method_given(wanted, have, depth)
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the method `have` of one bound does for the method `wanted` of
+/// another: the same signature, asking no more of its own type parameters.
+fn (c: Checker) method_given(wanted: MethodSig, have: MethodSig, depth: int) -> bool {
+    // Interfaces can name each other in the bounds of their methods: deep down,
+    // what is being proved is taken as given.
+    if depth > 8 {
+        return true
+    }
+    if wanted.type_params.len() != have.type_params.len() {
+        return false
+    }
+    var rename: map[str]Ty = {}
+    for i in 0..have.type_params.len() {
+        rename.set(have.type_params[i].name, Ty.Param(wanted.type_params[i].name))
+    }
+    let renamed = instantiate_sig(have, rename)
+    if !same_sig(renamed, wanted) {
+        return false
+    }
+    for i in 0..renamed.type_params.len() {
+        for bound in renamed.type_params[i].bounds {
+            if !c.bound_given(bound, wanted.type_params[i].bounds, depth + 1) {
+                return false
+            }
+        }
+    }
+    return true
 }
 
 /// Resolves a bound: a built-in one (`Eq`, `Ordered`, `Hash`, `Clone`) or an
@@ -879,7 +997,7 @@ fn (c: mut Checker) resolve_bound(bound: TypeExpr) -> Ty {
         if is_builtin_bound(name) {
             return Ty.Iface(name, [])
         }
-        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) {
+        if c.decl_params(name).is_none() && !is_builtin_type(name) && !c.is_type_param(name) && !c.alias_exprs.has(name) {
             c.error_help("unknown bound `{name}`", bound.span, "a bound is an interface or one of `Eq`, `Ordered`, `Hash` and `Clone`")
             return Ty.Bad
         }
@@ -1344,6 +1462,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
                 }
                 return Ty.Handle(kind, arg_types[0].clone())
             }
+            if c.hidden_type(name, t.span) {
+                return Ty.Bad
+            }
             if let params = c.decl_params(name) {
                 if params.len() == 0 {
                     c.error_help("`{name}` is not generic", t.span, "write `{name}` without type arguments")
@@ -1433,6 +1554,9 @@ fn (c: mut Checker) resolve_type(t: TypeExpr) -> Ty {
             if c.alias_exprs.has(name) {
                 return c.resolve_alias(name, t.span)
             }
+            if c.hidden_type(name, t.span) {
+                return Ty.Bad
+            }
             if let params = c.decl_params(name) {
                 if params.len() > 0 {
                     var blanks: []str = []
@@ -1464,11 +1588,251 @@ fn int_fits(value: int, t: Ty) -> bool {
     }
 }
 
+/// `const LU_MAIN_STACK_MB` sizes the stack of `main`: a value the program
+/// could not use is refused, not ignored.
+fn (c: mut Checker) check_main_stack(value: Expr) {
+    var usable = false
+    match value.kind {
+        Int(mb) => {
+            usable = mb >= 16 && mb <= 65536
+        }
+        _ => {}
+    }
+    if !usable {
+        c.error("`LU_MAIN_STACK_MB` must be a number from 16 to 65536", value.span)
+    }
+}
+
+/// The casts that would panic, when the checker can see the value.
+fn (c: mut Checker) check_const_cast(value: Expr, src: Ty, target: Ty, span: Span) {
+    if is_float(src) && is_any_int(target) {
+        if let v = c.const_float(value, is_f32(src)) {
+            if !float_in_range(v, target) {
+                c.error("this value is out of the range of `{show(target)}`, so the cast would panic", span)
+            }
+        }
+    }
+    if is_any_int(src) && is_rune(target) {
+        if let v = c.const_int(value) {
+            if v < 0 || v > 1114111 || (v >= 55296 && v <= 57343) {
+                c.error("`{v}` is not a Unicode code point, so the cast would panic", span)
+            }
+        }
+    }
+}
+
+/// The value of a float constant: a literal, a constant, or `+ - * /` of
+/// them. With `single` it is computed in `f32`, rounding at every step.
+fn (c: Checker) const_float(e: Expr, single: bool) -> ?f64 {
+    let value = match e.kind {
+        Float(text) => text.parse_float()
+        Unary(op, inner) => if op == "-" { negated(c.const_float(inner, single)) } else { none }
+        Ident(name) => if c.lookup(name).is_none() { c.const_floats.get(name) } else { none }
+        Binary(op, left, right) => fold_float(op, c.const_float(left, single), c.const_float(right, single))
+        _ => none
+    }
+    if let v = value {
+        let rounded = if single { (v as f32) as f64 } else { v }
+        return rounded
+    }
+    return none
+}
+
+fn fold_float(op: str, left: ?f64, right: ?f64) -> ?f64 {
+    if let a = left {
+        if let b = right {
+            if op == "+" || op == "-" {
+                let sum = if op == "+" { a + b } else { a - b }
+                return sum
+            }
+            if op == "*" || op == "/" {
+                let product = if op == "*" { a * b } else { a / b }
+                return product
+            }
+        }
+    }
+    return none
+}
+
+fn negated(v: ?f64) -> ?f64 {
+    if let x = v {
+        let y = -x
+        return y
+    }
+    return none
+}
+
+/// The value of a constant integer expression, or none when it is not one or
+/// computing it would overflow or divide by zero.
+fn (c: Checker) const_int(e: Expr) -> ?int {
+    if let known = c.folded.get(e.id) {
+        return known
+    }
+    return match e.kind {
+        Int(v) => v
+        Ident(name) => if c.lookup(name).is_none() { c.const_ints.get(name) } else { none }
+        Unary(op, inner) => if op == "-" { c.const_negation(inner) } else { none }
+        Binary(op, left, right) => c.const_binary(op, left, right)
+        _ => none
+    }
+}
+
+fn (c: Checker) const_negation(e: Expr) -> ?int {
+    if let v = c.const_int(e) {
+        return fold_int("-", 0, v)
+    }
+    return none
+}
+
+fn (c: Checker) const_binary(op: str, left: Expr, right: Expr) -> ?int {
+    if let a = c.const_int(left) {
+        if let b = c.const_int(right) {
+            return fold_int(op, a, b)
+        }
+    }
+    return none
+}
+
+/// `a op b`, without overflowing the compiler's own arithmetic.
+fn fold_int(op: str, a: int, b: int) -> ?int {
+    let max = 9223372036854775807
+    let min = -9223372036854775808
+    if op == "+" {
+        if (b > 0 && a > max - b) || (b < 0 && a < min - b) {
+            return none
+        }
+        return a + b
+    }
+    if op == "-" {
+        if (b < 0 && a > max + b) || (b > 0 && a < min + b) {
+            return none
+        }
+        return a - b
+    }
+    if op == "*" {
+        if a == 0 || b == 0 {
+            return 0
+        }
+        if (a == -1 && b == min) || (b == -1 && a == min) {
+            return none
+        }
+        let product = a.wrapping_mul(b)
+        if product / b != a {
+            return none
+        }
+        return product
+    }
+    if op == "/" || op == "%" {
+        if b == 0 || (a == min && b == -1) {
+            return none
+        }
+        return if op == "/" { a / b } else { a % b }
+    }
+    return none
+}
+
+/// Whether `float as t` does not panic for this value.
+fn float_in_range(v: f64, t: Ty) -> bool {
+    return match t {
+        I8 => v > -129.0 && v < 128.0
+        I16 => v > -32769.0 && v < 32768.0
+        I32 => v > -2147483649.0 && v < 2147483648.0
+        Int => v >= -9223372036854775808.0 && v < 9223372036854775808.0
+        U8 => v > -1.0 && v < 256.0
+        U16 => v > -1.0 && v < 65536.0
+        U32 => v > -1.0 && v < 4294967296.0
+        _ => v > -1.0 && v < 18446744073709551616.0
+    }
+}
+
+const JSON_TYPES_HELP = "JSON types are `int` and the sized integers, `f32`, `f64`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those"
+
+/// Whether `e` is a number that its context types: a literal, or arithmetic
+/// of literals.
 fn is_num_lit(e: Expr) -> bool {
+    return is_int_constant(e) || is_float_constant(e)
+}
+
+fn is_arithmetic(op: str) -> bool {
+    return op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+}
+
+fn is_int_constant(e: Expr) -> bool {
     return match e.kind {
         Int(v) => true
-        Float(t) => true
+        Unary(op, inner) => op == "-" && is_int_constant(inner)
+        Binary(op, left, right) => is_arithmetic(op) && is_int_constant(left) && is_int_constant(right)
         _ => false
+    }
+}
+
+fn is_float_constant(e: Expr) -> bool {
+    return match e.kind {
+        Float(t) => true
+        Unary(op, inner) => op == "-" && is_float_constant(inner)
+        Binary(op, left, right) => is_arithmetic(op) && is_float_constant(left) && is_float_constant(right)
+        _ => false
+    }
+}
+
+/// The type a literal is given by a context that wants `t`: the number under
+/// `?T` and `Untrusted`.
+fn literal_target(t: Ty) -> Ty {
+    return match untrusted_inner(t) {
+        Optional(inner) => untrusted_inner(inner)
+        _ => untrusted_inner(t)
+    }
+}
+
+/// `expected` for the operand of a negation: through `?T` when `T` is a number.
+fn literal_hint(expected: ?Ty) -> ?Ty {
+    if let t = expected {
+        let target = literal_target(t)
+        if is_numeric(target) {
+            return target.clone()
+        }
+    }
+    return expected.clone()
+}
+
+/// The numeric type that `e`, when it is arithmetic of literals, takes from
+/// its context.
+fn constant_target(e: Expr, expected: ?Ty) -> ?Ty {
+    if let t = expected {
+        let target = literal_target(t)
+        if (is_any_int(target) && is_int_constant(e)) || (is_float(target) && is_float_constant(e)) {
+            return target
+        }
+    }
+    return none
+}
+
+/// `1 + 2` where a `u8` (or another number) is wanted: the operands take the
+/// type, and an integer result must fit it too.
+fn (c: mut Checker) check_constant_arithmetic(e: Expr, left: Expr, right: Expr, target: Ty) -> Ty {
+    c.check_against(left, target.clone())
+    c.check_against(right, target.clone())
+    if is_any_int(target) {
+        if let v = c.const_int(e) {
+            c.folded.set(e.id, v)
+            if !int_fits(v, target) {
+                c.error("this constant is `{v}`, which does not fit in `{show(target)}`", e.span)
+            }
+        }
+    }
+    return target.clone()
+}
+
+/// A float literal that its type cannot hold is an error: it would become an
+/// infinity (or, far below the smallest number, a zero).
+fn (c: mut Checker) check_float_literal(text: str, ty: Ty, span: Span) {
+    var fits_type = false
+    if let v = text.parse_float() {
+        // From half a step above the largest `f32` on, a value rounds to infinity.
+        fits_type = !is_f32(ty) || (v < 340282356779733661637539395458142568448.0 && v > -340282356779733661637539395458142568448.0)
+    }
+    if !fits_type {
+        c.error("float literal `{text}` is out of the range of `{show(ty)}`", span)
     }
 }
 
@@ -1673,6 +2037,9 @@ fn (c: Checker) has_zero(t: Ty, visiting: mut map[str]bool) -> bool {
 }
 
 fn (c: mut Checker) check_const(decl: ConstDecl) {
+    if decl.name == "LU_MAIN_STACK_MB" {
+        c.check_main_stack(decl.value)
+    }
     let is_literal = match decl.value.kind {
         Int(value) => true
         Float(text) => true
@@ -1703,6 +2070,19 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
         c.info.consts.set(decl.name, Ty.Bad)
         return
     }
+    match decl.value.kind {
+        Int(value) => {
+            c.const_ints.set(decl.name, value)
+        }
+        Rune(cp) => {
+            c.const_ints.set(decl.name, cp)
+        }
+        _ => {
+            if let value = c.const_float(decl.value, false) {
+                c.const_floats.set(decl.name, value)
+            }
+        }
+    }
     if let declared_expr = decl.ty {
         let declared = c.resolve_type(declared_expr)
         if !is_numeric(declared) && !is_rune(declared) && !is_duration(declared) && !is_bool(declared) && !is_str(declared) && !is_bad(declared) {
@@ -1720,6 +2100,10 @@ fn (c: mut Checker) check_const(decl: ConstDecl) {
 // ------------------------------------------------------------- functions
 
 fn (c: mut Checker) check_fn(f: FnDecl) {
+    if f.is_gen {
+        c.check_generator(f)
+        return
+    }
     var params: []ParamSig = []
     var ret = Ty.Unit
     var what = "function"
@@ -1813,6 +2197,10 @@ fn (c: Checker) lookup(name: str) -> ?Local {
 
 fn (c: mut Checker) declare_local(name: str, span: Span, local: own Local) {
     c.info.local_types.set(span.start, erase_untrusted(local.ty))
+    // A local of a generator may become a field, declared with its whole type (see `gen.lu`).
+    if c.gen_item.is_some() && has_untrusted(local.ty) {
+        c.info.local_types.set(-1 - span.start, local.ty.clone())
+    }
     c.reserved(name, span)
     let last = c.scopes.len() - 1
     if c.scopes[last].has(name) {
@@ -1995,7 +2383,12 @@ fn (c: mut Checker) check_stmt(s: Stmt) {
             c.loop_depth = saved_loop
         }
         Yield(value, span) => {
-            c.error("`yield` can only be used inside a `gen fn`", span)
+            if let item = c.gen_item {
+                c.check_against(value, item)
+            } else {
+                c.check_value(value, none)
+                c.error("`yield` can only be used inside a `gen fn`", span)
+            }
         }
     }
 }
@@ -3020,6 +3413,9 @@ fn (c: Checker) named_method_impurity(method: str) -> ?Impurity {
 
 fn (c: mut Checker) record(e: Expr, ty: own Ty) -> Ty {
     c.info.expr_types.set(e.id, erase_untrusted(ty))
+    if c.gen_item.is_some() && has_untrusted(ty) {
+        c.info.expr_types.set(-1 - e.id, ty.clone())
+    }
     return ty
 }
 
@@ -3233,7 +3629,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Int(value) => {
             ty = Ty.Int
             if let exp = lit_expected {
-                let target = untrusted_inner(exp)
+                let target = literal_target(exp)
                 if is_any_int(target) {
                     if !int_fits(value, target) {
                         c.error("integer literal `{value}` does not fit in `{show(target)}`", e.span)
@@ -3245,11 +3641,12 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         Float(text) => {
             ty = Ty.F64
             if let exp = lit_expected {
-                let target = untrusted_inner(exp)
+                let target = literal_target(exp)
                 if is_float(target) {
                     ty = target.clone()
                 }
             }
+            c.check_float_literal(text, ty, e.span)
         }
         Rune(cp) => {
             ty = Ty.Rune
@@ -3265,6 +3662,8 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                 (is_bool(src) && is_any_int(target))
             if !ok {
                 c.error("cannot cast `{show(src)}` to `{show(target)}`", e.span)
+            } else {
+                c.check_const_cast(value, src, target, e.span)
             }
             ty = if is_untrusted(src_full) && !is_bad(target) { lift(target) } else { target }
         }
@@ -3349,7 +3748,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
         }
         Unary(op, operand) => {
             if op == "-" {
-                let op_ty = c.check_value(operand, lit_expected.clone())
+                let op_ty = c.check_value(operand, literal_hint(lit_expected))
                 let inner = untrusted_inner(op_ty)
                 if !is_signed_int(inner) && !is_float(inner) && !is_bad(inner) {
                     c.error("cannot negate a value of type `{show(op_ty)}`", e.span)
@@ -3363,7 +3762,11 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
             }
         }
         Binary(op, left, right) => {
-            ty = c.check_binary(op, left, right)
+            if let target = constant_target(e, lit_expected) {
+                ty = c.check_constant_arithmetic(e, left, right, target)
+            } else {
+                ty = c.check_binary(op, left, right)
+            }
         }
         Call(callee, callee_span, type_args, args) => {
             ty = c.check_call(e, callee, callee_span, type_args, args, expected)
@@ -3425,7 +3828,7 @@ fn (c: mut Checker) check_expr(e: Expr, expected: ?Ty) -> Ty {
                     if s == "Agent" && c.info.interfaces.has("Model") && targs.len() > 0 {
                         var visiting: []Ty = []
                         if let problem = c.schema_problem(targs[0], mut visiting) {
-                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+                            c.error_help("the answers of an agent must have a JSON form, but `{show(targs[0])}` does not: {problem}", e.span, JSON_TYPES_HELP)
                         }
                     }
                 }
@@ -3610,6 +4013,10 @@ fn (c: mut Checker) check_propagate(inner: Expr, span: Span) -> Ty {
                 // The `catch` decides how errors arrive (see `check_try`).
                 let top = c.try_errors.len() - 1
                 c.try_errors[top].push(TryError{ ty: err.clone(), span: span })
+                return value.clone()
+            }
+            if c.gen_item.is_some() && c.closures.len() == 0 {
+                c.error_help("`?` cannot leave a `gen fn`: `next()` gives a `?T`, which has no place for the error", span, "handle the error with `or`, or with a `try` inside the `gen fn`")
                 return value.clone()
             }
             match c.ret {
@@ -4317,7 +4724,7 @@ fn (c: mut Checker) check_json(e: Expr, op: JsonOp, callee: str, span: Span, typ
             message = "the output type of an agent must have a JSON form, but `{show(ty)}` does not: {problem}"
         }
         if tool == "" || op == JsonOp.Decode {
-            c.error_help(message, span, "JSON types are `int`, `bool`, `str`, `Json`, lists, optionals, maps with `str` keys, enums without payloads, and structs of those")
+            c.error_help(message, span, JSON_TYPES_HELP)
         }
     }
     c.info.json_calls.set(e.id, JsonCall{ op: op, ty: erase_untrusted(ty) })
@@ -4379,6 +4786,20 @@ fn (c: Checker) deep_untrusted(t: Ty, visiting: mut []str) -> bool {
     }
 }
 
+/// Whether the struct is an opaque handle of the standard library, which only
+/// the library makes and looks into: it has a field named `opaque__...`, a name
+/// that user code cannot declare. No literal, no field access, no JSON form.
+fn (c: Checker) is_opaque(name: str) -> bool {
+    if let info = c.info.structs.get(name) {
+        for f in info.fields {
+            if f.name.starts_with("opaque__") {
+                return true
+            }
+        }
+    }
+    return false
+}
+
 /// Why a type has no JSON form, if it has none.
 fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
     return match t {
@@ -4412,6 +4833,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
             }
         }
         Struct(name, args) => {
+            if c.is_opaque(name) {
+                return "`{name}` is an opaque handle of the standard library, which cannot be written or read as JSON"
+            }
             var seen = false
             for v in visiting {
                 if same(v, t) {
@@ -4419,7 +4843,9 @@ fn (c: Checker) schema_problem(t: Ty, visiting: mut []Ty) -> ?str {
                 }
             }
             var problem: ?str = none
-            if !seen {
+            if name.starts_with("gen__") {
+                problem = "a generator has no JSON form"
+            } else if !seen {
                 visiting.push(t.clone())
                 if let info = c.info.structs.get(name) {
                     let env = param_map(info.params, args)
@@ -4561,6 +4987,10 @@ fn (c: mut Checker) check_field(base: Expr, field: str, field_span: Span) -> Ty 
     }
     match base_ty {
         Struct(name, args) => {
+            if field.starts_with("opaque__") && field_span.start < c.std_from {
+                c.error_help("the fields of the handle `{name}` are private to the standard library", field_span, "keep the handle as it was given, and use its methods")
+                return Ty.Bad
+            }
             if let t = c.info.field_of(base_ty, field) {
                 return if is_untrusted(given_ty) { make_untrusted(t.clone()) } else { t }
             }
@@ -5358,6 +5788,29 @@ fn (c: mut Checker) check_method_call(e: Expr, receiver: Expr, method: str, span
     // generic method on a bounded type parameter `T: Iface`): they are solved
     // from the arguments, as for a generic function.
     if c.own_methods && !untrusted_recv {
+        // A generic method of an interface value: there is no such value. Where
+        // one was converted, that is already reported, and nothing else is said.
+        if let gm = c.iface_generic_method(recv_ty.clone()) {
+            var calls_generic = false
+            if let raw = c.method_sig(recv_ty, method) {
+                calls_generic = raw.type_params.len() > 0
+            }
+            if calls_generic {
+                var reported = false
+                for d in c.diags {
+                    if d.message.contains("has generic method `{gm}` and cannot be used as a value") {
+                        reported = true
+                    }
+                }
+                if !reported {
+                    c.error_help("interface `{show(recv_ty.clone())}` has generic method `{gm}` and cannot be used as a value", span, "use it as a generic bound instead: `fn f[T: {show(recv_ty.clone())}](x: T)`")
+                }
+                for a in args {
+                    c.check_value(a.e, none)
+                }
+                return Ty.Bad
+            }
+        }
         if let tn = type_name(recv_ty) {
             if let raw = c.info.method(tn, method) {
                 if raw.type_params.len() > type_args(recv_ty).len() {
@@ -6094,7 +6547,7 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
     if name == "Budget" && span.start < c.std_from {
         c.error_help("a `Budget` cannot be written as a literal", span, "make one with `Budget(Limits\{ ... \})`")
     }
-    if !c.info.structs.has(name) {
+    if !c.info.structs.has(name) || c.hidden_type(name, span) {
         for f in fields {
             c.check_value(f.value, none)
         }
@@ -6108,6 +6561,14 @@ fn (c: mut Checker) check_struct_lit(e: Expr, name: str, type_args: []TypeExpr, 
         return Ty.Bad
     }
     var info = c.info.structs.get(name) ?? StructInfo{}
+    // An opaque handle means something only as the standard library made it.
+    if c.is_opaque(name) && span.start < c.std_from {
+        c.error_help("a `{name}` cannot be written as a literal", span, "it is an opaque handle: the standard library function that owns it makes one (`alloc`, for a `Slot`)")
+        for given in fields {
+            c.check_value(given.value, none)
+        }
+        return Ty.Bad
+    }
     if info.params.len() == 0 && type_args.len() > 0 {
         c.error_help("`{name}` is not generic", span, "write `{name}\{ ... \}`")
     }

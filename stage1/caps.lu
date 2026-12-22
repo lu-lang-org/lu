@@ -17,7 +17,7 @@ const FFI = 6
 const RELEASE = 7
 
 fn is_socket_native(name: str) -> bool {
-    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "read_bytes" || name == "write" || name == "write_bytes" || name == "ws_send" || name == "ws_recv" || name == "ws_send_bytes" || name == "ws_recv_bytes" || name == "ws_close" || name == "tls_server_ctx" || name == "tls_accept" || name == "tls_connect"
+    return name == "listen" || name == "connect" || name == "accept" || name == "timeout" || name == "read_until" || name == "read_n" || name == "read_bytes" || name == "write" || name == "write_bytes" || name == "ws_send" || name == "ws_recv" || name == "ws_send_bytes" || name == "ws_recv_bytes" || name == "ws_close" || name == "tls_server_ctx" || name == "tls_accept" || name == "tls_connect" || name == "net_resolve_host" || name == "udp_bind" || name == "udp_send_to" || name == "udp_recv_from"
 }
 
 fn is_sys_fs_read_native(name: str) -> bool {
@@ -165,7 +165,7 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
     // Each function's own effects and the functions it calls.
     var order: []str = []
     var table: map[str]FnEffects = {}
-    var w = Walker{ info: info.clone(), any_drop: has_drop_methods(info) }
+    var w = Walker{ info: info.clone(), any_drop: has_drop_methods(info) || has_generators(program) }
     for item in program.items {
         match item {
             Fn(f) => {
@@ -176,6 +176,23 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
                 w.block(f.body)
                 order.push(key)
                 table.set(key, FnEffects{ effects: w.effects.clone(), calls: w.calls.clone() })
+                // Dropped half-way, a generator drops its locals and runs its `defer`s.
+                if f.is_gen {
+                    var dying: []CallSite = []
+                    for call in w.calls {
+                        if call.callee.ends_with(".drop") {
+                            dying.push(call.clone())
+                        }
+                    }
+                    w.effects = []
+                    w.calls = dying
+                    for b in gen_defer_blocks(f.body) {
+                        w.block(b)
+                    }
+                    let drop_key = "{gen_type_of(f)}.drop"
+                    order.push(drop_key)
+                    table.set(drop_key, FnEffects{ effects: w.effects.clone(), calls: w.calls.clone() })
+                }
             }
             _ => {}
         }
@@ -232,15 +249,20 @@ fn check_caps(program: Program, info: own Info, limited: []Limited) -> []Diagnos
                 if allowed {
                     continue
                 }
-                var message = "`{l.name}` may {effect_doing(effect)}, but its `uses` clause does not allow it"
+                // The body of a `gen fn` is a method `next`: it is shown as the function.
+                let owner = if l.name.starts_with("gen__") { shown_gen(l.name).slice(4, shown_gen(l.name).len() - 5) } else { l.name }
+                var message = "`{owner}` may {effect_doing(effect)}, but its `uses` clause does not allow it"
                 if l.caps.len() == 0 {
                     message = "`{l.name}` is a tool without a `uses` clause, so it cannot {effect_doing(effect)}"
                 }
-                var note = "`{es.site.what}` is called here"
+                var note = "`{shown_gen(es.site.what)}` is called here"
                 if es.site.what.ends_with(".drop") {
                     // Nobody calls a `drop`: the value dies where this function is.
-                    let dying = es.site.what.slice(0, es.site.what.len() - 5)
+                    let dying = shown_gen(es.site.what.slice(0, es.site.what.len() - 5))
                     note = "a `{dying}` can be dropped here, and `{es.site.what}` may {effect_doing(effect)}"
+                    if es.site.what.starts_with("gen__") {
+                        note = "a `{dying}` can be dropped here, and its locals and `defer`s may {effect_doing(effect)}"
+                    }
                 }
                 diags.push(Diagnostic{
                     message: message,
@@ -300,6 +322,11 @@ fn (w: mut Walker) own_params(f: FnDecl) {
             _ => {}
         }
         sig = w.info.method(tn, f.name)
+        if f.is_gen {
+            if let s = w.info.fns.get(gen_fn_name(f)) {
+                sig = MethodSig{ recv_mode: Mode.Mut, params: s.params.clone(), ret: s.ret.clone() }
+            }
+        }
     } else if let s = w.info.fns.get(f.name) {
         sig = MethodSig{ recv_mode: Mode.Read, params: s.params.clone(), ret: s.ret.clone() }
     }
@@ -405,7 +432,7 @@ fn (w: mut Walker) drops_reached(t: Ty, seen: mut map[str]bool, out: mut []str) 
             w.drops_reached(inner, mut seen, mut out)
         }
         Struct(name, args) => {
-            if w.info.method(name, "drop").is_some() {
+            if w.info.method(name, "drop").is_some() || name.starts_with("gen__") {
                 out.push("{name}.drop")
             }
             if let s = w.info.structs.get(name) {

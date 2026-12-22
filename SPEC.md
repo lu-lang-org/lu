@@ -97,6 +97,17 @@ test    try     catch
 
 Integer overflow, division by zero and out-of-bounds indexing **panic**. Wrapping arithmetic is explicit: `a.wrapping_add(b)`.
 
+A number literal, and arithmetic of literals, takes the number type its context wants, also through `?T` and `T!`: `let m: ?u8 = 5`, `let z: u8 = 1 + 2`, `z * (1 + 2)`. Each literal and each intermediate result of the arithmetic must fit the type, as if it ran at that width, and a float literal too large (or too small) for its type is an error. An integer literal is never a float.
+
+Conversions are explicit too, with `as`, and mean the same on every backend:
+
+- **Integer to integer** (also from `rune` and `bool`) never fails: it keeps the low bits of the value, so `300 as u8` is `44`, `200 as i8` is `-56` and `-1 as u32` is `4294967295`.
+- **Float to integer** truncates toward zero (`-0.9 as u8` is `0`). NaN, an infinity and a value whose integer part does not fit the type **panic** (`cast of NaN, infinity or an out-of-range value to ...`).
+- **Integer to `rune`** accepts only Unicode scalar values (0 to `0x10FFFF`, without the surrogates `0xD800` to `0xDFFF`), as `chr` does, and panics otherwise (`as rune: not a Unicode code point`).
+- When the compiler can see that the value of one of the last two cannot be converted (literals and constants, and for a float also `+ - * /` of them, computed in the type of the value), it is a compile error instead.
+
+In JavaScript a 64-bit result past ±(2^53 − 1) panics with `integer overflow` (§11, "The browser").
+
 ### Composite types
 
 | Syntax | Description |
@@ -157,12 +168,17 @@ A list cannot be modified while a `for` loop iterates over it.
 | `trim()` | `str` | Removes ASCII whitespace at both ends. |
 | `repeat(n)` | `str` | |
 | `parse_int()` | `?int` | Decimal, with an optional `-`. |
+| `parse_float()` | `?f64` | Decimal: `[+-]`, digits with an optional `.` (`1.`, `.5`), an optional exponent. |
+
+`parse_float` accepts the same texts on every backend, at most 128 bytes long: no spaces, no hexadecimal (`0x1p3`), no `inf` or `nan`. It gives `none` for a number too large for an `f64`, and for a nonzero one too small to be told from zero (`1e-400`).
+
+A float is printed (interpolation, `print`, JSON) as the `%.15g` of C writes it (`%.7g` for an `f32`), on every backend: at most that many significant digits and no trailing zeros, with an exponent below `0.0001` and from 10^15 up (`1e-05`, `1e+15`), `NaN`, `Inf`, `-Inf`, and `-0` as `0`.
 
 `chr(code)` returns the one-character string for a Unicode code point.
 
 ### Maps
 
-`map[K]V` is a hash map with `int` or `str` keys. It remembers insertion order, so iterating over its keys is deterministic.
+`map[K]V` is a hash map with `int` or `str` keys (no other type, the sized integers and `rune` included: write `id as int`). It remembers insertion order, so iterating over its keys is deterministic.
 
 ```lu
 var ages: map[str]int = {"ana": 31, "bo": 25}
@@ -405,6 +421,42 @@ Structs, enums, interface values whose interface declares `fn mut next() -> ?T`,
 - `iter.recv(ch)` ends when the channel is closed and empty; waiting for an item is a cancellation point.
 - **Sources that can fail.** `iter.try_unfold(own state, own fn(mut S) -> ?T!)` is `unfold` with a step that may fail, and `f.lines()` (a `File`, `std/fs`, no import of `std/iter` needed) is the lines of a file, a `Lines` iterator with its own `finish()` and `error()`; `iter.fallible(f.lines())` makes it a `Seq` with the adapters. The sequence stops at the first error and keeps it in a cell that every adapter carries (`chain`, `zip` and `flat_map` join the cells of their parts: the first error of any part ends the sequence). Items before the error are seen as usual. `seq.finish()` is `!` with that error after the loop (`for x in seq { ... }`, then `seq.finish()?`), and `seq.try_collect()` is `[]T!`: the items, or the error. The error is not reported if nobody asks for it. `File.lines()` owns the file and closes it when the sequence is dropped (the end of the loop, `break`, `return`, `?` or a panic); a line that is not UTF-8 is the error.
 
+### Generators
+
+A `gen fn` writes an iterator as a function that produces its items with `yield`:
+
+```lu
+gen fn walk(tree: own Tree) -> int {
+    match tree {
+        Leaf => {}
+        Node(value, kids) => {
+            yield value
+            for kid in kids {
+                for x in walk(kid.clone()) { yield x }
+            }
+        }
+    }
+}
+
+for x in walk(tree) { print(x) }
+```
+
+Calling it runs nothing: it makes a **generator**, a value that holds the arguments. Each `next()` runs the body up to the next `yield` and gives that value; when the body ends, `next()` gives `none` from then on. So a generator is an iterator like any other (`for`, `std/iter`, a bound or an interface with `fn mut next() -> ?T`), and it can be kept in a variable, a list or a field, moved to a task and cloned (the copy goes on from the same point). Its type has no name to write: leave it out, or take it through a bound or an interface. A `gen fn` can be generic, `pub` and recursive, and can have a `uses` clause; it cannot be a method.
+
+**The body is an ordinary function that waits at each `yield`.** Its names have the usual scopes, its values move and drop at the usual places, and `break`, `continue` and `return` do what they always do. What is alive at a `yield` lives in the generator. Dropping a generator that is waiting is a `return` at that `yield`: it drops what is alive there, in the usual order, and runs the pending `defer`s. One that never started drops only its parameters, and one that ended has nothing left. A panic inside `next()` ends the generator, and drops its locals as in any function.
+
+**A generator owns its parameters,** because it outlives the call that makes it and no borrow is stored. A parameter of a type that is not copied must be `own` (a function value too), and `mut` parameters are not allowed: share the value (`Shared[Mutex[T]]`) or `yield` the result.
+
+- `return` ends the generator and takes no value.
+- `?` cannot leave a `gen fn`, since `?T` has no place for the error: use `or`, or a `try` inside it. A generator of results (`-> int!`) can `yield` an error.
+- `yield` is a statement. It can be used in any nesting of `if`, `if let`, `match`, loops and the body of a `try`, but not inside a closure, a task, a `scope`, an `unsafe` block, a `select`, a `defer`, the handler of an error, or a block whose value is used.
+- `for x in xs { yield ... }` borrows a local list, as in a function: nothing is cloned.
+- What the body does (its capabilities, purity and untrusted data) counts where `next()` is called, not where the generator is made. What its `drop`s and `defer`s do counts also where it can be dropped. The limits of a `uses` clause of the `gen fn` apply while its body runs.
+
+A few programs that are fine in a function are refused in a `gen fn`, always with an error that says what to write instead: moving a field out of a local that may still be in parts at a `yield`; changing a value in a block that borrows a part of it (`if let part = value.field { ... }`) across a `yield`; using a value in a block that moves a part out of it; and a `yield` inside a loop, `if let` or `match` over an expression that borrows a temporary whose type has a `drop`.
+
+The compiler writes `next` while it expands generics (§7), when every type is known: it keeps the structure of the body, skips what already ran, and takes the locals out of optional slots of the generator. No backend knows about generators. In JavaScript, which has no destruction, a generator with a `defer` pending at a `yield` is refused like a type with a `drop`.
+
 ### Closures
 
 A function literal creates a closure: `fn(x: int) -> int { return x + base }`. Its type is a function type, written the same way without names: `fn(int) -> int`. Parameter modes are part of the type (`fn(mut []str)`), and `fn()` returns nothing.
@@ -629,7 +681,7 @@ fn (u: own User) into_name() -> str {  // consuming receiver
 
 Receivers are not marked at the call site (`user.birthday()`); the compiler requires `user` to be a `var`.
 
-A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. Interface methods cannot be generic, and a type whose method has type parameters of its own does not meet an interface that declares a method of that name.
+A method may declare its own type parameters after its name: `fn (s: own Seq[T]) map[U](f: own fn(own T) -> U) -> Seq[U]`. They come after the receiver's, may have bounds (`[U: Eq]`), and are inferred at the call, like a generic function's: from the arguments, and a function literal's `-> U` gives `U`. There is no `s.map[int](f)` form. An interface method may declare them too (`fn m[U](...)`). A type meets it with a method of as many type parameters and the same signature (their names may differ), whose bounds ask for no more than the interface's do: `f[U]` meets `f[U: Show]`, and `f[U: Show]` does not meet `f[U]`. Such a method can be called through a bound (`fn run[T: M](t: T)`), not through an interface value, so an interface that has one cannot be used as a value.
 
 ### Enums and match
 
@@ -754,7 +806,7 @@ enum Tree[T] {
 | (none) | Moving, passing, storing and `clone()`. |
 | `Eq` | `==` and `!=`. |
 | `Ordered` | `Eq`, plus `<`, `<=`, `>`, `>=`. |
-| `Hash` | `Eq`, plus being a map key. |
+| `Hash` | `Eq`, plus being a map key: only `int` and `str` meet it. |
 | `Clone` | `clone()` (every type has it; the bound only documents intent). |
 
 Identifiers containing `__` are reserved for the compiler.
@@ -1279,6 +1331,15 @@ fn route(req: Request, approvals: Approvals) -> Response {
 
 The id to decide is the one in the `approval` event, in `pending` and in `requests`: the loop's own id for the call (`call-1`, `call-2`...: numbered in each run, never the model's id), or `"<id>-<n>"` when another call already has it, waiting or ended without a decision (two agents sharing one `Approvals` both have a `call-1`, and the call that comes after a timed-out one never gets its id: an old request cannot be taken for a new call). The `input` of the calls `Approvals` gives is `Untrusted[Json]`: a person's UI can show it, and code that acts on it has to vouch for it. `Approvals` is a copy type: every copy shares the same waits.
 
+**Timeouts.** `Agent.approval_timeout: ?Duration` is how long a call waits for a person at `approvals`. Left out or `0`, there is none; a negative one makes the `ask` fail with `` `approval_timeout` cannot be negative: `0` means no timeout ``. The calls of a turn are asked about one at a time, and each has its own time, from when it starts to wait. The wait ends at the earlier of this deadline and the time limit of the budgets the ask runs inside:
+
+- **`approval_timeout` first:** the call is denied. The model gets `error: approval timed out for <tool>` as its result, and the agent goes on. The call no longer waits: `decide` answers `false`, and the tool does not run. An answer that `decide` accepted (it returned `true`) is used, even if it came as the time ran out.
+- **The budget first** (or both at once): nobody decided (see "Budgets").
+
+In a durable run the denial is written as a `decision` (`"approve":false`, `"by":"timeout"`) before anything else happens, so the call is no longer in `durable.pending`, `durable.decide` answers `false`, and a resume gives the model the same denial without asking and without running the tool, also when an approval arrived late. While a run waits it hears only its `approvals`: a `durable.decide` from elsewhere, though it returns `true`, is read by the next process that opens the run, and counts only if no decision was written first. The deadline is not kept: a process that stops while a call waits starts it again when the call is asked again. A doubt ("A way out that was running when the process stopped") has no `approval_timeout`, and neither does an `approve` function.
+
+A task that is cancelled while it asks takes its call with it: it leaves `pending`, and `decide` answers `false`.
+
 ### Capabilities
 
 Any function can declare what it is allowed to touch with `uses`. The compiler checks that the function only reaches standard library operations covered by its capabilities, and the runtime enforces the same limits:
@@ -1727,7 +1788,7 @@ Names are plain `str` (`"send-{i}"` in a loop) and unique in the run. A second s
 | `begin` | when the ask starts, with the label it starts with (`["ask_about"]` for `ask_about`) | |
 | `turn` | after each answer of the model, with its `usage` (when the model reports it) and `ms`, how long the call took (see "Budgets") | the model is not asked again, and the usage and time are charged to the budgets again |
 | `wait` | when a call starts to wait for a person, before its `approval` event, with the call's `name` and `input` and the `untrusted_from` | the call waits again, under the same id |
-| `decision` | when a person (or the agent's `approve` function) decides, before the call runs | the person is not asked again |
+| `decision` | when a person (or the agent's `approve` function) decides, or `approval_timeout` passes, before the call runs | the person is not asked again |
 | `start` | before a way out runs | a start with no result is **in doubt** (below) |
 | `result` | when a tool returns, with what it adds to the label and `ms`, how long it ran | the tool is not run again, and its time is charged to the budgets again |
 | `answer` | when the ask ends | `run.ask` returns it |
@@ -1860,7 +1921,7 @@ The journal of the first example below, shortened:
 | `begin` | `label`: the label the ask started with |
 | `turn` | `n` (the number of the turn: each call of the model, a retry after an invalid answer too), `response` (the `ModelResponse` as JSON: its text and its calls, with the arguments as the model wrote them: each call has `id`, `name`, `input` and `untrusted_from` only, as format v1 has always had them, so a journal written before `in_doubt` existed still resumes) |
 | `wait` | `id`, `name`, `input`, `untrusted_from`; and, for a call in doubt, `in_doubt: true` and `n` |
-| `decision` | `id`, `approve`, `by` (`"person"`, or `"fn"` for the agent's `approve` function); for the answer to "run it again?" of a call in doubt, `in_doubt: true` and `n` |
+| `decision` | `id`, `approve`, `by` (`"person"`, `"fn"` for the agent's `approve` function, or `"timeout"` for the denial of an `approval_timeout`); for the answer to "run it again?" of a call in doubt, `in_doubt: true` and `n` |
 | `start` | `id`, `name`, `way_out` (`true`: the tool was a way out; a record without it counts as one), `idempotent` (the tool was `.idempotent()`; a record without it counts as not). Written, and synced, right before a way out runs, by the loop that is about to run it, and not for a tool that is not a way out |
 | `taint` | `id`, `label`: the entry that replay added to a recorded result because its tool is a source today |
 | `result` | `id`, `output` (the text the model gets, a failed tool's `error: ...` too), `label` (`[]`, or the one entry the call adds when its tool is a source). Every call has one: a call that was denied has the denial, an unknown tool has its error |
@@ -2072,7 +2133,7 @@ What a durable run does not do, so that nobody counts on it:
 #### Not yet
 
 - `durable fn`: checkpoints of a function's own locals, with the compiler checking that the code between them is deterministic (no clock, no `select`, no receive outside a step).
-- Timers in a run (`run.sleep_until(...)`) and timeouts for unanswered approvals.
+- Timers in a run (`run.sleep_until(...)`), and an `approval_timeout` that lasts across restarts.
 - Compacting the journals of long runs, and runs that move between stores.
 - `Conversation` in a run, when `chat()` exists.
 
@@ -2311,7 +2372,7 @@ error: `scope(...)` takes a `Budget` or `Limits`, found `int`
 ### Today
 
 - **Available:** `ai.tool`, `Agent[T]` with `ask`, tools running in parallel, the `Model` interface with only `complete`, capabilities, and the providers and mock below.
-- **Not yet:** `chat()` and `Conversation`, and streaming token by token. (`test fn` is available: see "Testing" in §13. A timeout for an `ask` or an approval is a time limit of a budget.)
+- **Not yet:** `chat()` and `Conversation`, and streaming token by token. (`test fn` is available: see "Testing" in §13. A timeout for an `ask` is a time limit of a budget; an approval also has `Agent.approval_timeout`.)
 - `std/ai` is written in Lu (`std/ai.lu`). The provider-neutral types are:
 
 ```lu
@@ -2422,6 +2483,22 @@ Any type with `fn complete(request: ModelRequest) -> ModelResponse!` is a model,
 | | `str(k, v)`, `int`, `bool`, `dur`, `time`, `json`, `any`, `err(e)`, `group(k, attrs)`, `of(k, v)`, `lazy(k, f)`, `untrusted(k, v)`, `secret(k, v)` | `LogAttr`s |
 | | `text(opts)`, `json_format(opts)`, `pretty(opts)`; `stderr()`, `stdout()`, `to_chan(c)`, `to_fn(f)`; `handler(formatter, sink)`, `fanout(handlers)`, `memory()` | the pieces of a pipeline |
 | | `filter(spec)`, `level_name(level)`, `resolve(attrs)` | a `LogFilter!` from `"info,db=debug,http=off"`; the name of a level; the attributes with `Lazy` values worked out (for a handler of your own) |
+
+### Allocators
+
+`std/mem` has `Arena[T]` (`mem.arena()`), `Pool[T]` (`mem.pool()`) and `ByteArena` (`mem.byte_arena(cap)`). `alloc` of an arena or a pool moves the value in and gives a `Slot`, a copy type. A `Slot` names that one allocation: after the value is gone (`reset`, `free`, `take`), and on any other arena or pool, it gives `none` or `false`, and no later allocation gets an equal one. A clone of an arena or pool has its own copies of the values, and the handles made before the clone work on both; those made afterwards work only where they were made. Only `alloc` makes a `Slot`. It is an opaque handle: writing one as a literal, reading or writing its fields, and writing or reading it as JSON (also inside another type, as a tool's parameter, a step's result or an agent's answer) are compile errors; `slot.index()` is the position of the value.
+
+| Method | On | |
+|---|---|---|
+| `with(slot, f)` | both | calls `f(value)` with the value borrowed, not copied, and returns its result (`f` must return a value) in a `?U`; `none` without calling `f` for a dead or foreign handle |
+| `cloned(slot)` | both | `?T`: a clone, while the value stays. A type with `drop` then has two values, and each is dropped |
+| `set(slot, value)` | `Arena` | replaces the value and drops the old one; `false` (and `value` is dropped) for a dead or foreign handle |
+| `take(slot)` | `Pool` | `?T`: moves the value out and frees the slot. It is dropped by whoever gets it |
+| `free(slot)` | `Pool` | drops the value and frees the slot; `false`, and nothing happens, for a dead or foreign handle |
+| `reset()` | `Arena` | drops all the values |
+| `len()` / `live()` | `Arena` / `Pool` | the number of values |
+
+A `ByteArena` is a fixed slab of bytes: `alloc(n)` reserves `n` bytes at an offset that is a multiple of 8 (`?int`, `none` if `n` is negative or does not fit), `write(off, data)` is `false` outside what was reserved, `slice(off, len)` copies bytes (it panics out of the slab), `used()`, `remaining()` and `reset()`.
 
 ### Files
 
@@ -2555,7 +2632,7 @@ fn browser() -> ! {
 
 - **Building.** `lu build app` builds the server; when the module has `fn browser()`, `http.script()` serves its JavaScript. `lu build --js app -o app.js` writes the JavaScript alone (starting at `browser`, or at `main` without it), `lu run --js app.lu` runs it with Node, and `lu emit-js` prints it.
 - **Only what runs.** Each side compiles only the functions it reaches. What a side cannot do is a compile error there: a type with a `drop` method (JavaScript has no deterministic destruction), and in the browser no `std/fs`, `os.run`, `http.serve` or sockets, and `ui.render` only works in the browser. Code reached only through the methods of an interface value compiles, and panics if it runs.
-- **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int` is exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow`, and a larger literal is a compile error.
+- **Same behavior.** A program prints the same in both. Strings keep their UTF-8 byte offsets (`len`, `slice`, `find`). `int`, `uint`, `i64` and `u64` are exact up to ±(2^53 − 1) in JavaScript: a result beyond that panics with `integer overflow` (of arithmetic, of an `as` cast and of `wrapping_add`, `wrapping_sub` and `wrapping_mul`, which are computed exactly first: `(0 as uint).wrapping_sub(1)` panics there), and a larger literal is a compile error. Text and data that hold a larger one are refused, not rounded: `parse_int` gives `none` and `from_json` an error.
 - **Tasks** run on one thread, each until it waits (a channel, `select`, `wait`, `time.sleep`, a `Mutex` or I/O): `time.sleep(0)` lets the others run, and a task that never waits keeps them waiting. Channels, `select`, `scope` and deadlock detection behave as in native code. Recursion is limited by the JavaScript engine's stack (about 10,000 calls in Node).
 - **I/O.** `http.get` and `http.post` use `fetch` (a URL may be relative to the page), `http.connect_ws` and `http.events` the browser's connections. Redirects are not followed, on either side. `print` and `io.eprint` write to the console. In the browser, `os.args()` is empty, `os.env` gives `none`, `io.read_line()` gives `none`, and `os.exit` stops the program. Capabilities are checked as in native code.
 
@@ -2664,6 +2741,9 @@ Built today: `run`, `build`, `check`, `test`, `fmt`, `caps`, `emit-c`, `emit-js`
 ```
 cc -std=gnu11 -O2 -pthread bootstrap/lu.c -o lu
 ```
+
+- **Nesting.** Code may nest at most 4000 levels deep (parentheses, blocks, types; each operator of a chain, `.method()` of a chain and `else if` adds one). Deeper is a compile error, not a crash of the compiler.
+- **The stack of `main`.** A program may declare `const LU_MAIN_STACK_MB = n` to run `main` with a stack of `n` MiB (native builds; on a thread of its own, with a smaller stack if that much cannot be reserved). The compiler does, since its passes recurse along the source.
 
 #### Testing
 
@@ -2854,7 +2934,7 @@ fn main() -> ! {
 - **Human in the loop:** timeouts for unanswered approvals. How a pending approval survives a restart is in §10, "Durable runs".
 - **Full stack:** keyed lists in `ui.render` (today children are matched by position), server-side rendering that the browser takes over, and serving the browser part in pieces.
 - **Capabilities:** the exact capability vocabulary and how it composes with third-party libraries.
-- **Iterators (§6, "Iterators"), not yet:** `yield` generators as sugar for an `Iter[T]` (a state machine written by the expansion of generics); explicit type arguments on generic method calls (`s.map[int](f)`); adapters fused by monomorphisation (bounds on struct type parameters).
+- **Iterators (§6, "Iterators"), not yet:** a `gen fn` as a method; `yield` inside `select` arms and error handlers; `uses` on a generic `gen fn`; explicit type arguments on generic method calls (`s.map[int](f)`); adapters fused by monomorphisation (bounds on struct type parameters).
 - String slicing semantics (byte offsets vs. rune indices).
 - **Cancellation:** a task that outlives its spawner's cancellation (a shield or a root token); cancelling the producer of an `sse` stream when the client leaves; cancellation points in `fs` and `io.read_line`.
 - **Panics in tasks:** recovering a poisoned `Mutex`; closing the channels a dead task was sending on; zero-cost unwinding tables for the LLVM backend; and `defer`, which would run on the unwind path.
@@ -2950,7 +3030,7 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M30 | Diagnostics and Language Server (`stage1/lsp.lu`): stable `E0xxx` diagnostic codes (`E0100` lex, `E0200` parse, `E0300` type, `E0400` ownership, `E0500` capabilities/taint/FFI), `lu check --json [--wasm] <path>` structured diagnostics, and `lu lsp` JSON-RPC 2.0 server over stdio supporting live diagnostics, hover, go-to-definition, and document formatting | Done |
 | M31 | Runtime concurrency and native HTTP client: elastic worker thread pool with idle-thread reuse and compact configurable task stacks (8 MiB default, configurable down to 256 KiB via `LU_TASK_STACK_KB`) in `runtime/lu_rt.h`, plus zero-subprocess native socket HTTP/1.1 client `http.fetch` in `std/http.lu` | Done |
 | M32 | Competitive benchmark suite (`benchmarks/`): `fib(38)`, `sieve(1M)`, and `fanout(2000)` comparing Lu (C11 `-O2` and LLVM `-O2`) against C (`cc -O2`) via `benchmarks/run.sh` | Done |
-| M33 | Generators with `yield` (`stage1/gen.lu`): `gen fn name(...) -> T` lowered to state-machine structs `Gen__<name>` implementing M26's structural `fn mut next() -> ?T` iterator protocol; supports straight-line `yield`, `if`/`else`, `for`/`for cond`/`for i in a..b`/`for x in xs`, `break`, `continue`, early `return`, full RAII drops on half-run generators, `std/iter` composition, and full parity across C11, LLVM IR, WebAssembly, and JavaScript | Done |
+| M33 | Generators with `yield` (`stage1/gen.lu`): a `gen fn name(...) -> T` is checked as written and becomes a type with M26's `fn mut next() -> ?T`, whose body the expansion of generics writes with the types known (§6, "Generators"): locals keep their scopes, moves and drops, a half-run generator drops what is alive at its `yield` and runs its pending `defer`s, and generic, recursive and module-level generators work. The same on C11, LLVM IR, WebAssembly and JavaScript (there, without pending `defer`s). `tests/run/gen_same_as_fn.lu` and `tests/drops/gen_same_as_fn.lu` compare generators with the same bodies written as functions, stopped at every item | Done |
 | M34 | Approval timeouts (`std/ai`): `Agent.approval_timeout: ?Duration` composes with time budgets in `Approvals.Ai__answer`, atomically retiring expired approval tickets and denying timed-out tool calls without hanging across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M35 | Custom allocators (`std/mem`): safe generational `Arena[T]` with O(1) bulk `reset()`, free-list `Pool[T]` with generation-checked `Slot` handles, and 8-byte aligned contiguous `ByteArena` slab allocator with full RAII drops and parity across C11, LLVM IR, WebAssembly, and JavaScript | Done |
 | M36 | Generic methods on interfaces (§16): interface declarations support method-level type parameters (`fn m[U](...)`) for static-dispatch generic bounds (`fn f[T: Iface]`) with alpha-equivalent signature conformance, full monomorphisation across all 4 backends, and compile-time object-safety diagnostics rejecting dynamic boxing of interfaces with generic methods | Done |
@@ -2965,3 +3045,7 @@ The suites run programs with the `lu` built from the seed (`LU_BIN=/path/to/lu` 
 | M45 | Adoption DX and Redis package (`editors/vscode/`, `packages/redis/`): official VS Code extension (`lu-lang`) with TextMate grammar, language config, `lu lsp` integration, and `lu fmt` document formatting; plus `packages/redis` native RESP2 client over `std/net` (`connect`, `ping`, `auth`, `get`, `set`, `set_ex`, `del`, `incr`, `expire`, `hset`, `hget`, `lpush`, `rpop`, `publish`, RAII `drop`) | Done |
 | M46 | Core stdlib essentials (`std/math`, `std/regex`, `std/url`, `std/cli`, UUID v4/v7, and OS signals): `std/math` float/int functions & constants, `std/regex` POSIX Extended Regex (`is_match`, `find`, `replace_all`), RFC 9562 `crypto.uuid_v4()` & time-ordered `crypto.uuid_v7()`, RFC 3986 `std/url` parser/encoder, `std/cli` flag parser & `.env` loader, and async-signal-safe `os.wait_signal()` / `os.signal_received()` (`SIGINT`/`SIGTERM`) for graceful shutdown | Done |
 | M47 | Production stdlib and ecosystem packages (`std/collections`, `std/csv`, `std/compress`, `std/sqlite`, `packages/s3`): generic `Set[T]`, `Deque[T]`, `MinHeap[T]`, and O(N log N) `sort_by`/`sort_ints`; RFC 4180 `std/csv` parser/encoder; zero-link-flag dynamic `libz` `std/compress` (`gzip`/`gunzip`); zero-link-flag dynamic `libsqlite3` `std/sqlite` with RAII `drop`; and `packages/s3` S3/R2/MinIO client with AWS Signature Version 4 (`AWS4-HMAC-SHA256`) | Done |
+| M48 | Advanced crypto, UDP/DNS, sync, and Prometheus metrics (`std/crypto`, `std/net`, `std/sync`, `std/metrics`): zero-link-flag dynamic `libcrypto` AES-256-GCM authenticated encryption and Ed25519 asymmetric signing/verification; `net.resolve_host` DNS lookup and UDP sockets (`udp_bind`, `udp_send_to`, `udp_recv_from`); `std/sync` (`Semaphore`, `WaitGroup`, `Once`, `RwLock[T]`); and `std/metrics` Prometheus 0.0.4 exposition (`Counter`, `Gauge`, `Histogram`) | Done |
+| M49 | Pure-Lu data format and archive packages (`packages/toml`, `packages/yaml`, `packages/protobuf`, `packages/archive`): TOML and YAML configuration parsers, binary Protocol Buffers wire-format encoder/decoder (varint & length-delimited fields), and POSIX USTAR TAR / `.tar.gz` archiver over `std/compress` | Done |
+| M50 | Native HTTP/2 (RFC 9113, `std/http`): pure-Lu HTTP/2 binary framing (`DATA`, `HEADERS`, `CONTINUATION`, `SETTINGS`, `PING`, `GOAWAY`, `WINDOW_UPDATE`, `RST_STREAM`), RFC 7541 HPACK static+dynamic tables with Huffman decoding, multiplexed concurrent stream dispatch, HTTP/2 `DATA` streaming for `http.stream`/`http.sse`, automatic ALPN `h2` upgrade in `http.serve_tls`, and cleartext `http.serve_h2c` prior knowledge across C11 and LLVM IR | Done |
+| M51 | Adoption tooling (`stage1/doc.lu`, `stage1/lint.lu`, `stage1/main.lu`, `install.sh`): `lu doc [--html] [-o out] <file | dir | std/*>` Markdown & self-contained HTML documentation generator from `///` comments, `lu lint [--json] <file | dir>` AST static analyzer (`L001` duplicate import, `L002` unused variable, `L003` unused `var`, `L004` unreachable code, `L005` empty block, `L006` shadowed variable), `lu --version`/`version`/`-V`, and standalone POSIX `install.sh` builder from `bootstrap/lu.c` | Done |

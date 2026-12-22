@@ -1,0 +1,117 @@
+// packages/archive: POSIX USTAR TAR archiver & extractor (+ `.tar.gz` over `std/compress`).
+
+import "std/compress"
+
+struct TarEntry {
+    name: str
+    content: str
+}
+
+fn octal_pad(v: int, width: int) -> str {
+    var x = if v < 0 { 0 } else { v }
+    var rev: []str = []
+    for i in 0..width {
+        let d = x % 8
+        rev.push("{d}")
+        x = x / 8
+    }
+    var out = ""
+    var i = width - 1
+    for i >= 0 {
+        out += rev[i]
+        i -= 1
+    }
+    return out
+}
+
+fn parse_octal(s: str) -> int {
+    var v = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48 && b <= 55 {
+            v = v * 8 + (b - 48)
+        }
+    }
+    return v
+}
+
+fn pad_str(s: str, width: int) -> str {
+    if s.len() >= width {
+        return s.slice(0, width)
+    }
+    return s + chr(0).repeat(width - s.len())
+}
+
+/// Packs `entries` into a POSIX USTAR TAR archive string.
+pub fn tar_pack(entries: []TarEntry) -> str {
+    var out = ""
+    for e in entries {
+        let size = e.content.len()
+        // Build 512-byte header with 8 spaces at checksum field [148..156]
+        var h = ""
+        h += pad_str(e.name, 100)
+        h += "0000644" + chr(0)
+        h += "0000000" + chr(0)
+        h += "0000000" + chr(0)
+        h += octal_pad(size, 11) + chr(0)
+        h += "00000000000" + chr(0)
+        h += "        " // checksum placeholder
+        h += "0" // regular file
+        h += chr(0).repeat(100) // linkname
+        h += "ustar" + chr(0) + "00"
+        h += chr(0).repeat(512 - h.len())
+        var sum = 0
+        for i in 0..512 {
+            sum += h.byte(i)
+        }
+        let cksum = octal_pad(sum, 6) + chr(0) + " "
+        let hdr = h.slice(0, 148) + cksum + h.slice(156, 512)
+        out += hdr
+        out += e.content
+        let rem = size % 512
+        if rem > 0 {
+            out += chr(0).repeat(512 - rem)
+        }
+    }
+    // Two 512-byte zero blocks mark EOF.
+    out += chr(0).repeat(1024)
+    return out
+}
+
+/// Unpacks a POSIX USTAR TAR archive into its `TarEntry` list.
+pub fn tar_unpack(archive: str) -> []TarEntry {
+    var out: []TarEntry = []
+    var pos = 0
+    let n = archive.len()
+    for pos + 512 <= n {
+        if archive.byte(pos) == 0 {
+            break
+        }
+        var name_end = pos
+        for name_end < pos + 100 && archive.byte(name_end) != 0 {
+            name_end += 1
+        }
+        let name = archive.slice(pos, name_end)
+        let size = parse_octal(archive.slice(pos + 124, pos + 136))
+        pos += 512
+        if pos + size > n {
+            break
+        }
+        let content = archive.slice(pos, pos + size)
+        out.push(TarEntry{ name: name, content: content })
+        let padded = ((size + 511) / 512) * 512
+        pos += padded
+    }
+    return out
+}
+
+/// Packs `entries` into a gzipped `.tar.gz` byte buffer.
+pub fn tar_gz_pack(entries: []TarEntry) -> []byte! {
+    return compress.gzip(tar_pack(entries))
+}
+
+/// Extracts a `.tar.gz` byte buffer into its `TarEntry` list.
+pub fn tar_gz_unpack(data: []byte) -> []TarEntry! {
+    let raw = compress.gunzip(data)?
+    return tar_unpack(raw)
+}

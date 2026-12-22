@@ -340,6 +340,15 @@ fn rt_table(unwind: bool) -> []RtFn {
         rt_fn("sqlite_close", "lu_sqlite_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sqlite_exec", "lu_sqlite_exec", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sqlite_query_tsv", "lu_sqlite_query_tsv", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aes_gcm_encrypt", "lu_aes_gcm_encrypt", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("aes_gcm_decrypt", "lu_aes_gcm_decrypt", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ed25519_keypair", "lu_ed25519_keypair", RtTy.Bool, [RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ed25519_sign", "lu_ed25519_sign", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("ed25519_verify", "lu_ed25519_verify", RtTy.Bool, [RtTy.Str, RtTy.Str, RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("net_resolve_host", "lu_net_resolve_host", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("udp_bind", "lu_udp_bind", RtTy.Bool, [RtTy.Str, RtTy.Ptr, RtTy.Ptr], false),
+        rt_fn("udp_send_to", "lu_udp_send_to", RtTy.Bool, [RtTy.I64, RtTy.Str, RtTy.Str, RtTy.Ptr], false),
+        rt_fn("udp_recv_from", "lu_udp_recv_from", RtTy.Bool, [RtTy.I64, RtTy.I64, RtTy.Ptr, RtTy.Ptr], false),
         rt_fn("sock_close", "lu_sock_close", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_shutdown", "lu_sock_shutdown", RtTy.Void, [RtTy.I64], false),
         rt_fn("sock_timeout", "lu_sock_timeout", RtTy.Void, [RtTy.I64, RtTy.I64], false),
@@ -846,7 +855,7 @@ fn unwind_helpers() -> []str {
 /// wrappers the IR uses (`used`, by name) and `main`. `paths` are the source
 /// files, for the panic messages, and `script` the browser part of the program
 /// (what `http.script()` serves).
-fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool) -> str {
+fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: bool, stack_mb: int) -> str {
     var quoted: []str = []
     for p in paths {
         quoted.push("\"{c_string(p)}\"")
@@ -877,9 +886,7 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: b
         }
     }
     out.push("\nextern int lu_ll_main(void);\n")
-    out.push("int main(int argc, char **argv) \{\n")
-    out.push("    lu_argc = argc;\n")
-    out.push("    lu_argv = argv;\n")
+    out.push("static int lu_program(void) \{\n")
     if unwind {
         // A panic that nobody saw (a task nobody waited for) still fails the program.
         out.push("    int code = lu_ll_main();\n")
@@ -887,6 +894,15 @@ fn shim_c(paths: []str, used: map[str]bool, runtime: str, script: str, unwind: b
         out.push("    return code;\n")
     } else {
         out.push("    return lu_ll_main();\n")
+    }
+    out.push("\}\n")
+    out.push("int main(int argc, char **argv) \{\n")
+    out.push("    lu_argc = argc;\n")
+    out.push("    lu_argv = argv;\n")
+    if stack_mb > 0 {
+        out.push("    return lu_main_on_stack(lu_program, {stack_mb});\n")
+    } else {
+        out.push("    return lu_program();\n")
     }
     out.push("\}\n")
     return out.join("")

@@ -490,6 +490,12 @@ fn (o: mut Owner) function(f: FnDecl) {
         } else {
             return
         }
+        if f.is_gen {
+            if let sig = o.info.fns.get(gen_fn_name(f)) {
+                params = sig.params
+                type_params = sig.type_params
+            }
+        }
     } else if let sig = o.info.fns.get(f.name) {
         params = sig.params
         type_params = sig.type_params
@@ -518,6 +524,12 @@ fn (o: mut Owner) function(f: FnDecl) {
     for i in 0..f.params.len() {
         if i < params.len() {
             o.declare(f.params[i].name, f.params[i].span.start, params[i].ty, param_access(params[i].mode))
+        }
+    }
+    // The body of a `gen fn` owns the parameters of the `gen fn`.
+    for i in 0..f.gen_params.len() {
+        if i < params.len() {
+            o.declare(f.gen_params[i].name, f.gen_params[i].span.start, params[i].ty, Access.Owned)
         }
     }
     o.block(f.body)
@@ -643,7 +655,18 @@ fn (o: mut Owner) stmt(s: Stmt) {
             o.block(body)
         }
         Yield(value, span) => {
-            o.expr(value, false)
+            o.expr(value, true)
+            // What may have been moved where the body stops (see `gen.lu`).
+            if o.recording && o.state.live {
+                let site = -1 - span.start
+                var gone = o.sites.get(site) ?? MoveSite{ at: span.start }
+                for k in o.state.moves.keys() {
+                    if let m = o.state.moves.get(k) {
+                        gone.moved.push(Place{ key: m.key, name: o.name_of(m.key), path: m.path.clone() })
+                    }
+                }
+                o.sites.set(site, gone)
+            }
         }
     }
 }

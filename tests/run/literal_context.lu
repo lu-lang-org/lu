@@ -1,0 +1,45 @@
+// Literals, and arithmetic of literals, take the type their context wants:
+// through `?T` and `T!`, in either operand order, at the edges of each type.
+const HALF: u8 = 100
+
+fn id(x: u8) -> u8 {
+    return x
+}
+
+fn maybe() -> ?u8 {
+    return 250 + 5
+}
+
+fn negate(x: f64) -> ?f64 {
+    return -x
+}
+
+fn fallible() -> u16! {
+    return 65000 + 535
+}
+
+fn main() {
+    let m: ?u8 = 5
+    let z: u8 = 1 + 2
+    var w = z * (1 + 2)
+    w += 200 + 40
+    let q = (2 * 3) + w
+    print("{m ?? 0} {z} {w} {q} {(1 + 2) == z}")
+    print("{id(200 + 55)} {maybe() ?? 0} {negate(1.5) ?? 0.0} {fallible() or 0}")
+    let a: i8 = -100 - 28
+    let b: i8 = 127 - 0
+    let c: i16 = -(100 * 100)
+    let d: i32 = -2147483647 - 1
+    let e: u32 = 65536 * 65535
+    let f: uint = 9007199254740000 + 991
+    let g: []u8 = [1 + 1, 255 / 5, 17 % 5]
+    let h: ?i32 = 6 * 7
+    let pair: (u8, ?u16) = (10 * 10, 300 * 2)
+    print("{a} {b} {c} {d} {e} {f} {g[0]} {g[1]} {g[2]} {h ?? 0} {pair.0} {pair.1 ?? 0}")
+    let x: f32 = 1.5 * 2.0
+    let y: ?f32 = 0.25
+    let big: f32 = 340282346638528859811704183484516925440.0
+    let small: f64 = 1e-300
+    print("{x} {y ?? 0.0} {big} {small} {x * (1.0 + 1.0)}")
+    print("{id(HALF) + (100 + 55)}")
+}
